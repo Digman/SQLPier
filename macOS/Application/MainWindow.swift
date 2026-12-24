@@ -3,6 +3,7 @@ import AppKit
 final class MainWindow: NSWindowController, NSWindowDelegate {
   var profiles = [Object](), workspaces = [Workspace](), active: Workspace?, peer: Workspace?
   var tab: QueryPane? { active?.current }
+  var toolsOpen = [ToolPanel]()
   var comparison: ComparisonSheet?
   var resultsComparison: ResultComparison?
   var importSheet: ImportSheet?
@@ -282,21 +283,45 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       activate(active)
       return
     }
-    guard let left = active else { return }
+    guard let left = active, workspaces.count > 1, window?.attachedSheet == nil else { return }
     let others = workspaces.filter { $0 !== left }
-    guard !others.isEmpty else {
-      notice(L("ui.open_a_second_connection_first"))
+    if others.count == 1 {
+      showPair(left, others[0])
       return
     }
-    let pick = popup(
-      others.enumerated().map { "\($0.offset+1)  " + $0.element.profile.str("name") })
-    pick.box(0, 0, 360, 28)
-    guard alert(L("ui.right_hand_connection"), confirm: L("ui.compare"), accessory: pick) else {
-      return
-    }
-    showPair(left, others[pick.indexOfSelectedItem])
+    let menu = splitMenu(left)
+    let anchor = nativeBar.visibleItems?.first { $0.itemIdentifier.rawValue == "ui.compare" }?.view
+    let view: NSView = anchor ?? strip
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.isFlipped ? view.bounds.height + 2 : -2),
+      in: view)
   }
+
+  func splitMenu(_ left: Workspace) -> NSMenu {
+    let menu = NSMenu(title: L("ui.right_hand_connection"))
+    var titles = Set<String>()
+    for other in workspaces where other !== left {
+      let base = [other.profile.str("name"), other.database].filter { !$0.isEmpty }
+        .joined(separator: "  ·  ")
+      var title = base
+      var n = 1
+      while !titles.insert(title).inserted {
+        n += 1
+        title = base + " (\(n))"
+      }
+      let item = CommandItem(title) { [weak self, weak left, weak other] in
+        guard let left, let other else { return }
+        self?.showPair(left, other)
+      }
+      item.image = NSImage(systemSymbolName: other.profile.lite ? "doc" : "cylinder", accessibilityDescription: nil)
+      menu.addItem(item)
+    }
+    return menu
+  }
+
   func showPair(_ left: Workspace, _ other: Workspace) {
+    guard left === active, left !== other, peer == nil, window?.attachedSheet == nil,
+      workspaces.contains(where: { $0 === other }), workspaces.contains(where: { $0 === left })
+    else { return }
     peer = other
     for w in [left, other] {
       w.side.isHidden = true
@@ -422,7 +447,10 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     let locked = profile.flag("locked")
     var password = ""
     if locked {
-      guard let value = ask(profile.str("name") + " · " + L("ui.password"), secret: true) else {
+      let target = [profile.str("name"), profile.str("host")].filter { !$0.isEmpty }
+        .joined(separator: "  ·  ")
+      guard let value = inputValue(L("ui.password"), detail: target, placeholder: L("ui.password"),
+        action: L("ui.connect"), symbol: "lock", secure: true) else {
         return
       }
       password = value
@@ -523,6 +551,11 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     }
   }
   func canClose(_ items: [Workspace], only: [QueryPane]? = nil) -> Bool {
+    guard mayReleaseTools(for: items, only: only) else { return false }
+    if items.contains(where: { $0.tableWrite != nil }) {
+      notice(L("tableChange.running"))
+      return false
+    }
     if window?.attachedSheet != nil && chooser == nil {
       window?.makeKeyAndOrderFront(nil)
       notice(L("design.finish"))
@@ -553,7 +586,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       notice(L("perf.saving"))
       return false
     }
-    if affected.contains(where: { $0.running || $0.gridEditing.borrowed != nil }) {
+    if affected.contains(where: { $0.running || $0.gridEditing.borrowed != nil || !$0.sampleReads.isEmpty }) {
       notice(L("ui.stop_running_queries_before_closing"))
       return false
     }

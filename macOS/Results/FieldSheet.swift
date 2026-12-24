@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-final class FieldPanel: NSPanel {
+final class FieldPanel: ToolPanel {
   weak var viewer: FieldSheet?
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     guard let viewer, attachedSheet == nil else { return super.performKeyEquivalent(with: event) }
@@ -810,17 +810,21 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
       spinner.stopAnimation(nil)
     }
     guard !loading, panel.attachedSheet == nil, canDiscard() else { return }
-    panel.sheetParent?.endSheet(panel)
+    panel.finishTool()
   }
   @objc func preview() {
     guard !loading, dirty, let change = selection.edit, let tab = source,
-      let parent = panel.sheetParent, panel.attachedSheet == nil
+      panel.presented, panel.attachedSheet == nil
     else { return }
+    guard tab.workspace?.current === tab, tab.workspace?.owner?.active === tab.workspace else {
+      refresh(L("field.noTarget"))
+      return
+    }
     if let stage {
       if change.type == .json, value != .null, !FieldCodec.validJSON(value.data) {
         refresh(L("ui.invalid_json"))
       } else if stage(value) {
-        parent.endSheet(panel)
+        panel.finishTool(.OK)
       } else {
         refresh(L("field.noTarget"))
       }
@@ -834,7 +838,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
       refresh(L(change.type == .json ? "ui.invalid_json" : "field.invalid"))
       return
     }
-    parent.endSheet(panel)
+    panel.finishTool(.OK)
     tab.workspace?.newTab(sql: sql, title: L("ui.change_preview"), draft: true)
   }
 }

@@ -7,11 +7,14 @@ extension Workspace {
     select((index + delta + tabs.count) % tabs.count)
   }
   func renameTab() {
-    guard let t = current, let value = ask(L("menu.rename"), t.caption), !value.isEmpty else {
-      return
+    guard let t = current, let button = t.tabButton else { return }
+    button.scrollToVisible(button.bounds)
+    InlineName.begin(in: button, value: t.caption, title: L("menu.rename"), font: button.font) {
+      [weak self, weak t] value in
+      guard let self, let t, self.current === t else { return }
+      t.caption = value
+      self.select(self.index)
     }
-    t.caption = value
-    select(index)
   }
   func readStatement(_ sql: String, label: String) {
     newTab(sql: sql, title: label)
@@ -24,37 +27,22 @@ extension Workspace {
       editor.setSelectedRange(NSRange(location: 0, length: (editor.string as NSString).length))
     }
   }
-  func databaseDraft(_ verb: String) {
-    guard let name = ask(L("menu.name"), verb == "CREATE" ? "" : database), !name.isEmpty else {
-      return
-    }
-    draft(
-      verb + " DATABASE " + SQL.ident(name) + (verb == "DROP" ? ";" : " CHARACTER SET utf8mb4;"))
-  }
-  func tableDraft(_ key: String) {
+  func tableAction(_ key: String) {
     guard let shape, !shape.view else {
       notice(L("ui.select_a_table_first"))
       return
     }
-    let table = shape.table
     let target = shape.target
     let lite = profile.lite
     switch key {
     case "menu.renameTable":
-      guard let name = ask(L(key), table), !name.isEmpty, name != table else { return }
-      draft(
-        lite
-          ? "ALTER TABLE \(target) RENAME TO \(SQL.ident(name));"
-          : "RENAME TABLE \(target) TO \(SQL.qualified(database,name));")
-    case "menu.emptyTable": draft((lite ? "DELETE FROM " : "TRUNCATE TABLE ") + target + ";")
-    case "menu.dropTable": draft("DROP TABLE " + target + ";")
+      renameTable(shape)
+    case "menu.emptyTable", "menu.dropTable":
+      guard owner?.permits(key) == true else { return }
+      do { TableTarget(self).submit(try .removeTable(shape, empty: key == "menu.emptyTable")) }
+      catch { notice(error.localizedDescription) }
     case "menu.duplicate":
-      guard let name = ask(L(key), table + "_copy"), !name.isEmpty, name != table else { return }
-      let dest = SQL.qualified(database, name)
-      draft(
-        lite
-          ? "CREATE TABLE \(dest) AS SELECT * FROM \(target);"
-          : "CREATE TABLE \(dest) LIKE \(target);\nINSERT INTO \(dest) SELECT * FROM \(target);")
+      duplicateTable(shape)
     default:
       if lite {
         readStatement("SELECT count(*) AS row_count FROM \(target)", label: L("menu.check"))
@@ -116,24 +104,19 @@ extension Workspace {
     let name: String
     var triggerTable: String?
     if verb == "CREATE" && type == .trigger {
-      let view = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 70))
+      let view = Form(430)
       let trigger = field("", title)
       let table = NSComboBox(frame: .zero)
       table.addItems(withObjectValues: (nodes.first?.children ?? []).prefix(500).map(\.title))
       table.isEditable = true
       table.stringValue = selected?.kind == "table" ? selected?.title ?? "" : ""
       table.completes = true
-      table.setAccessibilityLabel(L("ui.table"))
-      let key = label(title, 12, .medium)
-      let tableLabel = label(L("ui.table"), 12, .medium)
-      trigger.box(126, 41, 312, 24)
-      table.box(126, 4, 312, 26)
-      key.box(0, 43, 122, 22)
-      tableLabel.box(0, 6, 122, 22)
-      view.add(key, trigger, tableLabel, table)
-      guard alert(L("object.addTrigger"), db, confirm: L("object.asDraft"), accessory: view) else {
-        return
-      }
+      view.row(title, trigger)
+      view.row(L("ui.table"), table)
+      let dialog = FormDialog(L("object.addTrigger"), db, confirm: L("object.asDraft"),
+        content: view, symbol: "bolt", defaultAction: true)
+      dialog.requireText([trigger, table])
+      guard dialog.run() else { return }
       guard StoredObject.valid(table.stringValue) else {
         notice(L("object.pickTable"))
         return
@@ -143,7 +126,10 @@ extension Workspace {
     } else if let selectedName {
       name = selectedName
     } else {
-      guard let typed = ask(title) else { return }
+      let caption = L(verb == "DROP" ? "object.dropTitle" : "object.newTitle", ["kind": L(type.key)])
+      guard let typed = inputValue(caption, detail: db, placeholder: title,
+        action: L("object.asDraft"), symbol: verb == "DROP" ? "trash" : "doc.badge.plus")
+      else { return }
       name = typed
     }
     guard StoredObject.valid(name) else {

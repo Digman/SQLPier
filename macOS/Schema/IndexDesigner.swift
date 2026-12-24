@@ -125,7 +125,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   lazy var up = Button("", "arrow.up", tip: L("index.up")) { [weak self] in self?.move(-1) }
   lazy var down = Button("", "arrow.down", tip: L("index.down")) { [weak self] in self?.move(1) }
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(back))
-  lazy var apply = NSButton(title: L("index.review"), target: self, action: #selector(accept))
+  lazy var apply = NSButton(title: L("ui.save"), target: self, action: #selector(accept))
   let all: [IndexColumn]
   var remaining = [IndexColumn]()
   var model: IndexDraft

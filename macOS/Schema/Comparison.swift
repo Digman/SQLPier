@@ -2,7 +2,8 @@ import AppKit
 
 extension MainWindow {
   func compareStructures() {
-    guard let window, window.attachedSheet == nil, comparison == nil else { return }
+    guard let window, window.attachedSheet == nil else { return }
+    if let comparison { comparison.panel.makeKeyAndOrderFront(nil); return }
     let sources = workspaces
     guard sources.contains(where: \.hasCatalogObjects) else {
       notice(L("design.unknown"))
@@ -10,7 +11,7 @@ extension MainWindow {
     }
     let sheet = ComparisonSheet(self, sources: sources)
     comparison = sheet
-    window.beginSheet(sheet.panel) { [weak self] _ in
+    sheet.panel.present(in: self, retaining: sheet, cancel: { [weak sheet] in sheet?.close() }) { [weak self] _ in
       self?.comparison?.invalidate()
       self?.comparison = nil
     }
@@ -18,7 +19,7 @@ extension MainWindow {
   }
 }
 
-final class ComparePanel: NSPanel {
+final class ComparePanel: ToolPanel {
   weak var comparison: ComparisonSheet?
   override func cancelOperation(_ sender: Any?) { comparison?.close() }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -685,7 +686,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
       return
     }
     invalidate()
-    panel.sheetParent?.endSheet(panel)
+    panel.finishTool()
   }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {

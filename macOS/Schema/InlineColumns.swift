@@ -248,9 +248,6 @@ final class InlineColumns {
     if !shape.lite { return alter + "\n  " + commands.joined(separator: ",\n  ") + ";" }
     if commands.count == 1 { return commands[0] }
     guard commands.count <= 126 else { throw PierError(L("inline.tooMany")) }
-    // The draft opens in a new, independent tab. A failed batch stops before
-    // COMMIT and remains pending for ROLLBACK or connection close.
-    let hint = L("inline.transaction").components(separatedBy: .newlines).joined(separator: " ")
-    return "-- " + hint + "\nBEGIN IMMEDIATE;\n" + commands.joined(separator: "\n") + "\nCOMMIT;"
+    return "BEGIN IMMEDIATE;\n" + commands.joined(separator: "\n") + "\nCOMMIT;"
   }
 }

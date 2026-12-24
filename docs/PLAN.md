@@ -114,9 +114,22 @@
 | D79 | 中英文导入导出窗口、连接文件与收藏解析、分组预览、过滤、选择、重复、取消和变更刷新 | D21,C07 | 通过 | macOS/Connections/ConnectionTransferSheet.swift | [验收记录](VERIFICATION.md#d79) |
 | D80 | 读取本机原始收藏并按用户选择迁移钥匙串密码 | D79 | 待验收 | macOS/Connections/ConnectionTransfer.swift | 已完成迁移实现和只读审查。隔离测试仅用合成收藏，未访问个人数据或钥匙串。 |
 | D81 | 连接表单的普通文字、占位符和密码圆点在编辑及失焦时垂直居中 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d81) |
+| D82 | 两个工作区一键并排，多个工作区按名称和库选择，标签可指定另一侧 | D18 | 通过 | macOS/Application/MainWindow.swift | [验收记录](VERIFICATION.md#d82) |
+| D83 | 建库表单读取服务器默认值，独立会话直接创建一次，核对回执、范围和新库定位 | D18 | 通过 | macOS/Schema/DatabaseSheet.swift | [验收记录](VERIFICATION.md#d83) |
+| D84 | 统一改库与删库入口，固定目标并生成草稿，复制表可选数据 | D18 | 通过 | macOS/Application/Commands.swift | [验收记录](VERIFICATION.md#d84) |
+| D85 | 标签、表、索引、收藏、文件夹原位命名，行号在编辑器内跳转 | D18 | 通过 | macOS/Shared/InlineName.swift | [验收记录](VERIFICATION.md#d85) |
+| D86 | 表工具、行操作、列位置使用上下文菜单并检查操作目标 | D18 | 通过 | macOS/Query/Operations.swift | [验收记录](VERIFICATION.md#d86) |
+| D87 | 统一输入、结构操作、查询构建、授权与只读详情的排版及键盘行为 | D18 | 通过 | macOS/Shared/FormDialog.swift | [验收记录](VERIFICATION.md#d87) |
+| D88 | 覆盖操作流程、双语与外观切换，集中验证并记录实际覆盖范围 | D82,D83,D84,D85,D86,D87 | 通过 | macOS/UITests/WorkflowVisualTests.swift | [验收记录](VERIFICATION.md#d88) |
+| D89 | 工具窗口独立移动、缩放、键盘关闭、来源与生命周期 | D88 | 通过 | macOS/Shared/ToolWindow.swift | [验收记录](VERIFICATION.md#d89) |
+| D90 | 表操作固定连接和库，隔离执行，单次提交、结果核对和资源释放 | D83 | 通过 | macOS/Schema/DatabaseCreation.swift | [验收记录](VERIFICATION.md#d90) |
+| D91 | 建表、复制、重命名直接执行，清空和删除经确认执行 | D89,D90 | 通过 | macOS/Schema/TableDesigner.swift | [验收记录](VERIFICATION.md#d91) |
+| D92 | 保存结构、列、索引和外键，预览与执行一致，删除需确认 | D89,D90 | 通过 | macOS/Schema/Structure.swift | [验收记录](VERIFICATION.md#d92) |
+| D93 | 视图勾选与活动窗口、标签、表格密度和外观同步 | D88 | 通过 | macOS/Application/Menus.swift | [验收记录](VERIFICATION.md#d93) |
+| D94 | 工具窗口、表操作和视图菜单集中验证 | D89,D90,D91,D92,D93 | 通过 | macOS/UITests/SchemaToolTests.swift | [验收记录](VERIFICATION.md#d94) |
 | E01 | 浏览表内容、结构、索引、外键、触发器、视图和建表定义 | D03,D06 | 通过 | macOS/Schema/Structure.swift | [验收记录](VERIFICATION.md#e01) |
 | E02 | 多条件筛选、可靠主键定位、增删改、复制行、SQL 预览与回读 | E01,B09 | 通过 | macOS/Grid/RowChange.swift | [验收记录](VERIFICATION.md#e02) |
-| E03 | 结构设计、建表、修改列与索引、外键操作的 SQL 预览 | E01 | 部分 | macOS/Schema/Structure.swift | 建表、多列、改列、改名、索引与外键均有草稿入口。未实测全套 MySQL DDL 执行回读及 SQLite 重建表。 |
+| E03 | 结构设计、建表、修改列与索引、外键操作的 SQL 预览 | E01 | 部分 | macOS/Schema/Structure.swift | 建表、改列、改名、索引与外键支持在工具窗口直接提交。未实测全套 MySQL DDL 执行回读及 SQLite 重建表。 |
 | E04 | 字段检查器、按需大字段、JSON、Hex、图片、时间戳和编解码 | D06 | 通过 | macOS/Results/FieldSheet.swift | [验收记录](VERIFICATION.md#e04) |
 | E05 | 矩形选区、复制、粘贴及批量编辑，生成 INSERT、UPDATE、IN 列表 | E02 | 通过 | macOS/Grid/GridTransfer.swift | [验收记录](VERIFICATION.md#e05) |
 | E06 | CSV 与 SQL 导入预览，CSV、JSON、SQL、Markdown 导出，范围与截断明示 | D06 | 通过 | macOS/Transfer/ImportSheet.swift | [验收记录](VERIFICATION.md#e06) |
@@ -133,7 +146,7 @@
 | E17 | 建表、修改表共用表选项，联动引擎、字符集、排序规则，包含注释、行格式、自增及高级属性 | D13,E09 | 通过 | macOS/Schema/TableDesigner.swift | [验收记录](VERIFICATION.md#e17) |
 | E18 | 实时读取目标服务器编码，建表字段、增加列、修改列支持继承与覆盖并保留其余定义 | D13 | 通过 | macOS/Schema/OptionControls.swift | [验收记录](VERIFICATION.md#e18) |
 | E19 | 选中单元格或多行，对同一列设置 NULL、空串、空字节或 MySQL 默认值 | E02,E05 | 待验收 | macOS/Grid/RowMutation.swift | SQLite 内存回读和空串、空字节、DEFAULT 语句测试通过。待验证真实选区、只读状态与 MySQL 默认值回读。 |
-| E20 | 结构窗口按列调整顺序、选择目标位置、复用原始定义并生成草稿 | E03 | 待验收 | macOS/Schema/StructureActions.swift | 移动列保留原始定义和相邻位置的测试通过。待验证面板、真实 MySQL 操作和 E03 依赖。 |
+| E20 | 结构窗口按列调整顺序、选择目标位置并复用原始定义保存 | E03 | 待验收 | macOS/Schema/StructureActions.swift | 移动列保留原始定义和相邻位置的测试通过。待验证面板、真实 MySQL 操作和 E03 依赖。 |
 | E21 | 表结构内字段与索引右键，支持检查、复制及安全编辑现有索引 | E11 | 待验收 | macOS/Schema/IndexDesigner.swift | 测试覆盖前缀、唯一性、方向、同形异码、不可编辑索引和过期 DDL。待实测结构窗口的右键与 MySQL 回读。 |
 | E22 | 按选定数据库导出中英文离线 HTML 数据字典，字段、键、默认值、注释与导航 | E01 | 待验收 | macOS/Schema/SchemaDocument.swift | 通过 SQLite 真查询、演示服务分页、转义、计数不符、释放失败和取消保留旧文件的测试。待窗口和 MySQL 验收。 |
 | E23 | 视图、存储过程、函数、触发器和事件的定义、修改草稿、受支持对象改名 | E01 | 待验收 | macOS/Schema/StoredObject.swift | 已核对限定名、定义类型、重建注释、只读策略、SQLite 内存库和独立复审意见。待真实 MySQL 和双语窗口验收。 |

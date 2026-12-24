@@ -42,6 +42,11 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
 {
   private(set) var profile: Object
   weak var owner: MainWindow?
+  var tableWrite: SchemaExecution?
+  var revealTable: String?
+  // The array may already have changed by the time select() runs on close.
+  // A modified example belongs to one tab's in-memory session.
+  var sampleCatalogSession: String?
   var database: String, tabs = [QueryPane](), index = 0, seq = 0
   var current: QueryPane? { tabs.indices.contains(index) ? tabs[index] : nil }
   let split = NSSplitView(), side = Panel(Design.surface), right = Panel(Design.tabBand)
@@ -82,6 +87,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     if self.catalogBusy { self.cancelLoading() } else { self.refresh() }
   }
   #if SQLPIER_UI_TESTS
+    var schemaSender: StartDelivery.Sender?
     var catalogSender: CatalogReader.Sender?
     var directorySender: CatalogReader.Sender?
   #endif
@@ -291,6 +297,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
       }
       view.removeFromSuperview()
     }
+    let reloadSample = sampleCatalogSession != (tabs[i].sampleChanged ? tabs[i].session : nil)
     index = i
     counts.cancelIfStale()
     right.addSubview(tabs[i])
@@ -298,6 +305,8 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
       database = tabs[i].dbName
       selectDatabaseItem(database)
       startBrowser()
+    } else if reloadSample {
+      startBrowser(force: true)
     }
     directory?.bindCurrentTab()
     strip.populate(
@@ -333,9 +342,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   func metadata(_ sql: String, item: Node? = nil, _ done: @escaping (Cells) -> Void) {
     let g = refreshID
     let version = item?.detailVersion
-    RPC.send([
-      "op": "query", "id": profile.str("id"), "revision": profile.num("revision"), "sql": sql,
-    ]) { [weak self, weak item] res in
+    readSchema(sql) { [weak self, weak item] res in
       guard let self, self.refreshID == g, item?.detailVersion == version else { return }
       item?.loading = false
       switch res {

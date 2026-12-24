@@ -3,6 +3,7 @@ import AppKit
 extension MainWindow {
   func compare() {
     guard let window, window.attachedSheet == nil else { return }
+    if let resultsComparison { resultsComparison.panel.makeKeyAndOrderFront(nil); return }
     let panes = content.arrangedSubviews.compactMap { ($0 as? Workspace)?.current }
     guard peer != nil, panes.count == 2, panes.allSatisfy(\.canUseGrid) else {
       notice(L("ui.split_the_window_and_load_query"))
@@ -39,7 +40,7 @@ extension MainWindow {
       }
     }
     let present: (Result<[ResultSlice], Error>) -> Void = { [weak self, weak window] result in
-      guard let self, let window, window.attachedSheet == nil, window.isVisible,
+      guard let self, self.resultsComparison == nil, let window, window.attachedSheet == nil, window.isVisible,
         panes == self.content.arrangedSubviews.compactMap({ ($0 as? Workspace)?.current }),
         zip(panes, inputs).allSatisfy({ pane, input in
           pane.canUseGrid && input.source == pane.resultPage && input.version == pane.gridVersion
@@ -49,7 +50,9 @@ extension MainWindow {
         let values = try result.get()
         let sheet = ResultComparison(values[0], values[1])
         self.resultsComparison = sheet
-        window.beginSheet(sheet.panel) { [weak self] _ in self?.resultsComparison = nil }
+        sheet.panel.present(in: self, retaining: sheet, cancel: { [weak sheet] in sheet?.close() }) {
+          [weak self] _ in self?.resultsComparison = nil
+        }
       } catch { notice(L("ui.compare_both_results"), error.localizedDescription) }
     }
     if inputs.contains(where: { $0.rows.containsDeferred }) {
@@ -61,7 +64,7 @@ extension MainWindow {
   }
 }
 
-final class ResultComparePanel: NSPanel {
+final class ResultComparePanel: ToolPanel {
   weak var owner: ResultComparison?
   override func cancelOperation(_ sender: Any?) { owner?.close() }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -318,7 +321,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     hint.isHidden = selection == nil
     if let selection { fields.scrollRowToVisible(selection.changed.first ?? 0) }
   }
-  @objc func close() { panel.sheetParent?.endSheet(panel) }
+  @objc func close() { panel.finishTool() }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
     CellRow.reuse(in: tableView, owner: self)

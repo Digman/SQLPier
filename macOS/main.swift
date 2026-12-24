@@ -92,7 +92,16 @@ final class App: NSObject, NSApplicationDelegate {
     return controller
   }
   lazy var guide = Guide()
-  var current: MainWindow? { windows.first(where: { $0.window === NSApp.keyWindow }) }
+  #if SQLPIER_UI_TESTS
+    // Background menu tests must not take focus from the user's application.
+    weak var menuTestWindow: MainWindow?
+  #endif
+  var current: MainWindow? {
+    #if SQLPIER_UI_TESTS
+      if let menuTestWindow { return menuTestWindow }
+    #endif
+    return windows.first(where: { $0.window === NSApp.keyWindow })
+  }
   var preferredWorkspace: MainWindow? {
     current ?? windows.first(where: { $0 === lastWorkspace }) ?? windows.last
   }
@@ -293,6 +302,9 @@ final class App: NSObject, NSApplicationDelegate {
     ) {
       let item = CommandItem(L(id), block, key: key, flags: mods)
       item.available = { [weak self, weak item] in
+        if MainWindow.paneKeys.contains(id) || id == "ui.compact_table", let item {
+          item.state = self?.current?.viewState(id) ?? .off
+        }
         if id == "ui.save_sql_2" {
           let history = self?.current?.tab?.historyHasFocus == true
           item?.title = L(
@@ -419,26 +431,32 @@ final class App: NSObject, NSApplicationDelegate {
       self.current?.active?.focusSearch(.databases)
     }
     let view = submenu(L("ui.view"))
-    for (i, name) in ["ui.sidebar", "ui.results_2", "ui.editor"].enumerated() {
+    for (i, name) in MainWindow.paneKeys.enumerated() {
       bind(view, name, String(i + 1), [.command, .shift]) {
-        guard let w = self.current?.active, let q = w.current else { return }
-        let target = [w.side, q.bottom, q.top][i]
-        target.isHidden.toggle()
-        if q.bottom.isHidden && q.top.isHidden { (i == 1 ? q.top : q.bottom).isHidden = false }
-        w.split.adjustSubviews()
-        q.divider.adjustSubviews()
+        self.current?.togglePane(name)
       }
     }
+    view.addItem(.separator())
     bind(view, "ui.compact_table") {
-      if let g = self.current?.tab?.grid {
-        g.rowHeight =
-          g.rowHeight == Design.size("row", "height", 21)
-          ? Design.size("row", "compact", 17) : Design.size("row", "height", 21)
+      Preferences.toggleCompact()
+      if let settings = self.loadedSettings, settings.window?.isVisible == true, settings.page == 2 {
+        settings.display(2)
       }
     }
-    cmd(view, L("ui.system_appearance")) { NSApp.appearance = nil }
-    cmd(view, L("ui.light")) { NSApp.appearance = NSAppearance(named: .aqua) }
-    cmd(view, L("ui.dark")) { NSApp.appearance = NSAppearance(named: .darkAqua) }
+    view.addItem(.separator())
+    for (theme, key) in Preferences.themes {
+      let item = CommandItem(L(key)) { [weak self] in
+        Preferences.chooseTheme(theme)
+        if let settings = self?.loadedSettings, settings.window?.isVisible == true, settings.page == 0 {
+          settings.display(0)
+        }
+      }
+      item.available = { [weak item] in
+        item?.state = Preferences.theme == theme ? .on : .off
+        return true
+      }
+      view.addItem(item)
+    }
     let window = submenu(L("ui.window"))
     NSApp.windowsMenu = window
     addNumberedNavigation(window, connections: true)

@@ -1,6 +1,6 @@
 import AppKit
 
-/// An inspector binds all metadata, drafts and copy actions to the original object.
+/// Metadata, edits and copy actions stay bound to the original table.
 struct TableShape {
   let database: String, table: String, lite: Bool, view: Bool
   var target: String { SQL.qualified(database, table) }
@@ -130,12 +130,35 @@ extension Workspace {
     guard SQL.sameName(database, shape.database), owner?.active === self, let window,
       window.attachedSheet == nil
     else { return }
+    guard let owner, let tab = current else { return }
+    if let existing = owner.toolsOpen.first(where: {
+      guard $0.source === tab, let other = $0.controller as? Structure else { return false }
+      return SQL.sameName(other.shape.target, shape.target)
+    }), let inspector = existing.controller as? Structure {
+      existing.makeKeyAndOrderFront(nil)
+      if existing.contentView === inspector.root, !existing.submitting, !inspector.hasInlineChanges,
+        inspector.draftCheck == nil {
+        guard inspector.mayLeaveColumns() else { return }
+        let section = page == 5 && !inspector.hasOptions ? 0 : page
+        inspector.addWhenReady = adding
+        inspector.preselect = preselect
+        inspector.renameWhenReady = renameColumn && section == 0 ? preselect : nil
+        inspector.segment.selectedSegment = section
+        inspector.page = section
+        inspector.loadSection()
+      }
+      return
+    }
     let panel = Structure(self, shape, page)
     panel.addWhenReady = adding
     panel.preselect = preselect
     panel.renameWhenReady = renameColumn && page == 0 ? preselect : nil
     inspector = panel
-    window.beginSheet(panel.panel) { [weak self] _ in self?.inspector = nil }
+    panel.panel.present(in: owner, for: tab, retaining: panel, cancel: { [weak panel] in
+      panel?.dismiss()
+    }) { [weak self, weak panel] _ in
+      if self?.inspector === panel { self?.inspector = nil }
+    }
     panel.refresh()
   }
   func copyDefinition() {
@@ -154,10 +177,7 @@ extension Workspace {
       shape.view
       ? StoredObject(kind: .view, database: shape.database, name: shape.table, lite: shape.lite)
       : nil
-    RPC.send([
-      "op": "query", "id": profile.str("id"), "revision": profile.num("revision"),
-      "sql": view?.readSQL ?? shape.query(4),
-    ]) { [weak self] result in
+    readSchema(view?.readSQL ?? shape.query(4)) { [weak self] result in
       guard let self, self.copyID == token, self.owner?.active === self else { return }
       guard self.current === origin, SQL.sameName(self.shape?.target, shape.target),
         self.shape?.view == shape.view, refresh == self.refreshID,
@@ -188,7 +208,12 @@ extension Workspace {
 final class Structure: NSObject {
   weak var workspace: Workspace?
   let shape: TableShape
-  let panel = NSPanel(
+  let destination: TableTarget
+  var attached: Bool {
+    guard let workspace else { return false }
+    return workspace.inspector === self || (panel.host != nil && panel.host === workspace.owner)
+  }
+  let panel = ToolPanel(
     contentRect: NSRect(x: 0, y: 0, width: 896, height: 552), styleMask: [.titled, .resizable],
     backing: .buffered, defer: false)
   let root = Panel(Design.canvas), grid = PreviewGrid(), text = NSTextView()
@@ -209,8 +234,9 @@ final class Structure: NSObject {
     title: L("inline.revert"), target: self, action: #selector(revertSelectedColumn))
   lazy var revertColumns = NSButton(
     title: L("inline.revertAll"), target: self, action: #selector(revertAllColumns))
-  lazy var previewColumns = NSButton(
-    title: L("field.preview"), target: self, action: #selector(previewColumnEdits))
+  lazy var saveColumns = NSButton(
+    title: L("tableChange.saveChanges"), target: self, action: #selector(saveColumnEdits))
+  lazy var showColumnSQL = NSButton(title: L("index.preview"), target: self, action: #selector(toggleColumnSQL))
   let profileRevision: Int
   var indexHeaders = [String]()
   var loadingFields = false
@@ -223,6 +249,7 @@ final class Structure: NSObject {
   }
   var indexDesigner: IndexDesigner?
   var columnDesigner: ColumnDesigner?
+  var foreignEditor: ForeignKeyEditor?
   var tableOptions: AlterTableEditor?
   var hasOptions: Bool { !shape.lite && !shape.view }
   var writable: Bool { !shape.view && workspace?.profile.flag("readonly") == false }
@@ -238,11 +265,12 @@ final class Structure: NSObject {
     target: self, action: #selector(refresh))
   init(_ ws: Workspace, _ shape: TableShape, _ page: Int) {
     self.workspace = ws
+    destination = TableTarget(ws)
     profileRevision = ws.profile.num("revision")
     self.shape = shape
     self.page = page == 5 && (shape.lite || shape.view) ? 0 : page
     super.init()
-    panel.title = L("structure.open")
+    panel.title = L("structure.open") + " · " + ws.profile.str("name") + " / " + shape.database
     panel.contentView = root
     panel.isReleasedWhenClosed = false
     panel.contentMinSize = NSSize(width: 820, height: 470)
@@ -287,11 +315,11 @@ final class Structure: NSObject {
     reload.bezelStyle = .rounded
     root.add(
       title, subtitle, segment, grid.boxView, sqlBox, add, rename, edit, drop, copySQL, close,
-      status, reload, moveUp, moveDown, revertColumn, revertColumns, previewColumns)
-    for button in [revertColumn, revertColumns, previewColumns] { button.isHidden = true }
-    previewColumns.bezelColor = Design.accent
-    previewColumns.keyEquivalent = "s"
-    previewColumns.keyEquivalentModifierMask = .command
+      status, reload, moveUp, moveDown, revertColumn, revertColumns, saveColumns, showColumnSQL)
+    for button in [revertColumn, revertColumns, saveColumns, showColumnSQL] { button.isHidden = true }
+    saveColumns.bezelColor = Design.accent
+    saveColumns.keyEquivalent = "s"
+    saveColumns.keyEquivalentModifierMask = .command
     root.onResize = { [weak self] in self?.layout() }
     layout()
   }
@@ -324,9 +352,13 @@ final class Structure: NSObject {
     let occupied = moveDown.isHidden ? end : moveDown.frame.maxX
     let copyWidth = min(206, available - occupied - DialogActions.gap)
     row.trailing([(copySQL, copyWidth), (close, 106)])
-    previewColumns.box(close.frame.minX - DialogActions.gap - 160, 10, 160, 34)
+    if !saveColumns.isHidden {
+      row.trailing([(showColumnSQL, 133), (saveColumns, 146), (close, 98)])
+    }
   }
   @objc func dismiss() {
+    guard !panel.submitting else { return }
+    if panel.contentView !== root { finishEditor(nil); return }
     if hasInlineChanges && draftCheck != nil {
       draftCheck = nil
       selectionChanged()
@@ -339,7 +371,7 @@ final class Structure: NSObject {
   private func endEditing() {
     draftCheck = nil
     revision += 1
-    panel.sheetParent?.endSheet(panel)
+    panel.finishTool()
   }
   @objc func selectSection() {
     guard mayLeaveColumns() else {
@@ -369,10 +401,7 @@ final class Structure: NSObject {
   }
   func fetchDDL(_ ws: Workspace) {
     let version = revision
-    RPC.send([
-      "op": "query", "id": ws.profile.str("id"), "revision": ws.profile.num("revision"),
-      "sql": shape.query(4),
-    ]) { [weak self] result in
+    ws.readSchema(shape.query(4), from: destination) { [weak self] result in
       guard let self, self.revision == version else { return }
       do {
         let data = try result.get() as? Object ?? [:]
@@ -410,6 +439,10 @@ final class Structure: NSObject {
     draftCheck = nil
     indexHeaders = []
     inlineColumns = nil
+    for button in [revertColumn, revertColumns, saveColumns, showColumnSQL] { button.isHidden = true }
+    showColumnSQL.title = L("index.preview")
+    copySQL.isHidden = false
+    reload.isEnabled = true
     grid.set([:])
     text.string = ""
     for control in [add, rename, edit, drop] {
@@ -455,10 +488,7 @@ final class Structure: NSObject {
       tableOptions?.load(ws)
       return
     }
-    RPC.send([
-      "op": "query", "id": ws.profile.str("id"), "revision": ws.profile.num("revision"),
-      "sql": shape.query(page),
-    ]) { [weak self] response in
+    ws.readSchema(shape.query(page), from: destination) { [weak self] response in
       guard let self, self.revision == version else { return }
       do {
         guard let data = try response.get() as? Object, !data.flag("truncated") else {
@@ -634,23 +664,33 @@ final class Structure: NSObject {
     }
     return name
   }
-  func preview(_ statement: String, applyingOptions: Bool = false, applyingColumns: Bool = false) {
+  func saveStructure(_ statement: String, applyingOptions: Bool = false, applyingColumns: Bool = false) {
     guard applyingColumns || mayLeaveColumns() else { return }
-    guard writable, let ws = workspace, ws.profile.num("revision") == profileRevision,
-      ws.inspector === self, SQL.sameName(ws.database, shape.database),
-      ws.owner?.active === ws
-    else {
-      describe(L("structure.changed"), error: true)
+    guard applyingOptions || tableOptions?.canDiscard() != false else { return }
+    do { submit(try .alter(shape, sql: statement)) }
+    catch { showWriteError(error.localizedDescription) }
+  }
+
+  func showWriteError(_ error: String) {
+    let hint = columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
+    hint.stringValue = error
+    hint.textColor = .systemRed
+    hint.toolTip = error
+  }
+
+  func submit(_ change: TableChange) {
+    guard destination.matches, attached, !panel.submitting, writable else {
+      showWriteError(L("structure.changed"))
       return
     }
-    guard applyingOptions || tableOptions?.canDiscard() != false else { return }
-    endEditing()
-    ws.draft(statement)
-    if applyingColumns && shape.lite, statement.hasSuffix("\nCOMMIT;"),
-      let editor = ws.current?.editor
-    {
-      editor.setSelectedRange(NSRange(location: 0, length: (editor.string as NSString).length))
-    }
+    destination.submit(change, panel: panel, completed: { [weak self] in
+      guard let self else { return }
+      if !self.destination.matches { self.panel.finishTool(.OK); return }
+      self.finishEditor(nil)
+      self.inlineColumns = nil
+      self.tableOptions?.options.configure(nil)
+      self.refresh()
+    }, rejected: { [weak self] in self?.showWriteError($0) })
   }
   @objc func doubleClick() {
     guard writable, ready, grid.table.clickedRow >= 0 else { return }
@@ -665,11 +705,24 @@ final class Structure: NSObject {
       beginInline(grid.table.selectedRow, .name)
       return
     }
-    guard page == 1, writable, ready, !shape.lite, let old = selectedName,
-      let name = ask(L("structure.rename"), old), !name.isEmpty,
-      name != old
-    else { return }
-    preview(shape.rename(old, to: name, index: page == 1))
+    guard page == 1, writable, ready, !shape.lite, let old = selectedName else { return }
+    let row = grid.table.selectedRow
+    let revision = self.revision
+    let column = grid.table.column(withIdentifier: .init(String(metadataKey)))
+    guard row >= 0, column >= 0 else { return }
+    grid.table.scrollRowToVisible(row)
+    grid.table.scrollColumnToVisible(column)
+    guard let cell = grid.table.view(atColumn: column, row: row, makeIfNecessary: true) else { return }
+    InlineName.begin(in: cell, value: old, title: L("structure.rename"), font: TextRole.result.font) {
+      [weak self] name in
+      guard let self, self.page == 1, self.ready, self.revision == revision,
+        self.grid.table.selectedRow == row, SQL.sameName(self.selectionName, old) else { return }
+      let sql = self.shape.rename(old, to: name, index: true)
+      self.recheckDefinition { owner in
+        guard owner.page == 1, SQL.sameName(owner.selectionName, old) else { return }
+        owner.saveStructure(sql)
+      }
+    }
   }
   @objc func editField() {
     guard mayLeaveColumns() else { return }
@@ -713,37 +766,29 @@ final class Structure: NSObject {
       panel.makeFirstResponder(designer.type)
     }
   }
-  private func finishEditor(_ sql: String?, verified: Bool = false) {
+  private func finishEditor(_ sql: String?) {
+    guard !panel.submitting else { return }
     if let sql {
-      if !verified && (columnDesigner?.original != nil || indexDesigner?.model.original != nil) {
-        recheckDefinition { owner in
-          let current =
-            (try? owner.columnDesigner?.sql()) ?? (try? owner.indexDesigner?.model.sql())
-          guard SQL.sameName(current, sql) else { return }
-          owner.finishEditor(sql, verified: true)
-        }
-        return
-      }
-      guard writable, let ws = workspace, ws.profile.num("revision") == profileRevision,
-        ws.inspector === self, SQL.sameName(ws.database, shape.database),
-        ws.owner?.active === ws
-      else {
-        notice(L("structure.changed"))
-        return
-      }
       guard tableOptions?.canDiscard() != false else { return }
-      columnDesigner = nil
-      indexDesigner = nil
-      endEditing()
-      ws.draft(sql)
-    } else {
-      draftCheck = nil
-      columnDesigner = nil
-      indexDesigner = nil
-      panel.contentView = root
-      layout()
-      panel.makeFirstResponder(grid.table)
+      recheckDefinition { owner in
+        let current = (try? owner.columnDesigner?.sql()) ?? (try? owner.indexDesigner?.model.sql())
+          ?? (try? owner.foreignEditor?.sql())
+        guard SQL.sameName(current, sql) else {
+          owner.showWriteError(L("inline.newer"))
+          return
+        }
+        do { owner.submit(try .alter(owner.shape, sql: sql)) }
+        catch { owner.showWriteError(error.localizedDescription) }
+      }
+      return
     }
+    draftCheck = nil
+    columnDesigner = nil
+    indexDesigner = nil
+    foreignEditor = nil
+    if panel.contentView !== root { panel.contentView = root }
+    layout()
+    panel.makeFirstResponder(grid.table)
   }
   @objc func addField() {
     guard mayLeaveColumns(), writable, ready, !loadingFields, indexDesigner == nil,
@@ -764,10 +809,7 @@ final class Structure: NSObject {
       loadingFields = true
       selectionChanged()
       add.isEnabled = false
-      RPC.send([
-        "op": "query", "id": ws.profile.str("id"), "revision": ws.profile.num("revision"),
-        "sql": shape.query(0),
-      ]) { [weak self] reply in
+      ws.readSchema(shape.query(0), from: destination) { [weak self] reply in
         guard let self, self.revision == token else { return }
         self.loadingFields = false
         self.add.isEnabled = true
@@ -792,17 +834,15 @@ final class Structure: NSObject {
   func addConstraint(sqliteNames: [String]? = nil, replacing index: String? = nil) {
     guard !columns.isEmpty, let ws = workspace, writable, ws.owner?.active === ws,
       ws.profile.num("revision") == profileRevision, panel.contentView === root,
-      ws.inspector === self,
+      attached,
       SQL.sameName(ws.database, shape.database)
     else { return }
     if page == 1 {
       if shape.lite && sqliteNames == nil {
         let version = revision
         add.isEnabled = false
-        RPC.send([
-          "op": "query", "id": ws.profile.str("id"), "revision": ws.profile.num("revision"),
-          "sql": "SELECT name FROM sqlite_schema WHERE type IN ('index','table','view')",
-        ]) { [weak self] result in
+        ws.readSchema("SELECT name FROM sqlite_schema WHERE type IN ('index','table','view')",
+                      from: destination) { [weak self] result in
           guard let self, self.revision == version else { return }
           self.add.isEnabled = true
           do {
@@ -861,40 +901,25 @@ final class Structure: NSObject {
       return
     }
     guard page == 2, !shape.lite else { return }
-    let form = Form(524)
-    let name = field()
-    let first = popup(columns)
-    let parent = field()
-    let key = field("id")
-    form.row(L("structure.constraintName"), name)
-    form.row(L("ui.column"), first)
-    form.row(L("ui.parent_table"), parent)
-    form.row(L("ui.parent_column"), key)
-    while alert(L("ui.foreign_key"), shape.target, confirm: L("ui.preview_2"), accessory: form) {
-      guard !name.stringValue.isEmpty, let column = first.titleOfSelectedItem,
-        !parent.stringValue.isEmpty, !key.stringValue.isEmpty
-      else {
-        notice(L("structure.invalid"))
-        continue
-      }
-      preview(
-        "ALTER TABLE " + shape.target + " ADD CONSTRAINT " + SQL.ident(name.stringValue)
-          + " FOREIGN KEY (" + SQL.ident(column) + ") REFERENCES "
-          + SQL.qualified(shape.database, parent.stringValue) + " (" + SQL.ident(key.stringValue)
-          + ");")
-      return
-    }
+    let editor = ForeignKeyEditor(shape: shape, columns: columns, preselect: preselect,
+                                  tables: (ws.nodes.first?.children ?? []).prefix(500).map(\.title))
+    foreignEditor = editor
+    editor.finish = { [weak self] in self?.finishEditor($0) }
+    panel.contentView = editor.root
+    editor.layout()
+    panel.makeFirstResponder(editor.name)
   }
   @objc func dropField() {
     guard mayLeaveColumns(), writable, ready, let name = selectedName else { return }
-    if page == 1 {
-      preview(shape.dropIndex(name))
-      return
-    }
-    if page == 0 || (page == 2 && !shape.lite) {
-      preview(
-        "ALTER TABLE " + shape.target + (page == 0 ? " DROP COLUMN " : " DROP FOREIGN KEY ")
-          + SQL.ident(name) + ";")
-    }
+    guard page == 0 || page == 1 || (page == 2 && !shape.lite),
+      tableOptions?.canDiscard() != false else { return }
+    do {
+      let change = try TableChange.remove(shape, page == 0 ? .column : page == 1 ? .index : .foreignKey,
+                                          name: name)
+      recheckDefinition { owner in
+        guard SQL.sameName(owner.selectionName, name), !owner.hasInlineChanges else { return }
+        owner.submit(change)
+      }
+    } catch { showWriteError(error.localizedDescription) }
   }
 }

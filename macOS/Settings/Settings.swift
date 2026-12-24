@@ -13,10 +13,32 @@ enum Preferences {
     return [2, 4].contains(n) ? n : 0
   }
   static var size: CGFloat { TextRole.sql.font.pointSize }
-  static var rows: CGFloat {
-    [21, 17, 28].contains(storage.integer(forKey: "rowSize"))
-      ? CGFloat(storage.integer(forKey: "rowSize")) : 21
+  static let themes = [
+    ("system", "ui.system_appearance"), ("light", "ui.light"), ("dark", "ui.dark"),
+  ]
+  private static var previewTheme: String?
+  private static var previewRows: Int?
+  private static var regularRowSize = 21
+  static var theme: String {
+    let value = previewTheme ?? storage.string(forKey: "theme")
+    return themes.first(where: { $0.0 == value })?.0 ?? "system"
   }
+  static var rows: CGFloat {
+    let size = previewRows ?? storage.integer(forKey: "rowSize")
+    return [21, 17, 28].contains(size) ? CGFloat(size) : 21
+  }
+  static func chooseTheme(_ value: String) {
+    guard themes.contains(where: { $0.0 == value }) else { return }
+    if previewFolder == nil { storage.set(value, forKey: "theme") } else { previewTheme = value }
+    setAppearance(value)
+  }
+  static func chooseRows(_ value: Int) {
+    guard [21, 17, 28].contains(value) else { return }
+    if rows != 17 { regularRowSize = Int(rows) }
+    if previewFolder == nil { storage.set(value, forKey: "rowSize") } else { previewRows = value }
+    refresh()
+  }
+  static func toggleCompact() { chooseRows(rows == 17 ? regularRowSize : 17) }
   static var vertical: Bool { storage.object(forKey: "showGrid") as? Bool ?? true }
   static var striped: Bool { storage.object(forKey: "stripe") as? Bool ?? true }
   static func setAppearance(_ name: String) {
@@ -25,12 +47,14 @@ enum Preferences {
       ? NSAppearance(named: .darkAqua) : name == "light" ? NSAppearance(named: .aqua) : nil
   }
   static func refresh() {
-    setAppearance(storage.string(forKey: "theme") ?? "system")
+    setAppearance(theme)
     for w in (NSApp.delegate as? App)?.windows ?? [] {
       w.importSheet?.sample.table.applyResultFont()
+      for panel in w.toolsOpen {
+        (panel.controller as? Structure)?.grid.table.applyResultFont(minimum: 26)
+      }
       for ws in w.workspaces {
         ws.applyTreeFont()
-        ws.inspector?.grid.table.applyResultFont(minimum: 26)
         for tab in ws.tabs { tab.applyPreferences() }
       }
     }
@@ -296,10 +320,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
     switch page {
     case 0:
       section("settings.appearance", top: 0)
-      let active = Preferences.storage.string(forKey: "theme") ?? "system"
-      for (style, key) in [
-        ("system", "ui.system_appearance"), ("light", "ui.light"), ("dark", "ui.dark"),
-      ] {
+      let active = Preferences.theme
+      for (style, key) in Preferences.themes {
         let preview = ThemeChoice(
           style: style, name: L(key), selected: active == style, target: self,
           action: #selector(selectTheme(_:)))
@@ -398,8 +420,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
     return keyboard.capture(event)
   }
   @objc func selectTheme(_ control: ThemeChoice) {
-    Preferences.storage.set(control.styleName, forKey: "theme")
-    Preferences.refresh()
+    Preferences.chooseTheme(control.styleName)
     display(0)
   }
   func option(_ titles: [String], _ values: [String], _ key: String, _ value: String)
@@ -425,7 +446,12 @@ final class Settings: NSWindowController, NSWindowDelegate {
     guard let key = control.identifier?.rawValue,
       let value = control.selectedItem?.representedObject as? String
     else { return }
-    if key == "rowSize" || key == "indent" {
+    if key == "rowSize", let size = Int(value) {
+      Preferences.chooseRows(size)
+      display(page)
+      return
+    }
+    if key == "indent" {
       Preferences.storage.set(Int(value), forKey: key)
     } else {
       Preferences.storage.set(value, forKey: key)

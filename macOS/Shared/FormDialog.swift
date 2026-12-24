@@ -1,65 +1,92 @@
 import AppKit
 
-/// A regular modal input panel for synchronous user decisions only.
-/// Never perform asynchronous work that requires a reply inside run().
+private final class FormPanel: ToolPanel {
+  override func cancelOperation(_ sender: Any?) { (delegate as? FormDialog)?.back() }
+}
+
+/// Tools use a standard title bar. Short, synchronous decisions may use run().
+/// Never wait for a database or a network request inside a modal loop.
 final class FormDialog: NSObject, NSWindowDelegate {
-  let panel: NSPanel
-  let root = Panel(.windowBackgroundColor)
+  let panel: ToolPanel
+  let root = Panel(Design.canvas)
   let cancel = NSButton(), apply = NSButton()
-  init(_ title: String, _ info: String, confirm: String?, content: NSView) {
-    let width = max(476, content.frame.width + 52)
+  var submit: (() -> Void)?
+  private var requiredFields = [NSTextField]()
+
+  init(_ title: String, _ info: String, confirm: String?, content: NSView,
+       symbol: String? = nil, defaultAction: Bool = false,
+       tool: Bool = false, resizable: Bool = false) {
+    let inset = DialogActions.inset
+    let width = max(356, content.frame.width + inset * 2)
+    let leading = inset + (symbol == nil || tool ? 0 : 30)
+    let labelWidth = width - leading - inset
     let text = NSTextField(wrappingLabelWithString: info)
-    text.font = .systemFont(ofSize: InterfaceType.body)
+    text.font = InterfaceType.actionFont
     text.isSelectable = true
-    text.textColor = .secondaryLabelColor
-    let noteHeight =
-      info.isEmpty
-      ? CGFloat(0)
-      : max(
-        24,
-        ceil(
-          (info as NSString).boundingRect(
-            with: NSSize(width: width - 52, height: 1000),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: InterfaceType.body)]
-          ).height) + 12)
+    text.textColor = Design.muted
+    let noteBounds = NSRect(x: 0, y: 0, width: labelWidth, height: 1000)
+    let noteHeight = info.isEmpty ? 0 : ceil(text.cell?.cellSize(forBounds: noteBounds).height ?? 17) + 3
+    let top: CGFloat = tool ? 14 : 36
+    let header = top + 12 + noteHeight
+    let footer: CGFloat = 62
     let screen = NSApp.keyWindow?.screen?.visibleFrame.height ?? 820
-    let allowed = max(142, screen - 255 - noteHeight)
-    let areaHeight = min(allowed, content.frame.height)
-    let height = areaHeight + noteHeight + 140
-    panel = NSPanel(
+    let areaHeight = min(max(128, screen - header - footer - 96), content.frame.height)
+    let height = header + areaHeight + footer
+    panel = FormPanel(
       contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+      styleMask: tool ? (resizable ? [.titled, .resizable] : [.titled]) : [.titled, .fullSizeContentView],
+      backing: .buffered, defer: false)
     super.init()
     panel.isReleasedWhenClosed = false
     panel.contentView = root
     panel.delegate = self
-    panel.title = "SQLPier"
-    panel.titleVisibility = .hidden
-    panel.titlebarAppearsTransparent = true
-    panel.animationBehavior = .alertPanel
-    let heading = label(title, InterfaceType.panelTitle, .semibold)
-    heading.box(26, height - 32, width - 52, 28)
+    panel.title = title
+    panel.titleVisibility = tool ? .visible : .hidden
+    panel.titlebarAppearsTransparent = !tool
+    panel.isMovableByWindowBackground = !tool
+    if resizable { panel.contentMinSize = NSSize(width: width, height: height) }
+    for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+      panel.standardWindowButton(button)?.isHidden = !tool
+    }
+    if !tool, let symbol {
+      let icon = NSImageView()
+      icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      icon.symbolConfiguration = .init(pointSize: 16, weight: .medium)
+      icon.contentTintColor = Design.accent
+      icon.setAccessibilityElement(false)
+      icon.box(inset, height - 35, 22, 22)
+      root.addSubview(icon)
+    }
+    let heading = label(title.hasSuffix("…") ? String(title.dropLast()) : title, InterfaceType.panelTitle, .semibold)
+    heading.textColor = Design.text
+    heading.box(leading, height - 35, labelWidth, 21)
     heading.toolTip = title
-    root.add(heading)
+    if !tool { root.add(heading) }
     if !info.isEmpty {
-      text.box(26, height - 38 - noteHeight, width - 52, noteHeight)
+      text.box(leading, height - top - noteHeight, labelWidth, noteHeight)
+      text.autoresizingMask = [.width, .minYMargin]
       root.add(text)
     }
     if content.frame.height > areaHeight {
       let wrapper = scrollPane(content, horizontal: false)
-      wrapper.box(24, 80, width - 48, areaHeight)
+      wrapper.box(inset, footer, width - 2 * inset, areaHeight)
+      wrapper.autoresizingMask = [.width, .height]
+      if resizable { content.autoresizingMask = .width }
       wrapper.drawsBackground = false
       wrapper.borderType = .noBorder
       root.add(wrapper)
       content.scroll(.zero)
     } else {
-      content.frame.origin = NSPoint(x: (width - content.frame.width) * 0.5, y: 80)
+      content.frame.origin = NSPoint(x: (width - content.frame.width) * 0.5, y: footer)
+      if resizable { content.autoresizingMask = [.width, .height] }
       root.add(content)
     }
-    let separator = NSBox()
-    separator.boxType = .separator
-    separator.box(0, 58, width, 1)
+    let bottom = Panel(Design.chrome)
+    bottom.edges = .maxYEdge
+    bottom.box(0, 0, width, 50)
+    bottom.autoresizingMask = .width
+    if resizable { root.onResize = { [weak self] in self?.layoutActions() } }
+    root.addSubview(bottom)
     cancel.bezelStyle = .rounded
     cancel.title = L("ui.cancel")
     cancel.keyEquivalent = "\u{1b}"
@@ -69,24 +96,89 @@ final class FormDialog: NSObject, NSWindowDelegate {
     apply.title = confirm ?? L("ui.close")
     apply.action = #selector(accept)
     apply.target = self
-    // Require an explicit click for SQL execution and deletion.
-    if confirm == nil || confirm == L("ui.ok_2") { apply.keyEquivalent = "\r" }
-    let buttonWidth = max(98, ceil(apply.intrinsicContentSize.width) + 8)
-    let row = DialogActions(width: width, centerY: 29)
-    row.trailing(confirm == nil ? [(apply, buttonWidth)] : [(cancel, 110), (apply, buttonWidth)])
-    root.add(separator, apply)
-    if confirm != nil { root.add(cancel) }
+    // Changes to credentials and access grants still need an explicit click.
+    if confirm == nil || defaultAction { apply.keyEquivalent = "\r" }
+    if defaultAction && confirm != nil { apply.bezelColor = Design.primary }
+    bottom.add(apply)
+    if confirm != nil { bottom.add(cancel) }
+    layoutActions()
     panel.initialFirstResponder = ([content] + content.subviews).first {
-      ($0 as? NSTextField)?.isEditable == true || $0 is NSPopUpButton
+      (($0 as? NSTextField)?.isEditable == true || $0 is NSPopUpButton)
+        && ($0 as? NSControl)?.isEnabled == true
+    }
+    panel.recalculateKeyViewLoop()
+  }
+
+  func layoutActions() {
+    let row = DialogActions(width: root.bounds.width, centerY: 25)
+    let buttons = [cancel, apply].filter { !$0.isHidden && $0.superview != nil }
+    row.trailing(buttons.map {
+      $0.font = InterfaceType.actionFont
+      return ($0, max(84, ceil($0.intrinsicContentSize.width) + 8))
+    })
+  }
+
+  func requireText(_ fields: [NSTextField]) {
+    requiredFields = fields
+    for input in fields {
+      NotificationCenter.default.addObserver(self, selector: #selector(validateInput),
+        name: NSControl.textDidChangeNotification, object: input)
+      if input is NSComboBox {
+        NotificationCenter.default.addObserver(self, selector: #selector(validateInput),
+          name: NSComboBox.selectionDidChangeNotification, object: input)
+      }
+    }
+    validateInput(nil)
+  }
+  @objc private func validateInput(_ notification: Notification?) {
+    apply.isEnabled = requiredFields.allSatisfy {
+      !$0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
   }
-  @objc func accept() { NSApp.stopModal(withCode: .OK) }
-  @objc func back() { NSApp.stopModal(withCode: .cancel) }
+  @objc func accept() {
+    guard apply.isEnabled else { return }
+    if let submit { submit() } else { finish(.OK) }
+  }
+  @objc func back() {
+    guard cancel.isEnabled, !panel.submitting else { return }
+    finish(.cancel)
+  }
+  func finish(_ result: NSApplication.ModalResponse) {
+    if panel.presented { panel.finishTool(result) }
+    else if NSApp.modalWindow === panel { NSApp.stopModal(withCode: result) }
+  }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     back()
     return false
   }
+  func present(in ws: Workspace, retaining controller: AnyObject,
+               finished: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+    guard let owner = ws.owner, let tab = ws.current else { return }
+    panel.present(in: owner, for: tab, retaining: controller, cancel: { [weak self] in self?.back() }) {
+      [weak self] result in
+      self?.submit = nil
+      finished(result)
+    }
+  }
   func run() -> Bool { presentModal(panel) == .OK }
+}
+
+/// A single, contextual field for actions without an existing editable label.
+func inputValue(_ title: String, detail: String, placeholder: String, action: String,
+                symbol: String, initial: String = "", secure: Bool = false,
+                defaultAction: Bool = true) -> String? {
+  let input: NSTextField = secure ? NSSecureTextField() : field()
+  input.bezelStyle = .roundedBezel
+  input.placeholderString = placeholder
+  input.setAccessibilityLabel(placeholder)
+  input.stringValue = initial
+  input.box(0, 0, Design.size("dialog", "width", 430) - 2 * DialogActions.inset,
+    ceil(input.intrinsicContentSize.height))
+  let form = FormDialog(title, detail, confirm: action, content: input,
+    symbol: symbol, defaultAction: defaultAction)
+  if !secure { form.requireText([input]) }
+  defer { if secure { input.stringValue = "" } }
+  return form.run() ? input.stringValue : nil
 }
 
 func presentModal(_ panel: NSPanel) -> NSApplication.ModalResponse {

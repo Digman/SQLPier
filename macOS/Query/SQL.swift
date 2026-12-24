@@ -121,6 +121,13 @@ final class Editor: NSTextView {
   private var completionID = 0
   private var directoryOptions = [String]()
   private var starts = [0]
+
+  func goToLine() {
+    guard let container = enclosingScrollView?.superview else { return }
+    rebuildLineIndex()
+    EditorLineJump.show(in: container, editor: self, offsets: starts)
+  }
+
   var position: String {
     let idx = selectedRange().location
     var a = 0

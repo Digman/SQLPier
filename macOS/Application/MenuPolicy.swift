@@ -2,7 +2,7 @@ import AppKit
 
 extension QueryPane {
   var canRunEditor: Bool {
-    !running && !closedSession && !sessionLost && !missingReceipt && !pendingStart
+    !running && !sampleWriting && sampleReads.isEmpty && !closedSession && !sessionLost && !missingReceipt && !pendingStart
       && rowCheck == nil && !gridEditing.hasEdits && gridEditing.borrowed == nil
       && editor.textStorage?.length != 0
   }
@@ -52,7 +52,7 @@ extension MainWindow {
     let lite = ws.profile.lite
     let idle = !tab.running && !tab.pendingStart && tab.rowCheck == nil
     let writable =
-      !ws.profile.flag("readonly") && !tab.closedSession && !tab.sessionLost && !tab.missingReceipt
+      ws.tableWrite == nil && !ws.profile.flag("readonly") && !tab.closedSession && !tab.sessionLost && !tab.missingReceipt
       && idle
     if (mysql && lite) || (write && !writable) { return false }
     if id.hasPrefix("export."), let format = ResultFormat(rawValue: String(id.dropFirst(7))) {

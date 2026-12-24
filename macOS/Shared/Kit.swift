@@ -469,20 +469,10 @@ func scrollPane(_ doc: NSView, horizontal: Bool = true) -> NSScrollView {
   s.documentView = doc
   return s
 }
-func alert(_ title: String, _ info: String = "", confirm: String? = nil, accessory: NSView? = nil)
-  -> Bool
-{
-  if let accessory { return FormDialog(title, info, confirm: confirm, content: accessory).run() }
-  return CompactAlert(title, info, confirm: confirm).run()
+func alert(_ title: String, _ info: String = "", confirm: String? = nil) -> Bool {
+  CompactAlert(title, info, confirm: confirm).run()
 }
 func notice(_ title: String, _ info: String = "") { _ = alert(title, info) }
-func ask(_ title: String, _ initial: String = "", secret: Bool = false) -> String? {
-  let f: NSTextField = secret ? NSSecureTextField() : field()
-  f.stringValue = initial
-  f.box(0, 0, 400, 25)
-  f.setAccessibilityLabel(title)
-  return alert(title, confirm: L("ui.ok_2"), accessory: f) ? f.stringValue : nil
-}
 func clipboard(_ s: String) {
   NSPasteboard.general.clearContents()
   NSPasteboard.general.setString(s, forType: .string)
@@ -632,7 +622,7 @@ enum RPC {
 }
 class Form: NSView {
   let width: CGFloat
-  var cursor: CGFloat = 4
+  var cursor: CGFloat = 2
   override var isFlipped: Bool { true }
   init(_ w: CGFloat = 450) {
     width = w
@@ -644,12 +634,16 @@ class Form: NSView {
     l.alignment = .right
     l.toolTip = name
     let inset: CGFloat = name.isEmpty ? 0 : 130
-    l.box(0, cursor + 4, 116, 20)
-    control.box(inset, cursor, width - inset, height)
+    l.textColor = Design.glyph
+    let labelHeight = min(height, ceil(l.intrinsicContentSize.height))
+    l.box(0, cursor + floor((height - labelHeight) / 2), 118, labelHeight)
+    let native = (control as? NSControl)?.intrinsicContentSize.height ?? 0
+    let fitted = native > 0 ? min(height, ceil(native)) : height
+    control.box(inset, cursor + floor((height - fitted) / 2), width - inset, fitted)
     control.setAccessibilityLabel(name.isEmpty ? (control as? NSButton)?.title ?? "SQLPier" : name)
     add(l, control)
-    cursor += height + 5
-    frame.size.height = cursor + 4
+    cursor += height + DialogActions.gap
+    frame.size.height = cursor - DialogActions.gap + 2
   }
 }
 final class Strip: NSScrollView {

@@ -137,7 +137,7 @@ extension Structure {
   }
 
   var canDesign: Bool {
-    guard let ws = workspace, ws.owner?.active === ws, ws.inspector === self,
+    guard let ws = workspace, ws.owner?.active === ws, attached,
       ws.profile.num("revision") == profileRevision, SQL.sameName(ws.database, shape.database)
     else { return false }
     return writable && ready && !shape.lite && !ddl.isEmpty && !loadingFields && !hasInlineChanges
@@ -161,7 +161,7 @@ extension Structure {
     drop.isEnabled = mutable && !hasInlineChanges
     revertColumn.isEnabled = inlineColumns?.changed(index) == true && draftCheck == nil
     revertColumns.isEnabled = hasInlineChanges && draftCheck == nil
-    previewColumns.isEnabled = hasInlineChanges && draftCheck == nil
+    saveColumns.isEnabled = hasInlineChanges && draftCheck == nil
     edit.isEnabled = mutable && canDesign && page <= 1
   }
 
@@ -175,7 +175,7 @@ extension Structure {
       let sql = try shape.moveColumn(source, to: destination, names: columns, ddl: ddl)
       recheckDefinition { owner in
         guard owner.grid.table.selectedRow == source, owner.canDesign else { return }
-        owner.preview(sql)
+        owner.saveStructure(sql)
       }
     } catch { describe(error.localizedDescription, error: true) }
   }
@@ -183,31 +183,31 @@ extension Structure {
   /// Read-only verification. A late reply cannot restore a dismissed editor,
   /// change the selected row, or act on a different connection.
   func recheckDefinition(_ finished: @escaping (Structure) -> Void) {
-    guard draftCheck == nil, let ws = workspace, ws.inspector === self, ws.owner?.active === ws,
-      ws.profile.num("revision") == profileRevision, SQL.sameName(ws.database, shape.database),
-      writable, ready, !ddl.isEmpty, let content = panel.contentView
-    else { return }
+    guard draftCheck == nil, !panel.submitting else { return }
+    guard let ws = workspace, attached, destination.matches, writable, ready,
+      !ddl.isEmpty, let content = panel.contentView
+    else {
+      showWriteError(L(ddl.isEmpty ? "structure.recheckFailed" : "structure.changed"))
+      return
+    }
     let token = UUID()
     draftCheck = token
     if hasInlineChanges { selectionChanged() }
     let version = revision
     let captured = ddl
-    let hint = columnDesigner?.message ?? indexDesigner?.message ?? status
+    let hint = columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
     hint.stringValue = L("structure.recheck")
     hint.textColor = Design.muted
     hint.toolTip = hint.stringValue
-    RPC.send([
-      "op": "query", "id": ws.profile.str("id"), "revision": profileRevision,
-      "sql": shape.query(4),
-    ]) { [weak self, weak ws, weak content] response in
+    ws.readSchema(shape.query(4), from: destination) { [weak self, weak ws, weak content] response in
       guard let self, let ws, self.draftCheck == token else { return }
       self.draftCheck = nil
       if self.hasInlineChanges { self.selectionChanged() }
       guard self.panel.contentView === content, self.revision == version,
-        self.workspace === ws, ws.inspector === self, ws.owner?.active === ws,
+        self.workspace === ws, self.attached, self.destination.matches,
         SQL.sameName(ws.database, self.shape.database), self.writable,
         self.profileRevision == ws.profile.num("revision")
-      else { return }
+      else { self.showWriteError(L("structure.changed")); return }
       self.columnDesigner?.refresh()
       self.indexDesigner?.refresh()
       if content === self.root { self.describe(L("structure.preview")) }
@@ -223,31 +223,21 @@ extension Structure {
     }
   }
 
-  func choosePosition() {
-    let source = grid.table.selectedRow
-    let version = revision
-    guard canDesign, page == 0, columns.indices.contains(source) else { return }
-    let choices =
-      [L("column.first")]
-      + columns.indices.filter { $0 != source }.map {
-        L("column.after", ["name": columns[$0]])
-      }
-    let position = popup(choices)
-    position.selectItem(at: source)
-    position.setAccessibilityLabel(L("column.position"))
-    position.box(0, 0, 352, 28)
-    guard
-      alert(
-        L("structure.moveTo"), L("structure.moveHint", ["name": columns[source]]),
-        confirm: L("ui.preview_2"), accessory: position),
-      revision == version, grid.table.selectedRow == source, position.indexOfSelectedItem >= 0
-    else { return }
-    let offset = position.indexOfSelectedItem - source
-    if offset == 0 {
-      describe(L("row.noChange"))
-      return
+  private func positionMenu(_ menu: NSMenu, source: Int) {
+    let positions = menu.group("structure.moveTo")
+    let choices = [L("column.first")] + columns.indices.filter { $0 != source }.map {
+      L("column.after", ["name": columns[$0]])
     }
-    moveSelected(offset)
+    for (index, title) in choices.enumerated() {
+      let item = CommandItem(title) { [weak self] in
+        guard let self, self.page == 0, self.canDesign,
+          self.grid.table.selectedRow == source, source != index else { return }
+        self.moveSelected(index - source)
+      }
+      item.state = index == source ? .on : .off
+      item.available = { source != index }
+      positions.addItem(item)
+    }
   }
 
   func metadataMenu(row: Int, column: Int) -> NSMenu? {
@@ -293,8 +283,11 @@ extension Structure {
           menu.entry("inline.revert", "", revertColumn.isEnabled) { [weak self] in
             self?.revertSelectedColumn()
           }
-          menu.entry("field.preview", "doc.text", previewColumns.isEnabled) { [weak self] in
-            self?.previewColumnEdits()
+          menu.entry("index.preview", "doc.text", saveColumns.isEnabled) { [weak self] in
+            self?.toggleColumnSQL()
+          }
+          menu.entry("tableChange.saveChanges", "checkmark", saveColumns.isEnabled) { [weak self] in
+            self?.saveColumnEdits()
           }
         }
         if !add.isHidden {
@@ -316,9 +309,7 @@ extension Structure {
           menu.entry("structure.moveDown", "arrow.down", moveDown.isEnabled) { [weak self] in
             self?.moveSelected(1)
           }
-          menu.entry("structure.moveTo", "arrow.up.arrow.down", canDesign && columns.count > 1) {
-            [weak self] in self?.choosePosition()
-          }
+          if canDesign && columns.count > 1 { positionMenu(menu, source: row) }
         }
         if !drop.isHidden {
           menu.divide()
@@ -336,7 +327,7 @@ extension Structure {
     let selected = grid.table.selectedRow
     menu.requireTarget { [weak self] in
       guard let self, let ws = self.workspace else { return false }
-      return ws.owner?.active === ws && ws.inspector === self
+      return ws.owner?.active === ws && self.attached
         && self.panel.contentView === self.root
         && self.revision == version && self.ready && self.grid.table.selectedRow == selected
         && ws.profile.num("revision") == self.profileRevision

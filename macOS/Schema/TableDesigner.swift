@@ -3,7 +3,7 @@ import AppKit
 final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSComboBoxDelegate
 {
   let database: String, lite: Bool
-  let panel = NSPanel(
+  let panel = ToolPanel(
     contentRect: NSRect(x: 0, y: 0, width: 960, height: 570), styleMask: [.titled, .resizable],
     backing: .buffered, defer: false)
   let body = Panel(.windowBackgroundColor), grid = NSTableView(), preview = NSTextView()
@@ -29,12 +29,12 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   lazy var up = Button("", "arrow.up", tip: L("index.up")) { [weak self] in self?.move(-1) }
   lazy var down = Button("", "arrow.down", tip: L("index.down")) { [weak self] in self?.move(1) }
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(dismiss))
-  lazy var apply = NSButton(title: L("index.review"), target: self, action: #selector(accept))
+  lazy var apply = NSButton(title: L("database.create"), target: self, action: #selector(accept))
   var fields = [
     ColumnDraft(name: "id", type: "INTEGER", primary: true, automatic: true),
     ColumnDraft(name: "", type: "VARCHAR(255)"),
   ]
-  var accepted: String?
+  var destination: TableTarget?
   let options = TableOptionControls(), reader = OptionReader()
   let tabs = NSSegmentedControl(
     labels: [L("structure.cols"), L("options.title")],
@@ -82,7 +82,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       column.minWidth = [1, 2, 7].contains(i) ? 112 : widths[i] - 6
       column.resizingMask =
         [1, 2, 7].contains(i) ? [.userResizingMask, .autoresizingMask] : [.userResizingMask]
-      column.headerCell.alignment = (3...6).contains(i) ? .center : .left
+      column.headerCell.alignment = i == 0 || (3...6).contains(i) ? .center : .left
       grid.addTableColumn(column)
     }
     grid.delegate = self
@@ -99,6 +99,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     cancel.keyEquivalent = "\u{1b}"
     apply.keyEquivalent = "\r"
     apply.keyEquivalentModifierMask = .command
+    apply.bezelColor = Design.primary
     body.add(
       tableName, heading, target, count, add, duplicate, paste, remove, up, down, rows, sqlTitle,
       sqlPane, status, cancel, apply)
@@ -132,13 +133,13 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let w = body.bounds.width
     let h = body.bounds.height
     heading.box(20, h - 40, 88, 23)
-    tableName.box(107, h - 43, w - 415, 28)
-    target.box(w - 298, h - 39, 276, 22)
+    let targetEnd = w - (!lite && !retry.isHidden ? 130 : 22)
+    target.box(targetEnd - 276, h - 39, 276, 22)
+    tableName.box(107, h - 43, target.frame.minX - 117, 28)
     if !lite {
       options.header.box(0, h - 116, w, 63)
       tabs.box(17, h - 154, 226, 31)
       retry.box(w - 120, h - 41, 99, 27)
-      if !retry.isHidden { target.box(w - 396, h - 40, 270, 22) }
     }
     let y = h - (lite ? 84 : 153)
     var x: CGFloat = lite ? 15 : 249
@@ -166,7 +167,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     sqlTitle.box(21, bottom - 30, 260, 21)
     sqlPane.box(20, 61, w - 40, bottom - 94)
     preview.frame.size.width = sqlPane.contentSize.width
-    let edge = DialogActions(width: w, centerY: 29).trailing([(cancel, 102), (apply, 186)])
+    let edge = DialogActions(width: w, centerY: 29).trailing([(cancel, 96), (apply, 110)])
     status.box(21, 18, edge - 21 - DialogActions.gap, 22)
   }
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -180,8 +181,11 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let a11y = "\(row+1) · " + column.title
     if i == 0 {
       let n = label(String(row + 1), 12)
+      let cell = InlineFieldCell(n)
+      n.font = .monospacedDigitSystemFont(ofSize: InterfaceType.body, weight: .regular)
+      n.alignment = .center
       n.textColor = Design.muted
-      return n
+      return cell
     }
     if i == 2 {
       let box = InlineTypePicker(frame: .zero)
@@ -202,7 +206,11 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       b.identifier = column.identifier
       b.tag = row
       b.setAccessibilityLabel(a11y)
-      b.state = c[keyPath: flags[i - 3]] ? .on : .off
+      // Primary keys are always non-null in the generated definition. Keep
+      // the original checkbox value for when the primary key is removed.
+      let requiredByKey = i == 4 && c.primary
+      b.state = requiredByKey || c[keyPath: flags[i - 3]] ? .on : .off
+      b.isEnabled = !requiredByKey
       let cell = NSView(frame: NSRect(x: 0, y: 0, width: column.width, height: grid.rowHeight))
       b.box((column.width - 18) / 2, 6, 18, 20)
       b.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
@@ -274,6 +282,9 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     else { return }
     select(sender.tag)
     fields[sender.tag][keyPath: flags[i - 3]] = sender.state == .on
+    if i == 3 {
+      grid.reloadData(forRowIndexes: IndexSet(integer: sender.tag), columnIndexes: IndexSet(integer: 4))
+    }
     refresh()
   }
   func reload(_ i: Int) {
@@ -373,12 +384,25 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     status.toolTip = status.stringValue
   }
   @objc func accept() {
+    guard !panel.submitting, !panel.showingReceipt, let destination, panel.makeFirstResponder(nil) else { return }
     refresh()
     guard apply.isEnabled else { return }
-    accepted = preview.string
-    panel.sheetParent?.endSheet(panel, returnCode: .OK)
+    let name = tableName.stringValue.trimmingCharacters(in: .whitespaces)
+    let shape = TableShape(database: database, table: name, lite: lite, view: false)
+    do {
+      let change = try TableChange.create(shape, sql: preview.string)
+      destination.submit(change, panel: panel, completed: { [weak self] in
+        self?.panel.finishTool(.OK)
+      }, rejected: { [weak self] error in self?.showError(error) })
+    } catch { showError(error.localizedDescription) }
   }
-  @objc func dismiss() { panel.sheetParent?.endSheet(panel, returnCode: .cancel) }
+  private func showError(_ error: String) {
+    status.stringValue = error
+    status.toolTip = error
+    status.textColor = .systemRed
+    panel.makeFirstResponder(tableName)
+  }
+  @objc func dismiss() { panel.finishTool() }
 }
 
 extension TableDesigner {
@@ -390,7 +414,7 @@ extension TableDesigner {
     target.stringValue = L("options.loading")
     layout()
     reader.load(ws) { [weak self] result in
-      guard let self, self.panel.sheetParent != nil else { return }
+      guard let self, self.panel.presented else { return }
       do {
         let (server, _) = try result.get()
         self.installOptions(server)

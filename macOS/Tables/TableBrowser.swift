@@ -366,7 +366,13 @@ extension QueryPane {
         receive(response)
       }
       guard let table else {
-        ws.previewReads.submit(request, current: current, receive: complete)
+        if self?.sampleChanged == true {
+          ws.previewReads.enqueue(current: current, receive: complete) { done in
+            ws.readSchema(sql, done)
+          }
+        } else {
+          ws.previewReads.submit(request, current: current, receive: complete)
+        }
         return
       }
       ws.previewReads.enqueue(current: current, receive: complete) { [weak self] done in

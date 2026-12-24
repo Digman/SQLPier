@@ -5,6 +5,7 @@ import AppKit
 final class GridEditing: NSView, NSTextFieldDelegate {
   unowned let tab: QueryPane
   struct Draft {
+    let id = UUID()
     let source: GridSource
     let row: Int
     var model: RowMutation
@@ -84,7 +85,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     return ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
   }
   var ready: Bool {
-    active && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
+    active && !tab.sampleWriting && tab.sampleReads.isEmpty && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
       && !tab.closedSession && !tab.sessionLost && !saving && !uncertain && borrowed == nil
       && tab.filterRead == nil && !tab.missingReceipt && !tab.statusUnknown
   }
@@ -259,10 +260,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       return
     }
     let number = tab.requestNumber
-    RPC.send([
-      "op": "query", "id": tab.profile.str("id"), "revision": request.revision,
-      "sql": ws.columnSQL(request.shape.table),
-    ]) { [weak self] reply in
+    ws.readSchema(ws.columnSQL(request.shape.table)) { [weak self] reply in
       guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.request == request
       else { return }
       self.waitingFields = false

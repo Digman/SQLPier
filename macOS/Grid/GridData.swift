@@ -4,6 +4,10 @@ extension QueryPane {
   /// A typed table page is independent of the editor result. After a write,
   /// read on the same live connection so a manual transaction sees its values.
   func readTablePage(_ request: TablePreviewRequest, done: @escaping PreviewReadQueue.Completion) {
+    if sampleWriting || sampleChanged && (!canReadSample || !sampleReads.isEmpty) {
+      done(.failure(PierError(L("tableChange.busy"))))
+      return
+    }
     let local =
       !lease.isEmpty && !sessionLost && !missingReceipt && !statusUnknown
       && SQL.sameName(dbName, request.shape.database)

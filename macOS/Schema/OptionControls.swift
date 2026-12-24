@@ -59,6 +59,7 @@ final class EncodingControls: NSObject {
   private var names = [String](), rules = [String]()
   private var enabled = true
   private var activeCharset = ""
+  private var inheritedCollation: String?
   var value: CharacterOptions {
     let i = charset.indexOfSelectedItem
     let j = collation.indexOfSelectedItem
@@ -78,8 +79,9 @@ final class EncodingControls: NSObject {
     set(nil, value: CharacterOptions(), inherit: L("options.table"))
   }
 
-  func set(_ server: MySQLCatalog?, value: CharacterOptions, inherit: String?, enabled: Bool = true)
-  {
+  func set(_ server: MySQLCatalog?, value: CharacterOptions, inherit: String?, enabled: Bool = true,
+           inheritedCollation: String? = nil) {
+    self.inheritedCollation = inheritedCollation
     self.server = server
     self.enabled = enabled
     names = server?.charsets ?? []
@@ -96,7 +98,8 @@ final class EncodingControls: NSObject {
     activeCharset = name
     rules = [""] + (server?.collations[name] ?? [])
     let defaultName = server?.defaults[name]
-    let caption = defaultName.map { L("options.auto") + " · " + $0 } ?? L("options.auto")
+    let caption = (name.isEmpty ? inheritedCollation : nil)
+      ?? defaultName.map { L("options.auto") + " · " + $0 } ?? L("options.auto")
     collation.removeAllItems()
     collation.addItems(withTitles: [caption] + rules.dropFirst())
     collation.selectItem(at: rules.firstIndex(of: current) ?? 0)

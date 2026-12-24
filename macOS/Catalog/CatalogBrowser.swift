@@ -147,8 +147,9 @@ final class CatalogBrowser {
     if changed || service.page == nil {
       scheduleExact(immediate: ws.pendingSearchActivation == true)
     }
-    let selected = keep ? selectedObject(ws) : ""
-    let before = keep && !moving ? viewport(ws)?.0.title ?? selected : ""
+    let target = text.isEmpty ? ws.revealTable : nil
+    let selected = target ?? (keep ? selectedObject(ws) : "")
+    let before = target ?? (keep && !moving ? viewport(ws)?.0.title ?? selected : "")
     service.read(
       query: onlyDatabases ? "" : text, starts: starts, anchor: before, selected: selected
     ) {

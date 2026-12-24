@@ -4,7 +4,7 @@ extension Structure {
   var hasInlineChanges: Bool { inlineColumns?.hasChanges == true }
 
   var acceptsInlineInput: Bool {
-    guard let ws = workspace, ws.inspector === self, ws.owner?.active === ws,
+    guard let ws = workspace, attached, ws.owner?.active === ws,
       ws.profile.num("revision") == profileRevision, SQL.sameName(ws.database, shape.database)
     else { return false }
     return writable && ready && page == 0 && panel.contentView === root && !loadingFields
@@ -101,7 +101,8 @@ extension Structure {
   func inlineChanged() {
     guard let batch = inlineColumns, page == 0 else { return }
     let dirty = batch.hasChanges
-    for button in [revertColumn, revertColumns, previewColumns] { button.isHidden = !dirty }
+    for button in [revertColumn, revertColumns, saveColumns, showColumnSQL] { button.isHidden = !dirty }
+    if !dirty || !sqlBox.isHidden { displayColumnSQL(false) }
     for button in [add, drop, rename] { button.isHidden = dirty || !writable }
     edit.isHidden = dirty || shape.lite || !writable
     for button in [moveUp, moveDown] { button.isHidden = edit.isHidden }
@@ -150,7 +151,24 @@ extension Structure {
   }
   @objc func revertAllColumns() { revertInline(row: nil) }
 
-  @objc func previewColumnEdits() {
+  @objc func toggleColumnSQL() {
+    activeCell?.finish(cancel: false)
+    guard hasInlineChanges, draftCheck == nil else { return }
+    if sqlBox.isHidden {
+      do { text.string = try inlineColumns?.sql() ?? "" }
+      catch { describe(error.localizedDescription, error: true); return }
+    }
+    displayColumnSQL(sqlBox.isHidden)
+  }
+
+  private func displayColumnSQL(_ show: Bool) {
+    sqlBox.isHidden = !show
+    grid.boxView.isHidden = show
+    showColumnSQL.title = L(show ? "structure.cols" : "index.preview")
+    if show { text.scrollToBeginningOfDocument(nil) }
+  }
+
+  @objc func saveColumnEdits() {
     activeCell?.finish(cancel: false)
     guard let batch = inlineColumns, acceptsInlineInput, hasInlineChanges, draftCheck == nil else {
       return
@@ -165,7 +183,7 @@ extension Structure {
           owner.describe(L("inline.newer"), error: true)
           return
         }
-        owner.preview(sql, applyingColumns: true)
+        owner.saveStructure(sql, applyingColumns: true)
       }
     } catch {
       describe(error.localizedDescription, error: true)

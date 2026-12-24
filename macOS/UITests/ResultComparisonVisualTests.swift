@@ -42,7 +42,7 @@
             w.compare()
             wait(1)
           } else if step == 1 {
-            guard let sheet = w.resultsComparison, sheet.panel.sheetParent != nil else { exit(174) }
+            guard let sheet = w.resultsComparison, sheet.panel.host === w, sheet.panel.sheetParent == nil else { exit(174) }
             precondition(
               sheet.delta.a.name.contains("Orders · A") && sheet.delta.b.name.contains("Orders · B")
             )

@@ -284,6 +284,11 @@
             editing.begin(0, 4)
             guard let viewer = pane.fieldSheet else { exit(236) }
             viewer.replace(.text("{\"active\":false}"))
+            guard let original = editing.draft else { exit(236) }
+            editing.draft = .init(source: original.source, row: original.row, model: original.model)
+            viewer.preview()
+            precondition(viewer.panel.presented && editing.draft?.model.inputs == original.model.inputs)
+            editing.draft = original
             viewer.preview()
           case 3:
             guard pane.fieldSheet == nil && window.attachedSheet == nil else { return retry() }

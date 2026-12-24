@@ -16,6 +16,14 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   private(set) var profile: Object
   let session = UUID().uuidString
   var closeRisk = SessionCloseRisk()
+  var sampleChanged = false
+  var sampleReads: [(String, (Result<Any, Error>) -> Void)] = []
+  var sampleWriting: Bool { profile.str("id") == "demo" && workspace?.tableWrite != nil }
+  var canReadSample: Bool {
+    !closedSession && !running && !lease.isEmpty && !sampleWriting && !pendingStart
+      && !missingReceipt && !statusUnknown && !sessionLost && rowCheck == nil
+      && gridEditing.borrowed == nil && !gridEditing.saving
+  }
   private var delivery: StartDelivery?
   var missingReceipt: Bool { delivery?.missing == true || gridEditing.uncertain }
   #if SQLPIER_UI_TESTS
@@ -91,6 +99,11 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   enum Disconnect { case beforeQuery, afterQuery }
   private(set) var disconnect: Disconnect?
   var sessionLost: Bool { disconnect != nil }
+  func interruptSample() {
+    closeRisk.willSend(confirmed: true)
+    recordGridDisconnect(before: false)
+    workspace?.updateRun()
+  }
   func recordGridDisconnect(before: Bool) {
     disconnect = before ? .beforeQuery : .afterQuery
     lostMessage.stringValue = lostCaption
@@ -490,7 +503,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       notice(L("ui.result_expired"), L("error.sessionClosed"))
       return
     }
-    guard !running, delivery == nil, !sql.isEmpty else { return }
+    guard !running, !sampleWriting, sampleReads.isEmpty, delivery == nil, !sql.isEmpty else { return }
     let request: Object
     do {
       request = try startRequest(
@@ -590,6 +603,9 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.running = true
         if !self.job.isEmpty { RPC.send(["op": "release", "job": self.job]) { _ in } }
         self.lease = acceptedLease
+        if self.profile.str("id") == "demo" && origin == .editor && mayChange {
+          self.sampleChanged = true
+        }
         self.job = j
         self.submissionRefused = false
         self.refreshedRows = nil
@@ -882,18 +898,32 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     inspect(row: row, column: col)
   }
 }
-func showText(_ title: String, _ detail: String) {
-  let t = NSTextView()
-  t.isEditable = false
-  t.isSelectable = true
-  t.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-  t.string = detail
-  t.usesFindBar = true
-  let s = scrollPane(t)
-  s.box(0, 0, 580, 300)
-  t.frame = s.contentView.bounds
-  t.autoresizingMask = [.width]
-  _ = alert(title, accessory: s)
+func showText(_ title: String, _ detail: String, code: Bool = true) {
+  let text = NSTextView()
+  text.isEditable = false
+  text.isSelectable = true
+  text.isRichText = false
+  text.font = code ? TextRole.sql.font : InterfaceType.actionFont
+  text.textColor = Design.text
+  text.backgroundColor = Design.chrome
+  text.textContainerInset = NSSize(width: 9, height: 9)
+  text.usesFindBar = true
+  text.isVerticallyResizable = true
+  text.textContainer?.widthTracksTextView = true
+  text.string = detail
+  text.setAccessibilityLabel(title)
+  let scroll = scrollPane(text, horizontal: false)
+  let width: CGFloat = code ? 580 : 430
+  let lines = detail.prefix(4096).split(separator: "\n", omittingEmptySubsequences: false).count
+  let height = min(350, max(106, CGFloat(lines + 2) * 18 + 20))
+  scroll.box(0, 0, width, height)
+  text.frame = scroll.contentView.bounds
+  text.autoresizingMask = [.width]
+  text.scrollToBeginningOfDocument(nil)
+  let dialog = FormDialog(title, "", confirm: nil, content: scroll,
+    symbol: code ? "doc.text" : "list.bullet")
+  dialog.panel.initialFirstResponder = text
+  _ = dialog.run()
 }
 
 /// AppKit's view-based table selects rows. Shift-click additionally defines

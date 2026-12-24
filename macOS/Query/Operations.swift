@@ -2,20 +2,37 @@ import AppKit
 import UniformTypeIdentifiers
 
 extension Workspace {
-  func tableTools(_ direct: Int? = nil) {
-    let t = shape?.table ?? ""
-    let actions = [
-      L("ui.columns"), L("ui.indexes"), L("ui.relations"), L("ui.triggers"), L("ui.definition"),
-      L("ui.preview"), L("ui.create_table"), L("ui.add_column"), L("ui.create_index"),
-      L("ui.foreign_key"), L("ui.filter_rows"),
-    ]
-    let tool = popup(actions)
-    tool.box(0, 0, 360, 28)
-    if direct == nil {
-      guard alert(t.isEmpty ? L("ui.table_tools") : t, confirm: L("ui.open"), accessory: tool)
-      else { return }
+  static let tableToolKeys = [
+    "ui.columns", "ui.indexes", "ui.relations", "ui.triggers", "ui.definition", "ui.preview",
+    "ui.create_table", "ui.add_column", "ui.create_index", "ui.foreign_key", "ui.filter_rows",
+  ]
+
+  func tableToolsMenu() -> NSMenu {
+    let menu = NSMenu()
+    let target = shape?.target
+    let db = database
+    for (i, key) in Self.tableToolKeys.enumerated() {
+      if [5, 6, 10].contains(i) { menu.divide() }
+      menu.entry(key, "", owner?.permits(key) == true) { [weak self] in
+        guard let self, self.owner?.permits(key) == true else { return }
+        self.tableTools(i)
+      }
     }
-    let i = direct ?? tool.indexOfSelectedItem
+    menu.requireTarget { [weak self] in
+      guard let self, self.owner?.active === self, self.window?.attachedSheet == nil,
+        SQL.sameName(self.database, db) else { return false }
+      if let target { return SQL.sameName(self.shape?.target, target) }
+      return self.shape == nil
+    }
+    return menu
+  }
+
+  func tableTools(_ direct: Int? = nil) {
+    guard let i = direct else {
+      current?.present(tableToolsMenu(), under: strip)
+      return
+    }
+    let t = shape?.table ?? ""
     if i != 6 && t.isEmpty {
       notice(L("ui.select_a_table_first"))
       return
@@ -61,26 +78,31 @@ extension QueryPane {
       notice(L("ui.query_results"), L("classic.no_result"))
       return
     }
-    let items = [
-      L("ui.edit_cell"), L("ui.insert_row"), L("ui.duplicate_row"), L("ui.delete_selected_rows"),
-      L("ui.paste_tsv"), L("ui.copy_insert"), L("ui.copy_update"), L("ui.copy_in_list"),
-      L("row.edit"),
-    ]
-    let action = popup(items)
-    action.box(0, 0, 360, 28)
-    if direct == nil {
+    guard let i = direct else {
       let column = max(grid.cellColumns.first ?? grid.selectedColumn, 0)
-      action.autoenablesItems = false
-      for i in items.indices { action.item(at: i)?.isEnabled = allowsRowAction(i, column: column) }
-      guard let first = action.itemArray.firstIndex(where: { $0.isEnabled }) else { return }
-      action.selectItem(at: first)
-      guard
-        alert(
-          L("ui.row_actions"), L("ui.edit_a_table_tab_generated_sql"), confirm: L("ui.continue"),
-          accessory: action)
-      else { return }
+      let version = gridVersion
+      let selection = grid.selectedRowIndexes
+      let menu = NSMenu()
+      let keys = [
+        "ui.edit_cell", "ui.insert_row", "ui.duplicate_row", "ui.delete_selected_rows",
+        "ui.paste_tsv", "ui.copy_insert", "ui.copy_update", "ui.copy_in_list", "row.edit",
+      ]
+      for index in [0, 8, 1, 2, 3, 4, 5, 6, 7] {
+        if [1, 4, 5].contains(index) { menu.divide() }
+        menu.entry(keys[index], "", allowsRowAction(index, column: column)) { [weak self] in
+          guard let self, self.allowsRowAction(index, column: column) else { return }
+          self.editRows(index, at: column)
+        }
+      }
+      menu.requireTarget { [weak self] in
+        guard let self else { return false }
+        return self.workspace?.current === self && self.window?.attachedSheet == nil
+          && self.gridVersion == version && self.grid.selectedRowIndexes == selection
+      }
+      let visible = grid.visibleRect
+      menu.popUp(positioning: nil, at: NSPoint(x: visible.minX + 8, y: visible.minY + 4), in: grid)
+      return
     }
-    let i = direct ?? action.indexOfSelectedItem
     let chosen = resolved ?? selectedRows
     let idx = clicked ?? max(grid.cellColumns.first ?? grid.selectedColumn, 0)
     guard cols.indices.contains(idx) else { return }

@@ -150,7 +150,7 @@
           viewer.replace(.text("中文与 English · O'Neil"))
           tab.generation += 1
           viewer.preview()
-          precondition(ws.current === tab && viewer.panel.sheetParent != nil)
+          precondition(ws.current === tab && viewer.panel.presented && viewer.panel.sheetParent == nil)
           tab.generation -= 1
           viewer.preview()
           guard let draft = ws.current else { exit(139) }

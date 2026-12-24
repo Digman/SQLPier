@@ -215,9 +215,11 @@ extension Workspace {
             return
           }
           let browser = RelationshipBrowser(map, table: selected)
-          if alert(
-            db + " · " + L("menu.relationships"), L("map.help"), confirm: L("structure.open"),
-            accessory: browser.body)
+          let dialog = FormDialog(L("menu.relationships"), db + "  ·  " + L("map.help"),
+            confirm: L("structure.open"), content: browser.body, symbol: "point.3.connected.trianglepath.dotted",
+            defaultAction: true)
+          if dialog.run(), self.owner?.active === self, self.refreshID == version,
+            SQL.sameName(self.database, db)
           {
             self.presentStructure(
               TableShape(database: db, table: browser.canvas.focus, lite: p.lite, view: false))

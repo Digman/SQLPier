@@ -2,7 +2,7 @@
   import AppKit
 
   extension App {
-    private func sampleCatalogRows() -> Cells {
+    func sampleCatalogRows() -> Cells {
       let rows: Cells = [
         ["engine", "InnoDB", "DEFAULT", NSNull()],
         ["engine", "MyISAM", "YES", NSNull()],
@@ -147,6 +147,8 @@
       precondition(queries.last == MySQLCatalog.query("shop"))
       queue.removeFirst()(.failure(PierError("offline")))
       precondition(!form.retry.isHidden && !form.options.encoding.charset.isEnabled)
+      precondition(form.tableName.frame.maxX < form.target.frame.minX)
+      precondition(form.target.frame.maxX < form.retry.frame.minX)
       form.retry.performAction()
       queue.removeFirst()(.success(["rows": sampleCatalogRows(), "truncated": true]))
       precondition(!form.retry.isHidden && form.options.server == nil)

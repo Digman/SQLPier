@@ -72,16 +72,10 @@ extension MainWindow {
       notice(L("library.invalid"))
       return nil
     }
-    let name = field()
-    name.stringValue = tab.caption
-    name.box(0, 0, 380, 26)
-    name.setAccessibilityLabel(L("ui.title"))
-    guard
-      alert(
-        L("library.pin"), L("ui.stores_sql_text_locally_do_not"), confirm: L("ui.save"),
-        accessory: name)
+    guard let name = inputValue(L("library.pin"), detail: L("ui.stores_sql_text_locally_do_not"),
+      placeholder: L("ui.title"), action: L("ui.save"), symbol: "star", initial: tab.caption)
     else { return nil }
-    let title = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let previous = FavoriteStore.shared.all.first { $0.title == title }
     if previous != nil && !alert(L("ui.replace_favorite"), title, confirm: L("ui.replace")) {
       return nil
@@ -382,16 +376,25 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     refresh(prefer: name)
   }
   private func renameFavorite() {
-    guard !history, let item = selected, let value = ask(L("library.rename"), item.title) else {
-      return
-    }
-    let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard name != item.title else { return }
-    do {
-      try FavoriteStore.shared.change(item, to: SavedQuery(title: name, sql: item.sql))
-      search.stringValue = ""
-      refresh(prefer: name)
-    } catch { notice(L("ui.save_failed"), error.localizedDescription) }
+    guard !history, let item = selected else { return }
+    let row = list.selectedRow
+    list.scrollRowToVisible(row)
+    guard let cell = list.view(atColumn: 0, row: row, makeIfNecessary: true) as? LibraryCell else { return }
+    InlineName.begin(in: cell, over: cell.name, value: item.title, title: L("library.rename"),
+      validate: { value in
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean != item.title && FavoriteStore.shared.all.contains { $0.title == clean }
+          ? L("library.exists") : nil
+      }) { [weak self] value in
+        guard let self, !self.history, self.selected == item else { return }
+        let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name != item.title else { return }
+        do {
+          try FavoriteStore.shared.change(item, to: SavedQuery(title: name, sql: item.sql))
+          self.search.stringValue = ""
+          self.refresh(prefer: name)
+        } catch { notice(L("ui.save_failed"), error.localizedDescription) }
+      }
   }
   private func removeFavorite() {
     guard !history, let item = selected,

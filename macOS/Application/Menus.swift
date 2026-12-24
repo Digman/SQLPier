@@ -1,5 +1,54 @@
 import AppKit
 
+extension MainWindow {
+  static let paneKeys = ["ui.sidebar", "ui.results_2", "ui.editor"]
+
+  private func pane(_ key: String) -> (NSSplitView, NSView)? {
+    guard let ws = active, let tab else { return nil }
+    switch key {
+    case "ui.sidebar": return (ws.split, ws.side)
+    case "ui.results_2": return (tab.divider, tab.bottom)
+    case "ui.editor": return (tab.divider, tab.top)
+    default: return nil
+    }
+  }
+
+  func viewState(_ key: String) -> NSControl.StateValue {
+    if let (split, view) = pane(key) {
+      return view.isHidden || split.isSubviewCollapsed(view) ? .off : .on
+    }
+    let enabled: Bool
+    switch key {
+    case "ui.compact_table": enabled = Preferences.rows == 17
+    case "classic.grid", "classic.text":
+      enabled = tab?.mode.isEmpty == true && tab?.textMode == (key == "classic.text")
+    case "menu.iconsOnly": enabled = nativeBar.displayMode == .iconOnly
+    case "menu.iconsAndText":
+      enabled = nativeBar.displayMode == .iconAndLabel || nativeBar.displayMode == .default
+    default: enabled = false
+    }
+    return enabled ? .on : .off
+  }
+
+  func togglePane(_ key: String) {
+    guard let (split, view) = pane(key), let tab else { return }
+    let hide = viewState(key) == .on
+    if hide && split === tab.divider {
+      let other = view === tab.bottom ? tab.top : tab.bottom
+      other.isHidden = false
+    }
+    view.isHidden = hide
+    split.adjustSubviews()
+    if !hide && split.isSubviewCollapsed(view) {
+      let extent = split.isVertical ? split.bounds.width : split.bounds.height
+      split.setPosition(floor(extent * (split === tab.divider ? 0.5 : 0.25)), ofDividerAt: 0)
+    }
+    if hide, let focused = window?.firstResponder as? NSView, focused.isDescendant(of: view) {
+      focus(tab.top.isHidden ? .output : .editor)
+    }
+  }
+}
+
 extension App {
   func addWorkbenchMenus(
     file: NSMenu, edit: NSMenu, favorites: NSMenu, database: NSMenu, table: NSMenu, sql: NSMenu,
@@ -33,13 +82,8 @@ extension App {
         switch key {
         case "menu.autoProfile":
           item?.state = self?.current?.tab?.profileQueries == true ? .on : .off
-        case "menu.iconsOnly", "menu.iconsAndText":
-          let mode = self?.current?.nativeBar.displayMode
-          let selected =
-            key == "menu.iconsOnly"
-            ? mode == .iconOnly
-            : (mode == .iconAndLabel || mode == .default)
-          item?.state = selected ? .on : .off
+        case "menu.iconsOnly", "menu.iconsAndText", "classic.grid", "classic.text":
+          item?.state = self?.current?.viewState(key) ?? .off
         default: break
         }
         return self?.current?.permits(command ?? key, mysql: mysql, write: write) == true
@@ -120,10 +164,8 @@ extension App {
     favoriteCommands.menu = favorites
     favorites.delegate = favoriteCommands
     database.addItem(.separator())
-    for (key, verb) in [
-      ("menu.makeDB", "CREATE"), ("menu.alterDB", "ALTER"), ("menu.dropDB", "DROP"),
-    ] {
-      add(database, key, mysql: true, write: true) { $0.active?.databaseDraft(verb) }
+    for action in DatabaseAction.allCases {
+      add(database, action.key, mysql: true, write: true) { $0.active?.databaseAction(action) }
     }
     add(database, "ui.create_table", write: true) { $0.active?.tableTools(6) }
     add(database, L("schema.export"), "s", [.command, .option, .shift], command: "schema.export") {
@@ -138,10 +180,7 @@ extension App {
     add(table, "menu.stickyTab") { $0.active?.openSelected(separate: true) }
     add(table, "menu.alterTable", mysql: true, write: true) { $0.active?.showStructure(5) }
     let fields = group(table, "menu.columns")
-    for (i, key) in [
-      "ui.columns", "ui.indexes", "ui.relations", "ui.triggers", "ui.definition", "ui.preview",
-      "ui.create_table", "ui.add_column", "ui.create_index", "ui.foreign_key", "ui.filter_rows",
-    ].enumerated() {
+    for (i, key) in Workspace.tableToolKeys.enumerated() {
       add(i < 5 || (7...9).contains(i) ? fields : table, key, write: (6...9).contains(i)) {
         $0.active?.tableTools(i)
       }
@@ -149,7 +188,7 @@ extension App {
     for key in [
       "menu.duplicate", "menu.renameTable", "menu.emptyTable", "menu.dropTable", "menu.check",
     ] {
-      add(table, key, write: key != "menu.check") { $0.active?.tableDraft(key) }
+      add(table, key, write: key != "menu.check") { $0.active?.tableAction(key) }
     }
     let objects = group(main, "menu.objects", sql)
     for type in StoredObject.Kind.allCases {
@@ -259,7 +298,11 @@ extension App {
       ("menu.spRemove", "RELEASE SAVEPOINT"),
     ] {
       add(save, key, write: true) { w in
-        if let name = ask(L("menu.spName")), !name.isEmpty {
+        guard let tab = w.tab else { return }
+        let title = L(key).trimmingCharacters(in: CharacterSet(charactersIn: "…."))
+        if let name = inputValue(title, detail: tab.profile.str("name") + "  ·  " + tab.dbName,
+          placeholder: L("menu.spName"), action: title, symbol: "bookmark", defaultAction: false),
+          w.tab === tab, StoredObject.valid(name) {
           w.transaction(verb + " " + SQL.ident(name))
         }
       }
@@ -311,20 +354,6 @@ extension Editor {
     let item = NSMenuItem()
     item.tag = action.rawValue
     performTextFinderAction(item)
-  }
-  func goToLine() {
-    guard let value = ask(L("menu.line")), let line = Int(value), line > 0 else { return }
-    let s = string as NSString
-    var offset = 0
-    var i = 1
-    while i < line && offset < s.length {
-      offset = NSMaxRange(s.lineRange(for: NSRange(location: offset, length: 0)))
-      i += 1
-    }
-    let r = NSRange(location: offset, length: 0)
-    setSelectedRange(r)
-    scrollRangeToVisible(r)
-    window?.makeFirstResponder(self)
   }
   func transformSelection(_ mode: String) {
     let s = string as NSString

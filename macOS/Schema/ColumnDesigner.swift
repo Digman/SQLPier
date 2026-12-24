@@ -20,7 +20,7 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
   lazy var definition = scrollPane(raw, horizontal: false)
   lazy var statement = scrollPane(preview, horizontal: false)
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(back))
-  lazy var apply = NSButton(title: L("index.review"), target: self, action: #selector(accept))
+  lazy var apply = NSButton(title: L("ui.save"), target: self, action: #selector(accept))
   var finish: ((String?) -> Void)?
   let reader = OptionReader(), encoding = EncodingControls()
   let charsetTitle = label(L("options.charset"), 12, .medium),

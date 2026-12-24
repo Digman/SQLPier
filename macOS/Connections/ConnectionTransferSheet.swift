@@ -447,14 +447,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
   }
 
   private func showSkipped() {
-    let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 390, height: 165))
-    text.isEditable = false
-    text.string = source.skipped.joined(separator: "\n")
-    text.font = InterfaceType.actionFont
-    text.isVerticallyResizable = true
-    let pane = scrollPane(text, horizontal: false)
-    pane.frame = text.frame
-    _ = alert(L("transfer.skippedTitle"), accessory: pane)
+    showText(L("transfer.skippedTitle"), source.skipped.joined(separator: "\n"), code: false)
   }
   @objc func close() {
     guard !working else { return }

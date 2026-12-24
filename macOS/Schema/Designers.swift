@@ -131,6 +131,14 @@ extension TableShape {
       + "\nLIMIT 500;"
   }
 }
+private final class ComposerForm: Form {
+  var resize: ((CGFloat, CGFloat) -> Void)?
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    resize?(newSize.width, newSize.height)
+  }
+}
+
 final class QueryComposer: NSObject, NSSearchFieldDelegate {
   let list = DesignRows(), search = NSSearchField(), stats = label("", 11)
   lazy var allShown = Button(L("design.matchAll"), "checkmark.square") { [weak self] in
@@ -143,7 +151,8 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
   lazy var addConditionButton = Button(L("design.conditionAdd"), "plus.circle") { [weak self] in
     self?.addCondition()
   }
-  let form = Form(594)
+  private let surface = ComposerForm(594)
+  var form: Form { surface }
   let limit = field("500"), order: NSPopUpButton, direction = popup(["ASC", "DESC"])
   var conditions = [(NSPopUpButton, NSPopUpButton, NSTextField)]()
   var columns = [NSButton]()
@@ -192,6 +201,29 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
     line.add(order, direction)
     form.row(L("design.sort"), line)
     form.row(L("design.limit"), limit)
+    let base = form.frame.size
+    let frames = form.subviews.map(\.frame)
+    let first = pane.frame, second = conditionPane.frame
+    allShown.autoresizingMask = .minXMargin
+    noneShown.autoresizingMask = .minXMargin
+    addConditionButton.autoresizingMask = .minXMargin
+    direction.autoresizingMask = .minXMargin
+    order.autoresizingMask = .width
+    surface.resize = { [weak self, weak pane, weak conditionPane] width, height in
+      guard let self, let pane, let conditionPane else { return }
+      let dx = width - base.width, dy = max(0, height - base.height)
+      for (view, original) in zip(self.form.subviews, frames) {
+        var rect = original
+        if !(view is NSTextField) || view === self.limit { rect.size.width += dx }
+        if original.minY >= second.maxY { rect.origin.y += dy }
+        else if original.minY >= first.maxY { rect.origin.y += floor(dy / 2) }
+        if view === pane { rect.size.height += floor(dy / 2) }
+        if view === conditionPane { rect.size.height += ceil(dy / 2) }
+        view.frame = rect
+      }
+      self.filterColumns()
+      self.updateRows()
+    }
   }
   func controlTextDidChange(_ n: Notification) { filterColumns() }
   func setShown(_ state: NSControl.StateValue) {
@@ -208,14 +240,16 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
   }
   func filterColumns() {
     let needle = search.stringValue
+    let width = max(571, form.bounds.width - 23)
+    let stride = floor((width - 7) / 3)
     var i = 0
     for b in columns {
       b.isHidden = !needle.isEmpty && !b.title.localizedCaseInsensitiveContains(needle)
       if b.isHidden { continue }
-      b.box(7 + CGFloat(i % 3) * 188, 6 + CGFloat(i / 3) * 27, 180, 23)
+      b.box(7 + CGFloat(i % 3) * stride, 6 + CGFloat(i / 3) * 27, stride - 8, 23)
       i += 1
     }
-    list.frame.size = NSSize(width: 571, height: max(106, CGFloat((i + 2) / 3) * 27 + 8))
+    list.frame.size = NSSize(width: width, height: max(106, CGFloat((i + 2) / 3) * 27 + 8))
     list.scroll(.zero)
     updateCount()
   }
@@ -249,14 +283,15 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
     updateRows()
   }
   func updateRows() {
+    let width = max(570, form.bounds.width - 24)
     conditionRows.frame.size = NSSize(
-      width: 570, height: max(108, CGFloat(conditions.count) * 35 + 6))
+      width: width, height: max(108, CGFloat(conditions.count) * 35 + 6))
     for (i, (column, op, input)) in conditions.enumerated() {
       let y = CGFloat(i) * 35 + 5
       column.box(4, y, 196, 28)
       op.box(203, y, 121, 28)
-      input.box(331, y, 198, 27)
-      removeButtons[i].box(534, y, 32, 27)
+      input.box(331, y, width - 372, 27)
+      removeButtons[i].box(width - 36, y, 32, 27)
       column.setAccessibilityLabel(L("design.condition") + " " + String(i + 1))
       op.setAccessibilityLabel(L("ui.operator"))
       input.setAccessibilityLabel(L("ui.value"))
@@ -300,15 +335,18 @@ extension Workspace {
       notice(L("ui.choose_a_database"))
       return
     }
-    guard let window, window.attachedSheet == nil else { return }
-    let designer = TableDesigner(database: database, lite: profile.lite)
-    window.beginSheet(designer.panel) { [weak self] response in
-      guard response == .OK, let self, SQL.sameName(self.database, designer.database),
-        self.owner?.active === self, !self.profile.flag("readonly"),
-        let statement = designer.accepted
-      else { return }
-      self.draft(statement)
+    guard let owner, let tab = current, owner.active === self,
+      owner.permits("menu.designer"), window?.attachedSheet == nil else { return }
+    if let existing = owner.toolsOpen.first(where: { $0.source === tab && $0.identifier?.rawValue == "createTable" }) {
+      existing.makeKeyAndOrderFront(nil)
+      return
     }
+    let designer = TableDesigner(database: database, lite: profile.lite)
+    designer.destination = TableTarget(self)
+    designer.panel.identifier = .init("createTable")
+    designer.panel.title = L("tableChange.createTitle") + " · " + profile.str("name") + " / " + database
+    designer.panel.present(in: owner, for: tab, retaining: designer,
+                           cancel: { [weak designer] in designer?.dismiss() })
     designer.panel.makeFirstResponder(designer.tableName)
     if !profile.lite { designer.loadOptions(self) }
   }
@@ -328,29 +366,33 @@ extension Workspace {
         return
       }
       if search {
-        let value = field()
-        value.box(0, 0, 478, 28)
-        guard
-          alert(
-            L("menu.dataSearch"), source + "\n" + L("design.literal"), confirm: L("design.sql"),
-            accessory: value), !value.stringValue.isEmpty
+        guard let value = inputValue(L("menu.dataSearch"), detail: source + "\n" + L("design.literal"),
+          placeholder: L("ui.value"), action: L("design.sql"), symbol: "magnifyingglass"),
+          self.owner?.active === self, SQL.sameName(self.shape?.target, source)
         else { return }
         self.newTab(
-          sql: shape.search(value.stringValue, fields: fields), title: L("menu.dataSearch"),
+          sql: shape.search(value, fields: fields), title: L("menu.dataSearch"),
           draft: true)
       } else {
         let builder = QueryComposer(shape, fields: fields)
         if filter { builder.limit.stringValue = "1000" }
-        while alert(
-          filter ? L("ui.filter_rows") : L("menu.builder"), source + "\n" + L("design.choices"),
-          confirm: L("design.sql"),
-          accessory: builder.form)
-        {
+        let dialog = FormDialog(filter ? L("ui.filter_rows") : L("menu.builder"),
+          source + "\n" + L("design.choices"), confirm: L("design.sql"),
+          content: builder.form, defaultAction: true, tool: true, resizable: true)
+        dialog.panel.initialFirstResponder = builder.search
+        let revision = self.profile.num("revision")
+        dialog.submit = { [weak self, weak tab = self.current, weak dialog] in
+          guard let self, let tab, self.current === tab, self.owner?.active === self,
+            self.profile.num("revision") == revision, SQL.sameName(self.database, shape.database)
+          else { notice(L("structure.changed")); return }
           do {
-            self.newTab(sql: try builder.sql(), title: shape.table, draft: true)
-            return
+            let sql = try builder.sql()
+            dialog?.finish(.OK)
+            self.newTab(sql: sql, title: shape.table, draft: true)
           } catch { notice(error.localizedDescription) }
         }
+        dialog.present(in: self, retaining: dialog)
+        dialog.panel.makeFirstResponder(builder.search)
       }
     }
   }

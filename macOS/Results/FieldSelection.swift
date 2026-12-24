@@ -199,12 +199,15 @@ extension QueryPane {
   }
 
   func inspect(row: Int, column: Int) {
-    guard let parent = window, parent.attachedSheet == nil, fieldSheet == nil,
+    if let fieldSheet { fieldSheet.panel.makeKeyAndOrderFront(nil); return }
+    guard let parent = window, parent.attachedSheet == nil, let owner = workspace?.owner,
       let selection = FieldSelection(tab: self, row: row, column: column)
     else { return }
     let viewer = FieldSheet(self, selection: selection)
     fieldSheet = viewer
-    parent.beginSheet(viewer.panel) { [weak self] _ in
+    viewer.panel.present(in: owner, for: self, retaining: viewer, cancel: { [weak viewer] in
+      viewer?.cancel()
+    }) { [weak self] _ in
       self?.fieldSheet = nil
     }
     viewer.panel.makeFirstResponder(viewer.text)

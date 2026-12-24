@@ -26,7 +26,11 @@ extension Workspace {
     let revision = refreshID
     let item = selectedObject(kind)
     let name: String?
-    if let item { name = item.title } else { name = ask(L("object.target", ["kind": L(kind.key)])) }
+    if let item { name = item.title } else {
+      name = inputValue(L("object.definition", ["kind": L(kind.key)]), detail: db,
+        placeholder: L("object.target", ["kind": L(kind.key)]), action: L("ui.open"),
+        symbol: "doc.text.magnifyingglass")
+    }
     guard let name, current === origin, parent.attachedSheet == nil, revision == refreshID,
       SQL.sameName(db, database), owner?.active === self, window === parent
     else { return }

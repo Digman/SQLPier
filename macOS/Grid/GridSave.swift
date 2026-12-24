@@ -47,7 +47,8 @@ final class GridSave {
   }
 
   func start() {
-    guard let editing, let ws = editing.tab.workspace, editing.operation == nil else { return }
+    guard let editing, let ws = editing.tab.workspace, editing.operation == nil,
+      !editing.tab.sampleWriting, editing.tab.sampleReads.isEmpty else { return }
     editing.operation = self
     editing.tab.running = true
     editing.tab.pendingStart = true
@@ -65,7 +66,8 @@ final class GridSave {
   private func send(_ statement: String) {
     guard let editing, editing.operation === self else { return }
     let tab = editing.tab
-    guard editing.active, source.matches(tab), editing.table.selectedRowIndexes == selection,
+    guard editing.active, !tab.sampleWriting, tab.sampleReads.isEmpty, source.matches(tab),
+      editing.table.selectedRowIndexes == selection,
       !cancelled
     else {
       finish(error: L(cancelled ? "row.cancelled" : "row.stale"))

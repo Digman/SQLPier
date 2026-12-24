@@ -570,6 +570,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       count.alignment = .right
       count.textColor = Design.muted
       cell.add(icon, title, count)
+      cell.textField = title
       cell.toolTip = library.path(node.id)
       cell.setAccessibilityLabel(title.stringValue)
       return cell

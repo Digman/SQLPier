@@ -245,14 +245,16 @@ extension GridEditing {
   }
 
   private func editLarge(_ draft: Draft, _ index: Int) {
-    guard let parent = tab.window, parent.attachedSheet == nil, tab.fieldSheet == nil else {
+    guard let parent = tab.window, let owner = tab.workspace?.owner, parent.attachedSheet == nil,
+      tab.fieldSheet == nil else {
       endEmptyDraft()
       return
     }
     let selection = FieldSelection(draft: draft, index: index, tab: tab)
     let viewer = FieldSheet(tab, selection: selection) { [weak self] value in
-      guard let self, self.draft?.row == draft.row, draft.source.matches(self.tab),
-        self.tab.workspace?.current === self.tab, !self.saving
+      guard let self, let current = self.draft, current.id == draft.id, self.ready,
+        current.model.inputs.indices.contains(index), current.model.inputs[index] == draft.model.inputs[index],
+        self.editor == nil || self.editingColumn != index, draft.source.matches(self.tab)
       else { return false }
       let input: RowMutation.Input
       switch value {
@@ -267,11 +269,14 @@ extension GridEditing {
       return true
     }
     tab.fieldSheet = viewer
-    parent.beginSheet(viewer.panel) { [weak self] _ in
+    viewer.panel.present(in: owner, for: tab, retaining: viewer, cancel: { [weak viewer] in
+      viewer?.cancel()
+    }) { [weak self] _ in
       guard let self else { return }
       self.tab.fieldSheet = nil
+      guard self.draft?.id == draft.id else { return }
       self.endEmptyDraft()
-      self.tab.window?.makeFirstResponder(self.table)
+      if self.tab.workspace?.current === self.tab { self.tab.window?.makeFirstResponder(self.table) }
     }
     viewer.panel.makeFirstResponder(viewer.text)
   }

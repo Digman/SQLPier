@@ -131,18 +131,37 @@ extension Connections {
   }
   func changeFolder(_ id: String? = nil) {
     guard canSwitch() else { return }
-    let parent = destination
-    var value = id.map { library.name($0) } ?? ""
-    while let proposed = ask(L(id == nil ? "folder.new" : "folder.rename"), value) {
-      value = proposed
-      var chosen: String?
-      organize { store in
-        if let id {
-          if store.rename(id, to: value) { chosen = id }
-        } else {
-          chosen = store.create(value, under: parent)
+    if let id {
+      guard currentNode?.id == id, library.exists(id) else { return }
+      let row = table.selectedRow
+      table.scrollRowToVisible(row)
+      guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView
+      else { return }
+      let original = library.name(id)
+      let parent = library.parent(id)
+      InlineName.begin(in: cell, over: cell.textField, value: original, title: L("folder.rename"),
+        validate: { [weak self] value in
+          let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+          return self?.library.valid(clean, at: parent, except: id) == true ? nil : L("folder.invalid")
+        }) { [weak self] value in
+          guard let self, !self.busy, self.currentNode?.id == id, self.library.name(id) == original,
+            self.library.parent(id) == parent else { return }
+          self.organize { _ = $0.rename(id, to: value) }
+          self.search.stringValue = ""
+          self.refresh(id)
         }
-      }
+      return
+    }
+    let parent = destination
+    let input = field("", L("folder.new"))
+    input.box(0, 0, 350, 26)
+    let dialog = FormDialog(L("folder.new"), parent.isEmpty ? L("folder.root") : library.path(parent),
+      confirm: L("database.create"), content: input, symbol: "folder.badge.plus", defaultAction: true)
+    dialog.requireText([input])
+    while dialog.run() {
+      guard !busy, library.exists(parent) else { return }
+      var chosen: String?
+      organize { chosen = $0.create(input.stringValue, under: parent) }
       if let chosen {
         search.stringValue = ""
         refresh(chosen)

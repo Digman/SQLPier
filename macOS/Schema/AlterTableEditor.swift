@@ -8,7 +8,7 @@ final class AlterTableEditor: NSObject {
   let area = Panel(Design.canvas), caption = label(L("index.preview"), 12, .semibold)
   let text = NSTextView()
   lazy var preview = scrollPane(text, horizontal: false)
-  lazy var apply = NSButton(title: L("index.review"), target: self, action: #selector(accept))
+  lazy var apply = NSButton(title: L("tableChange.saveChanges"), target: self, action: #selector(accept))
   lazy var reset = NSButton(title: L("options.reset"), target: self, action: #selector(revert))
   var dirty: Bool {
     guard let old = options.original else { return false }
@@ -64,7 +64,7 @@ final class AlterTableEditor: NSObject {
     let version = panel.revision
     reader.load(ws, table: panel.shape) { [weak self, weak panel] response in
       guard let self, let panel, panel.revision == version, self.active,
-        panel.panel.sheetParent != nil
+        panel.panel.presented
       else { return }
       do {
         let (server, existing) = try response.get()
@@ -118,6 +118,13 @@ final class AlterTableEditor: NSObject {
     guard active else { return }
     refresh()
     guard apply.isEnabled else { return }
-    inspector?.preview(text.string, applyingOptions: true)
+    let sql = text.string
+    inspector?.recheckDefinition { [weak self] owner in
+      guard let self, self.active, SQL.sameName(self.text.string, sql), self.dirty else {
+        owner.describe(L("inline.newer"), error: true)
+        return
+      }
+      owner.saveStructure(sql, applyingOptions: true)
+    }
   }
 }

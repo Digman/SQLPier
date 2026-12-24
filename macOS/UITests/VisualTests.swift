@@ -336,7 +336,10 @@
     }
 
     func capture(_ w: MainWindow, _ folder: String, attempt: Int) {
-      if attempt == 0 { setbuf(stdout, nil) }
+      if attempt == 0 {
+        setbuf(stdout, nil)
+        if ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil { checkWorkflows(folder) }
+      }
       if Self.layoutReview {
         checkLayout(w, folder)
         return
@@ -1041,6 +1044,11 @@
           precondition(
             panel.inlineColumns?.value(2, .name) == "region_next" && panel.hasInlineChanges)
           self.snapshot(panel.root, "inline-column", folder)
+          precondition(panel.panel.presented && panel.panel.sheetParent == nil)
+          panel.toggleColumnSQL()
+          precondition(!panel.sqlBox.isHidden && panel.text.string.contains("region_next"))
+          panel.toggleColumnSQL()
+          precondition(!panel.grid.boxView.isHidden && panel.hasInlineChanges)
           panel.revertAllColumns()
           precondition(!panel.hasInlineChanges && panel.activeCell == nil)
           panel.grid.table.selectRowIndexes([0], byExtendingSelection: false)
@@ -1073,7 +1081,6 @@
           editor.left.selectRowIndexes(IndexSet(integersIn: 0..<5), byExtendingSelection: false)
           editor.include.performClick(nil)
           precondition(editor.model.columns.count == 5 && editor.apply.isEnabled)
-          self.respondToAlert(true)
           precondition(!w.canClose(w.workspaces) && panel.indexDesigner === editor)
           editor.move(-1)
           precondition(editor.model.columns[3].name == "status")

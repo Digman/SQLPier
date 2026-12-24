@@ -393,10 +393,12 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       "\(i+1).  " + Self.identity(p) + (p.flag("locked") ? "  ·  " + L("access.locked") : "")
     }.joined(separator: "\n\n")
     text.scrollRangeToVisible(NSRange(location: 0, length: 0))
-    let answer = alert(
+    let review = FormDialog(
       L(enable ? "access.grantTitle" : "access.revokeTitle", ["n": String(change.profiles.count)]),
       L(enable ? "access.grantBody" : "access.revokeBody"),
-      confirm: L(enable ? "access.confirmOn" : "access.confirmOff"), accessory: box)
+      confirm: L(enable ? "access.confirmOn" : "access.confirmOff"), content: box, symbol: "lock.shield")
+    review.panel.initialFirstResponder = review.cancel
+    let answer = review.run()
     guard answer, token == generation, !busy else { return }
     busy = true
     update()

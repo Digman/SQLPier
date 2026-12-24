@@ -404,9 +404,11 @@ extension Workspace {
 
   func refresh() { startBrowser(force: true) }
 
-  func startBrowser(force: Bool = false) {
+  func startBrowser(force: Bool = false, selecting name: String? = nil) {
     let retaining = force && directory != nil && SQL.sameName(selectedDB?.title, database)
     stopBrowser()
+    sampleCatalogSession = current?.sampleChanged == true ? current?.session : nil
+    revealTable = name
     let generation = refreshID
     catalogInterrupted = false
     if !retaining {
@@ -606,10 +608,9 @@ extension Workspace {
     tables.children = []
     views.children = []
     objectCount = 0
-    let reader = readerForCatalog(sql: CatalogPolicy.objects(lite: profile.lite), database: db)
-    catalogReader = reader
+    let sql = CatalogPolicy.objects(lite: profile.lite)
     let start = ProcessInfo.processInfo.systemUptime
-    reader.start { [weak self] rows, done, error in
+    let receive: CatalogReader.Delivery = { [weak self] rows, done, error in
       guard let self, self.refreshID == g, SQL.sameName(self.database, db) else { return }
       for row in rows {
         guard let name = row.first as? String else { continue }
@@ -648,6 +649,16 @@ extension Workspace {
       if let error { self.catalogLoadError = error.localizedDescription }
       self.updateCatalogStatus()
       if done && error == nil { self.prefetchSmallCatalog() }
+    }
+    if current?.sampleChanged == true {
+      readSchema(sql) { response in
+        do { receive((try response.get() as? Object)?.rows ?? [], true, nil) }
+        catch { receive([], true, error) }
+      }
+    } else {
+      let reader = readerForCatalog(sql: sql, database: db)
+      catalogReader = reader
+      reader.start(receive)
     }
   }
 
@@ -795,6 +806,10 @@ extension Workspace {
       if let previous, let position = result.firstIndex(where: { $0 === previous }) {
         displayLimits[idx] = max(displayLimits[idx], position + 1)
       }
+      if idx == 0, let name = revealTable,
+        let position = result.firstIndex(where: { SQL.sameName($0.title, name) }) {
+        displayLimits[idx] = max(displayLimits[idx], position + 1)
+      }
       page.children = Array(result.prefix(displayLimits[idx]))
       if result.count > page.children.count {
         let more = Node(
@@ -900,6 +915,25 @@ extension Workspace {
         return
       }
     }
+    if searching { revealTable = nil }
+    if let name = revealTable, indexed?.verified != false,
+      let group = groups.first, let node = group.children.first(where: {
+        $0.kind == "table" && SQL.sameName($0.title, name)
+      })
+    {
+      if !direct { tree.expandItem(root); tree.expandItem(db) }
+      tree.expandItem(group)
+      let row = tree.row(forItem: node)
+      if row >= 0 {
+        revealTable = nil
+        firstTree = false
+        tree.selectRowIndexes([row], byExtendingSelection: false)
+        tree.scrollRowToVisible(row)
+        current?.reconcilePreview()
+        return
+      }
+    }
+    if indexed?.finished == true || (indexed == nil && catalogReader == nil) { revealTable = nil }
     if firstTree, !groups.isEmpty, profile.str("id") == "demo",
       let node = groups[0].children.first(where: { $0.title == "orders" })
     {

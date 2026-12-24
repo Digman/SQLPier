@@ -46,6 +46,16 @@ extension MainWindow {
         ws.newTab()
       }
     }
+    if let left = active, ws !== left, peer == nil {
+      m.entry("split.beside", "rectangle.split.2x1") { [weak self, weak left, weak ws] in
+        guard let left, let ws else { return }
+        self?.showPair(left, ws)
+      }
+    } else if peer != nil, ws === active || ws === peer {
+      m.entry("split.exit", "rectangle") { [weak self, weak ws] in
+        if let ws { self?.activate(ws) }
+      }
+    }
     m.entry("menu.same", "plus.rectangle.on.rectangle") { [weak self] in self?.open(p) }
     m.entry("ui.open_connection_in_new_window", "macwindow.badge.plus") {
       (NSApp.delegate as? App)?.makeWindow()?.open(p)
@@ -210,7 +220,7 @@ extension Workspace {
           ws.owner?.chooseConnection(ws.profile.str("id"))
         }
         if !profile.lite {
-          action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseDraft("CREATE") }
+          action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
         }
       case "database":
         if picker {
@@ -219,7 +229,7 @@ extension Workspace {
             ws.owner?.chooseConnection(ws.profile.str("id"))
           }
           if !profile.lite {
-            action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseDraft("CREATE") }
+            action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
           }
           m.divide()
         } else {
@@ -235,11 +245,15 @@ extension Workspace {
         action("ui.create_table", "plus", write && node.title == database) { $0.tableTools(6) }
         action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
         if !profile.lite {
-          action("menu.alterDB", "", write && node.title == database) {
-            $0.draft("ALTER DATABASE " + name + " CHARACTER SET utf8mb4;")
+          if !picker {
+            action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
           }
-          action("menu.dropDB", "", write && node.title == database) {
-            $0.draft("DROP DATABASE " + name + ";")
+          let currentDB = SQL.sameName(node.title, database)
+          action("menu.alterDB", "slider.horizontal.3", write && currentDB) {
+            $0.databaseAction(.alter, target: node.title)
+          }
+          action("menu.dropDB", "trash", write && currentDB) {
+            $0.databaseAction(.drop, target: node.title)
           }
         }
       case "pending":
@@ -336,7 +350,7 @@ extension Workspace {
           for key in [
             "menu.duplicate", "menu.renameTable", "menu.check", "menu.emptyTable", "menu.dropTable",
           ] {
-            action(key, "", write || (key == "menu.check" && profile.lite)) { $0.tableDraft(key) }
+            action(key, "", write || (key == "menu.check" && profile.lite)) { $0.tableAction(key) }
           }
         } else {
           action("menu.drop", "", write) { $0.draft("DROP VIEW " + target + ";") }
@@ -363,8 +377,10 @@ extension Workspace {
             action("structure.rename", "pencil", write) { ws in
               ws.presentStructure(shape, preselect: node.title, renameColumn: true)
             }
-            action("structure.remove", "", write) {
-              $0.draft("ALTER TABLE " + shape.target + " DROP COLUMN " + name + ";")
+            action("structure.remove", "", write) { ws in
+              guard SQL.sameName(ws.shape?.target, shape.target) else { return }
+              do { TableTarget(ws).submit(try .remove(shape, .column, name: node.title)) }
+              catch { notice(error.localizedDescription) }
             }
           }
         }

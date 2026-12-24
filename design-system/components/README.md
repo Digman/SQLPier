@@ -1,6 +1,12 @@
 # Native controls
 Use titled, accessible NSButton actions, NSSearchField for filters and a secure input for credentials. Inactive controls retain their labels. Use one primary action per form. Destructive SQL requires a cancellable preview showing destination and complete statement. Error alerts have selectable details. Use NSScrollView for wide table data and long SQL.
 
+## Tool windows and menus
+
+Use a native title bar for movable tools. Designers, comparisons, the query builder and the field viewer support resizing. Keep short forms such as database creation and table copy at their fitting size. Show the destination with the tool and keep the originating tab alive. Route the close button and keyboard dismissal through the same cancel action. Disable repeat submission while a write is pending. Keep edits available after a validation error.
+
+Mark visible panes with native menu checkmarks. Read the active window and tab on validation. Appearance and density share the settings values. Mark only the selected appearance, toolbar style and result display mode in each group.
+
 ## Interface type
 
 Read the interface scale from the component tokens. Use 18 pt for pages, 14 pt for sheets and 13 pt for brief notice titles, all semibold. Use 12 pt regular for detail text and actions, and 11 pt for captions. Pair a 40 pt app icon with wrapping notice text. Preserve user-selected fonts for SQL, results and the database tree.
@@ -8,6 +14,12 @@ Read the interface scale from the component tokens. Use 18 pt for pages, 14 pt f
 ## Dialog actions
 
 Use the dialog metrics in the component tokens for every sheet footer. Align groups 16 pt from the sides. Leave 8 pt between text buttons and 4 pt between compact icon controls. AppKit owns spacing inside segmented controls. Fit status text and format tools into the remaining space. Recalculate the group when an action disappears. Keep the native default button, tab order and Escape behavior.
+
+## Contextual actions
+
+Use a menu for choosing an existing target. Skip the menu when a split has one possible peer. Rename an existing item in its label with Return to accept and Escape to cancel. Keep line navigation in the editor. Use a document sheet for a new database or a table copy. The action label must describe the outcome. Create submits exactly one database request. Open Draft opens the editor. Disable conflicting controls during delivery and preserve user input on a failure.
+
+Use the same 16 pt leading edge for the heading or symbol, form, and footer. Use a 14 pt heading, 12 pt supporting text and an 8 pt gap between rows. Reserve an inline area for progress or error text in asynchronous forms. Keep a readable fallback when server defaults cannot be loaded.
 
 ## Workbench controls
 
