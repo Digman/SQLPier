@@ -1,0 +1,76 @@
+name: macOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Prerelease suffix, for example beta.1
+        required: true
+        type: string
+        default: beta.1
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package for Apple silicon
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "3"
+      PYTHONDONTWRITEBYTECODE: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swift --version
+          rustc --version
+          python3 --version
+          if ! command -v shellcheck >/dev/null; then
+            brew install shellcheck
+          fi
+          openssl_bin="$(brew --prefix openssl@3)/bin"
+          "$openssl_bin/openssl" version
+          echo "$openssl_bin" >> "$GITHUB_PATH"
+      - name: Check sources and run offline database tests
+        run: |
+          python3 scripts/check_source.py
+          python3 tests/release_package.py
+          bash scripts/check_batch.sh
+      - name: Build app and verify archive
+        id: package
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/sqlpier.XXXXXXXX")"
+          bash scripts/build.sh "$work/SQLPier.app"
+          python3 scripts/package_release.py "$work/SQLPier.app" --output "$work/release" --prerelease="$PRERELEASE"
+          cd "$work/release"
+          shopt -s nullglob
+          archives=(SQLPier-*-macOS-arm64.zip)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          test -f "$archive"
+          test ! -L "$archive"
+          test -f "$archive.sha256"
+          test ! -L "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+          printf 'archive=%s/%s\n' "$PWD" "$archive" >> "$GITHUB_OUTPUT"
+      - name: Store verified files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SQLPier-macOS-arm64
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

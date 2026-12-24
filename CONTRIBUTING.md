@@ -28,6 +28,12 @@ python3 scripts/check_source.py
 
 合并一批本地改动后运行一次 `bash scripts/check_batch.sh`。脚本执行静态检查、Rust 和 Swift 测试、界面测试源码的类型检查、临时服务、SQLite、连接文件往返、MCP 工具、回环传输与中断测试。资源检查不带应用参数。该命令不打开窗口，不读写系统剪贴板，不需要现有数据库、保存的连接或用户密码。编译使用低优先级，最多使用三个构建任务。首次运行需已装好构建工具。
 
+### 测试版打包
+
+变更归档逻辑后运行 `python3 tests/release_package.py`，再按[打包说明](docs/PACKAGING.md)制作和解压真实应用包。请为每次构建选择独立的输出目录。
+
+维护者可在 GitHub Actions 的 **macOS build** 页面选择 **Run workflow**，指定待验证的分支和预发布后缀（例如 `beta.1`）。工作流运行静默检查，构建 Apple 芯片版本，校验后保存 ZIP 和 SHA-256 文件七天。发布版本需要单独操作。
+
 ### 本地打包和可选的独立检查
 
 ```sh
@@ -81,6 +87,8 @@ python3 tests/local_lab.py --app target/UITests.app \
 
 Start with the [source layout](docs/DESIGN.md#从代码定位功能). Run `python3 scripts/check_source.py` to check tracked and unignored new files on disk. With Gitleaks and the toolchain installed, add `--verify` to scan, test and build a temporary copy. Review the staged diff separately, especially when staging only part of a change.
 
-Use the commands above in a fresh checkout on a signed-in Apple Silicon Mac with Xcode, Rust, Python 3 and ShellCheck. Keep credentials, database files, generated packages and private logs out of patches. The UI test bundle is instrumented and has its own build directory. Only the regular application belongs in the app ZIP. Include an isolated reproduction and tests for changes to data handling, file operations or permissions. See [localization](docs/LOCALIZATION.md) for translation work.
+Use the commands above in a fresh checkout on a signed-in Apple Silicon Mac with Xcode, Rust, Python 3 and ShellCheck. Keep credentials, database files, generated packages and private logs out of patches. The UI test bundle is instrumented and has its own build directory. The distribution ZIP contains the regular app, the project license and third-party notices. Include an isolated reproduction and tests for changes to data handling, file operations or permissions. See [localization](docs/LOCALIZATION.md) for translation work.
+
+For packaging changes, run `python3 tests/release_package.py` and verify the extracted app. Maintainers can run **macOS build** manually from the Actions tab. It stores the verified ZIP and checksum for seven days. Publishing a release is a separate step.
 
 SQLPier uses the [MIT License](LICENSE). Make sure you can contribute your code, documentation, translations or design work under these terms. Identify third-party material and keep its copyright and license notices.

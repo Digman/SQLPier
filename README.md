@@ -11,6 +11,12 @@ SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 
 
 [浅色截图](docs/images/workspace-zh-Hans-light.png) · [深色截图](docs/images/workspace-zh-Hans-dark.png)
 
+## 安装测试版
+
+在 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 `macOS-arm64.zip` 和 `.zip.sha256` 文件。测试版适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256 后，解压并将 `SQLPier.app` 拖到「应用程序」。
+
+测试版使用临时签名，尚未经过 Apple 公证。macOS 可能会阻止首次打开。请先确认下载来源，或按下面的步骤在本机编译。
+
 ## 从源码运行
 
 需要 macOS 13 或更高版本、Xcode（Swift 5.10 或更高版本）、Rust 1.89 或更高版本和 Python 3。本地验证使用 Apple 芯片 Mac。请在项目根目录运行，输出路径已有同名应用时换一个路径。
@@ -19,6 +25,8 @@ SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 
 bash scripts/build.sh dist/SQLPier.app
 open dist/SQLPier.app
 ```
+
+## 试用示例数据库
 
 在欢迎页选择「试用示例数据库」，即可用内存中的 1,250 条订单练习查询。把下面的 SQL 粘贴到编辑器，按 **⌘R**，可以看到按销售额排列的四个地区。每个示例标签都有独立的数据，关闭后自动释放。
 
@@ -44,8 +52,6 @@ ORDER BY revenue DESC;
 ## 开发与发布
 
 [技术设计](docs/DESIGN.md) · [语言包](docs/LOCALIZATION.md) · [开发计划](docs/PLAN.md) · [验证记录](docs/VERIFICATION.md) · [构建和打包](docs/PACKAGING.md)
-
-本地构建使用临时签名，尚未公证。
 
 ## 许可证
 

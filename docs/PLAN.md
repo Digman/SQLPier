@@ -146,10 +146,11 @@
 | F06 | 独立可扩展语言包、自动发现、术语与占位符校验、第三语言与回退测试、贡献指南 | A01 | 通过 | docs/LOCALIZATION.md | [验收记录](VERIFICATION.md#f06) |
 | G01 | 实测 100 万行、启动、CPU、RSS、首批展示、滚动与 MCP 开销 | B08,D06 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#g01) |
 | G02 | Rust、Swift 诊断，脚本静态检查，最终文件自审和独立高风险复审 | B09,D02 | 部分 | macOS/main.swift | Swift、Python、Shell 与 Rust 检查通过。Rust LSP 首次通知超时的 4 项已单独复查，原生分析器全扫通过。独立复审已核对关键路径。D02 尚未验收系统钥匙串。 |
-| G03 | 开源准备，第三方依赖与许可、素材来源、隐私、构建说明、无敏感文件 | B01 | 部分 | docs/DEPENDENCIES.md | 已确认项目自有内容采用 [MIT 许可证](../LICENSE)，详见[验收记录](VERIFICATION.md#g03)。公开二进制分发的随附声明和安全反馈渠道仍待落实。 |
+| G03 | 开源准备，第三方依赖与许可、素材来源、隐私、构建说明、无敏感文件 | B01 | 通过 | docs/DEPENDENCIES.md | [验收记录](VERIFICATION.md#g03) · [私密反馈](../SECURITY.md) |
 | G04 | 安装包、签名、归档解压启动、真实界面和独立服务冒烟 | F01,D01,C01 | 通过 | scripts/check_package.py | [验收记录](VERIFICATION.md#g04) |
 | G05 | 逐项回读证据，清理本次私有测试进程，报告所有缺口 | A02,G02,G04 | 部分 | docs/VERIFICATION.md | 对照计划和交付目录复核，测试服务已停止。严格模式保留未通过项，依赖 G02。 |
 | G06 | 源码目录整理、双语首页截图、Git 候选文件检查及隔离构建 | A02 | 通过 | scripts/check_source.py | [验收记录](VERIFICATION.md#g06) |
+| G07 | Apple 芯片测试版归档、随附许可、校验和及解压后服务验证 | G06 | 通过 | scripts/package_release.py | [验收记录](VERIFICATION.md#g07) |
 
 ### 对账规则
 

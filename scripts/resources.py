@@ -22,7 +22,7 @@ shutil.copyfile(source/"design-system"/"logo"/"icon-light.svg",resources/"BrandM
 identifier="app.sqlpier.desktop.uitests" if sys.argv[2:]==["--ui-tests"] else "app.sqlpier.desktop"
 metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdentifier=identifier,
               CFBundleExecutable="SQLPier",CFBundleIconFile="AppIcon.icns",CFBundleInfoDictionaryVersion="6.0",
-              CFBundlePackageType="APPL",CFBundleShortVersionString="0.5.0",CFBundleVersion="22",
+              CFBundlePackageType="APPL",CFBundleShortVersionString="0.5.0",CFBundleVersion="23",
               LSMinimumSystemVersion="13.0",NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",
               CFBundleDevelopmentRegion="en",CFBundleLocalizations=locales)
 (app/"Contents/Info.plist").write_bytes(plistlib.dumps(metadata))

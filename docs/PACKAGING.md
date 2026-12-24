@@ -1,10 +1,18 @@
 # 从源码构建与打包 SQLPier
 
+## 校验下载
+
+从 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 ZIP 和 SHA-256 文件，将两个文件放在同一目录。在该目录打开终端，按实际版本替换文件名。
+
+```sh
+shasum -a 256 -c SQLPier-0.5.0-beta.1-macOS-arm64.zip.sha256
+```
+
+结果为 `OK` 时，解压并将其中的 `SQLPier.app` 拖入「应用程序」。校验失败时请停止安装，核对版本和下载来源。校验和用于检查文件完整性。测试版使用临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动。
+
 ## 交付边界
 
-`scripts/build.sh` 在本机生成临时签名的应用包。源码仓库保留测试、设计素材和首页截图。构建输出、私人连接和调试数据留在本地。应用 ZIP 只包含 `SQLPier.app/` 目录。本地验证环境为 Apple Silicon。
-
-源码包含 [MIT 许可证](../LICENSE)和[第三方声明](../THIRD_PARTY_NOTICES.txt)。当前本地测试 ZIP 只包含应用。公开分发时请随附项目的版权和许可声明，并对照[依赖清单](DEPENDENCIES.md)核实实际构建需要保留的第三方声明。开发者签名和公证仍待完成。
+测试版面向 Apple 芯片 Mac，最低系统为 macOS 13。ZIP 内只有一个与压缩包同名的目录，包含 `SQLPier.app`、[项目许可证](../LICENSE)与[第三方声明](../THIRD_PARTY_NOTICES.txt)。重新分发时请保留两份声明。升级依赖后须对照[依赖清单](DEPENDENCIES.md)更新内容。
 
 | 应用内文件 | 用途 |
 | --- | --- |
@@ -22,33 +30,33 @@
 
 ## 构建和归档
 
-使用 Xcode、Rust 和 Python 3，在项目根目录操作。工具链和测试依赖见[贡献指南](../CONTRIBUTING.md)。以下示例假设输出路径空闲。已有构建时，请选择新路径或直接复用已核验的应用包，从归档步骤开始。
+使用 Xcode、Rust 和 Python 3.9 或更高版本，在项目根目录操作。工具链和测试依赖见[贡献指南](../CONTRIBUTING.md)。每个构建任务使用独立的空输出目录。已验证本次应用时可直接从归档步骤开始。以下以 `0.5.0-beta.1` 为例。
 
 ```sh
 set -eu
-app=dist/SQLPier.app
-archive=dist/SQLPier-$(uname -m).zip
-verify=target/verify-release
-bash scripts/build.sh "$app"
+python3 tests/release_package.py
+bash scripts/build.sh dist/SQLPier.app
+python3 scripts/package_release.py dist/SQLPier.app --prerelease beta.1
+name=SQLPier-0.5.0-beta.1-macOS-arm64
+(cd dist && shasum -a 256 -c "$name.zip.sha256")
+mkdir -p target
+verify=$(mktemp -d "$PWD/target/verify-release.XXXXXXXX")
+ditto -x -k "dist/$name.zip" "$verify"
+app="$verify/$name/SQLPier.app"
+codesign --verify --deep --strict "$app"
 python3 scripts/check_package.py "$app"
-
-# 归档并回读
-test ! -e "$archive" && test ! -L "$archive" || exit 1
-test ! -e "$verify" && test ! -L "$verify" || exit 1
-ditto -c -k --norsrc --keepParent "$app" "$archive"
-ditto -x -k "$archive" "$verify"
-diff -rq "$app" "$verify/SQLPier.app"
-codesign --verify --deep --strict "$verify/SQLPier.app"
-python3 scripts/check_package.py "$verify/SQLPier.app"
-shasum -a 256 "$archive"
 ```
+
+归档脚本读取应用版本，核对两个可执行文件的架构和签名，解压并逐文件比对，最后在 `dist` 下写入 ZIP 和 SHA-256 文件。使用 `--output` 可指定其他目录。脚本拒绝覆盖同名文件。中途终止时请改用空目录重新归档，确认两个文件都存在且校验通过后再分发。
+
+[macOS build](../.github/workflows/macos.yml) 仅在 GitHub Actions 中手动触发。它在独立目录构建，校验通过后保留这两个文件七天。工作流只有读取仓库内容的权限，不会创建标签或发布版本。
 
 ## 隔离验证
 
-使用上一步解压的服务程序执行本地测试。数据库容器和真实连接测试的环境要求见[贡献指南](../CONTRIBUTING.md)。请勿将生产连接或钥匙串数据设为测试输入。
+在同一终端使用上一步解压的服务程序执行本地测试。数据库容器和真实连接测试的环境要求见[贡献指南](../CONTRIBUTING.md)。请勿将生产连接或钥匙串数据设为测试输入。
 
 ```sh
-export SQLPIER_BIN="$PWD/target/verify-release/SQLPier.app/Contents/Helpers/sqlpier"
+export SQLPIER_BIN="$app/Contents/Helpers/sqlpier"
 python3 tests/integration.py --performance
 "$SQLPIER_BIN" connections validate docs/connections.example.json
 python3 tests/connection_library.py

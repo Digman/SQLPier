@@ -11,6 +11,12 @@ SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch se
 
 [Light screenshot](docs/images/workspace-en-light.png) · [Dark screenshot](docs/images/workspace-en-dark.png)
 
+## Install a beta
+
+Download the `macOS-arm64.zip` file and its matching `.zip.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). The beta requires **an Apple silicon Mac running macOS 13 or later**. In the download directory, run `shasum -a 256 -c SQLPier-0.5.0-beta.1-macOS-arm64.zip.sha256`, adjusting the version as needed. If the check reports `OK`, unzip the archive and drag `SQLPier.app` to Applications.
+
+The beta uses an ad hoc signature and has not been notarized by Apple. macOS may block the first launch. Verify the source of the download or build the app locally.
+
 ## Build and run
 
 You need macOS 13 or later, Xcode with Swift 5.10 or later, Rust 1.89 or later and Python 3. Local testing uses an Apple Silicon Mac. Run these commands from the project root. Choose a different output path if the app already exists.
@@ -19,6 +25,8 @@ You need macOS 13 or later, Xcode with Swift 5.10 or later, Rust 1.89 or later a
 bash scripts/build.sh dist/SQLPier.app
 open dist/SQLPier.app
 ```
+
+## Try the sample database
 
 Choose **Try the Sample Database** to explore 1,250 orders without a server. Paste this query and press **⌘R** to rank four regions by revenue. Each demo tab has its own in-memory database. Closing the tab discards its changes.
 
@@ -44,8 +52,6 @@ Start by listing shared databases. Search for a table, inspect columns and index
 ## Development and distribution
 
 [Design](docs/DESIGN.md) · [Localization](docs/LOCALIZATION.md) · [Plan](docs/PLAN.md) · [Verification](docs/VERIFICATION.md) · [Packaging](docs/PACKAGING.md)
-
-Local builds use an ad hoc signature and have not been notarized.
 
 ## License
 
