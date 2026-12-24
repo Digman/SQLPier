@@ -1,0 +1,55 @@
+# SwiftPM, Cargo and application builds
+/.build/
+/.swiftpm/
+/target/
+/dist/
+/DerivedData/
+*.app/
+*.dSYM/
+*.dmg
+*.pkg
+*.zip
+*.xcarchive/
+*.xcresult/
+
+# Developer tools and temporary output
+.DS_Store
+._*
+xcuserdata/
+*.xcuserstate
+/.idea/
+/.vscode/
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+
+# Local connection libraries, exports and environment overrides
+.env
+.env.*
+!.env.example
+profiles.json
+connections.json
+connection-state.json
+SequelAceFavorites.plist
+Favorites.plist
+*.sqlpier.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+
+# Local databases, SQLite journals and dumps
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+/*.sql
+*.sql.gz
+*.sql.bz2
+*.sql.xz

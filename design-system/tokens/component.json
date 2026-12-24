@@ -1,0 +1,56 @@
+{
+  "toolbar": {
+    "height": 38,
+    "gap": 2
+  },
+  "sidebar": {
+    "width": 264,
+    "min": 186
+  },
+  "row": {
+    "height": 21,
+    "compact": 17
+  },
+  "button": {
+    "control": "NSButton",
+    "variants": [
+      "primary",
+      "action",
+      "danger",
+      "icon",
+      "connection",
+      "tab"
+    ],
+    "focus": "native"
+  },
+  "input": {
+    "height": 24,
+    "focus": "native"
+  },
+  "editor": {
+    "size": 13,
+    "inset": 12,
+    "gutter": 48
+  },
+  "typography": {
+    "caption": 11,
+    "body": 12,
+    "noticeTitle": 13,
+    "panelTitle": 14,
+    "pageTitle": 18
+  },
+  "status": {
+    "height": 22
+  },
+  "dialog": {
+    "width": 430,
+    "noticeWidth": 368,
+    "noticeIcon": 40,
+    "actionInset": 16,
+    "actionGap": 8,
+    "iconGap": 4
+  },
+  "tabs": {
+    "height": 32
+  }
+}

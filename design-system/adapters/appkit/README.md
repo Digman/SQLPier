@@ -1,0 +1,1 @@
+AppKit reads the bundled primitive, semantic and component JSON files. System colors provide labels, selection, separators, button focus and disabled states. The primary, positive and background colors resolve per appearance.

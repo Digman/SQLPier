@@ -1,0 +1,86 @@
+# 贡献指南 / Contributing
+
+SQLPier 使用 Swift 和 AppKit 构建 macOS 工作台，Rust 处理数据库会话和本地服务。项目采用 [MIT 许可证](LICENSE)。贡献代码、文档、翻译或设计素材前，请确认你有权按该许可提供这些内容。引入第三方内容时，请说明来源并保留适用的版权和许可声明。
+
+- [设计与边界](docs/DESIGN.md) 说明编辑器、会话、权限和多语言约定。
+- [计划](docs/PLAN.md) 记录任务，行为证据写入 [验收记录](docs/VERIFICATION.md)。菜单出现和完整可用分别验证。
+- [本地协议](docs/PROTOCOL.md) 覆盖 CLI、RPC 和 MCP。变更字段时检查服务、GUI、测试、向后兼容性和文档。
+- [语言包指南](docs/LOCALIZATION.md) 说明如何添加语言、保留占位符和测试回退。
+- [安全说明](SECURITY.md) 与 [打包说明](docs/PACKAGING.md) 列出隐私和分发要求。
+
+## 提交前检查
+
+首次贡献可先看[代码目录](docs/DESIGN.md#从代码定位功能)。新建或移动 Swift 文件后，请保持生产代码与 `macOS/UITests` 分开。连接库、会话导出、数据库文件、密钥和调试产物留在本机。文档和测试只使用合成数据。
+
+```sh
+python3 scripts/check_source.py
+```
+
+该命令在 Git 工作区检查已跟踪及未忽略的新文件，包括文件名、文档链接、截图和第三方声明。检查使用当前磁盘内容。若只暂存了部分改动，仍需查看 `git diff --cached` 和 `git diff --cached --check`，核实实际提交内容。
+
+需要验证完整源码时，安装 Gitleaks 并按下节准备工具链，运行 `python3 scripts/check_source.py --verify`。该命令将候选文件复制到临时目录，在那里扫描凭据、运行静默检查、构建应用并验证包内文件，结束时清理副本。无需另跑一遍静默检查。提交前仍请人工检查截图和导出的内容。
+
+## 本地检查
+
+在有 Xcode、Rust、Python 3、ShellCheck 的 Apple Silicon Mac 上从项目根目录运行。构建输出路径必须尚不存在。传输测试使用 PATH 中的 OpenSSL 3，临时生成仅供该测试进程使用的 CA 和证书，在回环端口模拟 TLS 与连接中断，无需提供凭据。可选的 SSH 验证使用 Go 1.26 或更新版本和系统 OpenSSH。单独模块只作本机固定应答，用临时密钥驱动 Rust 隧道测试，不读取个人 SSH 配置，不加入应用依赖。界面测试需要已登录的图形会话，使用隔离的临时目录和回环测试端口。
+
+### 日常静默检查
+
+合并一批本地改动后运行一次 `bash scripts/check_batch.sh`。脚本执行静态检查、Rust 和 Swift 测试、界面测试源码的类型检查、临时服务、SQLite、连接文件往返、MCP 工具、回环传输与中断测试。资源检查不带应用参数。该命令不打开窗口，不读写系统剪贴板，不需要现有数据库、保存的连接或用户密码。编译使用低优先级，最多使用三个构建任务。首次运行需已装好构建工具。
+
+### 本地打包和可选的独立检查
+
+```sh
+bash scripts/build.sh dist/SQLPier.app
+export SQLPIER_BIN="$PWD/dist/SQLPier.app/Contents/Helpers/sqlpier"
+python3 tests/integration.py --performance
+python3 tests/lifecycle.py --bench
+python3 tests/connection_library.py
+python3 tests/mcp_tools.py
+(cd -P tests/ssh && go test -race -mod=readonly -count=1 -v .)
+```
+
+### 菜单与快捷键
+
+使用下方的界面检查流程，以示例库和默认快捷键生成同一轮的中英文菜单快照。运行 `python3 scripts/menu_coverage.py target/ui-snapshots`，核对[菜单指南](docs/MENUS.md)中的常用命令、快捷键和右键入口。用 `python3 scripts/menu_coverage.py --self-test` 可单独检查校验器。快照可能包含系统服务、连接名和选中值，请留在本地。
+
+### 集中界面验收
+
+下列命令启动应用，可能切换焦点、显示菜单和面板。集中安排在允许操作界面的时间段。设置后台预览标志仍会创建窗口。
+
+```sh
+python3 tests/app_lifecycle.py dist/SQLPier.app
+bash scripts/build.sh target/UITests.app --ui-tests
+SQLPIER_PREVIEW_BACKGROUND=1 bash scripts/visual.sh target/UITests.app target/ui-snapshots
+SQLPIER_PREVIEW_BACKGROUND=1 SQLPIER_LAYOUT_REVIEW=1 bash scripts/visual.sh target/UITests.app target/layout-snapshots
+SQLPIER_PREVIEW_BACKGROUND=1 SQLPIER_GRID_REVIEW=1 bash scripts/visual.sh target/UITests.app target/grid-snapshots
+python3 scripts/layout_preview.py target/layout-snapshots dist --panels target/ui-snapshots --grid target/grid-snapshots
+python3 scripts/check_ui.py dist/SQLPier.app target/ui-snapshots
+python3 scripts/menu_coverage.py target/ui-snapshots
+```
+
+后台测试使用独立目录和隐藏窗口。行内编辑测试会创建临时 SQLite 文件，验证新增、修改、删除、并发冲突、事务回滚和回执恢复。应用退出后，测试以只读方式重新打开该文件核对存储结果和完整性，再清理本轮创建的文件。仅测试构建接受这些入口。后台模式可测试控件和回调，系统键盘焦点、菜单分发与文件选择器交互仍需桌面验收。
+
+带 `--strict` 的计划检查会在有未完成项目时返回 2。容器实连检查会启动数据库并创建临时表，与上述本地检查分开执行。请勿把创建临时表或事务的容器用例指向现有数据库。
+
+## 本机 MySQL 兼容性回归
+
+日常兼容性验证优先在已准备好的 `127.0.0.1:3306/sqlpier_lab` 进行，SQLite 另跑内存与文件回归。先用管理员提供的服务标识核对环境。远程业务库不参与。本机测试仅在显式调用时运行，不属于通常构建或发布步骤。
+
+`tests/local_lab.py` 预期专用样例库包含 `customers` 三行、`orders` 六行合计 590.90 及 `wide_metrics` 一行 131 列。测试会读取并截图样例行，不要放入个人或业务数据。服务端凭据通过系统安全提示或标准输入提供，禁止写入命令参数。测试程序固定查询目标和 SQL，使用独立临时目录，禁用凭据保存与 MCP 共享，结束时关闭服务。使用专用测试账号并限制权限。
+
+```sh
+python3 tests/local_lab.py --app target/UITests.app \
+  --release dist/SQLPier.app --output target/lab-shots \
+  --user "$LAB_USER" --server-hostname "$LAB_SERVER_HOSTNAME"
+```
+
+测试顺序为后台身份、行数和宽表值，随后在中英文应用内测试连接、重连、对象树、订单、原始定义、索引顺序与前缀以及宽表末两列。测试只预览新索引，取消后退出。请用实际引擎与版本记录验证结果。
+
+## English
+
+Start with the [source layout](docs/DESIGN.md#从代码定位功能). Run `python3 scripts/check_source.py` to check tracked and unignored new files on disk. With Gitleaks and the toolchain installed, add `--verify` to scan, test and build a temporary copy. Review the staged diff separately, especially when staging only part of a change.
+
+Use the commands above in a fresh checkout on a signed-in Apple Silicon Mac with Xcode, Rust, Python 3 and ShellCheck. Keep credentials, database files, generated packages and private logs out of patches. The UI test bundle is instrumented and has its own build directory. Only the regular application belongs in the app ZIP. Include an isolated reproduction and tests for changes to data handling, file operations or permissions. See [localization](docs/LOCALIZATION.md) for translation work.
+
+SQLPier uses the [MIT License](LICENSE). Make sure you can contribute your code, documentation, translations or design work under these terms. Identify third-party material and keep its copyright and license notices.

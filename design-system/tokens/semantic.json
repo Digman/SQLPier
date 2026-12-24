@@ -1,0 +1,45 @@
+{
+  "name": "system",
+  "default_mode": "light",
+  "modes": {
+    "light": {
+      "accent": "harbor",
+      "glyph": "graphite",
+      "selectedRow": "selectedRow",
+      "positive": "tide",
+      "surface": "fog",
+      "text": "ink",
+      "focus": "harbor",
+      "canvas": "snow",
+      "chrome": "chalk",
+      "muted": "slate",
+      "rule": "pale",
+      "active": "pearl",
+      "keyword": "code",
+      "number": "copper",
+      "primary": "bay",
+      "tabBand": "ribbon"
+    },
+    "dark": {
+      "accent": "periwinkle",
+      "glyph": "steel",
+      "selectedRow": "selectedNight",
+      "positive": "wave",
+      "surface": "night",
+      "text": "paper",
+      "focus": "mist",
+      "canvas": "midnight",
+      "chrome": "denim",
+      "muted": "steel",
+      "rule": "border",
+      "active": "selection",
+      "keyword": "periwinkle",
+      "number": "apricot",
+      "primary": "marine",
+      "tabBand": "ribbonDark"
+    }
+  },
+  "warning": "beam",
+  "danger": "systemRed",
+  "separator": "separatorColor"
+}

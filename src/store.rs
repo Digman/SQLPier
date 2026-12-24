@@ -1,0 +1,559 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    time::Instant,
+};
+pub type Row = Vec<Option<String>>;
+/// Block-local row, column and whether the stored value still needs encoding.
+pub type BinaryMark = (usize, usize, bool);
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CellRequest {
+    set: usize,
+    page: usize,
+    row: usize,
+    column: usize,
+    offset: usize,
+    length: usize,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CellFormat {
+    Text,
+    EncodedText,
+    Binary,
+}
+
+#[derive(serde::Serialize)]
+struct DeferredCell {
+    row: usize,
+    column: usize,
+    kind: CellFormat,
+    bytes: usize,
+    #[serde(skip)]
+    position: u64,
+}
+
+struct Set {
+    deferred: HashMap<usize, Vec<DeferredCell>>,
+    names: Vec<String>,
+    chunks: Vec<(u64, usize, usize)>,
+    affected: u64,
+    count: usize,
+}
+/// Each batch lives in an unlinked temporary file. Readers see only fully
+/// published batches. Offsets are O(pages), independent of column count.
+pub struct Store {
+    disk: File,
+    typed_pages: bool,
+    defer_cells: bool,
+    pending_cells: Vec<DeferredCell>,
+    sets: Vec<Set>,
+    bytes: u64,
+    pub started: Instant,
+    pub touched: Instant,
+    pub finished: bool,
+    /// SQLite engine state sampled on this job's connection after success.
+    pub(crate) transaction_active: Option<bool>,
+    /// MySQL's pre-execution autocommit setting for writable commands.
+    pub(crate) manual_commit: bool,
+    /// Bound to this job and exposed only by an explicit, successful typed read.
+    pub(crate) analysis: Option<crate::profiler::Report>,
+    pub(crate) session_lost: bool,
+    pub error: Option<String>,
+    pub elapsed: u128,
+    pub clipped: bool,
+    pub limit: usize,
+    pub total: usize,
+}
+impl Store {
+    pub fn new(limit: usize) -> Result<Self> {
+        Ok(Self {
+            disk: tempfile::tempfile()?,
+            typed_pages: true,
+            defer_cells: false,
+            pending_cells: Vec::new(),
+            sets: vec![],
+            bytes: 0,
+            started: Instant::now(),
+            touched: Instant::now(),
+            finished: false,
+            transaction_active: None,
+            manual_commit: false,
+            analysis: None,
+            session_lost: false,
+            error: None,
+            elapsed: 0,
+            clipped: false,
+            limit,
+            total: 0,
+        })
+    }
+    /// Synchronous CLI/MCP reads never serve typed pages. Keep their original
+    /// on-disk representation so type metadata does not consume the 4 MiB quota.
+    pub fn rows_only(&mut self) -> Result<()> {
+        ensure!(
+            self.sets.is_empty() && !self.defer_cells,
+            "Cannot change a published result format"
+        );
+        self.typed_pages = false;
+        Ok(())
+    }
+    /// Only regular desktop jobs can opt into deferred cells before execution.
+    pub(crate) fn enable_deferred(&mut self) -> Result<()> {
+        ensure!(
+            self.typed_pages && self.sets.is_empty() && self.limit > 50_000,
+            "Invalid deferred result"
+        );
+        self.defer_cells = true;
+        Ok(())
+    }
+
+    /// Leave room in the 4 MiB inline row for Base64, fixed-width scalars and prefixes.
+    pub(crate) fn inline_limit(&self, width: usize) -> usize {
+        if !self.defer_cells {
+            return usize::MAX;
+        }
+        ((2 << 20) / width.max(1)).clamp(1, 128 << 10)
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<u64> {
+        let budget: u64 = if self.limit <= 50_000 {
+            4 << 20
+        } else {
+            512 << 20
+        };
+        let position = self.bytes;
+        ensure!(
+            data.len() as u64 <= budget - position,
+            "结果超出缓存上限，请缩小查询范围"
+        );
+        self.disk.seek(SeekFrom::Start(position))?;
+        self.disk.write_all(data)?;
+        self.bytes += data.len() as u64;
+        Ok(position)
+    }
+
+    /// The single writer stages bytes before completing its row. No reader
+    /// can resolve a coordinate until push_marked publishes the whole batch.
+    pub(crate) fn stage_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        data: &[u8],
+        kind: CellFormat,
+    ) -> Result<()> {
+        ensure!(
+            self.defer_cells && !data.is_empty() && !self.sets.is_empty(),
+            "Invalid deferred cell"
+        );
+        if row >= self.limit.saturating_sub(self.total) {
+            return Ok(());
+        }
+        let position = self.append(data)?;
+        self.pending_cells.push(DeferredCell {
+            row,
+            column,
+            kind,
+            bytes: data.len(),
+            position,
+        });
+        Ok(())
+    }
+
+    /// A partial write can extend the file even when append() returns an error.
+    /// Only the last published page end is a safe rollback boundary.
+    pub(crate) fn discard_unpublished(&mut self) -> Result<()> {
+        self.pending_cells.clear();
+        let end = self
+            .sets
+            .iter()
+            .rev()
+            .find_map(|set| set.chunks.last())
+            .map_or(0, |(pos, len, _)| pos + *len as u64);
+        self.disk.set_len(end)?;
+        self.bytes = end;
+        Ok(())
+    }
+
+    /// A request names a cell, never a file position. Even the last chunk
+    /// is bounded to the original value and cannot include an adjacent cell.
+    pub(crate) fn cell(&mut self, request: CellRequest) -> Result<Value> {
+        use base64::Engine;
+        ensure!(
+            (1..=262_144).contains(&request.length),
+            "Invalid cell length"
+        );
+        let cell = self
+            .sets
+            .get(request.set)
+            .and_then(|set| set.deferred.get(&request.page))
+            .and_then(|fields| {
+                fields
+                    .iter()
+                    .find(|item| item.row == request.row && item.column == request.column)
+            })
+            .context("Cell unavailable")?;
+        ensure!(request.offset < cell.bytes, "Invalid cell offset");
+        let mut chunk = vec![0; request.length.min(cell.bytes - request.offset)];
+        self.disk
+            .seek(SeekFrom::Start(cell.position + request.offset as u64))?;
+        self.disk.read_exact(&mut chunk)?;
+        self.touched = Instant::now();
+        Ok(json!({"offset":request.offset,"bytes":cell.bytes,
+            "data":base64::engine::general_purpose::STANDARD.encode(chunk)}))
+    }
+
+    pub fn begin(&mut self, names: Vec<String>, affected: u64) -> Result<()> {
+        ensure!(self.pending_cells.is_empty(), "Incomplete result batch");
+        ensure!(self.sets.len() < 128, "结果集超过 128 个");
+        self.sets.push(Set {
+            names,
+            chunks: vec![],
+            deferred: HashMap::new(),
+            affected,
+            count: 0,
+        });
+        Ok(())
+    }
+    #[cfg(test)]
+    fn push(&mut self, rows: Vec<Row>) -> Result<()> {
+        self.push_marked(rows, Vec::new(), Vec::new())
+    }
+    /// Coordinates are local to this published block, including for mixed
+    /// SQLite columns. Do not infer a BLOB from a user-supplied text prefix.
+    pub fn push_marked(
+        &mut self,
+        mut rows: Vec<Row>,
+        mut binary: Vec<BinaryMark>,
+        mut sqlite_types: Vec<String>,
+    ) -> Result<()> {
+        let mut pending = std::mem::take(&mut self.pending_cells);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if self.total + rows.len() > self.limit {
+            rows.truncate(self.limit - self.total);
+            self.clipped = true;
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let block = if self.typed_pages {
+            binary.retain(|(row, _, _)| *row < rows.len());
+            sqlite_types.truncate(rows.len());
+            serde_json::to_vec(&(&rows, binary, sqlite_types))?
+        } else {
+            serde_json::to_vec(&rows)?
+        };
+        let position = self.append(&block)?;
+        let s = self.sets.last_mut().context("Missing result set")?;
+        pending.retain(|cell| cell.row < rows.len());
+        if !pending.is_empty() {
+            s.deferred.insert(s.chunks.len(), pending);
+        }
+        s.chunks.push((position, block.len(), rows.len()));
+        s.count += rows.len();
+        self.total += rows.len();
+        Ok(())
+    }
+    pub fn page(&mut self, idx: usize, p: usize) -> Result<Value> {
+        self.read_page(idx, p, false)
+    }
+
+    pub fn desktop_page(
+        &mut self,
+        idx: usize,
+        p: usize,
+        typed: bool,
+        include_analysis: bool,
+    ) -> Result<Value> {
+        let mut result = self.read_page(idx, p, typed)?;
+        if typed && self.finished && self.session_lost {
+            result["sessionLost"] = json!(true);
+        }
+        if include_analysis
+            && typed
+            && self.finished
+            && self.error.is_none()
+            && idx == 0
+            && self.sets.len() == 1
+            && p < self.sets[0].chunks.len().max(1)
+            && let Some(analysis) = &self.analysis
+        {
+            result["analysis"] = serde_json::to_value(analysis)?;
+        }
+        Ok(result)
+    }
+
+    pub fn read_page(&mut self, idx: usize, p: usize, typed: bool) -> Result<Value> {
+        ensure!(!typed || self.typed_pages, "No cell types for this result");
+        self.touched = Instant::now();
+        let mut result = json!({"done":self.finished,"error":self.error,"sets":self.sets.len(),"total":self.total,"truncated":self.clipped,"ms":if self.finished{self.elapsed}else{self.started.elapsed().as_millis()}});
+        if typed && self.finished && self.manual_commit {
+            result["manualCommit"] = json!(true);
+        }
+        if typed
+            && self.finished
+            && self.error.is_none()
+            && let Some(active) = self.transaction_active
+        {
+            result["transactionActive"] = json!(active);
+        }
+        if let Some(s) = self.sets.get(idx) {
+            result["columns"] = json!(s.names);
+            result["affected"] = json!(s.affected);
+            result["count"] = json!(s.count);
+            result["pages"] = json!(s.chunks.len());
+            result["page"] = json!(p);
+            result["rows"] = json!([]);
+            if typed {
+                result["binaryCells"] = json!([]);
+                if self.defer_cells {
+                    result["inlineLimit"] = json!(self.inline_limit(s.names.len()));
+                }
+            }
+            if let Some(cells) = s.deferred.get(&p) {
+                ensure!(typed, "Use a typed page to read deferred cells");
+                result["deferredCells"] = json!(cells);
+            }
+            if let Some(&(offset, len, _)) = s.chunks.get(p) {
+                let mut data = vec![0; len];
+                self.disk.seek(SeekFrom::Start(offset))?;
+                self.disk.read_exact(&mut data)?;
+                if !self.typed_pages {
+                    result["rows"] = serde_json::from_slice(&data)?;
+                    return Ok(result);
+                }
+                let (mut rows, marks, types): (Value, Vec<BinaryMark>, Vec<String>) =
+                    serde_json::from_slice(&data)?;
+                if typed {
+                    use base64::Engine;
+                    let mut positions = Vec::with_capacity(marks.len());
+                    for (row, col, encode) in marks {
+                        if encode {
+                            let raw = rows[row][col].as_str().context("Invalid binary cell")?;
+                            let value = base64::engine::general_purpose::STANDARD.encode(raw);
+                            rows[row][col] = Value::String(format!("base64:{value}"));
+                        }
+                        positions.push((row, col));
+                    }
+                    result["binaryCells"] = json!(positions);
+                    if !types.is_empty() {
+                        result["sqliteTypes"] = json!(types);
+                    }
+                }
+                result["rows"] = rows;
+            }
+        }
+        Ok(result)
+    }
+    /// Read consecutive published chunks from one result. A large individual
+    /// chunk is returned alone. nextPage never skips an unpublished chunk.
+    pub fn window(&mut self, set: usize, start: usize, take: usize) -> Result<Value> {
+        ensure!((1..=16).contains(&take), "Invalid page count");
+        let mut result = self.page(set, start)?;
+        let mut cursor = start;
+        let mut bytes = 0;
+        for _ in 0..take {
+            let Some(&(_, len, _)) = self.sets.get(set).and_then(|s| s.chunks.get(cursor)) else {
+                break;
+            };
+            if cursor != start {
+                if bytes + len > 1 << 20 {
+                    break;
+                }
+                let mut next = self.page(set, cursor)?;
+                if let (Some(rows), Some(more)) =
+                    (result["rows"].as_array_mut(), next["rows"].as_array_mut())
+                {
+                    rows.append(more);
+                }
+            }
+            bytes += len;
+            cursor += 1;
+        }
+        result["nextPage"] = json!(cursor);
+        Ok(result)
+    }
+    pub fn all(&mut self) -> Result<Value> {
+        let mut r = self.page(0, 0)?;
+        for p in 1..self.sets.first().map_or(0, |s| s.chunks.len()) {
+            if let Some(rows) = self.page(0, p)?["rows"].as_array_mut() {
+                r["rows"].as_array_mut().unwrap().append(rows)
+            }
+        }
+        Ok(r)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transaction_state_requires_successful_typed_completion() -> Result<()> {
+        let mut s = Store::new(1)?;
+        s.transaction_active = Some(true);
+        assert!(s.read_page(0, 0, true)?.get("transactionActive").is_none());
+        s.finished = true;
+        s.error = Some("stopped".into());
+        assert!(s.read_page(0, 0, true)?.get("transactionActive").is_none());
+        s.error = None;
+        assert!(s.page(0, 0)?.get("transactionActive").is_none());
+        assert_eq!(s.read_page(0, 0, true)?["transactionActive"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn synchronous_reads_preserve_legacy_capacity() -> Result<()> {
+        let mut s = Store::new(50_000)?;
+        s.rows_only()?;
+        s.begin(vec!["name".into(); 8], 0)?;
+        for _ in 0..200 {
+            s.push_marked(
+                vec![vec![Some("1234567".to_owned()); 8]; 250],
+                vec![],
+                vec!["tttttttt".into(); 250],
+            )?;
+        }
+        assert_eq!(s.total, 50_000);
+        assert_eq!(s.bytes, 4_100_200);
+        assert_eq!(s.page(0, 199)?["rows"][249][7], "1234567");
+        assert!(s.read_page(0, 0, true).is_err());
+        assert!(s.rows_only().is_err());
+        Ok(())
+    }
+    #[test]
+    fn independent_result_sets_share_a_row_limit() -> Result<()> {
+        let mut s = Store::new(3)?;
+        s.begin(vec!["a".into()], 0)?;
+        s.push(vec![vec![None], vec![Some(String::new())]])?;
+        s.begin(vec!["b".into()], 2)?;
+        s.push(vec![
+            vec![Some("base64:AA==".into())],
+            vec![Some("ignored".into())],
+        ])?;
+        s.push(vec![vec![None]])?;
+        assert_eq!(s.page(0, 0)?["rows"], json!([[null], [""]]));
+        let second = s.page(1, 0)?;
+        assert_eq!(second["rows"], json!([["base64:AA=="]]));
+        assert_eq!(second["affected"], 2);
+        assert_eq!(second["truncated"], true);
+        assert_eq!(second["total"], 3);
+        assert_eq!(s.page(1, 1)?["rows"], json!([]));
+        assert_eq!(s.page(0, 0)?["rows"], json!([[null], [""]]));
+        Ok(())
+    }
+    #[test]
+    fn cache_rejects_oversize_before_appending() -> Result<()> {
+        let mut s = Store::new(100)?;
+        s.begin(vec![], 0)?;
+        s.push(vec![vec![None]])?;
+        assert!(s.push(vec![vec![Some("x".repeat(4 << 20))]]).is_err());
+        assert_eq!(s.total, 1);
+        assert_eq!(s.page(0, 0)?["rows"], json!([[null]]));
+        for _ in 1..128 {
+            s.begin(vec![], 0)?;
+        }
+        assert!(s.begin(vec![], 0).is_err());
+        assert_eq!(s.page(0, 0)?["sets"], 128);
+        Ok(())
+    }
+    #[test]
+    fn windows_do_not_skip_unpublished_or_large_chunks() -> Result<()> {
+        let mut s = Store::new(100)?;
+        assert_eq!(s.window(0, 0, 4)?["nextPage"], 0);
+        s.begin(vec!["n".into()], 0)?;
+        for n in 1..=4 {
+            s.push(vec![vec![Some(n.to_string())]])?;
+        }
+        let first = s.window(0, 0, 2)?;
+        assert_eq!(first["rows"], json!([["1"], ["2"]]));
+        assert_eq!(first["nextPage"], 2);
+        assert_eq!(s.window(0, 2, 16)?["nextPage"], 4);
+        assert_eq!(s.window(0, 4, 8)?["nextPage"], 4);
+        s.push(vec![vec![Some("x".repeat(1 << 20))]])?;
+        s.push(vec![vec![Some("tail".into())]])?;
+        assert_eq!(s.window(0, 2, 16)?["nextPage"], 4);
+        assert_eq!(s.window(0, 4, 16)?["nextPage"], 5);
+        assert_eq!(s.window(0, 5, 16)?["rows"], json!([["tail"]]));
+        assert!(s.window(0, 0, 17).is_err());
+        assert!(s.window(0, 0, 0).is_err());
+        Ok(())
+    }
+    #[test]
+    fn staged_values_are_scoped_to_published_rows() -> Result<()> {
+        let mut s = Store::new(50_000)?;
+        assert!(s.enable_deferred().is_err());
+        let mut s = Store::new(50_001)?;
+        s.enable_deferred()?;
+        assert!(s.rows_only().is_err());
+        s.begin(vec!["n".into()], 0)?;
+        s.total = s.limit - 1;
+        let request = |row, offset| CellRequest {
+            set: 0,
+            page: 0,
+            row,
+            column: 0,
+            offset,
+            length: 262_144,
+        };
+        s.stage_cell(0, 0, b"first", CellFormat::Text)?;
+        s.stage_cell(1, 0, b"skipped", CellFormat::Text)?;
+        assert_eq!(s.bytes, 5);
+        assert!(s.cell(request(0, 0)).is_err());
+        assert!(s.begin(vec![], 0).is_err());
+        s.push(vec![vec![Some("".into())]; 2])?;
+        let page = s.read_page(0, 0, true)?;
+        assert_eq!(
+            page["deferredCells"],
+            json!([{"row":0,"column":0,"bytes":5,"kind":"text"}])
+        );
+        assert!(s.clipped);
+        assert!(s.page(0, 0).is_err());
+        assert!(s.window(0, 0, 1).is_err());
+        assert!(s.cell(request(1, 0)).is_err());
+        assert!(s.cell(request(0, usize::MAX)).is_err());
+        assert_eq!(s.cell(request(0, 4))?["data"], "dA==");
+        Ok(())
+    }
+    #[test]
+    fn deferred_and_inline_bytes_share_the_store_budget() -> Result<()> {
+        let mut s = Store::new(100_000)?;
+        s.enable_deferred()?;
+        s.begin(vec!["payload".into()], 0)?;
+        s.push(vec![vec![Some("ok".into())]])?;
+        let end = s.bytes;
+        s.bytes = (512 << 20) - 2;
+        assert!(s.stage_cell(0, 0, b"bad", CellFormat::Binary).is_err());
+        assert!(s.pending_cells.is_empty());
+        s.stage_cell(0, 0, b"ok", CellFormat::Binary)?;
+        assert!(s.push(vec![vec![Some("".into())]]).is_err());
+        assert!(s.read_page(0, 1, true)?.get("deferredCells").is_none());
+        s.discard_unpublished()?;
+        assert_eq!(s.bytes, end);
+        assert_eq!(s.disk.metadata()?.len(), end);
+        s.begin(vec!["another".into()], 0)?;
+        s.stage_cell(0, 0, b"unpublished", CellFormat::Text)?;
+        s.discard_unpublished()?;
+        assert!(s.pending_cells.is_empty());
+        assert_eq!(s.disk.metadata()?.len(), end);
+        assert_eq!(s.page(0, 0)?["rows"], json!([["ok"]]));
+        Ok(())
+    }
+    #[test]
+    fn concurrent_paging() -> Result<()> {
+        let mut s = Store::new(3)?;
+        s.begin(vec!["n".into()], 0)?;
+        s.push(vec![vec![None]])?;
+        assert!(s.page(0, 0)?["rows"][0][0].is_null());
+        s.push(vec![vec![Some("甲".into())]; 3])?;
+        assert_eq!(s.page(0, 1)?["rows"][0][0], "甲");
+        assert_eq!(s.total, 3);
+        assert!(s.clipped);
+        Ok(())
+    }
+}

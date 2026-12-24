@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "SQLPier",
+  "stack": "swift-appkit",
+  "active_adapter": "appkit",
+  "tokens": {
+    "primitive": "tokens/primitive.json",
+    "semantic": "tokens/semantic.json",
+    "component": "tokens/component.json"
+  },
+  "foundations": "foundations",
+  "components": "components",
+  "patterns": "patterns",
+  "adapters": {
+    "appkit": "adapters/appkit"
+  },
+  "themes": {
+    "default": "system",
+    "supported_modes": [
+      "light",
+      "dark"
+    ],
+    "reduced_motion": true
+  },
+  "viewports": [
+    {
+      "name": "compact",
+      "width": 1024,
+      "height": 680
+    },
+    {
+      "name": "desktop",
+      "width": 1440,
+      "height": 900
+    }
+  ],
+  "checks": {
+    "lint": "python3 scripts/check_ui.py",
+    "build": "swift build -c release",
+    "visual": "bash scripts/visual.sh",
+    "accessibility": "python3 scripts/check_ui.py"
+  },
+  "theme_files": {
+    "system": "tokens/semantic.json"
+  }
+}

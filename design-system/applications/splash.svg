@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400" role="img" aria-label="SQLPier">
+<title>SQLPier</title>
+<rect width="640" height="400" fill="#101929"/><g transform="translate(0 100) scale(.5)"><path d="M-20 302 Q280 280 610 394 T1310 69" fill="none" stroke="#35DFD7" stroke-opacity="0.13" stroke-width="2"/>
+<path d="M-20 321 Q280 307 610 409 T1310 92" fill="none" stroke="#35DFD7" stroke-opacity="0.156" stroke-width="2"/>
+<path d="M-20 340 Q280 334 610 424 T1310 115" fill="none" stroke="#35DFD7" stroke-opacity="0.182" stroke-width="2"/>
+<path d="M-20 359 Q280 361 610 439 T1310 138" fill="none" stroke="#35DFD7" stroke-opacity="0.20800000000000002" stroke-width="2"/>
+<path d="M-20 378 Q280 388 610 454 T1310 161" fill="none" stroke="#35DFD7" stroke-opacity="0.23399999999999999" stroke-width="2"/>
+<path d="M-20 397 Q280 415 610 469 T1310 184" fill="none" stroke="#35DFD7" stroke-opacity="0.26" stroke-width="2"/>
+<path d="M-20 416 Q280 442 610 484 T1310 207" fill="none" stroke="#35DFD7" stroke-opacity="0.28600000000000003" stroke-width="2"/>
+<path d="M-20 435 Q280 469 610 499 T1310 230" fill="none" stroke="#35DFD7" stroke-opacity="0.312" stroke-width="2"/>
+<path d="M-20 454 Q280 496 610 514 T1310 253" fill="none" stroke="#35DFD7" stroke-opacity="0.33799999999999997" stroke-width="2"/>
+<path d="M-20 473 Q280 523 610 529 T1310 276" fill="none" stroke="#35DFD7" stroke-opacity="0.364" stroke-width="2"/>
+<path d="M-20 492 Q280 550 610 544 T1310 299" fill="none" stroke="#35DFD7" stroke-opacity="0.39" stroke-width="2"/>
+<path d="M-20 511 Q280 577 610 559 T1310 322" fill="none" stroke="#35DFD7" stroke-opacity="0.416" stroke-width="2"/>
+<path d="M-20 530 Q280 604 610 574 T1310 345" fill="none" stroke="#35DFD7" stroke-opacity="0.442" stroke-width="2"/>
+<path d="M-20 549 Q280 631 610 589 T1310 368" fill="none" stroke="#35DFD7" stroke-opacity="0.46799999999999997" stroke-width="2"/>
+<path d="M-20 568 Q280 658 610 604 T1310 391" fill="none" stroke="#35DFD7" stroke-opacity="0.494" stroke-width="2"/>
+<path d="M-20 587 Q280 685 610 619 T1310 414" fill="none" stroke="#35DFD7" stroke-opacity="0.52" stroke-width="2"/>
+<path d="M-20 606 Q280 712 610 634 T1310 437" fill="none" stroke="#35DFD7" stroke-opacity="0.546" stroke-width="2"/></g><g transform="translate(184 76)"><g transform="translate(81 0)"><path fill="#0B2361" fill-rule="evenodd" d="M29 0 H83 Q112 0 112 29 V83 Q112 112 83 112 H29 Q0 112 0 83 V29 Q0 0 29 0Z "/><path d="M18 33 A28 11 0 1 1 74 33 A28 11 0 1 1 18 33Z M18 41 Q44 57 74 41 V49 C74 62 18 66 18 49Z M18 57 Q38 70 68 61 C54 68 50 83 23 72 Q18 70 18 65Z M80 48 V44 H85 V39 H89 V44 H94 V48Z" fill="white"/><path d="M20 76 C51 103 63 44 88 61 Q97 66 96 78 Q85 64 67 81 Q41 103 20 76Z" fill="#35DFD7"/><circle cx="87" cy="33" r="4" fill="#FFAE26"/></g><g transform="translate(9 118)"><text font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="74" font-weight="700" letter-spacing="-3" fill="#FFFFFF" x="0" y="73">SQL<tspan fill="#35DFD7">Pier</tspan></text></g></g>
+</svg>

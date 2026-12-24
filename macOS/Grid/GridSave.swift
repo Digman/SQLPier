@@ -1,0 +1,234 @@
+import AppKit
+
+/// One row operation on the pane's lease. The metadata read and the DML each
+/// get one request ID. Recovery only reads a receipt or a page of that job.
+final class GridSave {
+  private weak var editing: GridEditing?
+  private let source: GridSource
+  private let sql: String
+  private let expected: Int
+  private let selection: IndexSet
+  private var destination: GridEditing.Destination
+  private let sender: StartDelivery.Sender
+  private var delivery: StartDelivery?
+  private var job = ""
+  private var page = 0
+  private var fields: Cells = []
+  private var writing = false
+  private var recoveringCheck = false
+  private var cancelled = false
+  private var priorRisk = SessionCloseRisk()
+  private(set) var unknown = false
+
+  init(
+    _ editing: GridEditing, source: GridSource, sql: String, expected: Int,
+    destination: GridEditing.Destination
+  ) {
+    self.editing = editing
+    self.source = source
+    self.sql = sql
+    self.expected = expected
+    self.destination = destination
+    selection = editing.table.selectedRowIndexes
+    #if SQLPIER_UI_TESTS
+      sender = editing.tab.sendSubmission
+    #else
+      sender = RPC.send
+    #endif
+  }
+
+  var canStop: Bool { !writing && !unknown && !cancelled }
+
+  func continueEditing(row: Int, column: Int) {
+    guard !unknown, !cancelled, !destination.key.isEmpty,
+      destination.row == row, destination.column == column, editing?.draft?.row != row
+    else { return }
+    destination.edit = true
+  }
+
+  func start() {
+    guard let editing, let ws = editing.tab.workspace, editing.operation == nil else { return }
+    editing.operation = self
+    editing.tab.running = true
+    editing.tab.pendingStart = true
+    editing.tab.workspace?.updateRun()
+    editing.note(L("row.checkFields"))
+    send(ws.columnSQL(source.shape.table))
+  }
+
+  func stop() {
+    guard canStop else { return }
+    cancelled = true
+    if !job.isEmpty { RPC.send(["op": "cancel", "job": job]) { _ in } }
+  }
+
+  private func send(_ statement: String) {
+    guard let editing, editing.operation === self else { return }
+    let tab = editing.tab
+    guard editing.active, source.matches(tab), editing.table.selectedRowIndexes == selection,
+      !cancelled
+    else {
+      finish(error: L(cancelled ? "row.cancelled" : "row.stale"))
+      return
+    }
+    do {
+      var frame = try tab.startRequest(statement, origin: writing ? .rowEditor : .reader)
+      frame.removeValue(forKey: "deferCells")
+      if writing {
+        priorRisk = tab.closeRisk
+        tab.closeRisk.willSend(confirmed: true)
+        editing.note(L("gridEdit.saving"))
+      }
+      delivery = StartDelivery(frame, send: sender) { [weak self] outcome in
+        guard let self, let editing = self.editing, editing.operation === self else { return }
+        let pane = editing.tab
+        switch outcome {
+        case .unknown:
+          self.pause()
+        case .refused(let error):
+          if self.writing { pane.closeRisk = self.priorRisk }
+          self.finish(error: error.localizedDescription)
+        case .accepted(let token, let lease):
+          self.delivery = nil
+          self.job = token
+          self.page = 0
+          pane.lease = lease
+          if self.writing {
+            pane.closeRisk.accepted(job: token, sql: self.sql, confirmed: true)
+            pane.history.insert(self.sql, at: 0)
+            if pane.history.count > 100 { pane.history.removeLast() }
+          }
+          self.read()
+        }
+      }
+      delivery?.submit()
+    } catch { finish(error: error.localizedDescription) }
+  }
+
+  private func read() {
+    guard !unknown, !job.isEmpty, let editing, editing.operation === self else { return }
+    let token = job
+    let index = page
+    sender(["op": "page", "job": token, "page": page, "typed": true]) { [weak self] reply in
+      guard let self, let editing = self.editing, editing.operation === self,
+        self.job == token, self.page == index, !self.unknown
+      else { return }
+      guard let result = try? reply.get() as? Object, let done = result["done"] as? Bool,
+        result["error"] is NSNull || result["error"] is String
+      else {
+        self.pause()
+        return
+      }
+      let pages = result.num("pages")
+      if !self.writing && index < pages {
+        self.fields += result.rows
+        self.page += 1
+      }
+      if !done || (!self.writing && self.page < pages) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in self?.read() }
+        return
+      }
+      let pane = editing.tab
+      let error = result.str("error")
+      let lost = result.flag("sessionLost")
+      if lost { pane.recordGridDisconnect(before: !error.isEmpty) }
+      if self.writing {
+        guard
+          !error.isEmpty
+            || (result["affected"] is NSNumber && result.num("sets") == 1
+              && !result.flag("truncated"))
+        else {
+          self.pause()
+          return
+        }
+        pane.closeRisk.completed(
+          job: token, success: error.isEmpty,
+          transactionActive: pane.profile.lite ? result["transactionActive"] as? Bool : nil,
+          manualCommit: result.flag("manualCommit"))
+      }
+      RPC.send(["op": "release", "job": token]) { _ in }
+      self.job = ""
+      if !error.isEmpty || result.flag("truncated") || self.cancelled {
+        let reason =
+          self.cancelled ? L("row.cancelled") : error.isEmpty ? L("row.stale") : displayError(error)
+        let text = self.writing ? L("ui.verify_outcome") + reason : reason
+        if self.writing {
+          pane.messages.record(job: token, text: text, sql: self.sql, failed: true)
+        }
+        self.finish(error: text)
+        return
+      }
+      if !self.writing {
+        guard !self.recoveringCheck else {
+          self.finish(error: L("gridEdit.checkRecovered"))
+          return
+        }
+        guard !lost, self.source.matchesFields(self.fields) else {
+          self.finish(error: L("row.stale"))
+          return
+        }
+        self.writing = true
+        self.send(self.sql)
+        return
+      }
+      let affected = result.num("affected")
+      let text =
+        affected == self.expected
+        ? L("row.affected", ["n": String(affected)])
+        : L("row.partial", ["expected": String(self.expected), "n": String(affected)])
+      pane.messages.record(job: token, text: text, sql: self.sql, failed: affected != self.expected)
+      if affected == 0 {
+        self.finish(error: L("gridEdit.conflict"))
+        return
+      }
+      self.finish(error: nil)
+      editing.acknowledged(
+        self.source, destination: self.destination, message: text,
+        affected: affected, expected: self.expected, deleted: self.sql.hasPrefix("DELETE "))
+    }
+  }
+
+  private func pause() {
+    guard let editing else { return }
+    if !writing { recoveringCheck = true }
+    unknown = true
+    let pane = editing.tab
+    pane.pendingStart = false
+    pane.running = false
+    pane.checkStatus.isHidden = false
+    pane.checkStatus.isEnabled = true
+    editing.note(L("query.receiptMissing"), problem: true)
+    pane.layoutRegions()
+    pane.workspace?.updateRun()
+  }
+
+  func check() {
+    guard unknown, let editing else { return }
+    unknown = false
+    let tab = editing.tab
+    tab.running = true
+    tab.pendingStart = true
+    tab.checkStatus.isHidden = true
+    tab.workspace?.updateRun()
+    editing.note(L("query.readStatus"))
+    if let delivery { delivery.check() } else { read() }
+  }
+
+  private func finish(error: String?) {
+    guard let editing, editing.operation === self else { return }
+    editing.operation = nil
+    let tab = editing.tab
+    tab.pendingStart = false
+    tab.running = false
+    tab.checkStatus.isHidden = true
+    if let error {
+      if editing.draft != nil { editing.needsManualSave = true }
+      editing.note(error, problem: true)
+      if let draft = editing.draft, draft.row < editing.table.numberOfRows {
+        editing.table.selectRowIndexes([draft.row], byExtendingSelection: false)
+      }
+    }
+    tab.workspace?.updateRun()
+    tab.layoutRegions()
+  }
+}

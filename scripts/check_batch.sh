@@ -1,0 +1,32 @@
+#!/bin/bash
+# Run after a batch of changes. This entry point never launches AppKit or a
+# database container, and its RPC tests start disposable, private services.
+set -euo pipefail
+cd -P "$(dirname "$0")/.."
+if [[ $# != 0 ]]; then
+    printf '%s\n' 'Usage: bash scripts/check_batch.sh' >&2
+    exit 2
+fi
+unset SQLPIER_HOME SQLPIER_RENDER SQLPIER_TEST_PORT SQLPIER_PREVIEW_BACKGROUND
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export CARGO_BUILD_JOBS=3
+export SQLPIER_BIN="$PWD/target/release/sqlpier"
+python3 scripts/check_locales.py --self-test
+python3 scripts/check_plan.py --self-test
+python3 scripts/check_ui.py
+shellcheck scripts/*.sh
+nice -n 12 cargo fmt --check
+nice -n 12 cargo test --release --locked
+nice -n 12 cargo clippy --release --locked --all-targets -- -D warnings
+nice -n 12 cargo build --release --locked
+# Type-check the desktop and its test hooks together, as one Swift module.
+swift_sources=()
+while IFS= read -r -d '' source; do
+    swift_sources+=("$source")
+done < <(find macOS -type f -name '*.swift' -print0)
+nice -n 12 xcrun swiftc -typecheck -swift-version 5 -D SQLPIER_UI_TESTS "${swift_sources[@]}"
+nice -n 12 swift test -c release --jobs 3
+for suite in integration lifecycle transport interruptions connection_library mcp_tools; do
+    nice -n 12 python3 "tests/$suite.py"
+done
+printf '%s\n' 'Command-line checks passed. App windows and external databases were not used.'

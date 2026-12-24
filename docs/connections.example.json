@@ -1,0 +1,27 @@
+{
+  "format": "sqlpier.connections/1",
+  "folders": [
+    { "id": "dev", "name": "Development" },
+    { "id": "reports", "name": "Reports", "parent": "dev" }
+  ],
+  "connections": [
+    {
+      "name": "Local MySQL",
+      "user": "reader",
+      "folder": "dev",
+      "database": "sample"
+    },
+    {
+      "name": "Reporting",
+      "host": "db.example.invalid",
+      "user": "report_reader",
+      "folder": "reports",
+      "database": "sales",
+      "databases": ["sales", "inventory"],
+      "environment": "Testing",
+      "tls": true,
+      "readonly": true,
+      "mode": "Manual"
+    }
+  ]
+}

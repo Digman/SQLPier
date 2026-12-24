@@ -1,0 +1,355 @@
+import AppKit
+
+/// The edit strip belongs to a single pane, not to the currently focused
+/// window. The same draft and action checks serve both of its table grids.
+final class GridEditing: NSView, NSTextFieldDelegate {
+  unowned let tab: QueryPane
+  struct Draft {
+    let source: GridSource
+    let row: Int
+    var model: RowMutation
+  }
+  struct Destination {
+    let row: Int
+    let column: Int
+    var edit = false
+    private(set) var key = [(Int, FieldValue)]()
+
+    init(row: Int, column: Int, edit: Bool = false) {
+      self.row = row
+      self.column = column
+      self.edit = edit
+    }
+
+    /// A write may move or remove the source or the destination in a filtered
+    /// or sorted page. Only resume typing if the exact destination survived.
+    func anchored(in rows: Cells, keys: [Int]) -> Self {
+      var target = self
+      if rows.indices.contains(row), !keys.isEmpty,
+        keys.allSatisfy({
+          rows[row].indices.contains($0) && !(rows[row][$0] is NSNull)
+            && !(rows[row][$0] is DeferredCell)
+        })
+      {
+        target.key = keys.map { ($0, FieldValue(rows[row][$0])) }
+      } else {
+        target.edit = false
+      }
+      return target
+    }
+
+    func resolved(in rows: Cells) -> Self? {
+      guard !rows.isEmpty else { return nil }
+      if !key.isEmpty {
+        var match: Int?
+        for i in rows.indices
+        where key.allSatisfy({ index, value in
+          rows[i].indices.contains(index) && FieldValue(rows[i][index]) == value
+        }) {
+          if match != nil { return nil }
+          match = i
+        }
+        if let match { return Self(row: match, column: column, edit: edit) }
+      }
+      return Self(row: min(max(row, 0), rows.count - 1), column: column)
+    }
+  }
+  var draft: Draft?
+  var returnTo: Destination?
+  var requestedCell: Destination?
+  var operation: GridSave?
+  var borrowed: CatalogReader?
+  var waitingFields = false
+  var editor: NSTextField?
+  var editorChanged = false
+  var editingColumn = 0
+  var originalInput = ""
+  var message = ""
+  var error = false
+  var needsManualSave = false
+  var uncertain: Bool { operation?.unknown == true }
+  var returnPage = 0
+  var saving: Bool { operation != nil }
+  var pending: Bool { draft != nil || saving || uncertain }
+  var browsing: Bool { tab.mode == "classic.table_data" }
+  var table: NSTableView { browsing ? tab.preview.table : tab.grid }
+  var rows: Cells { browsing ? tab.preview.rows : tab.display }
+  var column: Int { browsing ? tab.preview.table.fieldColumn : (tab.grid.cellColumns.first ?? 0) }
+  var visible: Bool {
+    (browsing && !tab.preview.boxView.isHidden)
+      || (tab.mode.isEmpty && !tab.textMode && tab.tableResult && !tab.tableName.isEmpty)
+  }
+  var active: Bool {
+    guard let ws = tab.workspace else { return false }
+    return ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
+  }
+  var ready: Bool {
+    active && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
+      && !tab.closedSession && !tab.sessionLost && !saving && !uncertain && borrowed == nil
+      && tab.filterRead == nil && !tab.missingReceipt && !tab.statusUnknown
+  }
+  var hasEdits: Bool {
+    guard let draft else { return false }
+    return draft.model.action != .update || draft.model.dirty || editorChanged
+  }
+
+  let status = label("", InterfaceType.caption)
+  let divider = Panel(Design.rule)
+  lazy var editCell = Button("", "pencil", tip: L("ui.edit_cell")) { [weak self] in
+    guard let self else { return }
+    begin(table.selectedRow, column)
+  }
+  lazy var addRow = Button("", "plus", tip: L("ui.insert_row")) { [weak self] in self?.insert() }
+  lazy var duplicate = Button("", "plus.square.on.square", tip: L("ui.duplicate_row")) {
+    [weak self] in self?.insert(copy: true)
+  }
+  lazy var delete = Button("", "trash", tip: L("ui.delete_selected_rows")) { [weak self] in
+    self?.remove()
+  }
+  lazy var revert = Button(L("gridEdit.revert"), "arrow.uturn.backward", tip: L("gridEdit.cancel"))
+  {
+    [weak self] in self?.discard()
+  }
+  lazy var save = Button(L("ui.save"), "checkmark", tip: L("gridEdit.save")) {
+    [weak self] in self?.commit()
+  }
+  lazy var sql = Button("SQL", "chevron.left.forwardslash.chevron.right", tip: L("gridEdit.sql")) {
+    [weak self] in self?.showStatement()
+  }
+
+  init(_ tab: QueryPane) {
+    self.tab = tab
+    super.init(frame: .zero)
+    isHidden = true
+    add(divider, editCell, addRow, duplicate, delete, status, sql, revert, save)
+    for b in [editCell, addRow, duplicate, delete, sql, revert, save] {
+      b.iconSize = 12
+      b.font = InterfaceType.actionFont
+    }
+    addRow.toolTip = L("gridEdit.insertHint")
+    save.contentTintColor = Design.positive
+    status.lineBreakMode = .byTruncatingTail
+    setAccessibilityLabel(L("ui.row_actions"))
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func layout() {
+    super.layout()
+    let w = bounds.width
+    divider.box(0, bounds.height - 1, w, 1)
+    for (i, b) in [editCell, addRow, duplicate, delete].enumerated() {
+      b.box(5 + CGFloat(i) * 30, 2, 28, 27)
+    }
+    let narrow = w < 475
+    let width: CGFloat = narrow ? 30 : 76
+    let saveTitle = narrow ? "" : L("ui.save")
+    let cancelTitle = narrow ? "" : L("gridEdit.revert")
+    if save.title != saveTitle { save.title = saveTitle }
+    if revert.title != cancelTitle { revert.title = cancelTitle }
+    save.box(w - width - 6, 2, width, 27)
+    revert.box(save.frame.minX - width - 4, 2, width, 27)
+    sql.box(revert.frame.minX - 66, 2, 62, 27)
+    let textHeight = ceil(status.intrinsicContentSize.height)
+    let textY = floor(editCell.frame.midY - textHeight / 2)
+    let trailing = sql.isHidden ? revert.frame.minX : sql.frame.minX
+    status.box(134, textY, max(0, trailing - 141), textHeight)
+    positionEditor()
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    Design.chrome.setFill()
+    bounds.intersection(dirtyRect).fill()
+  }
+
+  func reason(_ source: GridSource?) -> String {
+    if tab.profile.flag("readonly") { return L("ui.read_only_connection") }
+    if browsing ? tab.tableSnapshot?.request.shape.view == true : tab.isView {
+      return L("structure.viewOnly")
+    }
+    if tab.sessionLost { return tab.lostCaption }
+    if (browsing && waitingFields) || (!browsing && tab.fetchingFields) {
+      return L("row.checkFields")
+    }
+    guard let source else { return L("gridEdit.noMetadata") }
+    if rows.isEmpty { return L("gridEdit.insertHint") }
+    if source.keys.isEmpty { return L("gridEdit.noKey") }
+    let selected = table.selectedRow
+    if rows.indices.contains(selected),
+      source.keys.contains(where: { rows[selected][$0] is NSNull })
+    {
+      return L("row.needKey")
+    }
+    return L("gridEdit.hint")
+  }
+
+  func update() {
+    guard visible else { return }
+    if browsing {
+      tab.tableBar.setAvailable(!pending && !tab.previewLoading)
+      tab.previewFind.search.isEnabled = !pending
+    } else {
+      tab.filter.isEnabled = !pending && !tab.running && !tab.failed && !tab.cols.isEmpty
+      tab.clearCondition.isEnabled = !pending
+      tab.back.isEnabled = !pending && !tab.pageLoading && tab.page > 0 && tab.visiblePages > 0
+      tab.next.isEnabled = !pending && !tab.pageLoading && tab.page + 1 < tab.visiblePages
+    }
+    let source = GridSource(tab)
+    let idle = ready && source != nil && draft == nil
+    let selection = table.selectedRowIndexes.intersection(IndexSet(rows.indices))
+    let hasKeys = source?.keys.isEmpty == false
+    let row = table.selectedRow
+    let hasRecord =
+      selection.count == 1 && hasKeys && rows.indices.contains(row)
+      && source?.keys.allSatisfy { !(rows[row][$0] is NSNull) } == true
+    if let source, ready, editor == nil, hasRecord || draft?.row == row,
+      source.fields.indices.contains(column)
+    {
+      editCell.isEnabled =
+        FieldRule(
+          source.fields[column],
+          primary: source.keys.contains(column), lite: source.shape.lite)?.generated == false
+    } else {
+      editCell.isEnabled = false
+    }
+    addRow.isEnabled = idle
+    duplicate.isEnabled = idle && selection.count == 1
+    delete.isEnabled = idle && hasKeys && (1...100).contains(selection.count)
+    revert.isEnabled = draft != nil && !saving
+    save.isEnabled = ready && hasEdits && source != nil
+    sql.isHidden = !hasEdits
+    sql.isEnabled = !saving
+    if browsing && tab.tableBar.activity != nil {
+      status.stringValue = L("browse.refreshing")
+    } else if !message.isEmpty {
+      status.stringValue = message
+    } else if needsManualSave && draft != nil {
+      status.stringValue = L("gridEdit.manual")
+    } else if let draft, draft.model.action == .insert, !editorChanged, !draft.model.dirty {
+      status.stringValue = L("gridEdit.newRow")
+    } else {
+      status.stringValue = hasEdits ? L("gridEdit.dirty") : reason(source)
+    }
+    status.textColor = error ? .systemRed : hasEdits ? Design.number : Design.muted
+    status.toolTip = status.stringValue
+    needsLayout = true
+  }
+
+  func note(_ text: String = "", problem: Bool = false) {
+    message = text
+    error = problem
+    update()
+  }
+
+  func didLoad(_ page: TablePreview) {
+    guard let ws = tab.workspace else { return }
+    let request = page.request
+    let editable = !request.shape.view && !tab.profile.flag("readonly") && page.typed
+    waitingFields = editable && page.fields.isEmpty
+    requestedCell = nil
+    let table = tab.preview.table
+    table.setAccessibilityHelp(L("browse.read"))
+    let destination = returnTo?.resolved(in: rows)
+    returnTo = nil
+    if let destination { focus(destination) }
+    if destination == nil { note() } else { update() }
+    guard editable else { return }
+    guard waitingFields else {
+      table.setAccessibilityHelp(reason(GridSource(tab)))
+      resume(destination)
+      return
+    }
+    let number = tab.requestNumber
+    RPC.send([
+      "op": "query", "id": tab.profile.str("id"), "revision": request.revision,
+      "sql": ws.columnSQL(request.shape.table),
+    ]) { [weak self] reply in
+      guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.request == request
+      else { return }
+      self.waitingFields = false
+      do {
+        guard let response = try reply.get() as? Object, !response.flag("truncated"),
+          response.rows.count == page.columns.count,
+          response.rows.allSatisfy({ $0.count >= (request.shape.lite ? 5 : 6) }),
+          response.rows.map({ cellText($0[0]) }).elementsEqual(page.columns, by: SQL.sameName)
+        else { throw PierError(L("gridEdit.noMetadata")) }
+        self.tab.tableSnapshot?.fields = response.rows
+        table.setAccessibilityHelp(self.reason(GridSource(self.tab)))
+        self.fieldsReady(table)
+        self.tab.workspace?.updateRun()
+        self.resume(destination)
+      } catch {
+        self.note(error.localizedDescription, problem: true)
+        self.tab.workspace?.updateRun()
+      }
+    }
+  }
+
+  func fieldsReady(_ view: NSTableView) {
+    guard table === view else { return }
+    update()
+    guard let cell = requestedCell else { return }
+    requestedCell = nil
+    if active, table.selectedRow == cell.row, column == cell.column {
+      note()
+      begin(cell.row, cell.column)
+    }
+  }
+
+  func resultLoaded() {
+    guard !browsing, tab.tableResult, let target = returnTo, !tab.running,
+      !tab.pageLoading, tab.rowChange == nil, tab.filterRead == nil
+    else { return }
+    let page = min(returnPage, max(0, tab.visiblePages - 1))
+    if page != tab.page {
+      tab.jump(page - tab.page)
+      return
+    }
+    returnTo = nil
+    returnPage = 0
+    guard let resolved = target.resolved(in: rows) else { return }
+    focus(resolved)
+    resume(resolved)
+  }
+
+  private func resume(_ target: Destination?) {
+    guard let target, target.edit, active, draft == nil, editor == nil,
+      table.selectedRow == target.row, column == target.column,
+      rows.indices.contains(target.row)
+    else { return }
+    begin(target.row, target.column)
+  }
+
+  func refreshFailed(_ error: Error) {
+    guard returnTo != nil else { return }
+    returnTo = nil
+    tab.summary.stringValue = L("row.noReload") + "  ·  " + error.localizedDescription
+    tab.summary.toolTip = tab.summary.stringValue
+  }
+
+  func focus(_ destination: Destination) {
+    guard !rows.isEmpty, table.tableColumns.indices.contains(destination.column) else { return }
+    let index = min(max(destination.row, 0), rows.count - 1)
+    table.selectRowIndexes([index], byExtendingSelection: false)
+    setColumn(destination.column)
+    table.scrollRowToVisible(index)
+    table.scrollColumnToVisible(destination.column)
+  }
+
+  func setColumn(_ column: Int) {
+    if browsing {
+      tab.preview.table.fieldColumn = column
+    } else {
+      tab.grid.cellColumns = IndexSet(integer: column)
+    }
+  }
+
+  /// A click outside the grid must never silently discard an unfinished row.
+  func canLeave() -> Bool {
+    finishEditor()
+    if saving || hasEdits || uncertain {
+      if !saving && !uncertain { note(L("gridEdit.finish"), problem: true) }
+      return false
+    }
+    return borrowed == nil
+  }
+}

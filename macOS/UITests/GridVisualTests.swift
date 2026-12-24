@@ -1,0 +1,535 @@
+#if SQLPIER_UI_TESTS
+  import AppKit
+  import SQLite3
+
+  extension App {
+    private func checkEditStrip(_ strip: GridEditing) {
+      strip.layoutSubtreeIfNeeded()
+      let text = strip.status
+      precondition(!strip.isHidden && text.frame.height == ceil(text.intrinsicContentSize.height))
+      for button in [
+        strip.editCell, strip.addRow, strip.duplicate, strip.delete, strip.sql,
+        strip.revert, strip.save,
+      ] where !button.isHidden {
+        precondition(abs(text.frame.midY - button.frame.midY) <= 0.5)
+        precondition(!text.frame.intersects(button.frame))
+      }
+    }
+
+    /// The built-in demo is a different in-memory database on every lease.
+    func checkDemoEdit(_ tab: QueryPane, done: @escaping () -> Void) {
+      precondition(Self.layoutReview && tab.profile.str("id") == "demo")
+      precondition(tab.tableSnapshot?.request.shape.table == "customers")
+      let grid = tab.gridEditing
+      let lease = tab.lease
+      precondition(!lease.isEmpty)
+      grid.setColumn(1)
+      grid.update()
+      precondition(grid.editCell.isEnabled)
+      checkEditStrip(grid)
+      grid.editCell.performClick(nil)
+      guard let input = grid.editor?.currentEditor() as? NSTextView else { exit(240) }
+      input.selectAll(nil)
+      input.insertText("Mira QA", replacementRange: input.selectedRange())
+      precondition(grid.hasEdits)
+      let save = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: tab.window!.windowNumber,
+        context: nil, characters: "s", charactersIgnoringModifiers: "s", isARepeat: false,
+        keyCode: 1)!
+      precondition(grid.key(save))
+      waitForLayout("demo edited") {
+        tab.previewActive && !grid.pending && !grid.waitingFields && grid.borrowed == nil
+      } then: {
+        precondition(cellText(tab.preview.rows[1][1]) == "Mira QA")
+        tab.showSection("classic.table_data", refresh: true)
+        self.waitForLayout("demo refreshed") {
+          tab.previewActive && !tab.previewLoading && !grid.waitingFields && grid.borrowed == nil
+        } then: {
+          precondition(cellText(tab.preview.rows[1][1]) == "Mira QA" && tab.lease == lease)
+          print("QA: pencil, Command-S handler, demo session and manual refresh OK")
+          done()
+        }
+      }
+    }
+
+    static var gridFixture: URL? {
+      let env = ProcessInfo.processInfo.environment
+      guard layoutReview, env["SQLPIER_GRID_REVIEW"] == "1", let home = env["SQLPIER_HOME"],
+        let file = env["SQLPIER_GRID_FIXTURE"]
+      else { return nil }
+      let url = URL(fileURLWithPath: file)
+      precondition(url.deletingLastPathComponent().path == home && url.pathExtension == "sqlite")
+      precondition(UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil)
+      return url
+    }
+
+    func checkGridEdits(
+      _ w: MainWindow, _ pane: QueryPane, _ folder: String, done: @escaping () -> Void
+    ) {
+      guard let fixture = Self.gridFixture, let ws = w.active, let window = w.window,
+        fixture.resolvingSymlinksInPath()
+          == URL(fileURLWithPath: pane.profile.str("sqlite")).resolvingSymlinksInPath(),
+        !pane.profile.flag("readonly"), pane.profile.lite
+      else { exit(230) }
+      let job = pane.job
+      let editing = pane.gridEditing
+      let table = pane.preview.table
+      let lease = pane.lease
+      var writes = 0
+      var drop = false
+      var dropCheck = false
+      var skipWritePage = false
+      var losePage = false
+      var receiptLost = false
+      pane.sendSubmission = { request, receive in
+        if request.str("op") == "start" {
+          precondition(request.str("session") == pane.session && request.str("lease") == lease)
+          if !request.flag("confirmed"), dropCheck {
+            dropCheck = false
+            receiptLost = true
+            RPC.send(request) { _ in
+              receive(.failure(PierError("dropped metadata acknowledgement")))
+            }
+            return
+          }
+          if request.flag("confirmed") {
+            writes += 1
+            if skipWritePage {
+              skipWritePage = false
+              losePage = true
+            }
+            if drop {
+              drop = false
+              receiptLost = true
+              RPC.send(request) { _ in receive(.failure(PierError("dropped"))) }
+              return
+            }
+          }
+        }
+        if request.str("op") == "page", losePage {
+          losePage = false
+          receive(.failure(PierError("unavailable write status")))
+          return
+        }
+        if request.str("op") == "receipt", receiptLost {
+          receiptLost = false
+          receive(.failure(PierError("dropped receipt")))
+          return
+        }
+        RPC.send(request, receive)
+      }
+      func select(_ name: String) {
+        guard let db = ws.selectedDB ?? ws.server?.children.first,
+          let group = db.children.first(where: { $0.children.contains { $0.title == name } }),
+          let object = group.children.first(where: { $0.title == name })
+        else { exit(231) }
+        ws.tree.expandItem(group)
+        let index = ws.tree.row(forItem: object)
+        precondition(index >= 0)
+        ws.tree.selectRowIndexes([index], byExtendingSelection: false)
+        ws.browseSelection()
+      }
+      func type(_ text: String, in grid: GridEditing) {
+        guard let editor = grid.editor?.currentEditor() as? NSTextView else {
+          print("Grid: missing field", grid.status.stringValue)
+          exit(232)
+        }
+        editor.selectAll(nil)
+        editor.insertText(text, replacementRange: editor.selectedRange())
+        precondition(editor.string == text)
+      }
+      // Exercise tracking on this test window only, without system input events.
+      func doubleClick(_ table: NSTableView, _ row: Int, _ column: Int) {
+        if row >= 0 { table.scrollRowToVisible(row) }
+        table.scrollColumnToVisible(column)
+        table.layoutSubtreeIfNeeded()
+        let y =
+          row >= 0
+          ? table.rect(ofRow: row).midY
+          : table.visibleRect.maxY - table.rowHeight / 2
+        let location = table.convert(NSPoint(x: table.rect(ofColumn: column).midX, y: y), to: nil)
+        let event = NSEvent.mouseEvent(
+          with: .leftMouseDown, location: location, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 1, clickCount: 2, pressure: 1)!
+        let point = table.convert(event.locationInWindow, from: nil)
+        precondition(table.row(at: point) == row && table.column(at: point) == column)
+        table.mouseDown(with: event)
+      }
+      func command(_ selector: Selector) {
+        guard let input = editing.editor, let field = input.currentEditor() as? NSTextView
+        else { exit(233) }
+        precondition(editing.control(input, textView: field, doCommandBy: selector))
+      }
+      func wait(_ n: Int, _ attempt: Int = 0) {
+        guard attempt < 100 else {
+          print(
+            "Grid timeout", n, editing.message, pane.summary.stringValue, pane.mode,
+            pane.preview.rows.count)
+          exit(234)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+          func retry() { wait(n, attempt + 1) }
+          if attempt == 0 {
+            print("Grid step", n, "writes", writes, editing.message)
+            fflush(stdout)
+          }
+          if pane.running || pane.previewLoading || editing.waitingFields || editing.borrowed != nil
+          {
+            return retry()
+          }
+          let rows = pane.preview.rows
+          func value(_ row: Int, _ col: Int) -> String { cellText(rows[row][col]) }
+          switch n {
+          case -2:
+            guard pane.previewActive && rows.count == 100 else { return retry() }
+            pane.sortTable(by: table.tableColumns[3], extending: false)
+          case -1:
+            guard pane.previewActive else { return retry() }
+            pane.sortTable(by: table.tableColumns[0], extending: true)
+          case 0:
+            guard pane.previewActive, rows.count == 100, GridSource(pane) != nil else {
+              return retry()
+            }
+            precondition(pane.tableBar.request?.sort.terms.count == 2)
+            precondition(!editing.isHidden && editing.addRow.isEnabled)
+            precondition(table.numberOfRows == rows.count && rows[0][5] is BinaryCell)
+            precondition(GridSource(pane)?.keys == [0])
+            precondition(w.rowCount.stringValue == L("gridEdit.editable"))
+            table.selectRowIndexes([0], byExtendingSelection: false)
+            self.checkEditStrip(editing)
+            let appearance = editing.appearance
+            for (mode, style) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+              editing.appearance = NSAppearance(named: style)
+              editing.effectiveAppearance.performAsCurrentDrawingAppearance {
+                self.snapshot(editing, "grid-actions-" + mode, folder)
+              }
+            }
+            editing.appearance = appearance
+            table.selectAll(nil)
+            precondition(table.selectedRowIndexes == IndexSet(rows.indices))
+            table.deselectAll(nil)
+            editing.insert()
+            precondition(table.numberOfRows == rows.count + 1)
+            command(#selector(NSResponder.cancelOperation(_:)))
+            precondition(table.numberOfRows == rows.count)
+            precondition(!editing.pending && editing.move(to: 0, column: 1) && writes == 0)
+            doubleClick(table, 0, 1)
+            precondition(editing.editor?.currentEditor()?.string == "Customer 001")
+            command(#selector(NSResponder.cancelOperation(_:)))
+            precondition(!editing.pending)
+            print("QA: local double-click dispatch and Escape OK")
+            let menu = pane.previewMenu(row: 0, column: 1)
+            guard
+              let edit = menu.items.first(where: { $0.identifier?.rawValue == "ui.edit_cell" })
+                as? CommandItem
+            else { exit(235) }
+            edit.invoke()
+            type("Marina 港", in: editing)
+            command(#selector(NSResponder.insertTab(_:)))
+            precondition(editing.editingColumn == 2 && writes == 0)
+            type("Ignored", in: editing)
+            command(#selector(NSResponder.cancelOperation(_:)))
+            precondition(editing.hasEdits && editing.draft?.model.inputs[2].mode == .omit)
+            editing.preset(0, 2, .null)
+            editing.begin(0, 3)
+            type("42", in: editing)
+            precondition(
+              editing.save.isEnabled && writes == 0 && !pane.tableBar.filtering.search.isEnabled)
+            let beforeSort = pane.requestNumber
+            let target = table.tableColumns[1]
+            pane.sortTable(by: target, extending: false)
+            precondition(pane.requestNumber == beforeSort && pane.tableSortMenu(for: target) == nil)
+            precondition(
+              editing.editor?.currentEditor()?.string == "42" && editing.hasEdits && writes == 0)
+            precondition(editing.editor?.focusRingType == NSFocusRingType.none)
+            precondition((editing.editor?.superview as? InlineFieldCell)?.editing == true)
+            precondition(editing.editor?.currentEditor()?.drawsBackground == false)
+            self.captureLayout(w, "edit", folder, all: false)
+            self.captureLayout(w, "edit", folder, all: false, dark: true)
+            precondition(!editing.move(to: 1, column: 2))
+            editing.commit()
+          case 1:
+            guard !editing.pending, rows.count == 100 else { return retry() }
+            // The edited amount moved id 1 past id 2, 3 and 4. The intended
+            // destination (id 2) is now at row 0, not its previous offset of 1.
+            precondition(value(3, 0) == "1" && value(3, 1) == "Marina 港" && rows[3][2] is NSNull)
+            precondition(value(3, 3) == "42" && value(3, 6) == "84" && writes == 1)
+            precondition(table.selectedRow == 0 && value(table.selectedRow, 0) == "2")
+            precondition(
+              pane.job == job && cellText(pane.rows[0][0]) == "42" && pane.lease == lease)
+            precondition(pane.tableBar.request?.sort.terms.count == 2)
+            print("QA: sort resisted draft change and survived commit, preserving destination key")
+            pane.showSection("classic.table_data", refresh: true, tableSort: TableSort.none)
+            return wait(51)
+          case 51:
+            guard pane.previewActive && rows.count == 100 else { return retry() }
+            precondition(pane.tableBar.request?.sort == TableSort.none)
+            editing.begin(1, 3)
+            type("-1", in: editing)
+            editing.save.performClick(nil)
+            return wait(2)
+          case 2:
+            guard !editing.saving else { return retry() }
+            precondition(editing.hasEdits && editing.error && value(1, 3) == "20")
+            precondition(editing.draft?.model.inputs[3].text == "-1" && writes == 2)
+            precondition(!editing.move(to: 5, column: 1) && editing.operation == nil && writes == 2)
+            pane.showResult(0)
+            precondition(pane.previewActive)
+            editing.revert.performClick(nil)
+            precondition(!editing.pending)
+            editing.begin(0, 6)
+            precondition(editing.editor == nil && !editing.pending)
+            editing.begin(0, 4)
+            guard let viewer = pane.fieldSheet else { exit(236) }
+            viewer.replace(.text("{\"active\":false}"))
+            viewer.preview()
+          case 3:
+            guard pane.fieldSheet == nil && window.attachedSheet == nil else { return retry() }
+            precondition(editing.hasEdits && writes == 2)
+            drop = true
+            editing.commit()
+          case 4:
+            guard editing.uncertain else { return retry() }
+            precondition(writes == 3 && pane.missingReceipt && !editing.save.isEnabled)
+            editing.commit()
+            precondition(writes == 3)
+            pane.checkExecutionStatus()
+          case 5:
+            guard !editing.pending && pane.previewActive else { return retry() }
+            precondition(value(0, 4).contains("false") && writes == 3 && !pane.missingReceipt)
+            precondition(value(0, 3) == "42")
+            pane.showSection("classic.table_data", refresh: true, offset: 200)
+          case 6:
+            guard rows.count == 24 && pane.tableBar.request?.offset == 200 else { return retry() }
+            precondition(value(0, 0) == "201")
+            editing.begin(0, 3)
+            type("875", in: editing)
+            editing.commit()
+          case 7:
+            guard !editing.pending && rows.count == 24 else { return retry() }
+            precondition(value(0, 3) == "875" && pane.tableBar.request?.offset == 200)
+            editing.duplicate.performClick(nil)
+            type("Copied", in: editing)
+            editing.commit()
+          case 8:
+            guard rows.count == 25 && !editing.pending else { return retry() }
+            precondition(value(24, 1) == "Copied" && value(24, 3) == "875")
+            editing.addRow.performClick(nil)
+            type("Added", in: editing)
+            editing.begin(25, 3)
+            type("5", in: editing)
+            editing.preset(25, 2, .null)
+            editing.begin(25, 4)
+            guard let viewer = pane.fieldSheet, viewer.text.isEditable, !viewer.nullButton.isEnabled
+            else { exit(239) }
+            viewer.text.insertText(
+              "{\"new\":true}", replacementRange: NSRange(location: 0, length: 0))
+            precondition(viewer.dirty)
+            viewer.preview()
+            wait(50)
+            return
+          case 50:
+            guard pane.fieldSheet == nil, window.attachedSheet == nil else { return retry() }
+            editing.commit()
+            wait(9)
+            return
+          case 9:
+            guard rows.count == 26 && !editing.pending else { return retry() }
+            precondition(
+              value(25, 1) == "Added" && rows[25][2] is NSNull && value(25, 4).contains("true"))
+            table.selectRowIndexes([24, 25], byExtendingSelection: false)
+            RunLoop.main.perform(inModes: [.modalPanel]) {
+              guard let window = NSApp.modalWindow,
+                window.contentView?.subviews.contains(where: {
+                  ($0 as? NSButton)?.hasDestructiveAction == true
+                }) == true
+              else { exit(237) }
+              NSApp.stopModal(withCode: .OK)
+            }
+            editing.remove()
+          case 10:
+            guard rows.count == 24 && !editing.pending else { return retry() }
+            precondition(writes == 7 && pane.job == job && pane.lease == lease)
+            pane.runSQL("BEGIN", origin: .editor)
+          case 11:
+            guard pane.closeRisk.mayRollback else { return retry() }
+            pane.showSection("classic.table_data", refresh: true, offset: 0)
+          case 12:
+            guard pane.previewActive, rows.count == 100 else { return retry() }
+            editing.begin(1, 3)
+            type("76", in: editing)
+            editing.commit()
+          case 13:
+            guard value(1, 3) == "76" && !editing.pending else { return retry() }
+            precondition(pane.closeRisk.mayRollback && writes == 9)
+            pane.runSQL("ROLLBACK", origin: .editor)
+          case 14:
+            guard !pane.closeRisk.mayRollback else { return retry() }
+            pane.showSection("classic.table_data", refresh: true, offset: 0)
+          case 15:
+            guard pane.previewActive && rows.count == 100 else { return retry() }
+            precondition(value(1, 3) == "20" && writes == 10)
+            select("no_key")
+          case 16:
+            guard pane.previewActive && rows.count == 2 else { return retry() }
+            precondition(GridSource(pane)?.keys.isEmpty == true && !editing.delete.isEnabled)
+            precondition(editing.status.stringValue == L("gridEdit.noKey"))
+            doubleClick(table, -1, 0)
+            precondition(editing.draft?.row == rows.count && table.numberOfRows == rows.count + 1)
+            editing.discard()
+            precondition(table.numberOfRows == rows.count && writes == 10)
+            select("names")
+          case 17:
+            guard pane.previewActive && pane.tableSnapshot?.request.shape.view == true else {
+              return retry()
+            }
+            precondition(!editing.addRow.isEnabled && GridSource(pane) == nil)
+            pane.sortTable(by: table.tableColumns[0], extending: false)
+            return wait(52)
+          case 52:
+            guard pane.previewActive else { return retry() }
+            pane.sortTable(by: table.tableColumns[0], extending: false)
+            return wait(53)
+          case 53:
+            guard pane.previewActive else { return retry() }
+            precondition(value(0, 0) == "224" && !editing.addRow.isEnabled && writes == 10)
+            select("orders")
+            return wait(18)
+          case 18:
+            guard pane.previewActive, rows.count == 100 else { return retry() }
+            editing.begin(3, 3)
+            type("996", in: editing)
+            dropCheck = true
+            editing.commit()
+          case 19:
+            guard editing.uncertain else { return retry() }
+            precondition(writes == 10 && pane.missingReceipt)
+            pane.checkExecutionStatus()
+          case 20:
+            guard !editing.saving, !pane.missingReceipt else { return retry() }
+            precondition(editing.hasEdits && editing.needsManualSave && writes == 10)
+            precondition(!editing.move(to: 6, column: 2) && !editing.saving)
+            var db: OpaquePointer?
+            precondition(
+              sqlite3_open_v2(fixture.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            precondition(
+              sqlite3_exec(db, "UPDATE orders SET amount = 45 WHERE id = 4", nil, nil, nil)
+                == SQLITE_OK)
+            precondition(sqlite3_changes(db) == 1 && sqlite3_close(db) == SQLITE_OK)
+            editing.commit()
+          case 21:
+            guard !editing.saving && editing.error else { return retry() }
+            precondition(
+              writes == 11 && editing.message == L("gridEdit.conflict") && editing.hasEdits)
+            editing.discard()
+            let filtered = try! TableFilter.make(
+              text: "Customer 01", rules: [], matchAny: false,
+              columns: pane.tableSnapshot!.columns, lite: true)
+            pane.showSection("classic.table_data", refresh: true, tableFilter: filtered)
+          case 22:
+            guard pane.previewActive && rows.count == 10 else { return retry() }
+            precondition(value(0, 0) == "10" && value(1, 0) == "11")
+            editing.begin(0, 1)
+            type("Renamed 010", in: editing)
+            precondition(!editing.move(to: 1, column: 1, edit: true))
+          case 23:
+            guard pane.previewActive && rows.count == 9 && !editing.saving else { return retry() }
+            precondition(pane.tableBar.request?.filter.text == "Customer 01" && writes == 12)
+            precondition(table.selectedRow == 0 && editing.editor?.stringValue == "Customer 011")
+            type("draft after refresh", in: editing)
+            let old = ws.index
+            ws.newTab()
+            ws.stopBrowser()
+            ws.select(old)
+            precondition(editing.draft?.source.matches(pane) == true && editing.hasEdits)
+            editing.discard()
+          case 24:
+            guard pane.previewActive && !editing.pending else { return retry() }
+            select("composite")
+          case 25:
+            guard pane.previewActive, rows.isEmpty, GridSource(pane)?.keys == [0, 1]
+            else { return retry() }
+            precondition(table.numberOfRows == 0 && editing.addRow.isEnabled)
+            doubleClick(table, -1, 1)
+            precondition(editing.editingColumn == 1 && table.numberOfRows == 1)
+            command(#selector(NSResponder.cancelOperation(_:)))
+            precondition(!editing.pending && table.numberOfRows == 0)
+            doubleClick(table, -1, 0)
+            precondition(editing.editingColumn == 0 && table.numberOfRows == 1)
+            type("O'Neil", in: editing)
+            command(#selector(NSResponder.insertTab(_:)))
+            type("7", in: editing)
+            skipWritePage = true
+            editing.commit()
+          case 26:
+            guard editing.uncertain else { return retry() }
+            precondition(writes == 13 && pane.missingReceipt)
+            editing.commit()
+            precondition(writes == 13)
+            pane.checkExecutionStatus()
+          case 27:
+            guard pane.previewActive, rows.count == 1, !editing.pending else { return retry() }
+            precondition(writes == 13 && value(0, 0) == "O'Neil" && value(0, 2) == "new")
+            precondition(FieldValue(rows[0][3]) == .binary(Data([0, 255])))
+            editing.begin(0, 2)
+            type("首行 🧭", in: editing)
+            command(#selector(NSResponder.insertTab(_:)))
+            guard let binary = pane.fieldSheet else { exit(241) }
+            binary.replace(.binary(Data([0, 127, 1])))
+            binary.preview()
+          case 28:
+            guard pane.fieldSheet == nil, window.attachedSheet == nil else { return retry() }
+            precondition(editing.hasEdits)
+            editing.commit()
+          case 29:
+            guard pane.previewActive, rows.count == 1, !editing.pending else { return retry() }
+            precondition(writes == 14 && value(0, 2) == "首行 🧭")
+            precondition(FieldValue(rows[0][3]) == .binary(Data([0, 127, 1])))
+            print(
+              "QA: empty table, typed composite key, DEFAULT, BLOB with NUL, Unicode and lost status page OK"
+            )
+            select("orders")
+          case 30:
+            guard pane.previewActive && !editing.pending && rows.count == 100 else {
+              return retry()
+            }
+            ws.openSelected(separate: true)
+          case 31:
+            guard let separate = w.tab, separate !== pane, separate.canUseGrid,
+              separate.baseTableMetadata, separate.tableResult
+            else { return retry() }
+            let grid = separate.gridEditing
+            separate.grid.selectAll(nil)
+            precondition(separate.grid.selectedRowIndexes == IndexSet(separate.display.indices))
+            doubleClick(separate.grid, 2, 3)
+            precondition(grid.editor?.currentEditor()?.string == "30")
+            type("91", in: grid)
+            self.checkEditStrip(grid)
+            grid.commit()
+          case 32:
+            guard let separate = w.tab, !separate.running, separate.canUseGrid,
+              !separate.gridEditing.pending && separate.display.count == 224
+            else { return retry() }
+            precondition(
+              cellText(separate.display[2][3]) == "91" && !separate.closeRisk.mayRollback)
+            print(
+              "QA: insert cancel, typed required JSON, explicit NULL, select all, no automatic retry, preflight recovery, concurrent writer, filter identity, draft across catalog refresh OK"
+            )
+            pane.sendSubmission = RPC.send
+            print(
+              "QA: native cell, Tab, Esc, multi-column save, constraints, JSON, lost receipt, insert, duplicate, delete, rollback, pagination, no key, view, separate table OK"
+            )
+            done()
+            return
+          default: exit(238)
+          }
+          wait(n + 1)
+        }
+      }
+      select("orders")
+      wait(-2)
+    }
+  }
+#endif

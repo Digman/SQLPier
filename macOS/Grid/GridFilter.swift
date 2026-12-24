@@ -1,0 +1,169 @@
+import Foundation
+
+/// Local ordering only. The helper returns most MySQL values as text, so
+/// never use this ordering to generate a server predicate or a row key.
+private struct PageKey {
+  let value: FieldValue
+  let numeric: Double?
+  let rank: Int
+
+  init(_ value: FieldValue) {
+    self.value = value
+    var scalar: Double?
+    switch value {
+    case .null: rank = 0
+    case .number:
+      rank = 1
+      scalar = Double(value.raw)
+    case .text(let s):
+      scalar = Double(s)
+      rank = scalar?.isFinite == true ? 2 : 3
+    case .encodedText: rank = 4
+    case .binary: rank = 5
+    }
+    numeric = scalar
+  }
+
+  func compare(_ other: Self) -> ComparisonResult {
+    if rank != other.rank { return rank < other.rank ? .orderedAscending : .orderedDescending }
+    if rank == 0 { return .orderedSame }
+    if value.binary {
+      if value.data == other.value.data { return .orderedSame }
+      return value.data.lexicographicallyPrecedes(other.value.data)
+        ? .orderedAscending : .orderedDescending
+    }
+    if rank <= 2, let lhs = numeric, let rhs = other.numeric {
+      if lhs != rhs { return lhs < rhs ? .orderedAscending : .orderedDescending }
+      // Two distinct BIGINTs can round to the same Double.
+      if let x = Decimal(string: value.raw, locale: Self.posix),
+        let y = Decimal(string: other.value.raw, locale: Self.posix), x != y
+      {
+        return x < y ? .orderedAscending : .orderedDescending
+      }
+      if rank == 1 { return .orderedSame }
+    }
+    let a = value.raw
+    let b = other.value.raw
+    if a.utf8.elementsEqual(b.utf8) { return .orderedSame }
+    let order = a.localizedStandardCompare(b)
+    if order != .orderedSame { return order }
+    return a.utf8.lexicographicallyPrecedes(b.utf8) ? .orderedAscending : .orderedDescending
+  }
+  private static let posix = Locale(identifier: "en_US_POSIX")
+}
+
+enum RowCondition: String, CaseIterable {
+  case equal = "grid.eq"
+  case different = "grid.ne"
+  case less = "grid.lt"
+  case greater = "grid.gt"
+  case atMost = "grid.le"
+  case atLeast = "grid.ge"
+  case prefix = "grid.prefix"
+  case suffix = "grid.suffix"
+  case contains = "grid.contains"
+  case isNull = "grid.isNull"
+  case notNull = "grid.notNull"
+  case empty = "grid.empty"
+  case notEmpty = "grid.notEmpty"
+
+  var usesValue: Bool {
+    switch self {
+    case .isNull, .notNull, .empty, .notEmpty: return false
+    default: return true
+    }
+  }
+  func available(_ value: FieldValue) -> Bool {
+    switch self {
+    case .prefix, .suffix, .contains:
+      if case .text(let text) = value { return !text.isEmpty }
+      return false
+    default: return !usesValue || value != .null
+    }
+  }
+}
+
+struct ColumnFilter {
+  let column: Int
+  let name: String
+  let condition: RowCondition
+  private let reference: PageKey
+
+  init(column: Int, name: String, condition: RowCondition, value: FieldValue) {
+    self.column = column
+    self.name = name
+    self.condition = condition
+    self.reference = PageKey(condition.usesValue ? value : .null)
+  }
+  static func sample(_ value: FieldValue) -> String {
+    if value.binary {
+      return "0x" + FieldCodec.hex(value.data.prefix(12)) + (value.byteCount > 12 ? "…" : "")
+    }
+    let s = value.raw
+    if s.isEmpty { return "''" }
+    let clipped = String(s.prefix(32))
+    return clipped.components(separatedBy: .controlCharacters).joined(separator: " ")
+      + (s.utf8.count > clipped.utf8.count ? "…" : "")
+  }
+  var label: String {
+    let base = name + " " + L(condition.rawValue)
+    return condition.usesValue ? base + " " + Self.sample(reference.value) : base
+  }
+  func matches(_ row: [Any]) -> Bool {
+    guard row.indices.contains(column), !(row[column] is DeferredCell) else { return false }
+    let value = FieldValue(row[column])
+    switch condition {
+    case .isNull: return value == .null
+    case .notNull: return value != .null
+    case .empty: return value != .null && value.byteCount == 0
+    case .notEmpty: return value.byteCount != 0
+    case .prefix, .suffix, .contains:
+      guard case .text(let string) = value, case .text(let needle) = reference.value else {
+        return false
+      }
+      switch condition {
+      case .prefix: return string.range(of: needle, options: [.anchored, .literal]) != nil
+      case .suffix:
+        return string.range(of: needle, options: [.anchored, .backwards, .literal]) != nil
+      default: return string.range(of: needle, options: .literal) != nil
+      }
+    default:
+      guard value != .null, reference.value != .null else { return false }
+      let order = PageKey(value).compare(reference)
+      switch condition {
+      case .equal: return order == .orderedSame
+      case .different: return order != .orderedSame
+      case .less: return order == .orderedAscending
+      case .greater: return order == .orderedDescending
+      case .atMost: return order != .orderedDescending
+      case .atLeast: return order != .orderedAscending
+      default: return false
+      }
+    }
+  }
+
+  static func loaded(_ column: Int, rows: Cells) -> Bool {
+    rows.allSatisfy { $0.indices.contains(column) && !($0[column] is DeferredCell) }
+  }
+
+  static func includes(_ row: [Any], search: String, condition: ColumnFilter?) -> Bool {
+    guard condition?.matches(row) != false else { return false }
+    return search.isEmpty
+      || row.contains {
+        !($0 is DeferredCell) && cellText($0).localizedCaseInsensitiveContains(search)
+      }
+  }
+
+  static func page(
+    _ rows: Cells, search: String, condition: ColumnFilter?, order: Int?, ascending: Bool
+  ) -> Cells {
+    var filtered = rows
+    if condition != nil || !search.isEmpty {
+      filtered = rows.filter { includes($0, search: search, condition: condition) }
+    }
+    guard let order, loaded(order, rows: rows) else { return filtered }
+    let keys = filtered.map { PageKey(FieldValue($0[order])) }
+    let expected: ComparisonResult = ascending ? .orderedAscending : .orderedDescending
+    return filtered.indices.sorted { keys[$0].compare(keys[$1]) == expected }.map { filtered[$0] }
+  }
+}

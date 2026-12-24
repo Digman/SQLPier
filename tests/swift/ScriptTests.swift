@@ -1,0 +1,164 @@
+import Foundation
+import SQLite3
+import XCTest
+
+@testable import SQLPier
+
+final class ScriptTests: XCTestCase {
+  let zero = NSRange(location: 0, length: 0)
+
+  func testProcedureAndDelimiterAtCaret() throws {
+    for terminator in ["$$", "//", ";;", "||", "!!"] {
+      let command = """
+        CREATE PROCEDURE `采购🌊`()
+        BEGIN
+          SELECT 'A\(terminator)B;C', 'it''s;', 1; -- \(terminator)
+          /* \(terminator) */ SELECT "a\\"b;", `c;d`;
+        END
+        """
+      let sql =
+        "SELECT 0;\r\n delimiter \(terminator)\r\n\(command)\(terminator)\r\nDELIMITER ;\nSELECT 9;"
+      let script = SQLScript(sql, lite: false)
+      XCTAssertEqual(script.statements.count, 3)
+      let caret = NSRange(location: script.text.range(of: "采购").location, length: 0)
+      let stmt = try script.executable(caret).trimmingCharacters(in: .whitespacesAndNewlines)
+      XCTAssertEqual(stmt, command + ";")
+      let full = try script.executable(zero, all: true)
+      XCTAssertFalse(full.uppercased().contains("DELIMITER"))
+      XCTAssertTrue(full.contains(command + ";"))
+      XCTAssertTrue(full.hasPrefix("SELECT 0;"))
+      XCTAssertTrue(full.hasSuffix("SELECT 9;"))
+      let selection = script.text.range(of: command + terminator)
+      XCTAssertEqual(try script.executable(selection), command + ";")
+      XCTAssertThrowsError(
+        try script.executable(NSRange(location: selection.location, length: selection.length - 1)))
+    }
+  }
+
+  func testBoundariesAndComments() throws {
+    let source = "SELECT '🌊;a';\n/* comment ; */ SELECT 2; -- trailing ;"
+    let script = SQLScript(source, lite: false)
+    XCTAssertEqual(script.statements.count, 2)
+    XCTAssertEqual(try script.executable(zero), "SELECT '🌊;a';")
+    let last = NSRange(location: source.utf16.count, length: 0)
+    XCTAssertEqual(try script.executable(last), "")
+    XCTAssertNil(script.range(zero, scope: .selection))
+    XCTAssertNil(script.range(NSRange(location: NSNotFound, length: 0), scope: .automatic))
+    XCTAssertEqual(SQLScript("#hi\n-- hello\n/* X */", lite: false).statements.count, 0)
+    XCTAssertEqual(SQLScript("/*!80000 SELECT 1 */;", lite: false).statements.count, 1)
+    XCTAssertEqual(SQLScript("/*M! SELECT 1 */;", lite: false).statements.count, 1)
+    let quoted = "SELECT 'DELIMITER $$', `a;b`; -- DELIMITER ;"
+    XCTAssertEqual(try SQLScript(quoted, lite: false).executable(zero, all: true), quoted)
+    XCTAssertEqual(try SQLScript("\u{feff}SELECT 1;", lite: false).executable(zero), "SELECT 1;")
+    for bad in ["DELIMITER ", "DELIMITER $$ x", "DELIMITER \\", "DELIMITER '"] {
+      let s = SQLScript(bad + "\nSELECT 2;", lite: false)
+      XCTAssertThrowsError(try s.executable(zero, all: true))
+      XCTAssertThrowsError(try s.executable(zero))
+    }
+  }
+
+  func testSQLiteTriggerIsOneStatementAndExecutes() throws {
+    let ddl = """
+      CREATE TRIGGER log_write AFTER INSERT ON source
+      BEGIN
+        INSERT INTO records VALUES(CASE WHEN NEW.id=1 THEN 'one;🌊' ELSE 'n' END);
+        INSERT INTO records VALUES('two;');
+      END;
+      """
+    let script = SQLScript(ddl + "\nSELECT [x;y] FROM target; --end", lite: true)
+    XCTAssertEqual(script.statements.count, 2)
+    let command = try script.executable(
+      NSRange(location: script.text.range(of: "two").location, length: 0))
+    XCTAssertEqual(command, ddl)
+    var db: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+    defer { sqlite3_close(db) }
+    XCTAssertEqual(
+      sqlite3_exec(db, "CREATE TABLE source(id); CREATE TABLE records(value);", nil, nil, nil),
+      SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(db, command, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(db, "INSERT INTO source VALUES(1)", nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_total_changes(db), 3)
+    let dialect = "SELECT 'x\\';--no-space;\n SELECT [x;y];"
+    XCTAssertEqual(SQLScript(dialect, lite: true).statements.count, 2)
+    XCTAssertEqual(SQLScript(dialect, lite: false).statements.count, 1)
+  }
+
+  func testDelimiterHistorySurvivesReopening() throws {
+    let original =
+      "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT '🌊;'; DELETE FROM drafts; END$$\nDELIMITER ;\nSELECT 9;"
+    let script = SQLScript(original, lite: false)
+    let point = NSRange(location: script.text.range(of: "DELETE").location, length: 0)
+    let saved = try XCTUnwrap(script.historySource(point, all: false))
+    let next = SQLScript(saved, lite: false)
+    XCTAssertEqual(next.statements.count, 1)
+    let result = try next.executable(
+      NSRange(location: next.text.range(of: "DELETE").location, length: 0))
+    XCTAssertEqual(
+      result.trimmingCharacters(in: .whitespacesAndNewlines),
+      try script.executable(point).trimmingCharacters(in: .whitespacesAndNewlines))
+    XCTAssertEqual(script.historySource(point, all: true), original)
+    XCTAssertEqual(try script.executable(zero), "")
+    let after = script.historySource(
+      NSRange(location: script.text.range(of: "SELECT 9").location, length: 0), all: false)
+    XCTAssertEqual(after?.trimmingCharacters(in: .whitespacesAndNewlines), "SELECT 9;")
+  }
+
+  func testNoWrongStatementAtBoundary() throws {
+    for lite in [false, true] {
+      let adjacent = SQLScript("DELETE FROM t;SELECT 1;", lite: lite)
+      XCTAssertEqual(try adjacent.executable(NSRange(location: 14, length: 0)), "SELECT 1;")
+      let padded = SQLScript("SELECT 1;   \nDELETE FROM t;", lite: lite)
+      for position in 9...12 {
+        XCTAssertEqual(try padded.executable(NSRange(location: position, length: 0)), "SELECT 1;")
+      }
+      let script = SQLScript("SELECT 1;\nDELETE FROM t;\n  -- trailing\n", lite: lite)
+      XCTAssertEqual(try script.executable(NSRange(location: 9, length: 0)), "SELECT 1;")
+      XCTAssertEqual(try script.executable(NSRange(location: 10, length: 0)), "\nDELETE FROM t;")
+      for pos in [
+        script.text.range(of: "  --").location, script.text.range(of: "trailing").location,
+        script.text.length,
+      ] {
+        XCTAssertEqual(try script.executable(NSRange(location: pos, length: 0)), "")
+      }
+      for sql in [
+        "SELECT 1; DELETE FROM t", "DROP TABLE t", "WITH t AS (SELECT 1) SELECT * FROM t;SELECT 2",
+        "SELECTIVITY", "EXPLAIN ANALYZE SELECT 1",
+      ] {
+        XCTAssertThrowsError(try SQLScript.plan(sql, lite: lite))
+      }
+    }
+    XCTAssertEqual(
+      try SQLScript.plan("-- header\n /* comment */\n SELECT 1", lite: false), "EXPLAIN SELECT 1")
+    XCTAssertThrowsError(try SQLScript.plan("/*! DELETE FROM t; */ SELECT 1", lite: false))
+    XCTAssertThrowsError(try SQLScript.plan("/*+ hint */ SELECT 1", lite: false))
+    XCTAssertEqual(try SQLScript.plan("SELECT ';';", lite: true), "EXPLAIN QUERY PLAN SELECT ';';")
+    XCTAssertEqual(
+      try SQLScript.plan("select 1;", lite: false, extended: true), "EXPLAIN EXTENDED select 1;")
+    XCTAssertEqual(
+      SQL.format("update sum set avg = min where count = 2", lite: false),
+      "UPDATE sum\nSET avg = min\nWHERE count = 2")
+  }
+
+  func testFormatAndNormalizeProtectSQL() throws {
+    let sql = "select   'α   from  🌊', `from`, @select, x.where from  t --  hi\n where id = 2;"
+    let script = SQLScript(sql, lite: false)
+    let full = try XCTUnwrap(script.range(zero, scope: .all))
+    let flat = script.formatted(full, normalize: true)
+    XCTAssertEqual(
+      flat, "select 'α   from  🌊', `from`, @select, x.where from t --  hi\nwhere id = 2;")
+    XCTAssertEqual(
+      script.formatted(full),
+      "SELECT   'α   from  🌊', `from`, @select, x.where\nFROM  t --  hi\n WHERE id = 2;")
+    XCTAssertEqual(script.formatted(script.text.range(of: "from  🌊")), "from  🌊")
+    XCTAssertEqual(
+      SQL.format("select [from where] from  jobs", lite: true), "SELECT [from where]\nFROM  jobs")
+    let compound =
+      "DELIMITER //\ncreate procedure p() begin select  1; end//\nDELIMITER ;\nSELECT 1;"
+    let routine = SQLScript(compound, lite: false)
+    let normalized = routine.formatted(
+      NSRange(location: 0, length: routine.text.length), normalize: true)
+    XCTAssertEqual(SQLScript(normalized, lite: false).statements.count, 2)
+    XCTAssertTrue(normalized.contains("select 1; end//\nDELIMITER ;\nSELECT 1;"))
+  }
+}

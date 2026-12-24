@@ -1,0 +1,52 @@
+# SQLPier
+
+[简体中文](README.md) · [User guide](docs/USER_GUIDE.en.md) · [Menus and shortcuts](docs/MENUS.md) · [Contributing](CONTRIBUTING.md)
+
+SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch servers in one window, run SQL, inspect query plans and edit tables. The Swift and AppKit interface connects to a Rust service that can also answer read-only MCP requests independently.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-en-dark.png">
+  <img src="docs/images/workspace-en-light.png" alt="SQLPier showing the orders table in the sidebar, a SQL editor and a grid of 100 sample orders">
+</picture>
+
+[Light screenshot](docs/images/workspace-en-light.png) · [Dark screenshot](docs/images/workspace-en-dark.png)
+
+## Build and run
+
+You need macOS 13 or later, Xcode with Swift 5.10 or later, Rust 1.89 or later and Python 3. Local testing uses an Apple Silicon Mac. Run these commands from the project root. Choose a different output path if the app already exists.
+
+```sh
+bash scripts/build.sh dist/SQLPier.app
+open dist/SQLPier.app
+```
+
+Choose **Try the Sample Database** to explore 1,250 orders without a server. Paste this query and press **⌘R** to rank four regions by revenue. Each demo tab has its own in-memory database. Closing the tab discards its changes.
+
+```sql
+SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
+FROM orders
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+## Work with your own data
+
+- **Connect.** Press **⌘K** to manage servers or open a SQLite file. Limit the visible databases, import favorites or [edit the connection file](docs/CONNECTION_LIBRARY.md). Ordinary connections allow writes by default. Configure TLS or SSH for remote servers.
+- **Query.** Press **⌘R** for the selection or current statement and **⇧⌘R** to run the entire script. Each query tab has its own session.
+- **Browse and edit.** Double-click a table to filter, sort and edit writable rows in **Table Data**. **Results** keeps the SQL output. Open **Structure** to inspect columns and indexes or copy the table definition.
+
+## Connect an AI client
+
+Open **Settings → MCP service → Connection access** to grant access to selected connections. Copy the stdio configuration from **Client access**. Use a dedicated read-only account. Clients can read data accessible to that account, even after you close the workbench.
+
+Start by listing shared databases. Search for a table, inspect columns and indexes, then sample only the columns you need. See the [17 MCP tools](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
+
+## Development and distribution
+
+[Design](docs/DESIGN.md) · [Localization](docs/LOCALIZATION.md) · [Plan](docs/PLAN.md) · [Verification](docs/VERIFICATION.md) · [Packaging](docs/PACKAGING.md)
+
+Local builds use an ad hoc signature and have not been notarized.
+
+## License
+
+SQLPier’s code, documentation, icons and design assets are available under the [MIT License](LICENSE). Keep the copyright and permission notices when redistributing them. Third-party components retain their own licenses. See the [dependency list](docs/DEPENDENCIES.md) and [third-party notices](THIRD_PARTY_NOTICES.txt).

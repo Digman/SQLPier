@@ -1,0 +1,52 @@
+# SQLPier
+
+[English](README.en.md) · [使用手册](docs/USER_GUIDE.md) · [菜单与快捷键](docs/MENUS.md) · [参与开发](CONTRIBUTING.md)
+
+SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 SQLite**。在同一窗口切换服务器，编写 SQL、查看执行计划、编辑数据和表结构。Swift 与 AppKit 负责界面，Rust 服务管理会话，也可以独立为 MCP 客户端提供只读查询。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-Hans-dark.png">
+  <img src="docs/images/workspace-zh-Hans-light.png" alt="SQLPier 中文工作台，左侧展开订单表结构，右侧显示 SQL 编辑器和 100 条示例订单的查询结果">
+</picture>
+
+[浅色截图](docs/images/workspace-zh-Hans-light.png) · [深色截图](docs/images/workspace-zh-Hans-dark.png)
+
+## 从源码运行
+
+需要 macOS 13 或更高版本、Xcode（Swift 5.10 或更高版本）、Rust 1.89 或更高版本和 Python 3。本地验证使用 Apple 芯片 Mac。请在项目根目录运行，输出路径已有同名应用时换一个路径。
+
+```sh
+bash scripts/build.sh dist/SQLPier.app
+open dist/SQLPier.app
+```
+
+在欢迎页选择「试用示例数据库」，即可用内存中的 1,250 条订单练习查询。把下面的 SQL 粘贴到编辑器，按 **⌘R**，可以看到按销售额排列的四个地区。每个示例标签都有独立的数据，关闭后自动释放。
+
+```sql
+SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
+FROM orders
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
+## 使用自己的数据库
+
+- **连接**　按 **⌘K** 管理服务器或打开 SQLite 文件。可以指定可见数据库、导入收藏或[编辑连接文件](docs/CONNECTION_LIBRARY.md)。普通连接默认可读写，连接远程服务器时请配置 TLS 或 SSH。
+- **查询**　按 **⌘R** 执行选区或当前语句，按 **⇧⌘R** 运行全部语句。每个查询标签使用独立会话。
+- **浏览与编辑**　双击左侧表名打开「表数据」，在这里筛选、排序和编辑可写记录。「结果」保留 SQL 返回的数据。打开「结构」可以检查字段和索引、复制建表语句。
+
+## 让 AI 读取已授权的连接
+
+在「设置 → MCP 服务 → 连接授权」中选择要共享的连接，再到「客户端接入」复制 stdio 配置。建议使用专用只读账号，授权范围覆盖该账号能访问的数据。关闭工作台后，已启动的服务仍可处理请求。
+
+先让客户端列出已授权的数据库，再按关键字查表、核对字段和索引，最后只采样需要的列。详见 [17 个 MCP 工具](docs/PROTOCOL.md#mcp-clients) 和[数据与隐私](SECURITY.md)。
+
+## 开发与发布
+
+[技术设计](docs/DESIGN.md) · [语言包](docs/LOCALIZATION.md) · [开发计划](docs/PLAN.md) · [验证记录](docs/VERIFICATION.md) · [构建和打包](docs/PACKAGING.md)
+
+本地构建使用临时签名，尚未公证。
+
+## 许可证
+
+SQLPier 的代码、文档、图标和设计素材采用 [MIT 许可证](LICENSE)。分发时请保留版权和许可声明。第三方组件沿用各自的许可，详见[依赖清单](docs/DEPENDENCIES.md)和[第三方声明](THIRD_PARTY_NOTICES.txt)。

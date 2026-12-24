@@ -1,0 +1,182 @@
+import AppKit
+
+extension QueryPane {
+  /// A typed table page is independent of the editor result. After a write,
+  /// read on the same live connection so a manual transaction sees its values.
+  func readTablePage(_ request: TablePreviewRequest, done: @escaping PreviewReadQueue.Completion) {
+    let local =
+      !lease.isEmpty && !sessionLost && !missingReceipt && !statusUnknown
+      && SQL.sameName(dbName, request.shape.database)
+      && (profile.str("id") == "demo" || closeRisk.mayRollback || gridEditing.returnTo != nil)
+    let reader = CatalogReader(
+      profile: profile, database: request.shape.database, sql: request.sql,
+      borrowing: local ? (session, lease) : nil, typed: true)
+    var rows: Cells = []
+    var remaining = 64 << 20
+    if local { gridEditing.borrowed = reader }
+    reader.start { [weak self] batch, finished, error in
+      if remaining >= 0 {
+        for row in batch {
+          for value in row {
+            remaining -=
+              (value as? String)?.utf8.count
+              ?? (value as? BinaryCell)?.description.utf8.count ?? 16
+          }
+        }
+        if remaining >= 0 { rows += batch }
+      }
+      guard finished else { return }
+      if self?.gridEditing.borrowed === reader {
+        self?.gridEditing.borrowed = nil
+        self?.workspace?.updateRun()
+        if self?.previewLoading == false {
+          DispatchQueue.main.async { [weak self] in self?.reconcilePreview() }
+        }
+      }
+      if let error {
+        done(.failure(error))
+        return
+      }
+      guard remaining >= 0, rows.count <= request.limit + 1 else {
+        done(.failure(PierError(L("browse.clipped"))))
+        return
+      }
+      done(.success(["columns": reader.headers, "rows": rows, "typed": reader.hasCellTypes]))
+    }
+  }
+}
+
+/// Never derive a database key from the displayed string or the row number.
+struct GridSource {
+  let shape: TableShape
+  let fields: Cells
+  let keys: [Int]
+  let preview: TablePreviewRequest?
+  let revision: Int
+  let connection: String
+  let session: String
+  let lease: String
+  let job: String
+  let request: Int
+  let generation: Int
+  let version: Int
+  let page: Int
+  let set: Int
+  let inlineLimit: Int
+
+  init?(_ tab: QueryPane) {
+    guard let ws = tab.workspace, !tab.closedSession, !tab.sessionLost,
+      !tab.profile.flag("readonly"), !tab.statusUnknown, !tab.missingReceipt,
+      ws.profile.str("id") == tab.profile.str("id"),
+      ws.profile.num("revision") == tab.profile.num("revision")
+    else { return nil }
+    if tab.mode == "classic.table_data" {
+      guard let snapshot = tab.tableSnapshot,
+        tab.previewActive || tab.gridEditing.draft?.source.preview == snapshot.request,
+        snapshot.request.revision == tab.profile.num("revision"),
+        snapshot.typed, !snapshot.request.shape.view, !snapshot.fields.isEmpty,
+        snapshot.catalogState == .current
+      else { return nil }
+      preview = snapshot.request
+      fields = snapshot.fields
+      shape = snapshot.request.shape
+      inlineLimit = .max
+    } else {
+      guard tab.mode.isEmpty, !tab.textMode, tab.typedPage, !tab.failed, tab.baseTableMetadata,
+        !tab.job.isEmpty, !tab.lease.isEmpty, tab.filterIssue == nil
+      else { return nil }
+      shape = TableShape(
+        database: tab.dbName, table: tab.tableName, lite: tab.profile.lite, view: false)
+      fields = tab.fields
+      preview = nil
+      inlineLimit = tab.inlineLimit
+    }
+    guard SQL.sameName(ws.database, shape.database), SQL.sameName(tab.dbName, shape.database) else {
+      return nil
+    }
+    let metadata = fields
+    keys = metadata.indices.filter { cellText(metadata[$0][3]) == "PRI" }
+    job = tab.job
+    session = tab.session
+    lease = tab.lease
+    connection = tab.profile.str("id")
+    request = tab.requestNumber
+    generation = tab.generation
+    revision = tab.profile.num("revision")
+    version = tab.gridVersion
+    page = tab.page
+    set = tab.set
+  }
+
+  func matches(_ tab: QueryPane) -> Bool {
+    guard let current = GridSource(tab), SQL.sameName(current.shape.target, shape.target),
+      current.preview == preview, current.revision == revision, current.request == request,
+      current.session == session, current.connection == connection,
+      lease.isEmpty || current.lease == lease,
+      current.generation == generation, current.job == job,
+      preview != nil || (current.version == version && current.page == page && current.set == set)
+    else { return false }
+    return matchesFields(current.fields)
+  }
+
+  func matchesFields(_ other: Cells) -> Bool {
+    fields.elementsEqual(other) { first, second in
+      first.elementsEqual(second) { FieldValue($0) == FieldValue($1) }
+    }
+  }
+
+  func mutation(_ action: RowMutation.Action, row: [Any]?) throws -> RowMutation {
+    try RowMutation(
+      action: action, target: shape.target, lite: shape.lite,
+      fields: fields, keys: keys, row: row, inlineLimit: inlineLimit)
+  }
+
+  func deletion(_ rows: Cells) throws -> String {
+    guard !rows.containsDeferred else { throw RowMutation.Issue("large.requiresRead") }
+    let statement = RowStatements(
+      target: shape.target, names: fields.map { cellText($0[0]) },
+      keys: keys, lite: shape.lite)
+    return try statement.delete(rows.map { $0.map(FieldValue.init) })
+  }
+}
+
+extension RowMutation {
+  /// Only the active row has a working copy. Raw pages and their keys stay
+  /// untouched until the server acknowledges the statement and we reload.
+  func displayValue(at i: Int) -> FieldValue? {
+    let input = inputs[i]
+    switch input.mode {
+    case .omit: return action == .update ? columns[i].original : nil
+    case .source: return columns[i].original
+    case .databaseDefault: return nil
+    case .null: return .null
+    case .text: return .text(input.text)
+    case .hex: return Self.decodeHex(input.text).map(FieldValue.binary)
+    case .emptyBytes: return .binary(Data())
+    }
+  }
+
+  mutating func stage(_ input: Input, at i: Int) {
+    inputs[i] = input
+    if action == .update {
+      do {
+        if try assignment(at: i) == nil { inputs[i] = initial[i] }
+      } catch {
+        // Keep malformed input in the draft until corrected or cancelled.
+      }
+    }
+  }
+
+  func needsSheet(_ i: Int) -> Bool {
+    let c = columns[i]
+    if [.binary, .json, .bits, .vector, .spatial].contains(c.rule.type) { return true }
+    let type = c.type.uppercased().prefix { $0.isLetter }
+    if !lite && ["TEXT", "MEDIUMTEXT", "TINYTEXT", "LONGTEXT", "CLOB"].contains(String(type)) {
+      return true
+    }
+    guard let value = displayValue(at: i) else { return false }
+    return value.binary || value.byteCount > 512 || value.raw.contains(where: \.isNewline)
+      || (c.rule.type == .text && (value.raw.first == "{" || value.raw.first == "[")
+        && FieldCodec.validJSON(value.data))
+  }
+}

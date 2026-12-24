@@ -1,0 +1,659 @@
+#if SQLPIER_UI_TESTS
+  import AppKit
+
+  extension App {
+    var backgroundTests: Bool {
+      ProcessInfo.processInfo.environment["SQLPIER_PREVIEW_BACKGROUND"] == "1"
+    }
+    /// Delay the second batch, switch databases, then deliver the old page.
+    /// These replies never open a socket or write a profile.
+    func checkCatalog(_ w: MainWindow, _ t: QueryPane, _ folder: String) {
+      let previousMode = w.nativeBar.displayMode
+      for mode in [NSToolbar.DisplayMode.iconOnly, .iconAndLabel] {
+        w.nativeBar.displayMode = mode
+        precondition(w.nativeBar.displayMode == mode)
+        precondition(w.active?.databases.superview === w.toolbarDB)
+        precondition(
+          w.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.database" }?.view
+            === w.toolbarDB)
+      }
+      w.nativeBar.displayMode = previousMode
+      checkCatalogOrdering(w)
+      checkFieldIcons(w, folder)
+      if backgroundTests {
+        print(
+          "QA: background window. Native double-click tracking and menu key dispatch require a foreground test."
+        )
+        checkObjectEvents(w, t, folder)
+        return
+      }
+      // NSOutlineView ignores a mouse-down in a background accessory app.
+      NSApp.activate(ignoringOtherApps: true)
+      w.window?.makeKeyAndOrderFront(nil)
+      func whenKey(_ count: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+          if w.window?.isKeyWindow == true {
+            self.checkObjectEvents(w, t, folder)
+          } else if count < 40 {
+            if count == 8 { NSApp.activate(ignoringOtherApps: true) }
+            if NSApp.isActive { w.window?.makeKeyAndOrderFront(nil) }
+            whenKey(count + 1)
+          } else {
+            print("Unable to focus isolated AppKit test window")
+            exit(130)
+          }
+        }
+      }
+      whenKey(0)
+    }
+
+    private func checkObjectEvents(_ w: MainWindow, _ t: QueryPane, _ folder: String) {
+      if let current = w.active, let groups = current.selectedDB?.children, groups.count >= 2 {
+        let count = current.tabs.count
+        for item in groups.prefix(2) {
+          precondition(current.tree.isItemExpanded(item))
+          doubleClick(item, in: current)
+          precondition(!current.tree.isItemExpanded(item))
+          precondition(current.objectMenu(item).items.first?.title == L("catalog.expand"))
+          doubleClick(item, in: current)
+          precondition(current.tree.isItemExpanded(item))
+          current.tree.keyDown(with: returnEvent(current.tree))
+          precondition(!current.tree.isItemExpanded(item))
+          current.tree.keyDown(with: returnEvent(current.tree))
+          precondition(current.tree.isItemExpanded(item))
+        }
+        current.activateObject(at: -1)
+        current.activateObject(at: current.tree.numberOfRows)
+        precondition(current.tabs.count == count && current.window?.attachedSheet == nil)
+        if let orders = groups[0].children.first(where: { $0.title == "orders" }) {
+          current.tree.selectRowIndexes(
+            [current.tree.row(forItem: orders)], byExtendingSelection: false)
+        }
+        print("QA: table and view group expand, collapse, blank rows and contextual expansion OK")
+      }
+      let ws = Workspace(
+        [
+          "id": "fixture", "host": "local.test", "user": "demo", "database": "shop",
+          "databases": ["shop", "archive"], "mode": "Manual",
+        ], owner: w, restore: true)
+      var calls = [String]()
+      var pending: ((Result<Any, Error>) -> Void)?
+      let p = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 1016, height: 640), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      p.contentView = ws
+      p.isReleasedWhenClosed = false
+      p.appearance = NSAppearance(named: .aqua)
+      ws.newTab()
+      checkCatalogProgress(ws, folder)
+      ws.catalogSender = { request, reply in
+        let op = request.str("op")
+        switch op {
+        case "start":
+          precondition(request.str("sql") == CatalogPolicy.objects(lite: false))
+          let db = request.str("database")
+          calls.append(db)
+          reply(.success(["job": db]))
+        case "page":
+          let cursor = request.num("page")
+          if request.str("job") == "shop" && cursor > 0 {
+            pending = reply
+            return
+          }
+          let end = 50137
+          let a = cursor * CatalogPolicy.batch
+          let b = min(a + request.num("take") * CatalogPolicy.batch, end)
+          let rows = (a..<b).map { ["order_line_" + String(100000 + $0), "BASE TABLE"] }
+          reply(
+            .success([
+              "rows": rows, "done": b == end, "pages": (end + 249) / 250,
+              "nextPage": (b + 249) / 250,
+            ]))
+        case "cancel", "release":
+          calls.append(op + "." + request.str("job"))
+          reply(.success(true))
+        default: preconditionFailure(op)
+        }
+      }
+      ws.startBrowser()
+      precondition(calls.isEmpty && ws.databases.itemTitles == ["shop", "archive"])
+      ws.useCatalogMode("Auto")
+      precondition(ws.objectCount == 250 && ws.catalogBusy && ws.tree.numberOfRows < 300)
+      precondition(!ws.catalogSpinner.isHidden && ws.hint.stringValue.contains("250"))
+      precondition(ws.hint.toolTip?.hasPrefix(L("catalog.loading", ["count": "250"])) == true)
+      let width = ws.side.frame.width
+      ws.split.setPosition(ws.sidebarMinimum, ofDividerAt: 0)
+      ws.layoutSubtreeIfNeeded()
+      precondition(ws.hint.intrinsicContentSize.width <= ws.hint.frame.width)
+      ws.split.setPosition(width, ofDividerAt: 0)
+      precondition(ws.tree.row(forItem: ws.nodes[0].children[0]) >= 0)
+      let start = ProcessInfo.processInfo.systemUptime
+      func verify(_ tries: Int) {
+        guard tries < 130 else { exit(96) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+          if let oldReply = pending {
+            pending = nil
+            ws.databases.selectItem(withTitle: "archive")
+            ws.changeDB()
+            oldReply(
+              .success(["done": true, "rows": [["old", "VIEW"]], "pages": 2, "nextPage": 2]))
+            precondition(!ws.catalogSpinner.isHidden && ws.catalogBusy)
+          }
+          if ws.catalogBusy || ws.database == "shop" {
+            verify(tries + 1)
+            return
+          }
+          precondition(
+            ws.database == "archive" && ws.objectCount == 50137 && ws.nodes[1].children.isEmpty)
+          precondition(ws.catalogSpinner.isHidden && ws.loadAction.symbol == "arrow.clockwise")
+          precondition(
+            calls == ["shop", "cancel.shop", "archive", "release.shop", "release.archive"])
+          guard let more = ws.selectedDB?.children.first?.children.last, more.kind == "more" else {
+            exit(97)
+          }
+          ws.moreObjects(more)
+          precondition(
+            ws.selectedDB?.children[0].children.count == 501 && ws.tree.numberOfRows < 550)
+          ws.layoutSubtreeIfNeeded()
+          self.snapshot(ws.side, "catalog", folder)
+          ws.search.stringValue = "LINE_150136"
+          ws.performFilter()
+          let duration = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+          func verifySearch(_ n: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+              if ws.selectedDB?.children[0].children.first?.title != "order_line_150136" {
+                if n >= 40 { exit(98) }
+                verifySearch(n + 1)
+                return
+              }
+              precondition(ws.tree.numberOfRows < 10)
+              print(
+                "QA: 50137 streamed names, UI first", ws.firstBatchMS,
+                "ms, through last + simulated delay", duration, "ms, filter and switch OK")
+              self.checkDatabaseSearch(ws, folder) {
+                precondition(
+                  calls == ["shop", "cancel.shop", "archive", "release.shop", "release.archive"])
+                ws.stopBrowser()
+                p.orderOut(nil)
+                if self.backgroundTests {
+                  self.checkEditor(w, t, folder)
+                } else {
+                  self.checkRunKeys(w, t, folder)
+                }
+              }
+            }
+          }
+          verifySearch(0)
+        }
+      }
+      verify(0)
+    }
+
+    private func checkDatabaseSearch(_ ws: Workspace, _ folder: String, done: @escaping () -> Void)
+    {
+      let old = ws.current
+      let count = ws.tabs.count
+      let broad = Workspace(
+        [
+          "id": "search", "host": "192.0.2.20", "user": "reader",
+          "database": "sales",
+          "databases": ["sales", "销售", "销售_归档", "销售_测试", "Sales_EU", "analytics"]
+            + (1...310).map { "tenant_\($0)" }, "mode": "Manual",
+        ], owner: ws.owner!, restore: true)
+      let panel = NSPanel(
+        contentRect: .init(x: 0, y: 0, width: 1016, height: 540), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      panel.isReleasedWhenClosed = false
+      panel.contentView = broad
+      panel.appearance = NSAppearance(named: .aqua)
+      broad.catalogSender = { _, _ in preconditionFailure("Search should not query other databases")
+      }
+      broad.newTab()
+      broad.startBrowser()
+      func search(_ pane: Workspace, _ term: String, _ scope: CatalogSearchScope = .combined) {
+        pane.searchScope = scope
+        pane.configureSearch()
+        pane.search.stringValue = term
+        pane.resetSearchLimits()
+        pane.performFilter()
+      }
+      func step(_ n: Int, _ attempt: Int = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+          guard attempt < 120 else {
+            print("database filter timeout", n)
+            exit(229)
+          }
+          let checking = n < 3 ? ws : broad
+          if !checking.searchReady {
+            step(n, attempt + 1)
+            return
+          }
+          switch n {
+          case 0:
+            precondition(ws.server?.children.map(\.title) == ["shop"])
+            precondition(
+              !ws.sourceLabel.isHidden && ws.search.frame.maxX < ws.metadataOptions.frame.minX)
+            precondition(ws.treeBox.frame.maxY <= ws.sourceLabel.frame.minY)
+            ws.selectFirstMatch(activate: false)
+            ws.focusTree()
+            precondition(ws.database == "archive" && ws.current === old && ws.tabs.count == count)
+            search(ws, "shop", .objects)
+          case 1:
+            precondition(ws.server?.children.first?.kind == "noMatch")
+            search(ws, "")
+          case 2:
+            precondition(
+              ws.server?.children.count == 2 && ws.selectedDB?.children.first?.total == 50137)
+            precondition(ws.sourceLabel.isHidden && ws.sourceLabel.stringValue.isEmpty)
+            precondition(ws.metadataOptions.frame.midY == ws.search.frame.midY)
+            precondition(ws.treeBox.frame.maxY == ws.search.frame.minY - 8)
+            search(broad, "TENANT_", .databases)
+          case 3:
+            let items = broad.server!.children
+            precondition(items.count == 251 && items.last?.kind == "more")
+            broad.moreObjects(items.last!)
+          case 4:
+            precondition(broad.server?.children.count == 310)
+            search(broad, "销售", .databases)
+          case 5:
+            precondition(broad.server?.children.map(\.title) == ["销售", "销售_归档", "销售_测试"])
+            broad.layoutSubtreeIfNeeded()
+            self.snapshot(broad.side, "database-search", folder)
+            broad.selectFirstMatch(activate: false)
+            broad.tree.keyDown(with: self.returnEvent(broad.tree))
+            precondition(broad.database == "销售" && broad.tabs.map(\.dbName) == ["sales", "销售"])
+            precondition(
+              broad.search.stringValue.isEmpty && broad.nodes.isEmpty
+                && broad.server?.children.count == 316)
+            search(broad, "Sales_EU", .databases)
+          default:
+            let target = broad.server!.children.first!
+            self.doubleClick(target, in: broad)
+            precondition(
+              broad.database == "Sales_EU" && broad.tabs.count == 3
+                && broad.search.stringValue.isEmpty)
+            let accented = "Café"
+            let decomposed = "Cafe\u{301}"
+            let unicode = Workspace(
+              [
+                "id": "unicode", "mode": "Manual", "host": "192.0.2.21",
+                "database": accented, "databases": [accented, decomposed],
+              ], owner: ws.owner!, restore: true)
+            unicode.catalogSender = { _, _ in preconditionFailure("Manual search issued a query") }
+            unicode.newTab()
+            unicode.startBrowser()
+            unicode.useDatabase(decomposed)
+            precondition(unicode.tabs.count == 2 && unicode.databases.indexOfSelectedItem == 1)
+            precondition(SQL.sameName(unicode.database, decomposed))
+            unicode.select(0)
+            precondition(
+              SQL.sameName(unicode.database, accented) && unicode.databases.indexOfSelectedItem == 0
+            )
+            unicode.stopBrowser()
+            broad.search.stringValue = "sales"
+            broad.pendingSearchActivation = true
+            broad.controlTextDidEndEditing(
+              Notification(name: NSControl.textDidEndEditingNotification, object: broad.search))
+            precondition(broad.pendingSearchActivation == nil && !broad.canFinishSearch)
+            broad.stopBrowser()
+            panel.orderOut(nil)
+            print(
+              "QA: 316 scoped databases, paging, stale search, Unicode, table-only, clear, Return and double-click. No catalog requests OK"
+            )
+            done()
+            return
+          }
+          step(n + 1)
+        }
+      }
+      search(ws, "order_line")
+      search(ws, "sHoP")
+      step(0)
+    }
+  }
+#endif
+
+#if SQLPIER_UI_TESTS
+  extension App {
+    func checkCatalogProgress(_ ws: Workspace, _ folder: String) {
+      var start: ((Result<Any, Error>) -> Void)?
+      ws.catalogSender = { request, reply in
+        switch request.str("op") {
+        case "start": start = reply
+        case "page": reply(.success(["rows": [], "pages": 0, "done": true]))
+        case "release": reply(.success(true))
+        default: preconditionFailure()
+        }
+      }
+      ws.startBrowser()
+      ws.layoutSubtreeIfNeeded()
+      let idleX = ws.hint.frame.minX
+      precondition(ws.catalogSpinner.isHidden && start == nil)
+      ws.useCatalogMode("Auto")
+      ws.layoutSubtreeIfNeeded()
+      let spinner = ws.catalogSpinner
+      precondition(spinner.style == .spinning && spinner.isIndeterminate && !spinner.isHidden)
+      precondition(
+        ws.hint.stringValue.hasPrefix(L("ui.loading_2")) && !ws.hint.stringValue.contains("0"))
+      precondition(
+        spinner.frame.maxX < ws.hint.frame.minX && ws.hint.frame.maxX < ws.loadAction.frame.minX)
+      precondition(ws.loadAction.symbol == "stop.circle" && start != nil)
+      snapshot(ws.side, "catalog-waiting", folder)
+      ws.loadAction.block()
+      precondition(spinner.isHidden && ws.hint.stringValue == L("ui.stopped"))
+      start?(.failure(PierError("late")))
+      precondition(ws.hint.stringValue == L("ui.stopped"))
+      ws.refresh()
+      start?(.failure(PierError("offline")))
+      precondition(spinner.isHidden && ws.hint.stringValue == "offline")
+      ws.refresh()
+      start?(.success(["job": "empty"]))
+      start = nil
+      ws.layoutSubtreeIfNeeded()
+      precondition(spinner.isHidden && ws.hint.frame.minX == idleX)
+      precondition(ws.hint.stringValue.hasPrefix("0 " + L("ui.objects")))
+      ws.useCatalogMode("Manual")
+      ws.catalogSender = nil
+    }
+
+    func checkCatalogOrdering(_ window: MainWindow) {
+      let profile: Object = [
+        "id": "empty-fixture", "user": "demo", "mode": "Auto", "database": "",
+      ]
+      let db = Workspace(profile, owner: window, restore: true)
+      let lateSource = ComparisonSource("Late", [db])
+      lateSource.select(0)
+      precondition(lateSource.count == 0 && lateSource.shape == nil)
+      var dbQueries = 0
+      var first: ((Result<Any, Error>) -> Void)?
+      db.catalogSender = { req, reply in
+        switch req.str("op") {
+        case "start":
+          let all = req.str("sql") == "SHOW DATABASES"
+          if all { dbQueries += 1 }
+          reply(.success(["job": all ? "all" : "tables"]))
+        case "page":
+          if req.str("job") == "all" && dbQueries == 1 {
+            first = reply
+            return
+          }
+          let names =
+            req.str("job") == "all"
+            ? [["sales"], ["test"], ["later"]] : [["orders", "BASE TABLE"]]
+          reply(.success(["rows": names, "pages": 1, "done": true]))
+        case "release", "cancel": reply(.success(true))
+        default: preconditionFailure()
+        }
+      }
+      db.database = "sales"
+      db.newTab()
+      db.startBrowser()
+      precondition(
+        db.catalogReader == nil && db.databaseReader != nil && !db.catalogSpinner.isHidden)
+      precondition(db.tree.row(forItem: db.nodes[0].children[0]) >= 0)
+      lateSource.refreshList()
+      lateSource.table.stringValue = "orders"
+      precondition(lateSource.shape?.database == "sales" && lateSource.shape?.table == "orders")
+      first?(.success(["rows": [["sales"], ["test"]], "pages": 1, "done": false]))
+      first = nil
+      precondition(!db.databaseNamesComplete)
+      db.databases.selectItem(withTitle: "test")
+      db.changeDB()
+      precondition(dbQueries == 2 && db.databases.itemTitles == ["sales", "test", "later"])
+      precondition(db.database == "test" && db.tree.row(forItem: db.nodes[0].children[0]) >= 0)
+      lateSource.refreshList()
+      precondition(lateSource.shape == nil)
+      guard let active = db.selectedDB, let root = db.server else { exit(109) }
+      let group = active.children[0]
+      let empty = active.children[1]
+      db.activateObject(at: db.tree.row(forItem: empty))
+      precondition(!db.tree.isExpandable(empty) && !db.tree.isItemExpanded(empty))
+      db.toggleGroup(group)
+      precondition(!db.tree.isItemExpanded(group))
+      db.installDatabases(["sales", "test", "later", "archive"])
+      db.performFilter(retain: true)
+      precondition(!db.tree.isItemExpanded(group) && group === active.children.first)
+      db.toggleGroup(active)
+      db.performFilter(retain: true)
+      precondition(!db.tree.isItemExpanded(active))
+      db.toggleGroup(root)
+      db.installDatabases(["sales", "test", "later", "archive"])
+      db.performFilter(retain: true)
+      precondition(!db.tree.isItemExpanded(root))
+      db.catalogSender = { request, reply in
+        switch request.str("op") {
+        case "start":
+          if request.str("sql") == "SHOW DATABASES" {
+            first = reply
+          } else {
+            reply(.failure(PierError("offline")))
+          }
+        case "page": reply(.success(["rows": [["test"]], "pages": 1, "done": true]))
+        case "release": reply(.success(true))
+        default: preconditionFailure()
+        }
+      }
+      db.refresh()
+      precondition(!db.catalogSpinner.isHidden && db.hint.stringValue == "offline")
+      first?(.success(["job": "all"]))
+      first = nil
+      precondition(db.catalogSpinner.isHidden && db.hint.stringValue == "offline")
+      db.stopBrowser()
+      let second = Workspace(profile, owner: window, restore: true)
+      second.newTab()
+      second.newTab()
+      second.newTab()
+      second.tabs[0].lease = "simulated"
+      second.installDatabases(["information_schema", "shop", "test"])
+      precondition(second.tabs.map(\.dbName) == ["", "shop", "shop"])
+      second.databaseNamesComplete = true
+      second.select(0)
+      precondition(
+        second.database.isEmpty && second.databases.titleOfSelectedItem == L("ui.select_database"))
+      second.stopBrowser()
+      let list = Connections([profile])
+      let editor = ConnectionEditor(manager: list, path: "", source: profile, duplicate: false)
+      editor.database.stringValue = ";"
+      precondition(editor.dirty && editor.needsSave)
+      editor.database.stringValue = "a; b; a"
+      precondition(
+        editor.values().str("database") == "a"
+          && editor.values()["databases"] as? [String] == ["a", "b"])
+      print(
+        "QA: delayed database discovery, partial cache invalidation, unbound leases, invalid filters OK"
+      )
+    }
+  }
+#endif
+
+#if SQLPIER_UI_TESTS
+  extension App {
+    private func returnEvent(_ tree: NSOutlineView) -> NSEvent {
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: tree.window!.windowNumber,
+        context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: false, keyCode: 36)!
+    }
+
+    // Deliver both mouse-up events to AppKit's internal tracking loop. Nothing is posted to other apps.
+    private func doubleClick(_ item: Node, in ws: Workspace) {
+      let tree = ws.tree
+      if backgroundTests {
+        let row = tree.row(forItem: item)
+        precondition(row >= 0)
+        ws.activateObject(at: row)
+        return
+      }
+      guard let window = tree.window else { exit(110) }
+      window.makeKey()
+      window.makeFirstResponder(tree)
+      let row = tree.row(forItem: item)
+      precondition(row >= 0)
+      tree.scrollRowToVisible(row)
+      tree.layoutSubtreeIfNeeded()
+      let frame = tree.frameOfCell(atColumn: 0, row: row)
+      let pt = tree.convert(NSPoint(x: frame.minX + 35, y: frame.midY), to: nil)
+      for clicks in [1, 2] {
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+          NSEvent.mouseEvent(
+            with: type, location: pt, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: clicks, clickCount: clicks, pressure: 1)!
+        }
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        window.sendEvent(event(.leftMouseDown))
+        print(
+          "QA: outline tracking", item.title, clicks, row, tree.selectedRow, tree.clickedRow,
+          tree.isItemExpanded(item), window.isKeyWindow)
+      }
+      guard tree.item(atRow: tree.selectedRow) as? Node === item else { exit(116) }
+    }
+
+    private func checkFieldIcons(_ window: MainWindow, _ folder: String) {
+      for icon in FieldIcon.allCases {
+        precondition(icon.image.isTemplate && icon.image.size == NSSize(width: 14, height: 14))
+        precondition(icon.image === icon.image)
+        precondition(icon.browserImage === icon.browserImage && icon.browserImage.isTemplate)
+        precondition(icon.browserImage !== icon.image)
+      }
+      let ws = Workspace(
+        ["id": "icons", "host": "localhost", "user": "root", "database": "shop", "mode": "Manual"],
+        owner: window, restore: true)
+      let p = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 1040, height: 735), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      p.isReleasedWhenClosed = false
+      p.contentView = ws
+      ws.newTab()
+      ws.startBrowser()
+      let group = Node(L("ui.tables"), "group")
+      let table = Node("customers", "table")
+      let fields = Node(L("ui.columns"), "fields")
+      table.loaded = true
+      fields.loaded = true
+      group.children = [table]
+      table.children = [fields]
+      let data = [
+        ("id", "int(11)"), ("group_id", "int(11)"), ("name", "varchar(80)"),
+        ("region", "varchar(64)"),
+        ("priority", "smallint"), ("credit", "decimal(12,2)"), ("verified", "boolean"),
+        ("mask", "bit(8)"), ("birthday", "date"), ("start_time", "time"),
+        ("created_at", "timestamp"),
+        ("picture", "blob"), ("options", "json"), ("level", "enum('A','B')"),
+        ("roles", "set('X','Y')"),
+        ("location", "point"), ("uid", "uuid"), ("address", "inet6"), ("embedding", "vector(16)"),
+        ("custom", "domain"),
+      ]
+      fields.children = data.map { name, type in
+        let node = Node(name, "column")
+        node.detail = type
+        node.primary = name == "id"
+        return node
+      }
+      ws.nodes = [group, Node(L("ui.views"), "group")]
+      ws.performFilter()
+      ws.split.setPosition(321, ofDividerAt: 0)
+      ws.layoutSubtreeIfNeeded()
+      ws.tree.expandItem(table)
+      ws.tree.expandItem(fields)
+      precondition(ws.tree.numberOfRows >= data.count)
+      let index = ws.tree.row(forItem: fields.children[4])
+      precondition(index >= 0)
+      for (key, theme) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        p.appearance = NSAppearance(named: theme)
+        ws.tree.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        ws.layoutSubtreeIfNeeded()
+        let row = ws.tree.rowView(atRow: index, makeIfNecessary: true)!
+        row.isEmphasized = true
+        let cell = ws.tree.view(atColumn: 0, row: index, makeIfNecessary: true) as! SchemaCell
+        precondition(cell.isField && cell.imageView?.image === FieldIcon.integer.browserImage)
+        let ink =
+          NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+          ? NSColor.alternateSelectedControlTextColor : Design.accent
+        precondition(cell.rowSelected)
+        precondition(cell.textField?.textColor == ink && cell.detail.textColor == ink)
+        precondition(cell.imageView?.contentTintColor == ink)
+        snapshot(ws.side, "types-" + key, folder)
+        ws.tree.deselectAll(nil)
+        ws.layoutSubtreeIfNeeded()
+        precondition(
+          cell.textField?.textColor == Design.muted && cell.detail.textColor == Design.muted)
+        precondition(cell.imageView?.contentTintColor == Design.muted)
+      }
+      p.orderOut(nil)
+      print("QA: SQL type families + locale-independent T in light and dark appearances OK")
+    }
+
+    private func checkRunKeys(_ w: MainWindow, _ original: QueryPane, _ folder: String) {
+      guard let ws = w.active, let window = w.window, let menu = NSApp.mainMenu else { exit(111) }
+      window.makeKeyAndOrderFront(nil)
+      let statement = "SELECT 42 AS answer"
+      ws.newTab(sql: statement + " UNION ALL SELECT 99")
+      guard let tab = ws.current else { exit(112) }
+      window.makeFirstResponder(tab.editor)
+      func run(_ modifiers: NSEvent.ModifierFlags) {
+        tab.editor.setSelectedRange(NSRange(location: 0, length: statement.utf16.count))
+        let event = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: modifiers,
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: modifiers.contains(.shift) ? "R" : "r",
+          charactersIgnoringModifiers: modifiers.contains(.shift) ? "R" : "r", isARepeat: false,
+          keyCode: 15)!
+        guard menu.performKeyEquivalent(with: event) else {
+          print("No menu match", modifiers.rawValue)
+          exit(113)
+        }
+      }
+      func check(_ stage: Int, _ attempt: Int = 0) {
+        guard attempt < 120 else { exit(114) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+          guard w === self.current else {
+            guard self.windows.contains(where: { $0 === w }), window.attachedSheet == nil else {
+              exit(115)
+            }
+            if attempt == 0 || attempt == 16 { NSApp.activate(ignoringOtherApps: true) }
+            if NSApp.isActive { window.makeKeyAndOrderFront(nil) }
+            check(stage, attempt + 1)
+            return
+          }
+          if tab.running || ws.catalogBusy {
+            check(stage, attempt + 1)
+            return
+          }
+          switch stage {
+          case 0:
+            run(.command)
+            precondition(tab.running)
+            check(1)
+          case 1:
+            precondition(tab.rows.count == 1 && cellText(tab.rows[0][0]) == "42")
+            run([.shift, .command])
+            precondition(tab.running)
+            check(2)
+          case 2:
+            precondition(tab.rows.count == 2 && cellText(tab.rows[1][0]) == "99")
+            let version = ws.refreshID
+            run([.option, .command])
+            precondition(ws.refreshID > version && !tab.running)
+            check(3)
+          default:
+            precondition(tab.rows.count == 2)
+            ws.closeCurrent()
+            precondition(ws.current === original)
+            if let orders = ws.selectedDB?.children.first?.children.first(where: {
+              $0.title == "orders"
+            }) {
+              ws.tree.selectRowIndexes([ws.tree.row(forItem: orders)], byExtendingSelection: false)
+            }
+            print(
+              "QA: menu key dispatch ⌘R selected 1 row, ⇧⌘R all 2 rows, ⌥⌘R refreshed only the tree OK"
+            )
+            self.checkEditor(w, original, folder)
+          }
+        }
+      }
+      check(0)
+    }
+  }
+#endif
