@@ -2,12 +2,23 @@ import AppKit
 
 extension NSMenu {
   func entry(
-    _ key: String, _ symbol: String = "", _ enabled: Bool = true, _ action: @escaping () -> Void
+    _ key: String, _ symbol: String = "", _ enabled: Bool = true,
+    args: [String: String] = [:], _ action: @escaping () -> Void
   ) {
-    let item = CommandItem(L(key), action)
+    let item = CommandItem(L(key, args), action)
     item.identifier = NSUserInterfaceItemIdentifier(key)
     item.available = { enabled }
     item.isEnabled = enabled
+    switch key {
+    case "gridEdit.saveRow": Shortcuts.shared.describe(item, as: "ui.save_sql_2", contextual: true)
+    case "ui.edit_cell":
+      item.useHint("\r", [], additional: [.function(2)])
+    case "gridEdit.cancel": item.useHint("\u{1b}", [])
+    case "ui.copy_selection": item.useHint("c", .command)
+    case "ui.paste_tsv": item.useHint("v", .command)
+    case "ui.select_all": item.useHint("a", .command)
+    default: Shortcuts.shared.describe(item, as: key, contextual: true)
+    }
     if !symbol.isEmpty {
       item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: item.title)
     }
@@ -25,8 +36,18 @@ extension NSMenu {
     }
   }
 
-  func group(_ key: String) -> NSMenu {
-    let item = NSMenuItem(title: L(key), action: nil, keyEquivalent: "")
+  /// Retain target-specific constraints and recheck the live command before dispatch.
+  func applyCommandState(_ owner: MainWindow?, from start: Int = 0) {
+    for item in items.dropFirst(start) {
+      guard let action = item as? CommandItem, let key = action.identifier?.rawValue else { continue }
+      let original = action.available
+      action.available = { [weak owner] in original?() != false && owner?.permits(key) == true }
+      action.isEnabled = action.available?() == true
+    }
+  }
+
+  func group(_ key: String, args: [String: String] = [:]) -> NSMenu {
+    let item = NSMenuItem(title: L(key, args), action: nil, keyEquivalent: "")
     item.identifier = NSUserInterfaceItemIdentifier(key)
     let group = NSMenu(title: item.title)
     addItem(item)
@@ -37,6 +58,20 @@ extension NSMenu {
 }
 
 extension MainWindow {
+  func saveQuickConnection(_ ws: Workspace) {
+    guard ws.profile.isQuick, workspaces.contains(where: { $0 === ws }),
+      window?.attachedSheet == nil, !reopening else { return }
+    chooseConnection()
+    guard let chooser else { return }
+    chooser.startDraft(in: "")
+    chooser.showEditor(ws.profile, path: ws.profile.str("sqlite"), copy: true)
+    if !profiles.contains(where: { $0.str("name") == ws.profile.str("name") }) {
+      chooser.editor?.name.stringValue = ws.profile.str("name")
+    }
+    chooser.editor?.update(L("quick.saveHint"))
+    chooser.hostWindow.makeFirstResponder(chooser.editor?.name)
+  }
+
   func connectionMenu(_ ws: Workspace) -> NSMenu {
     let m = NSMenu()
     let p = ws.profile
@@ -56,12 +91,21 @@ extension MainWindow {
         if let ws { self?.activate(ws) }
       }
     }
-    m.entry("menu.same", "plus.rectangle.on.rectangle") { [weak self] in self?.open(p) }
-    m.entry("ui.open_connection_in_new_window", "macwindow.badge.plus") {
-      (NSApp.delegate as? App)?.makeWindow()?.open(p)
+    m.entry("menu.same", "plus.rectangle.on.rectangle") { [weak self, weak ws] in
+      self?.open(p, binding: ws?.connectionOwner)
+    }
+    m.entry("ui.open_connection_in_new_window", "macwindow.badge.plus") { [weak ws] in
+      (NSApp.delegate as? App)?.makeWindow()?.open(p, binding: ws?.connectionOwner)
     }
     m.divide()
-    if p.str("id") != "demo" {
+    if p.isQuick {
+      m.entry("quick.saveAs", "plus.square") { [weak self, weak ws] in
+        if let ws { self?.saveQuickConnection(ws) }
+      }
+    } else if p.str("id") != "demo" {
+      m.entry("start.reconnect", "arrow.clockwise") { [weak self, weak ws] in
+        if let ws { self?.reconnectWorkspace(ws) }
+      }
       m.entry("profiles.edit", "pencil") { [weak self] in
         self?.reloadProfiles { [weak self] in self?.chooseConnection(p.str("id")) }
       }
@@ -73,15 +117,16 @@ extension MainWindow {
       }
     }
     m.entry("ctx.copyName") { clipboard(p.str("name")) }
-    for (delta, key) in [(-1, "ctx.before"), (1, "ctx.after")] {
-      let i = workspaces.firstIndex(where: { $0 === ws }) ?? -10
-      m.entry(key, delta < 0 ? "arrow.left" : "arrow.right", workspaces.indices.contains(i + delta))
-      { [weak self, weak ws] in
-        guard let self, let ws, let i = self.workspaces.firstIndex(where: { $0 === ws }),
-          self.workspaces.indices.contains(i + delta)
-        else { return }
-        self.workspaces.swapAt(i, i + delta)
-        self.tabs()
+    if let i = workspaces.firstIndex(where: { $0 === ws }), workspaces.count > 1 {
+      let moves = [(-1, "ctx.before"), (1, "ctx.after")].filter { workspaces.indices.contains(i + $0.0) }
+      let move = moves.count > 1 ? m.group("ctx.move") : m
+      for (delta, key) in moves {
+        move.entry(key, delta < 0 ? "arrow.left" : "arrow.right") { [weak self, weak ws] in
+          guard let self, let ws, self.workspaces.indices.contains(i + delta),
+            self.workspaces.indices.contains(i), self.workspaces[i] === ws else { return }
+          self.workspaces.swapAt(i, i + delta)
+          self.tabs()
+        }
       }
     }
     m.divide()
@@ -92,7 +137,9 @@ extension MainWindow {
         self?.disconnect()
       }
     }
-    m.entry("menu.closeAll") { [weak self] in self?.disconnectAll() }
+    if workspaces.count > 1 {
+      m.entry("menu.closeAll") { [weak self] in self?.disconnectAll() }
+    }
     m.requireTarget { [weak self, weak ws] in
       guard let self, let ws else { return false }
       return self.window?.attachedSheet == nil && self.workspaces.contains { $0 === ws }
@@ -103,69 +150,13 @@ extension MainWindow {
 
 extension Workspace {
   func tabMenu(_ tab: QueryPane) -> NSMenu {
-    let m = NSMenu()
-    func focus(_ work: @escaping (Workspace, QueryPane) -> Void) -> () -> Void {
-      { [weak self, weak tab] in
-        guard let self, let tab, let i = self.tabs.firstIndex(where: { $0 === tab }) else { return }
-        self.owner?.selectFocus(self)
-        self.select(i)
-        work(self, tab)
-      }
-    }
-    m.entry("ui.new_query", "plus", true, focus { ws, _ in ws.newTab() })
-    m.entry(
-      "ctx.duplicate", "plus.square.on.square", true,
-      focus { ws, q in
-        ws.newTab(sql: q.editor.string, title: q.caption + " 2", draft: true)
-      })
-    m.entry("menu.rename", "pencil", true, focus { ws, _ in ws.renameTab() })
-    m.entry("ui.save_sql", "square.and.arrow.down", true, focus { ws, q in ws.owner?.saveSQL(q) })
-    m.entry("ctx.copySQL", "doc.on.doc", true, focus { _, q in clipboard(q.editor.string) })
-    m.divide()
-    let position = tabs.firstIndex(where: { $0 === tab }) ?? -1
-    for (delta, key) in [(-1, "ctx.before"), (1, "ctx.after")] {
-      m.entry(
-        key, "", tabs.indices.contains(position + delta),
-        focus { ws, _ in
-          let to = ws.index + delta
-          if ws.tabs.indices.contains(to) {
-            ws.tabs.swapAt(ws.index, to)
-            ws.select(to)
-          }
-        })
-    }
-    m.divide()
-    m.entry("ui.close_tab", "xmark", !tab.running, focus { ws, _ in ws.closeCurrent() })
-    m.entry(
-      "ctx.other", "", tabs.count > 1 && !tabs.contains(where: { $0 !== tab && $0.running }),
-      focus { ws, q in ws.closeOthers(q, toRight: false) })
-    m.entry(
-      "ctx.closeRight", "",
-      position >= 0 && position < tabs.count - 1
-        && !tabs.dropFirst(position + 1).contains(where: { $0.running }),
-      focus { ws, q in ws.closeOthers(q, toRight: true) })
-    m.requireTarget { [weak self, weak tab] in
-      guard let self, let tab else { return false }
-      return self.tabs.indices.contains(position) && self.tabs[position] === tab
-        && self.window?.attachedSheet == nil
-    }
-    return m
-  }
-  func closeOthers(_ tab: QueryPane, toRight: Bool) {
-    guard let i = tabs.firstIndex(where: { $0 === tab }) else { return }
-    let removed = toRight ? Array(tabs.dropFirst(i + 1)) : tabs.filter { $0 !== tab }
-    guard !removed.isEmpty, let owner, owner.canClose([self], only: removed)
-    else { return }
-    removed.forEach {
-      $0.close()
-      $0.removeFromSuperview()
-    }
-    tabs.removeAll { a in removed.contains { $0 === a } }
-    select(tabs.firstIndex(where: { $0 === tab }) ?? 0)
+    guard let item = page(for: tab) else { return NSMenu() }
+    return pageMenu(item)
   }
   func objectMenu(_ node: Node?, picker: Bool = false) -> NSMenu {
     let m = NSMenu()
-    let write = !profile.flag("readonly") && current?.running != true
+    let readOnly = profile.flag("readonly")
+    let write = !readOnly && current?.running != true
     let db = database
     let revision = refreshID
     let origin = current
@@ -184,10 +175,10 @@ extension Workspace {
         && self.tree.item(atRow: self.tree.selectedRow) as? Node === node
     }
     func action(
-      _ key: String, _ symbol: String = "", _ enabled: Bool = true,
+      _ key: String, _ symbol: String = "", _ enabled: Bool = true, in group: NSMenu? = nil,
       _ work: @escaping (Workspace) -> Void
     ) {
-      m.entry(key, symbol, enabled) { [weak self] in
+      (group ?? m).entry(key, symbol, enabled) { [weak self] in
         guard let self else { return }
         if let node {
           guard
@@ -213,42 +204,43 @@ extension Workspace {
         }
         m.divide()
       }
-      switch node.kind {
-      case "server":
+      func addConnectionActions() {
         action("ui.new_query", "plus") { $0.newTab() }
-        action("profiles.edit", "pencil", profile.str("id") != "demo") { ws in
-          ws.owner?.chooseConnection(ws.profile.str("id"))
-        }
-        if !profile.lite {
-          action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
-        }
-      case "database":
-        if picker {
-          action("ui.new_query", "plus") { $0.newTab() }
+        if profile.isQuick {
+          action("quick.saveAs", "plus.square") { ws in ws.owner?.saveQuickConnection(ws) }
+        } else {
           action("profiles.edit", "pencil", profile.str("id") != "demo") { ws in
             ws.owner?.chooseConnection(ws.profile.str("id"))
           }
-          if !profile.lite {
-            action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
-          }
+        }
+        if !profile.lite && !readOnly {
+          action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
+        }
+      }
+      switch node.kind {
+      case "server":
+        addConnectionActions()
+      case "database":
+        let currentDB = SQL.sameName(node.title, database)
+        if picker {
+          addConnectionActions()
           m.divide()
-        } else {
+        } else if !currentDB || !search.stringValue.isEmpty {
           action("ctx.use", "cylinder.split.1x2") { $0.useDatabase(node.title) }
         }
-        action(
-          "menu.relationships", "point.3.connected.trianglepath.dotted", node.title == database
-        ) { $0.relationships() }
-        action("schema.export", "doc.text", SQL.sameName(node.title, database) && canExportSchema) {
+        action("menu.relationships", "point.3.connected.trianglepath.dotted", currentDB) {
+          $0.relationships()
+        }
+        action("schema.export", "doc.text", currentDB && canExportSchema) {
           guard SQL.sameName(node.title, $0.database) else { return }
           $0.exportSchema()
         }
-        action("ui.create_table", "plus", write && node.title == database) { $0.tableTools(6) }
+        if !readOnly { action("ui.create_table", "plus", write && currentDB) { $0.designTable() } }
         action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
-        if !profile.lite {
+        if !profile.lite && !readOnly {
           if !picker {
             action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
           }
-          let currentDB = SQL.sameName(node.title, database)
           action("menu.alterDB", "slider.horizontal.3", write && currentDB) {
             $0.databaseAction(.alter, target: node.title)
           }
@@ -285,95 +277,93 @@ extension Workspace {
         let table = node.kind == "table"
         let target = SQL.qualified(database, node.title)
         action("ui.browse", "tablecells", canBrowseSelection) { $0.browseSelection() }
+        action("menu.tablePreview", "plus.rectangle") { $0.openSelected(separate: true) }
         let counting = counts.counting(node)
-        action(counting ? "counts.cancel" : "ctx.count", counting ? "stop.circle" : "number") {
-          ws in
+        action(counting ? "counts.cancel" : "ctx.count", counting ? "stop.circle" : "number") { ws in
           guard ws.tableNode === node, counting == ws.counts.counting(node) else { return }
           if counting { ws.counts.cancel() } else { ws.counts.exact() }
         }
-        action("menu.tablePreview", "plus.rectangle") {
-          $0.openSelected(separate: true)
-        }
+        m.divide()
         action("structure.open", "list.bullet.rectangle") { $0.showStructure() }
-        if table && !profile.lite {
-          action(write ? "menu.alterTable" : "options.title", "slider.horizontal.3") {
-            $0.showStructure(5)
-          }
-        }
         if table {
-          action("menu.relationships", "point.3.connected.trianglepath.dotted") {
-            $0.relationships()
-          }
-        }
-        if table {
+          action("ui.indexes", "list.number") { $0.showStructure(1) }
           action("structure.show", "doc.text") { $0.showStructure(4) }
-          action("structure.copy", "doc.on.doc") { $0.copyDefinition() }
-          action("object.addTrigger", "bolt", write) { $0.objectDraft("CREATE", "TRIGGER") }
         } else {
           action("object.show", "doc.text") { $0.presentObject(.view, mode: .source) }
-          action("object.copy", "doc.on.doc") { $0.copyDefinition() }
-          action("object.alter", "pencil", write) { $0.presentObject(.view, mode: .alter) }
-          action("object.rename", "character.cursor.ibeam", write) {
-            $0.presentObject(.view, mode: .rename)
-          }
         }
+        action(table ? "structure.copy" : "object.copy", "doc.on.doc") { $0.copyDefinition() }
+        m.divide()
         action("ctx.copyName") { _ in clipboard(node.title) }
         action("ctx.copyFull") { _ in clipboard(target) }
-        action("ctx.insert") { ws in
-          ws.current?.editor.insertText(
-            target,
-            replacementRange: ws.current?.editor.selectedRange() ?? .init(location: 0, length: 0))
+        if current?.acceptsEditorCommands == true {
+          action("ctx.insert") { ws in
+            guard let tab = ws.current, tab.acceptsEditorCommands else { return }
+            tab.editor.insertText(target, replacementRange: tab.editor.selectedRange())
+          }
         }
         m.divide()
         let generate = m.group("menu.sql")
-        for word in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
-          generate.entry(word, "", word == "SELECT" || (table && write)) { [weak self] in
-            if self?.selected === node { self?.template(word) }
-          }
+        for word in ["SELECT", "INSERT", "UPDATE", "DELETE"] where word == "SELECT" || (table && !readOnly) {
+          action(word, "", word == "SELECT" || write, in: generate) { $0.template(word) }
         }
-        action("menu.builder", "square.and.pencil") { $0.composeQuery() }
-        action("menu.dataSearch", "magnifyingglass") { $0.composeQuery(search: true) }
-        action("menu.schemaDiff", "rectangle.split.2x1") { $0.owner?.compareStructures() }
-        action("ui.filter_rows", "line.3.horizontal.decrease.circle") {
-          $0.composeQuery(filter: true)
+        generate.divide()
+        action("menu.builder", "square.and.pencil", in: generate) { $0.composeQuery() }
+        action("menu.dataSearch", "magnifyingglass", in: generate) { $0.composeQuery(search: true) }
+        generate.applyCommandState(owner)
+        let tools = table ? m.group("ui.table_tools") : m
+        if table && !profile.lite {
+          action("options.title", "slider.horizontal.3", in: tools) { $0.showStructure(TableSections.optionsPage) }
         }
         if table {
-          let data = m.group("menu.columns")
-          for (i, key) in ["structure.cols", "ui.indexes", "ui.relations", "ui.triggers"]
-            .enumerated()
-          {
-            data.entry(key) { [weak self] in if self?.selected === node { self?.showStructure(i) } }
-          }
-          action("ui.add_column", "", write) { $0.tableTools(7) }
-          action("ui.create_index", "", write) { $0.tableTools(8) }
+          action("menu.relationships", "point.3.connected.trianglepath.dotted", in: tools) { $0.relationships() }
+        }
+        action("menu.schemaDiff", "rectangle.split.2x1", in: tools) { $0.owner?.compareStructures() }
+        if table && !profile.lite && !readOnly {
+          tools.divide()
+          action("menu.check", "", write, in: tools) { $0.tableAction("menu.check") }
+        }
+        if table { tools.applyCommandState(owner) }
+        action("menu.refresh", "arrow.clockwise") { $0.refresh() }
+        if !readOnly {
           m.divide()
-          for key in [
-            "menu.duplicate", "menu.renameTable", "menu.check", "menu.emptyTable", "menu.dropTable",
-          ] {
-            action(key, "", write || (key == "menu.check" && profile.lite)) { $0.tableAction(key) }
+          if table {
+            action("menu.renameTable", "pencil", write) { $0.tableAction("menu.renameTable") }
+            let manage = m.group("ctx.manageTable")
+            action("ui.add_column", "plus", write, in: manage) { $0.tableTools(.addColumn) }
+            action("ui.create_index", "", write, in: manage) { $0.tableTools(.createIndex) }
+            action("object.addTrigger", "bolt", write, in: manage) { $0.objectDraft("CREATE", "TRIGGER") }
+            manage.divide()
+            action("menu.duplicate", "plus.square.on.square", write, in: manage) { $0.tableAction("menu.duplicate") }
+            manage.divide()
+            for key in ["menu.emptyTable", "menu.dropTable"] {
+              action(key, "", write, in: manage) { $0.tableAction(key) }
+            }
+            manage.applyCommandState(owner)
+          } else {
+            action("object.alter", "pencil", write) { $0.presentObject(.view, mode: .alter) }
+            action("object.rename", "character.cursor.ibeam", write) { $0.presentObject(.view, mode: .rename) }
+            m.divide()
+            action("menu.drop", "trash", write) { $0.draft("DROP VIEW " + target + ";") }
           }
-        } else {
-          action("menu.drop", "", write) { $0.draft("DROP VIEW " + target + ";") }
         }
       case "fields", "column", "indexes":
         let index = node.kind == "indexes"
-        if shape?.view == false {
+        if !readOnly && shape?.view == false {
           action("ui.create_index", "plus", write) {
             $0.showStructure(1, adding: true, preselect: node.kind == "column" ? node.title : nil)
           }
         }
         action(index ? "ui.indexes" : "structure.open", "list.bullet") {
-          $0.showStructure(index ? 1 : 0)
+          $0.showStructure(index ? 1 : 0, preselect: node.kind == "column" ? node.title : nil)
         }
         action("structure.copy", "doc.on.doc") { $0.copyDefinition() }
         if node.kind == "column" {
           action("ctx.copyName") { _ in clipboard(node.title) }
-          action("ctx.insert") { ws in
-            if let e = ws.current?.editor {
-              e.insertText(name, replacementRange: e.selectedRange())
-            }
+          action("ctx.insert", "", current?.acceptsEditorCommands == true) { ws in
+            guard let tab = ws.current, tab.acceptsEditorCommands else { return }
+            tab.editor.insertText(name, replacementRange: tab.editor.selectedRange())
           }
-          if let shape, !shape.view {
+          if !readOnly, let shape, !shape.view {
             action("structure.rename", "pencil", write) { ws in
               ws.presentStructure(shape, preselect: node.title, renameColumn: true)
             }
@@ -385,8 +375,9 @@ extension Workspace {
           }
         }
       case "group":
+        guard !readOnly else { break }
         if node.title != L("ui.views") {
-          action("ui.create_table", "plus", write) { $0.tableTools(6) }
+          action("ui.create_table", "plus", write) { $0.designTable() }
         }
         if node.title != L("ui.tables") {
           action("menu.create", "plus", write) { $0.objectDraft("CREATE", "VIEW") }
@@ -395,7 +386,7 @@ extension Workspace {
         action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
         if let parent = tree.parent(forItem: node) as? Node {
           if parent.kind == "indexes" {
-            action("ui.indexes") { $0.showStructure(1) }
+            action("ui.indexes") { $0.showStructure(1, preselect: node.title) }
           } else if let kind = objectKind(parent), let type = StoredObject.Kind(rawValue: kind) {
             action("ctx.copyFull", "doc.on.doc") { ws in
               clipboard(SQL.qualified(ws.database, node.title))
@@ -403,6 +394,7 @@ extension Workspace {
             m.divide()
             action("object.show", "doc.text") { $0.presentObject(type, mode: .source) }
             action("ctx.details", "info.circle") { ws in ws.readAsset(node.title, kind) }
+            guard !readOnly else { break }
             action("object.alter", "pencil", write) { $0.presentObject(type, mode: .alter) }
             if type.canRename {
               action("object.rename", "character.cursor.ibeam", write) {
@@ -418,19 +410,24 @@ extension Workspace {
       case "more":
         action("catalog.next", "plus.circle") { $0.moreObjects(node) }
       case "category":
-        if let kind = objectKind(node) {
+        if !readOnly, let kind = objectKind(node) {
           action("menu.create", "plus", write) { $0.objectDraft("CREATE", kind) }
         }
       default: break
       }
-    } else {
-      action("ui.create_table", "plus", write) { $0.tableTools(6) }
+    } else if !readOnly && !database.isEmpty {
+      action("ui.create_table", "plus", write) { $0.designTable() }
     }
-    m.divide()
-    action("menu.refresh", "arrow.clockwise") { $0.refresh() }
-    action("menu.collapse", "arrow.up.left.and.arrow.down.right") {
-      $0.tree.collapseItem(nil, collapseChildren: true)
+    if kind != "table" && kind != "view" {
+      m.divide()
+      action("menu.refresh", "arrow.clockwise") { $0.refresh() }
+      if !picker && [nil, "server", "database", "group", "category"].contains(kind) {
+        action("menu.collapse", "arrow.up.left.and.arrow.down.right") {
+          $0.tree.collapseItem(nil, collapseChildren: true)
+        }
+      }
     }
+    if kind != "pending" { m.applyCommandState(owner) }
     m.requireTarget(matches)
     return m
   }
@@ -465,41 +462,48 @@ extension Workspace {
 
 extension QueryPane {
   func editorMenu(_ m: NSMenu) -> NSMenu {
+    let start = m.items.count
     m.divide()
     m.entry("ui.run_selection_or_current", "play.fill", canRunEditor) { [weak self] in self?.run() }
     m.entry("ui.run_all_2", "forward.end.fill", canRunEditor) { [weak self] in self?.run(all: true)
     }
     m.entry("ui.explain_2", "chart.bar", canRunEditor) { [weak self] in self?.run(explain: true) }
-    if !profile.lite {
+    if canExplainExtended {
       m.entry("menu.explainExtended", "chart.bar.xaxis", canRunEditor) { [weak self] in
         self?.run(extended: true)
       }
     }
-    m.entry("ui.stop", "stop.fill", canStop) { [weak self] in self?.stop() }
+    if canStop { m.entry("ui.stop", "stop.fill") { [weak self] in self?.stop() } }
     m.divide()
     m.entry("ui.format", "text.alignleft") { [weak self] in self?.workspace?.owner?.formatSQL() }
-    m.entry("menu.formatAll", "text.justify.left") { [weak self] in
+    m.entry("ui.complete") { [weak self] in self?.editor.complete(nil) }
+    let assist = m.group("editor.assist")
+    assist.entry("menu.formatAll", "text.justify.left") { [weak self] in
       self?.workspace?.owner?.formatSQL(.all)
     }
-    m.entry("menu.copyNormalized", "doc.on.doc", editor.selectedRange().length > 0) { [weak self] in
-      self?.copyNormalized()
+    if editor.selectedRange().length > 0 {
+      assist.entry("menu.copyNormalized", "doc.on.doc") { [weak self] in self?.copyNormalized() }
     }
-    m.entry("ui.complete") { [weak self] in self?.editor.complete(nil) }
-    m.divide()
-    m.entry("menu.addFavorite", "star", !editor.string.isEmpty) { [weak self] in
-      _ = self?.workspace?.owner?.addFavorite()
-    }
-    m.entry("menu.pickFavorite", "star.leadinghalf.filled") { [weak self] in
-      self?.workspace?.owner?.favorites(preferInsert: true)
-    }
-    m.entry("ui.query_history", "clock", !history.isEmpty) { [weak self] in self?.pickHistory() }
-    m.divide()
     for (title, command) in [
       ("menu.comment", "comment"), ("menu.uncomment", "uncomment"), ("menu.upper", "upper"),
       ("menu.lower", "lower"),
     ] {
-      m.entry(title) { [weak self] in self?.editor.transformSelection(command) }
+      assist.entry(title) { [weak self] in self?.editor.transformSelection(command) }
     }
+    assist.applyCommandState(workspace?.owner)
+    assist.divide()
+    editor.assistMenu(assist)
+    m.divide()
+    let favorites = m.group("menu.favorites")
+    favorites.entry("menu.addFavorite", "star", !editor.string.isEmpty) { [weak self] in
+      _ = self?.workspace?.owner?.addFavorite()
+    }
+    favorites.entry("menu.pickFavorite", "star.leadinghalf.filled") { [weak self] in
+      self?.workspace?.owner?.favorites(preferInsert: true)
+    }
+    favorites.applyCommandState(workspace?.owner)
+    m.entry("ui.query_history", "clock", hasQueryHistory) { [weak self] in self?.pickHistory() }
+    m.applyCommandState(workspace?.owner, from: start)
     let selection = editor.selectedRanges
     let edits = editRevision
     m.requireTarget { [weak self] in
@@ -521,6 +525,7 @@ extension QueryPane {
       requireCurrentGrid(m)
       return m
     }
+    m.divide()
     let snapshot = generation
     if !rowHeader {
       m.entry("ui.inspect_field", "sidebar.right") { [weak self] in
@@ -531,27 +536,44 @@ extension QueryPane {
     let width = grid.cellColumns.count
     let block =
       !rowHeader && width > 0 && width < cols.count && (width > 1 || grid.numberOfSelectedRows > 1)
+    let formattedScope: GridTransfer.Scope = block && grid.explicitRange ? .selection : .rows
     let more = m.addGridCopies(
       selected: grid.numberOfSelectedRows, visible: display.count,
-      block: block, cell: !rowHeader
+      block: block, cell: !rowHeader,
+      singleCell: !rowHeader && width == 1 && grid.numberOfSelectedRows == 1 && cols.count > 1,
+      formatted: { [weak self] kind in
+        if kind == .markdown { self?.copyMarkdownTable() }
+        else { self?.copyFormattedResult(kind, scope: formattedScope) }
+      }
     ) { [weak self] operation in
       self?.copyGrid(operation, row: row, column: column)
     }
-    more.divide()
-    addCompleteResult(more)
+    if let item = m.items.first(where: { $0.identifier?.rawValue == "grid.copyMarkdown" }) as? CommandItem {
+      item.isEnabled = canCopyMarkdown
+      item.available = { [weak self] in self?.canCopyMarkdown == true }
+    }
+    m.entry("grid.markdownReport", "doc.on.clipboard", canCopyMarkdownReport) { [weak self] in
+      self?.copyMarkdownReport()
+    }
     let single = grid.numberOfSelectedRows == 1
     let actions = [(5, "ui.copy_insert"), (6, "ui.copy_update"), (7, "ui.copy_in_list")].filter {
       (!rowHeader || $0.0 != 7) && allowsRowAction($0.0, column: column)
     }
-    if !actions.isEmpty {
-      let sql = more.group("ctx.copyAs")
-      for (idx, key) in actions {
-        sql.entry(key) { [weak self] in
-          guard let self, self.allowsRowAction(idx, column: column) else { return }
-          self.editRows(idx, at: column)
+    func addRowActions(_ actions: [(Int, String)], to menu: NSMenu) {
+      for (index, key) in actions {
+        if key == "ui.delete_selected_rows" { menu.divide() }
+        menu.entry(key) { [weak self] in
+          guard let self, self.allowsRowAction(index, column: column) else { return }
+          self.editRows(index, at: column)
         }
       }
     }
+    if !actions.isEmpty {
+      more.divide()
+      addRowActions(actions, to: more)
+    }
+    if resultTruncated { more.divide() }
+    addCompleteResult(resultTruncated ? more : m)
     m.divide()
     if !gridEditing.pending {
       if !rowHeader { addColumnActions(m, row: row, column: column) }
@@ -569,9 +591,9 @@ extension QueryPane {
     if !rowHeader && (!gridEditing.visible || !single) {
       let quick = quickModes(column)
       if !quick.isEmpty {
-        let group = m.group("row.setColumn")
-        m.items.last?.title = L(
-          "row.setColumn", ["name": cols[column], "n": String(grid.numberOfSelectedRows)])
+        let group = m.group("row.setColumn", args: [
+          "name": cols[column], "n": String(grid.numberOfSelectedRows),
+        ])
         let choices: [(RowMutation.Mode, String)] = [
           (.null, "row.setNull"), (.text, "row.setEmpty"), (.emptyBytes, "row.setEmptyBytes"),
           (.databaseDefault, "row.resetDefault"),
@@ -581,21 +603,13 @@ extension QueryPane {
         }
       }
     }
-    let edits = [
-      "ui.edit_cell", "ui.insert_row", "ui.duplicate_row", "ui.delete_selected_rows",
-      "ui.paste_tsv",
-    ].enumerated().filter { i, _ in
-      (!gridEditing.visible || i == 4) && (i != 0 || (single && !rowHeader))
-        && allowsRowAction(i, column: column)
-    }
-    if !edits.isEmpty {
-      let edit = m.group("ui.row_actions")
-      for (i, key) in edits {
-        edit.entry(key) { [weak self] in
-          guard let self, self.allowsRowAction(i, column: column) else { return }
-          self.editRows(i, at: column)
-        }
+    let edits = [(0, "ui.edit_cell"), (1, "ui.insert_row"), (2, "ui.duplicate_row"),
+      (4, "ui.paste_tsv"), (3, "ui.delete_selected_rows")].filter { i, _ in
+        (!gridEditing.visible || i == 4) && (i != 0 || (single && !rowHeader))
+          && allowsRowAction(i, column: column)
       }
+    if !edits.isEmpty {
+      addRowActions(edits, to: edits.count == 1 ? m : m.group("ui.row_actions"))
     }
     requireCurrentGrid(m)
     return m
@@ -627,10 +641,9 @@ extension QueryPane {
         self?.applyFilter()
       }
     }
-    if sortIndex != nil {
+    if sortIndex != nil || cacheOrder != nil {
       m.entry("grid.resetSort", "arrow.uturn.backward") { [weak self] in
-        self?.sortIndex = nil
-        self?.renderGrid()
+        self?.sortPage(column: nil, ascending: true)
       }
     }
   }
@@ -645,7 +658,7 @@ extension QueryPane {
       return
     }
     let sample = FieldValue(display[row][column])
-    let summary = String(name.prefix(48)) + "   ·   " + ColumnFilter.sample(sample)
+    let summary = String(name.prefix(48)) + " · " + ColumnFilter.sample(sample)
     filters.addItem(NSMenuItem(title: summary, action: nil, keyEquivalent: ""))
     filters.divide()
     for test in RowCondition.allCases where test.available(sample) {
@@ -656,13 +669,21 @@ extension QueryPane {
         self?.applyFilter()
       }
     }
+    let all = sourcePages > 1 && (typedPage || logicalPages) ? menu.group("cache.sortAll") : nil
     for (title, direction) in [("grid.ascending", true), ("grid.descending", false)] {
-      sorts.entry(title, direction ? "arrow.up" : "arrow.down") { [weak self] in
-        self?.sortIndex = column
-        self?.ascending = direction
-        self?.renderGrid()
+      let arrow = direction ? "arrow.up" : "arrow.down"
+      sorts.entry(title, arrow) { [weak self] in
+        self?.sortPage(column: column, ascending: direction)
       }
       if sortIndex == column && ascending == direction { sorts.items.last?.state = .on }
+      let order = CacheOrder(column: column, ascending: direction)
+      all?.entry(title, arrow) { [weak self] in
+        guard let self, self.gridEditing.canLeave(), self.cacheOrder != order else { return }
+        self.sortIndex = nil
+        self.cacheOrder = order
+        self.applyFilter()
+      }
+      if cacheOrder == order { all?.items.last?.state = .on }
     }
   }
 

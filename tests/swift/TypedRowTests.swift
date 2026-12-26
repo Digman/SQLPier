@@ -52,6 +52,23 @@ final class TypedRowTests: XCTestCase {
       FieldValue.number(.integer(1)).replacing(.text("1;DELETE")).literal(lite: true), "'1;DELETE'")
   }
 
+  func testFieldEditChecksOldValueWhenColumnLooksLikePrimaryKey() throws {
+    var db: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let key = "é", column = "e\u{301}"
+    let setup = "CREATE TABLE t (`\(key)` INTEGER PRIMARY KEY, `\(column)` TEXT); INSERT INTO t VALUES(1,'old');"
+    XCTAssertEqual(sqlite3_exec(db, setup, nil, nil, nil), SQLITE_OK)
+    let edit = FieldEdit(target: "t", column: column, lite: true, original: .text("old"),
+      keys: [(key, .number(.integer(1)))], nullable: true, type: .text)
+    let sql = try XCTUnwrap(edit.statement(.text("new")))
+    XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_changes(db), 1)
+    XCTAssertEqual(sqlite3_exec(db, "UPDATE t SET `\(column)`='concurrent'", nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_changes(db), 0)
+  }
+
   func testStrictSQLiteMutation() throws {
     var db: OpaquePointer?
     XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)

@@ -87,10 +87,16 @@ final class CatalogDirectory {
   init(_ profile: Object, database: String, refresh: Bool, send: @escaping Sender = RPC.catalog) {
     self.database = database
     self.send = send
-    request = [
-      "op": "catalogOpen", "database": database, "id": profile.str("id"),
+    var fields: Object = [
+      "op": "catalogOpen", "database": database, "id": profile.executionID,
       "revision": profile.num("revision"), "refresh": refresh,
     ]
+    if !refresh, SQL.sameName(profile.str("database"), database),
+      let ticket = profile["catalogTicket"] as? String, UUID(uuidString: ticket) != nil
+    {
+      fields["catalogTicket"] = ticket
+    }
+    request = fields
   }
 
   static func validName(_ name: String) -> Bool {
@@ -267,7 +273,8 @@ final class CatalogDirectory {
     }
     let verified = page?.verified == true
     probing = true
-    send(["op": "catalogExact", "catalog": token, "name": name]) { [weak self] response in
+    send(["op": "catalogExact", "catalog": token, "name": name, "awaitIdentity": true]) {
+      [weak self] response in
       guard let self, !self.closed, !self.stopped else { return }
       self.probing = false
       // An earlier server response cannot override the final typed index.

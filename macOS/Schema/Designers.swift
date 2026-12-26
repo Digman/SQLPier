@@ -1,6 +1,7 @@
 import AppKit
 
-struct ColumnDraft {
+struct ColumnDraft: Equatable {
+  var id = UUID()
   var name: String
   var type: String
   var primary = false, required = false, automatic = false, unique = false
@@ -8,7 +9,12 @@ struct ColumnDraft {
   var encoding = CharacterOptions()
   var comment = ""
   var unsigned = false
-  var hasOptions: Bool { !encoding.inherit || !comment.isEmpty || unsigned }
+  var zerofill = false, binary = false, onUpdate = false
+  var hasOptions: Bool { !encoding.inherit || !comment.isEmpty || unsigned || zerofill || binary || onUpdate }
+  var blank: Bool {
+    name.trimmingCharacters(in: .whitespaces).isEmpty && !primary && !automatic && !required
+      && !unique && value.isEmpty && !hasOptions && type == "VARCHAR(255)"
+  }
   static func characterType(_ spec: String) -> Bool {
     [.text, .choice, .set].contains(FieldIcon.type(spec))
   }
@@ -22,23 +28,7 @@ struct ColumnDraft {
     "TINYTEXT", "TINYBLOB", "MEDIUMBLOB",
     "YEAR", "BIT", "BINARY(16)", "CHAR(32)", "VARCHAR(128)", "VARCHAR(191)", "DECIMAL(20,6)",
   ]
-  static func validType(_ type: String) -> Bool {
-    if types.contains(type) { return true }
-    if type.range(
-      of: #"^(VARBINARY|VARCHAR|BINARY|CHAR)\([1-9][0-9]{0,4}\)$"#, options: .regularExpression)
-      != nil
-    {
-      return true
-    }
-    if type.range(of: #"^DECIMAL\([1-9][0-9]?(,[0-9]{1,2})?\)$"#, options: .regularExpression)
-      != nil
-    {
-      let parts = type.dropFirst(8).dropLast().split(separator: ",").compactMap { Int($0) }
-      guard let precision = parts.first, precision <= 65 else { return false }
-      return parts.count == 1 || parts[1] <= min(30, precision)
-    }
-    return false
-  }
+  static func validType(_ type: String) -> Bool { FieldSpec.valid(type) }
   // MySQL DDL requires a literal here. Do not emit a CONVERT expression or
   // guess whether the remote session uses NO_BACKSLASH_ESCAPES.
   static func literal(_ value: String, lite: Bool) throws -> String {
@@ -47,65 +37,87 @@ struct ColumnDraft {
     }
     return SQL.literal(value, lite: lite)
   }
+  func definition(primaryIDs: Set<UUID>, lite: Bool, server: MySQLCatalog?, keys: TableKeys) throws -> String {
+    let c = self
+    let isPrimary = primaryIDs.contains(c.id)
+    guard Self.validType(c.type) else { throw PierError(L("design.invalidType", ["name": c.name])) }
+    if c.automatic
+      && (!c.value.isEmpty || !isPrimary || primaryIDs.count != 1
+        || !(lite
+          ? ["INTEGER"] : FieldSpec.integers)
+          .contains(lite ? c.type : FieldSpec(c.type).base))
+    {
+      throw PierError(L("design.autoHint"))
+    }
+    var line = SQL.ident(c.name) + " " + c.type
+    if !lite {
+      if c.unsigned || c.zerofill {
+        guard Self.numericType(c.type) else {
+          throw PierError(L("design.invalidType", ["name": c.name]))
+        }
+        line += c.zerofill ? " UNSIGNED ZEROFILL" : " UNSIGNED"
+      }
+      if c.binary {
+        guard Self.characterType(c.type), c.encoding.collation.isEmpty else { throw PierError(L("inline.attributes")) }
+        line += " BINARY"
+      }
+      if !c.encoding.inherit {
+        guard Self.characterType(c.type) else { throw PierError(L("options.notText")) }
+        line += " " + (try c.encoding.sql(using: server))
+      }
+    }
+    if c.automatic && lite {
+      line += " PRIMARY KEY AUTOINCREMENT"
+    } else {
+      if c.required || isPrimary { line += " NOT NULL" }
+      if c.automatic { line += " AUTO_INCREMENT" }
+    }
+    if c.unique && !keys.isUnique(c.id) { line += " UNIQUE" }
+    if !c.value.isEmpty {
+      line += try FieldDefault(c.value, type: c.type, lite: lite).clause(required: isPrimary || c.required, lite: lite)
+    }
+    if !lite && c.onUpdate {
+      guard let time = FieldSpec.clock(c.type) else { throw PierError(L("column.invalidDefault")) }
+      line += " ON UPDATE " + time
+    }
+    if !lite && !c.comment.isEmpty {
+      guard c.comment.unicodeScalars.count <= 1024 else {
+        throw PierError(L("options.badColumnComment"))
+      }
+      line += " COMMENT " + (try Self.literal(c.comment, lite: false))
+    }
+    return line
+  }
+
   static func create(
     database: String, name: String, columns: [ColumnDraft], lite: Bool,
-    options: TableOptions = TableOptions(), server: MySQLCatalog? = nil
+    options: TableOptions = TableOptions(), server: MySQLCatalog? = nil,
+    keys: TableKeys = TableKeys()
   ) throws
     -> String
   {
-    let keys = columns.filter(\.primary)
-    guard !name.trimmingCharacters(in: .whitespaces).isEmpty, !name.contains("\0"),
+    let primary = columns.filter(\.primary)
+    let primaryIDs = keys.primaryIDs(columns)
+    guard StoredObject.valid(name), lite || (name.unicodeScalars.count <= 64 && !name.hasSuffix(" ")),
       !columns.isEmpty,
       Set(columns.map { $0.name.lowercased() }).count == columns.count,
       columns.allSatisfy({
-        !$0.name.trimmingCharacters(in: .whitespaces).isEmpty && !$0.name.contains("\0")
+        StoredObject.valid($0.name) && (lite || ($0.name.unicodeScalars.count <= 64 && !$0.name.hasSuffix(" ")))
       })
     else { throw PierError(L("design.names")) }
     var lines = [String]()
     for c in columns {
-      guard validType(c.type) else { throw PierError(L("design.invalidType", ["name": c.name])) }
-      if c.automatic
-        && (!c.value.isEmpty || !c.primary || keys.count != 1
-          || !(lite
-            ? ["INTEGER"] : ["INTEGER", "BIGINT", "SMALLINT", "INT", "MEDIUMINT", "TINYINT"])
-            .contains(c.type))
-      {
-        throw PierError(L("design.autoHint"))
-      }
-      var line = SQL.ident(c.name) + " " + c.type
-      if !lite {
-        if c.unsigned {
-          guard numericType(c.type) else {
-            throw PierError(L("design.invalidType", ["name": c.name]))
-          }
-          line += " UNSIGNED"
-        }
-        if !c.encoding.inherit {
-          guard characterType(c.type) else { throw PierError(L("options.notText")) }
-          line += " " + (try c.encoding.sql(using: server))
-        }
-      }
-      if c.automatic && lite {
-        line += " PRIMARY KEY AUTOINCREMENT"
-      } else {
-        if c.required || c.primary { line += " NOT NULL" }
-        if c.automatic { line += " AUTO_INCREMENT" }
-      }
-      if c.unique { line += " UNIQUE" }
-      if !c.value.isEmpty { line += " DEFAULT " + (try literal(c.value, lite: lite)) }
-      if !lite && !c.comment.isEmpty {
-        guard c.comment.unicodeScalars.count <= 1024 else {
-          throw PierError(L("options.badColumnComment"))
-        }
-        line += " COMMENT " + (try literal(c.comment, lite: false))
-      }
-      lines.append(line)
+      lines.append(try c.definition(primaryIDs: primaryIDs, lite: lite, server: server, keys: keys))
     }
-    if !keys.isEmpty && !(lite && keys.contains(where: \.automatic)) {
-      lines.append("PRIMARY KEY (" + keys.map { SQL.ident($0.name) }.joined(separator: ", ") + ")")
+    if !primary.isEmpty && !(lite && primary.contains(where: \.automatic)) {
+      lines.append("PRIMARY KEY (" + primary.map { SQL.ident($0.name) }.joined(separator: ", ") + ")")
     }
     if !lite && !options.nextID.isEmpty && !columns.contains(where: \.automatic) {
       throw PierError(L("options.notPrimary"))
+    }
+    if !keys.isEmpty {
+      let target = TableShape(database: database, table: name, lite: lite, view: false)
+      lines += try keys.inlineDeclarations(target, columns: columns)
     }
     let clauses = lite ? [] : try options.clauses(server: server)
     let suffix = clauses.isEmpty ? "" : "\n" + clauses.joined(separator: " ")
@@ -157,10 +169,13 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
   var conditions = [(NSPopUpButton, NSPopUpButton, NSTextField)]()
   var columns = [NSButton]()
   let join = popup(["AND", "OR"])
-  let fields: [String]
+  let baseFields: [String]
+  private(set) var fields: [String]
+  private(set) var links = [QueryPlan.Link]()
   let shape: TableShape
   init(_ shape: TableShape, fields: [String]) {
     self.fields = fields
+    self.baseFields = fields
     self.shape = shape
     order = popup([L("design.noSort")] + fields)
     super.init()
@@ -174,14 +189,7 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
     noneShown.box(457, 0, 135, 28)
     toolbar.add(search, stats, allShown, noneShown)
     form.row("", toolbar)
-    for name in fields {
-      let b = NSButton(checkboxWithTitle: name, target: self, action: #selector(updateCount))
-      b.toolTip = name
-      b.cell?.lineBreakMode = .byTruncatingMiddle
-      list.add(b)
-      columns.append(b)
-    }
-    filterColumns()
+    replaceLinks([])
     let pane = scrollPane(list, horizontal: false)
     pane.borderType = .bezelBorder
     form.row("", pane, height: 112)
@@ -225,6 +233,31 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
       self.updateRows()
     }
   }
+  func replaceLinks(_ value: [QueryPlan.Link]) {
+    links = value
+    fields = QueryPlan(shape: shape, columns: baseFields, links: links).choices
+    while columns.count > fields.count { columns.removeLast().removeFromSuperview() }
+    for (i, name) in fields.enumerated() {
+      if i >= columns.count {
+        let b = NSButton(checkboxWithTitle: name, target: self, action: #selector(updateCount))
+        b.cell?.lineBreakMode = .byTruncatingMiddle
+        list.add(b)
+        columns.append(b)
+      }
+      columns[i].title = name
+      columns[i].toolTip = name
+    }
+    func update(_ menu: NSPopUpButton, empty: String) {
+      let selection = menu.indexOfSelectedItem
+      menu.removeAllItems()
+      menu.addItems(withTitles: [empty] + fields)
+      menu.selectItem(at: (0...fields.count).contains(selection) ? selection : 0)
+    }
+    update(order, empty: L("design.noSort"))
+    for (column, _, _) in conditions { update(column, empty: L("design.none")) }
+    filterColumns()
+  }
+
   func controlTextDidChange(_ n: Notification) { filterColumns() }
   func setShown(_ state: NSControl.StateValue) {
     for b in columns where !b.isHidden { b.state = state }
@@ -255,7 +288,7 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
   }
   func addCondition() {
     let column = popup([L("design.none")] + fields)
-    let op = popup(["=", "!=", "<", "<=", ">", ">=", "LIKE", "IS NULL", "IS NOT NULL"])
+    let op = popup(QueryPlan.Predicate.operations)
     let input = field()
     op.target = self
     op.action = #selector(changeOperator(_:))
@@ -297,31 +330,23 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
       input.setAccessibilityLabel(L("ui.value"))
     }
   }
-  func sql() throws -> String {
-    guard let n = Int(limit.stringValue), (1...100000).contains(n) else {
-      throw PierError(L("design.limitError"))
+  func sql(groups: [QueryPlan.Projection] = [], extra: [QueryPlan.Order] = []) throws -> String {
+    guard let n = Int(limit.stringValue) else { throw PierError(L("design.limitError")) }
+    var plan = QueryPlan(shape: shape, columns: baseFields, links: links)
+    plan.selected = columns.indices.filter { columns[$0].state == .on }
+    plan.predicates = conditions.compactMap { column, operation, input -> QueryPlan.Predicate? in
+      guard column.indexOfSelectedItem > 0, let symbol = operation.titleOfSelectedItem else { return nil }
+      return .init(column: column.indexOfSelectedItem - 1, operation: symbol, value: input.stringValue)
     }
-    let names = columns.enumerated().filter { $0.element.state == .on }.map {
-      SQL.ident(fields[$0.offset])
-    }
-    var sql =
-      "SELECT " + (names.isEmpty ? "*" : names.joined(separator: ", ")) + "\nFROM " + shape.target
-    let filters = conditions.compactMap { (column, op, input) -> String? in
-      guard column.indexOfSelectedItem > 0, let symbol = op.titleOfSelectedItem else { return nil }
-      let left = SQL.ident(fields[column.indexOfSelectedItem - 1]) + " " + symbol
-      return symbol.hasSuffix("NULL")
-        ? left : left + " " + SQL.literal(input.stringValue, lite: shape.lite)
-    }
-    if !filters.isEmpty {
-      sql +=
-        "\nWHERE " + filters.joined(separator: join.indexOfSelectedItem == 0 ? " AND " : " OR ")
-    }
+    plan.matchAny = join.indexOfSelectedItem == 1
+    plan.groups = groups
     if order.indexOfSelectedItem > 0 {
-      sql +=
-        "\nORDER BY " + SQL.ident(fields[order.indexOfSelectedItem - 1])
-        + (direction.indexOfSelectedItem == 0 ? " ASC" : " DESC")
+      plan.orders.append(.init(column: order.indexOfSelectedItem - 1,
+        descending: direction.indexOfSelectedItem == 1))
     }
-    return sql + "\nLIMIT \(n);"
+    plan.orders += extra
+    plan.limit = n
+    return try plan.statement()
   }
 }
 
@@ -338,16 +363,17 @@ extension Workspace {
     guard let owner, let tab = current, owner.active === self,
       owner.permits("menu.designer"), window?.attachedSheet == nil else { return }
     if let existing = owner.toolsOpen.first(where: { $0.source === tab && $0.identifier?.rawValue == "createTable" }) {
-      existing.makeKeyAndOrderFront(nil)
+      existing.displayTool()
       return
     }
     let designer = TableDesigner(database: database, lite: profile.lite)
     designer.destination = TableTarget(self)
     designer.panel.identifier = .init("createTable")
     designer.panel.title = L("tableChange.createTitle") + " · " + profile.str("name") + " / " + database
-    designer.panel.present(in: owner, for: tab, retaining: designer,
+    designer.panel.workTitle = L("tableChange.createTitle") + " · " + database
+    designer.panel.present(in: owner, for: tab, retaining: designer, page: .design,
                            cancel: { [weak designer] in designer?.dismiss() })
-    designer.panel.makeFirstResponder(designer.tableName)
+    designer.panel.focus(designer.tableName)
     if !profile.lite { designer.loadOptions(self) }
   }
   func composeQuery(search: Bool = false, filter: Bool = false) {
@@ -355,10 +381,13 @@ extension Workspace {
       notice(L("ui.select_a_table_first"))
       return
     }
+    guard let origin = current else { return }
+    let anchor = selectedPage
     let source = shape.target
     hint.stringValue = L("structure.read", ["name": shape.table])
     metadata(columnSQL(shape.table)) { [weak self] rows in
-      guard let self, self.owner?.active === self, self.shape?.target == source else { return }
+      guard let self, self.owner?.active === self, self.current === origin,
+        self.selectedPage === anchor, SQL.sameName(self.shape?.target, source) else { return }
       self.hint.stringValue = source
       let fields = rows.compactMap { $0.first as? String }
       guard !fields.isEmpty else {
@@ -374,25 +403,7 @@ extension Workspace {
           sql: shape.search(value, fields: fields), title: L("menu.dataSearch"),
           draft: true)
       } else {
-        let builder = QueryComposer(shape, fields: fields)
-        if filter { builder.limit.stringValue = "1000" }
-        let dialog = FormDialog(filter ? L("ui.filter_rows") : L("menu.builder"),
-          source + "\n" + L("design.choices"), confirm: L("design.sql"),
-          content: builder.form, defaultAction: true, tool: true, resizable: true)
-        dialog.panel.initialFirstResponder = builder.search
-        let revision = self.profile.num("revision")
-        dialog.submit = { [weak self, weak tab = self.current, weak dialog] in
-          guard let self, let tab, self.current === tab, self.owner?.active === self,
-            self.profile.num("revision") == revision, SQL.sameName(self.database, shape.database)
-          else { notice(L("structure.changed")); return }
-          do {
-            let sql = try builder.sql()
-            dialog?.finish(.OK)
-            self.newTab(sql: sql, title: shape.table, draft: true)
-          } catch { notice(error.localizedDescription) }
-        }
-        dialog.present(in: self, retaining: dialog)
-        dialog.panel.makeFirstResponder(builder.search)
+        QueryBuilderPage(self, shape, fields: fields, filter: filter).present()
       }
     }
   }

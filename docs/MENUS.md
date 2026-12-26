@@ -2,9 +2,12 @@
 
 本页列出简体中文和英文界面的常用命令。⌘ 表示 Command，⌥ 表示 Option，⇧ 表示 Shift，⌃ 表示 Control。表中「—」表示菜单没有显示默认快捷键。自定义以后以「设置 → 快捷键」为准。
 
-- **连接与查询**　⌘N 打开新窗口，⇧⌘K 新建连接，⌘T 在当前连接下新建查询。⌘R 优先执行选区，没有选区时执行光标所在语句。⇧⌘R 运行全文。
-- **定位**　⌘1 到 ⌘8 切换连接，⌘9 定位最后一个连接。再按住 ⌥ 可切换下方的结果标签。用 ⌃⌘B、⌃⌘E、⌃⌘R 在对象树、编辑器和结果之间移动焦点。
-- **表格**　「结果」保留 SQL 的返回值。「表数据」单独浏览当前表或视图。前者支持当前页排序，后者按整表排序，按住 ⌘ 点按列标题可以增加排序条件。
+- **查看当前按键**　主菜单右侧显示主快捷键。将指针停在菜单项或按钮上可查看当前按键及可用的兼容键。改键或清除后提示立即更新。对话框中的回车和 Esc 由当前对话框处理。
+- **补全**　输入两个字符后短暂停顿，或按 ⌘J。关闭自动提示后仍可手动补全。⌃空格是兼容键，输入法可能优先响应。在编辑器内输入 ⌥. 保留键盘布局原有行为。
+- **连接与查询**　⌘N 打开新窗口，⇧⌘K 新建连接，⌘T 在当前连接下新建查询。⇧⌘N 使用当前工作区的参数新开连接。右键已保存的连接标签选「重新连接」，只将该工作区切换到最新收藏；快速连接可选「另存为连接…」。焦点在 SQL 编辑器时，⌘R 优先执行选区，没有选区时执行光标所在语句。⇧⌘R 运行全文。
+- **局部刷新**　在表数据、表结构、DDL 或信息区域按 ⌘R 从数据库重读当前对象。普通查询结果不重跑 SQL。可在设置中单独更改「刷新当前视图」。顶部工具栏的刷新按钮、⌥⌘R 和 F5 刷新对象树。
+- **定位**　连按两次 Shift 或按 ⇧⌘P 搜索命令和当前窗口的工作页。可在「设置 → 快捷键」中单独关闭双按 Shift。⇧⌘T 重新打开可恢复的标签页。⌘1 到 ⌘8 切换连接，⌘9 定位最后一个连接。再按住 ⌥ 可切换下方的结果标签。用 ⌃⌘B、⌃⌘E、⌃⌘R 在对象树、编辑器和结果之间移动焦点。
+- **表格**　「结果」保留 SQL 的返回值。「表数据」单独浏览当前表或视图。「结果」可以对当前页排序，也能筛选、排序已缓存的结果。「表数据」按整表查询，按住 ⌘ 点按列标题可以增加排序条件。
 - **导入**　在「文件 → 导入与导出连接」中选择本机收藏或连接文件。如何处理重复项和可选的密码迁移，见[连接管理](CONNECTION_LIBRARY.md)。
 
 ## 主菜单
@@ -14,45 +17,54 @@
 | 中文路径 | English path | 默认快捷键 |
 | --- | --- | --- |
 | SQLPier › 设置… | SQLPier › Settings… | ⌘, |
-| SQLPier › 收起至菜单栏 | SQLPier › Hide to Menu Bar | — |
+| SQLPier › 收起至菜单栏 | SQLPier › Hide in Menu Bar | — |
 | SQLPier › 退出 SQLPier | SQLPier › Quit SQLPier | ⌘Q |
-| 文件 › 新窗口 | File › New window | ⌘N |
+| 文件 › 新窗口 | File › New Window | ⌘N |
 | 文件 › 连接 | File › Connect | ⌘K |
-| 文件 › 新建连接 | File › New connection | ⇧⌘K |
+| 文件 › 新建连接 | File › New Connection | ⇧⌘K |
+| 文件 › 使用当前设置新建连接 | File › New Connection with Current Settings | ⇧⌘N |
 | 文件 › 导入与导出连接 › 选择连接文件… | File › Import & Export Connections › Choose Connection File… | — |
 | 文件 › 导入与导出连接 › 导出连接… | File › Import & Export Connections › Export Connections… | — |
 | 文件 › 导入与导出连接 › 在 Finder 中显示连接文件 | File › Import & Export Connections › Show Connections in Finder | — |
-| 文件 › 新建查询 | File › New query | ⌘T |
+| 文件 › 新建查询 | File › New Query | ⌘T |
 | 文件 › 打开 SQL | File › Open SQL | ⌘O |
+| 文件 › 执行 SQL 文件… | File › Run SQL File… | — |
 | 文件 › 保存 SQL | File › Save SQL | ⌘S |
-| 文件 › 关闭工作页 | File › Close tab | ⌘W |
-| 文件 › 关闭窗口 | File › Close window | ⇧⌘W |
-| 文件 › 使用当前设置新建连接 | File › New Connection with Current Settings | ⇧⌘N |
-| 文件 › 重命名标签页… | File › Rename Tab… | ⌥⌘L |
 | 文件 › SQL 另存为… | File › Save SQL As… | ⌥⌘S |
 | 文件 › 工作会话 › 保存工作会话… | File › Workspaces › Save Workspace… | ⇧⌘S |
 | 文件 › 工作会话 › 打开工作会话… | File › Workspaces › Open Workspace… | ⇧⌘O |
+| 文件 › 重命名标签页… | File › Rename Tab… | ⌥⌘L |
+| 文件 › 固定标签页 | File › Pin Tab | — |
+| 文件 › 将标签移至新窗口 | File › Move Tab to New Window | — |
+| 文件 › 重新打开关闭的标签页 | File › Reopen Closed Tab | ⇧⌘T |
+| 文件 › 关闭工作页 | File › Close Tab | ⌘W |
+| 文件 › 关闭窗口 | File › Close Window | ⇧⌘W |
 
 ### 编辑与收藏
 
 | 中文路径 | English path | 默认快捷键 |
 | --- | --- | --- |
-| 编辑 › 连同列名复制 | Edit › Copy with column names | ⇧⌘C |
+| 编辑 › 连同列名复制 | Edit › Copy with Column Names | ⇧⌘C |
 | 编辑 › 复制所选整行 | Edit › Copy Entire Selected Rows | ⌃⌘C |
+| 编辑 › 复制为 Markdown 表格 | Edit › Copy as Markdown Table | — |
+| 编辑 › 复制查询报告为 Markdown… | Edit › Copy Query Report as Markdown… | — |
+| 编辑 › 复制并合并多余空白 | Edit › Copy with Normalized Whitespace | ⌥⇧⌘C |
 | 编辑 › 查找 | Edit › Find | ⌘F |
-| 编辑 › 补全 | Edit › Complete | ⌥. |
-| 编辑 › 刷新对象浏览器 | Edit › Refresh Object Browser | — |
-| 编辑 › 全部折叠 | Edit › Collapse All | — |
 | 编辑 › 查找下一个 | Edit › Find Next | ⌘G |
 | 编辑 › 查找与替换… | Edit › Find and Replace… | ⌥⌘F |
 | 编辑 › 跳转到行… | Edit › Go to Line… | ⌘L |
-| 编辑 › 复制并合并多余空白 | Edit › Copy with Normalized Whitespace | ⌥⇧⌘C |
+| 编辑 › 补全 | Edit › Complete | ⌘J |
 | 编辑 › 注释行 | Edit › Comment Lines | ⌘/ |
 | 编辑 › 取消注释 | Edit › Uncomment Lines | ⇧⌘/ |
-| 编辑 › 上一个查询标签页 | Edit › Previous Query Tab | ⇧⌘[ |
-| 编辑 › 下一个查询标签页 | Edit › Next Query Tab | ⇧⌘] |
-| 收藏夹 › 收藏查询… | Favorites › Query favorites… | ⇧⌘B |
-| 收藏夹 › 本页查询历史 | Favorites › Query history | ⌥⌘Y |
+| 编辑 › 刷新对象浏览器 | Edit › Refresh Object Browser | — |
+| 编辑 › 全部折叠 | Edit › Collapse All | — |
+| 编辑 › 上一个标签页 | Edit › Previous Tab | ⇧⌘[ |
+| 编辑 › 下一个标签页 | Edit › Next Tab | ⇧⌘] |
+| 编辑 › 搜索命令… | Edit › Find a Command… | ⇧⌘P |
+| 收藏夹 › 管理收藏查询… | Favorites › Manage Favorite Queries… | ⇧⌘B |
+| 收藏夹 › 本页查询历史 | Favorites › Query History for This Tab | ⌥⌘Y |
+| 收藏夹 › 添加到收藏… | Favorites › Add to Favorites… | — |
+| 收藏夹 › 插入收藏… | Favorites › Insert Favorite… | — |
 
 ### 数据库与表
 
@@ -60,42 +72,47 @@
 | --- | --- | --- |
 | 数据库 › 连接 | Database › Connect | — |
 | 数据库 › 断开当前连接 | Database › Disconnect | — |
-| 数据库 › 在新窗口打开连接 | Database › Open connection in new window | — |
+| 数据库 › 在新窗口打开连接 | Database › Open Connection in New Window | — |
 | 数据库 › 创建数据库… | Database › Create Database… | — |
-| 数据库 › 新建表 | Database › Create table | — |
+| 数据库 › 新建表 | Database › Create Table | — |
 | 数据库 › 导出结构为 HTML… | Database › Export Schema as HTML… | ⌥⇧⌘S |
 | 数据库 › 表关系图… | Database › Table Relationships… | — |
 | 表 › 浏览表数据 | Table › Browse | ⌥⌘B |
+| 表 › 在独立标签打开表 | Table › Open Table in a Separate Tab | — |
 | 表 › 表结构 | Table › Table Structure | ⌥⌘I |
+| 表 › 索引 | Table › Indexes | ⇧⌘I |
 | 表 › 查看建表语句 | Table › Show CREATE Statement | — |
 | 表 › 复制建表语句 | Table › Copy CREATE Statement | ⌥⌘C |
-| 表 › 数据操作 | Table › Edit rows | — |
-| 表 › 导入 CSV… | Table › Import CSV… | — |
-| 表 › 导出结果 | Table › Export results | ⇧⌘E |
-| 表 › 在独立标签打开表 | Table › Open Table in a Separate Tab | — |
+| 表 › 数据操作 | Table › Edit Rows | — |
+| 表 › 导入数据… | Table › Import Data… | — |
+| 表 › 导出结果… | Table › Export Results… | ⇧⌘E |
 | 表 › 修改表… | Table › Alter Table… | — |
-| 表 › 列与索引 › 索引 | Table › Columns and Indexes › Indexes | ⇧⌘I |
-| 表 › 列与索引 › 建立索引 | Table › Columns and Indexes › Create index | — |
-| 表 › 筛选数据 | Table › Filter rows | — |
+| 表 › 结构工具 › 建立索引 | Table › Structure Tools › Create Index | — |
+| 表 › 筛选数据 | Table › Filter Rows | — |
+| 表 › 重命名表… | Table › Rename Table… | — |
+| 表 › 管理表 › 检查表 | Table › Manage Table › Check Table | — |
+| 表 › 管理表 › 清空表… | Table › Manage Table › Empty Table… | — |
+| 表 › 管理表 › 删除表… | Table › Manage Table › Drop Table… | — |
 
 ### 查询与事务
 
 | 中文路径 | English path | 默认快捷键 |
 | --- | --- | --- |
-| 查询 › 执行当前语句或选区 | Query › Run selection or current | ⌘R |
-| 查询 › 运行全部 | Query › Run all | ⇧⌘R |
+| 查询 › 执行选区或当前语句 | Query › Run Selection or Current Statement | ⌘R |
+| 查询 › 运行全部 | Query › Run All | ⇧⌘R |
 | 查询 › 停止 | Query › Stop | ⌘. |
-| 查询 › 回读查询状态 | Query › Check query status | — |
-| 查询 › 刷新 | Query › Refresh | ⌥⌘R |
+| 查询 › 回读查询状态 | Query › Check Query Status | — |
+| 查询 › 刷新当前视图 | Query › Refresh Current View | ⌘R |
+| 查询 › 刷新对象浏览器 | Query › Refresh Object Browser | ⌥⌘R |
 | 查询 › 执行计划 | Query › Explain | ⌥⌘E |
-| 查询 › 格式化 | Query › Format | ⇧⌘F |
-| 查询 › 对象搜索 | Query › Find object | ⌘P |
-| 查询 › 查找数据库… | Query › Find Database… | ⌥⌘P |
 | 查询 › 查询性能分析 | Query › Query Profiler | — |
 | 查询 › 自动采集当前标签的查询性能 | Query › Auto Profile This Tab | — |
-| 事务 › 开始事务 | Transactions › Start transaction | — |
-| 事务 › 提交事务 | Transactions › Commit transaction | — |
-| 事务 › 回滚事务 | Transactions › Roll back transaction | — |
+| 查询 › 格式化 | Query › Format | ⇧⌘F |
+| 查询 › 对象搜索 | Query › Find Object | ⌘P |
+| 查询 › 查找数据库… | Query › Find Database… | ⌥⌘P |
+| 事务 › 开始事务 | Transactions › Start Transaction | — |
+| 事务 › 提交事务 | Transactions › Commit Transaction | — |
+| 事务 › 回滚事务 | Transactions › Roll Back Transaction | — |
 
 ### 界面与工具
 
@@ -104,26 +121,37 @@
 | 视图 › 对象树 | View › Sidebar | ⇧⌘1 |
 | 视图 › 结果区 | View › Results | ⇧⌘2 |
 | 视图 › 编辑器 | View › Editor | ⇧⌘3 |
+| 视图 › 聚焦对象树 | View › Focus Object Browser | ⌃⌘B |
+| 视图 › 聚焦 SQL 编辑器 | View › Focus SQL Editor | ⌃⌘E |
+| 视图 › 聚焦结果区 | View › Focus Results | ⌃⌘R |
+| 视图 › 切换网格或文本 | View › Switch Between Grid and Text | ⌃⌘L |
+| 视图 › 字段查看器 | View › Inspect Field | ⌃⌘I |
 | 视图 › 工具栏 › 仅图标 | View › Toolbar › Icons Only | — |
 | 视图 › 工具栏 › 图标与文字 | View › Toolbar › Icons and Text | — |
 | 视图 › 工具栏 › 自定义工具栏… | View › Toolbar › Customize Toolbar… | — |
-| 视图 › 移动焦点 › 聚焦对象树 | View › Move Focus › Focus Object Browser | ⌃⌘B |
-| 视图 › 移动焦点 › 聚焦 SQL 编辑器 | View › Move Focus › Focus SQL Editor | ⌃⌘E |
-| 视图 › 移动焦点 › 聚焦结果区 | View › Move Focus › Focus Results | ⌃⌘R |
-| 视图 › 切换网格或文本 | View › Switch Between Grid and Text | ⌃⌘L |
-| 视图 › 字段查看器 | View › Inspect field | ⌃⌘I |
+| 工具 › 数据库版本 | Tools › Database Version | — |
 | 工具 › 进程列表 | Tools › Process List | — |
+| 工具 › 服务器变量 | Tools › Server Variables | — |
+| 工具 › 服务器状态 | Tools › Server Status | — |
+| 工具 › 当前账户授权 | Tools › My Grants | — |
+| 工具 › 存储引擎 | Tools › Storage Engines | — |
+| 工具 › 字符集 | Tools › Character Sets | — |
+| 工具 › 排序规则 | Tools › Collations | — |
+| 工具 › 数据库文件 | Tools › Database Files | — |
+| 工具 › SQLite 编译选项 | Tools › SQLite Compile Options | — |
+| 工具 › 历史 | Tools › History | — |
+| 工具 › 信息 | Tools › Info | — |
 | 工具 › 字体设置… | Tools › Fonts… | — |
 | 工具 › 自定义快捷键… | Tools › Keyboard Shortcuts… | — |
 | 工具 › 语言… | Tools › Language… | — |
-| 工具 › MCP 服务 | Tools › MCP service | — |
+| 工具 › MCP 服务 | Tools › MCP Service | — |
 | 高级工具 › 查询构建器… | Power Tools › Query Builder… | — |
 | 高级工具 › 表设计器… | Power Tools › Table Designer… | — |
 | 高级工具 › 搜索表数据… | Power Tools › Search Table Data… | — |
 | 高级工具 › 表关系图… | Power Tools › Table Relationships… | — |
 | 高级工具 › 比较表结构… | Power Tools › Compare Table Structures… | — |
-| 高级工具 › 分屏 | Power Tools › Compare | — |
-| 高级工具 › 比较两页结果 | Power Tools › Compare both results | — |
+| 高级工具 › 分屏 | Power Tools › Split View | — |
+| 高级工具 › 比较两侧数据… | Power Tools › Compare Data Pages… | — |
 | 窗口 › 切换连接 › 第 1 个连接 | Window › Switch Connection › Connection 1 | ⌘1 |
 | 窗口 › 切换连接 › 最后一个连接 | Window › Switch Connection › Last Connection | ⌘9 |
 | 窗口 › 切换结果标签 › 第 1 个结果标签 | Window › Switch Result Tab › Result Tab 1 | ⌥⌘1 |
@@ -133,7 +161,13 @@
 
 ## 右键菜单
 
-命令取决于当前对象类型、选区和读写权限。下表给出了常用入口的查找位置。对网格执行操作前，请先核对选区和命令的作用范围。
+命令取决于当前对象类型、选区和读写权限。右击表选择「表结构」即可查看字段并按权限编辑；索引、外键、触发器在同一页内切换。右击可写的基表时可直接选择「重命名表…」，清空和删除操作在「管理表」中。表级操作见「表数据」标签，固定、隐藏和恢复列布局请右击列头。对网格执行操作前，请先核对选区和命令的作用范围。
+
+右击连接列表空白处，可直接新建、导入或导出连接。右击已保存的连接，可直接打开、测试、编辑或复制该连接，导入和导出收在「连接管理」中。
+
+右击结果中的单元格或矩形选区，可直接复制选区及列名。选中整行或右击行号时，同一位置改为复制整行及列名。要在保留选区的情况下复制整行及列名，请打开「更多复制选项」。复制为 Markdown 表格可直接从右键菜单执行。需要跨页复制时，展开「复制全部结果」即可选择格式。结果被截断时，此入口不可用。
+
+「将标签移至新窗口」始终位于标签右键菜单首层。只有一个移动方向或一种批量关闭方式可用时，菜单直接显示该命令。下表列出多标签场景。
 
 | 位置 | 中文命令 | English command |
 | --- | --- | --- |
@@ -141,43 +175,54 @@
 | 对象树 | 精确统计行数 | Count Rows Exactly |
 | 对象树 | 在新标签页打开表 | Open Table in New Tab |
 | 对象树 | 表结构 | Table Structure |
+| 对象树 | 索引 | Indexes |
+| 对象树 | 重命名表… | Rename Table… |
 | 对象树 | 复制建表语句 | Copy CREATE Statement |
-| 对象树 | 复制完整名称 | Copy qualified name |
-| 对象树 | 建立索引 | Create index |
+| 对象树 | 复制完整名称 | Copy Qualified Name |
+| 对象树 | 查看建表语句 | Show CREATE Statement |
+| 对象树 | 生成 SQL › 查询构建器… | Generate SQL › Query Builder… |
+| 对象树 | 生成 SQL › 搜索表数据… | Generate SQL › Search Table Data… |
+| 对象树 | 表工具 › 表关系图… | Table Tools › Table Relationships… |
+| 对象树 | 管理表 › 建立索引 | Manage Table › Create Index |
+| 对象树 | 管理表 › 复制表… | Manage Table › Duplicate Table… |
 | 对象树 | 刷新对象浏览器 | Refresh Object Browser |
 | 查询结果 | 复制单元格 | Copy Cell |
 | 查询结果 | 复制整行 | Copy Entire Row |
-| 查询结果 | 更多复制选项 › 复制整行及列名 | More Copy Options › Complete Rows with Column Names |
-| 查询结果 | 更多复制选项 › 复制为 › 复制 IN 列表 | More Copy Options › Copy as › Copy IN list |
+| 查询结果 | 复制整行及列名 | Copy Entire Rows with Column Names |
+| 查询结果 | 复制为 Markdown 表格 | Copy as Markdown Table |
+| 查询结果 | 复制查询报告为 Markdown… | Copy Query Report as Markdown… |
+| 查询结果 | 更多复制选项 › 复制 IN 列表 | More Copy Options › Copy IN List |
 | 查询结果 | 按此列筛选结果 › 等于 | Filter Result by This Column › Equals |
 | 查询结果 | 当前页排序 › 升序 | Sort This Page › Ascending |
-| 查询标签 | 新建查询 | New query |
-| 查询标签 | 复制标签页 | Duplicate tab |
+| 查询标签 | 新建查询 | New Query |
+| 查询标签 | 固定标签页 | Pin Tab |
+| 查询标签 | 将标签移至新窗口 | Move Tab to New Window |
+| 查询标签 | 复制标签页 | Duplicate Tab |
 | 查询标签 | 重命名标签页… | Rename Tab… |
 | 查询标签 | 保存 SQL… | Save SQL… |
 | 查询标签 | 复制 SQL | Copy SQL |
-| 查询标签 | 关闭其他标签页 | Close other tabs |
-| 查询标签 | 关闭右侧标签页 | Close tabs to the right |
-| 连接标签 | 在新窗口打开连接 | Open connection in new window |
+| 查询标签 | 批量关闭 › 关闭其他标签页 | Close Multiple Tabs › Close Other Tabs |
+| 查询标签 | 批量关闭 › 关闭右侧标签页 | Close Multiple Tabs › Close Tabs to the Right |
+| 连接标签 | 在新窗口打开连接 | Open Connection in New Window |
 | 连接标签 | 断开当前连接 | Disconnect |
-| SQL 编辑器 | 执行当前语句或选区 | Run selection or current |
-| SQL 编辑器 | 运行全部 | Run all |
+| SQL 编辑器 | 执行选区或当前语句 | Run Selection or Current Statement |
+| SQL 编辑器 | 运行全部 | Run All |
 | SQL 编辑器 | 执行计划 | Explain |
 | SQL 编辑器 | 格式化 | Format |
 | SQL 编辑器 | 补全 | Complete |
-| SQL 编辑器 | 添加到收藏… | Add to Favorites… |
-| SQL 编辑器 | 本页查询历史 | Query history |
+| SQL 编辑器 | 收藏夹 › 添加到收藏… | Favorites › Add to Favorites… |
+| SQL 编辑器 | 本页查询历史 | Query History for This Tab |
 | 表数据标签 | 刷新预览 | Refresh Preview |
 | 表数据标签 | 复制全部预览行 | Copy All Preview Rows |
 | 表数据标签 | 在独立标签打开表 | Open Table in a Separate Tab |
 | 信息标签 | 显示此页 | Show Tab |
-| 表数据网格 | 字段查看器 | Inspect field |
-| 表数据网格 | 修改单元格 | Edit cell |
+| 表数据网格 | 字段查看器 | Inspect Field |
+| 表数据网格 | 修改单元格 | Edit Cell |
 | 表数据网格 | 设置字段值 › 设为 NULL… | Set Field Value › Set to NULL… |
 | 表数据网格 | 设置字段值 › 设为空字符串… | Set Field Value › Set to Empty String… |
-| 表数据网格 | 新增行 | Insert row |
-| 表数据网格 | 复制为新行 | Duplicate row |
-| 表数据网格 | 删除选中行 | Delete selected rows |
+| 表数据网格 | 数据操作 › 新增行 | Row Actions › Insert Row |
+| 表数据网格 | 数据操作 › 复制为新行 | Row Actions › Duplicate Row |
+| 表数据网格 | 数据操作 › 删除选中行 | Row Actions › Delete Selected Rows |
 | 表数据网格 | 按当前值筛选 › 等于 | Filter by This Value › Equals |
 | 表数据网格 | 按字段筛选… | Filter by Column… |
 | 表数据网格 | 整表排序 › 升序 | Sort Entire Table › Ascending |
@@ -187,4 +232,4 @@
 
 按[贡献指南](../CONTRIBUTING.md)生成中英文菜单快照后运行 `python3 scripts/menu_coverage.py target/ui-snapshots`。检查器只核对本页声明的主菜单路径、默认按键与右键命令。系统服务和包含数据内容的动态菜单不收录。
 
-快照中的右键命令没有记录点击位置。位置、可用状态、快捷键分发及操作结果仍需在对应场景中验证。详细进度见[开发计划](PLAN.md)中的 D10、D26 和 E16。
+快照中的右键命令没有记录点击位置。位置、可用状态、快捷键分发及操作结果仍需在对应场景中验证。验证范围见[功能索引](PLAN.md)中的 D10、D26 和 E16。

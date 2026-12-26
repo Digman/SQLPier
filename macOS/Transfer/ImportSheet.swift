@@ -5,7 +5,7 @@ extension MainWindow {
   func importCSV() {
     guard let window, window.attachedSheet == nil, let active else { return }
     let dialog = NSOpenPanel()
-    dialog.allowedContentTypes = [.commaSeparatedText, .tabSeparatedText, .plainText]
+    dialog.allowedContentTypes = [.commaSeparatedText, .tabSeparatedText, .json, .xml, .plainText]
     dialog.beginSheetModal(for: window) { [weak self, weak active] response in
       guard response == .OK, let self, let ws = active, self.active === ws,
         let url = dialog.url
@@ -15,25 +15,38 @@ extension MainWindow {
   }
 
   func openImport(_ url: URL) {
+    guard let window, window.attachedSheet == nil, let ws = active, let tab = ws.current else { return }
+    if url.pathExtension.lowercased() == "sql" { runScript(url); return }
+    do {
+      let sheet = ImportSheet(ws, input: try TransferFile(url))
+      importSheet = sheet
+      sheet.panel.present(in: self, for: tab, retaining: sheet, page: .transfer, cancel: { [weak sheet] in
+        sheet?.close()
+      }, finished: { [weak self, weak sheet] _ in
+        if self?.importSheet === sheet { self?.importSheet = nil }
+      })
+      sheet.start()
+    } catch { notice(L("ui.import_failed"), error.localizedDescription) }
+  }
+
+  func chooseScript() {
     guard let window, window.attachedSheet == nil, let ws = active else { return }
-    let db = ws.database
-    ResultRead(L("file.reading")).run(
-      in: window,
-      work: { _ in
-        try SQLDocument.readBytes(url, limit: 4 << 20, sizeError: "ui.csv_file_limit_is_4_mib")
-      }
-    ) { [weak self, weak ws, weak window] result in
-      guard let self, let ws, let window, self.active === ws, window.attachedSheet == nil,
-        SQL.sameName(ws.database, db), window.isVisible
-      else { return }
-      do {
-        let sheet = ImportSheet(ws, url: url, data: try result.get())
-        self.importSheet = sheet
-        window.beginSheet(sheet.panel) { [weak self] _ in self?.importSheet = nil }
-        sheet.start()
-      } catch { notice(L("ui.import_failed"), error.localizedDescription) }
+    let picker = NSOpenPanel()
+    picker.allowedContentTypes = [.plainText, UTType(filenameExtension: "sql") ?? .text]
+    picker.beginSheetModal(for: window) { [weak self, weak ws] reply in
+      guard reply == .OK, let self, let ws, self.active === ws, let url = picker.url else { return }
+      self.runScript(url)
     }
   }
+
+  func runScript(_ url: URL) {
+    guard let ws = active, window?.attachedSheet == nil else { return }
+    do {
+      let source = TransferSource(script: try TransferFile(url), encoding: .auto, lite: ws.profile.lite)
+      TransferPage(ws, source: source).show()
+    } catch { notice(L("ui.open_failed"), error.localizedDescription) }
+  }
+
 }
 
 /// One file snapshot and one target. Metadata reads are limited to the
@@ -43,7 +56,14 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
 {
   typealias Column = DelimitedImport.Column
   weak var workspace: Workspace?
-  let database: String, lite: Bool, data: Data
+  let database: String, lite: Bool
+  private let inputFile: TransferFile
+  private let format: ImportFormat
+  private var streaming: Bool { format == .delimited && inputFile.size >= 4 << 20 }
+  private var parseProgress: Progress?
+  private let rowTag = field("row")
+  private let rowTagLabel = label(L("dataRun.rowTag"), 11.5, .medium)
+  lazy var run = NSButton(title: L("dataRun.review"), target: self, action: #selector(review))
   private var reader: CatalogReader?, pending: Progress?
   private var sequence = 0
   private var schemaRevision = 0
@@ -69,7 +89,7 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
   private var suggested: [Node]?
   private var checkingTarget = false
   private var tables: [Node] { suggested ?? workspace?.nodes.first?.children ?? [] }
-  let panel = NSPanel(
+  let panel = ToolPanel(
     contentRect: .init(x: 0, y: 0, width: 888, height: 534),
     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
   let root = Panel(Design.canvas), header = Panel(Design.surface), side = Panel(Design.surface)
@@ -105,21 +125,23 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
   let message = label("", 11.5, .medium)
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(close))
   lazy var open = NSButton(title: L("file.draft"), target: self, action: #selector(draft))
-  init(_ ws: Workspace, url: URL, data: Data) {
+  init(_ ws: Workspace, input: TransferFile) {
+    let url = input.url
+    inputFile = input
+    format = ImportFormat(file: url)
     workspace = ws
     database = ws.database
-    self.data = data
     lite = ws.profile.lite
     policy = popup(DelimitedImport.Policy.allCases.map { $0.title(lite: ws.profile.lite) })
     super.init()
-    panel.title = L("file.import")
+    panel.title = format.title
     panel.isReleasedWhenClosed = false
     panel.contentMinSize = NSSize(width: 812, height: 484)
     panel.contentView = root
     title.stringValue = panel.title
     file.stringValue =
-      url.lastPathComponent + "   ·   "
-      + ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+      url.lastPathComponent + " · "
+      + ByteCountFormatter.string(fromByteCount: input.size, countStyle: .file)
     file.toolTip = file.stringValue
     file.lineBreakMode = .byTruncatingMiddle
     databaseLabel.stringValue = [ws.profile.str("name"), database].filter { !$0.isEmpty }.joined(
@@ -134,7 +156,19 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     side.edges = .maxXEdge
     footer.edges = .maxYEdge
     header.add(title, file, databaseLabel)
-    footer.add(message, cancel, open)
+    footer.add(message, cancel, open, run)
+    side.add(rowTag, rowTagLabel)
+    rowTag.isHidden = format != .xml
+    rowTagLabel.isHidden = rowTag.isHidden
+    rowTag.delegate = self
+    rowTag.setAccessibilityLabel(rowTagLabel.stringValue)
+    if format != .delimited {
+      for item: NSView in [encoding, delimiter, quote, nulls, headerRow, skip] { item.isHidden = true }
+      for item in labels.prefix(5) { item.isHidden = true }
+    }
+    run.isHidden = ws.profile.flag("readonly") || ws.profile.str("id") == "demo"
+    open.isHidden = streaming
+    panel.initialFirstResponder = target
     side.add(encoding, delimiter, quote, nulls, headerRow, skip, policy, help)
     for item in labels { side.addSubview(item) }
     root.add(
@@ -149,7 +183,7 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     target.target = self
     target.action = #selector(loadTarget)
     target.cell?.sendsActionOnEndEditing = true
-    if let shape = ws.shape, !shape.view {
+    if let shape = ws.browserShape, !shape.view {
       target.stringValue = shape.table
     } else if let first = tables.first {
       target.stringValue = first.title
@@ -174,9 +208,9 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
       control.target = self
       control.action = #selector(update)
     }
-    for item in [byName, byPosition, open, cancel] { item.bezelStyle = .rounded }
-    open.keyEquivalent = "\r"
-    cancel.keyEquivalent = "\u{1b}"
+    for item in [byName, byPosition, open, cancel, run] { item.bezelStyle = .rounded }
+    if !open.isHidden { open.useLocalKey("\r") }
+    cancel.useLocalKey("\u{1b}")
     table.style = .fullWidth
     table.allowsColumnReordering = false
     table.usesAlternatingRowBackgroundColors = true
@@ -198,7 +232,21 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     layout()
   }
 
+  private var formValues: [String] {
+    let choices = [encoding, delimiter, quote, nulls, policy].map { String($0.indexOfSelectedItem) }
+    return choices + [target.stringValue, skip.stringValue, rowTag.stringValue,
+                      String(headerRow.state.rawValue)]
+  }
+
   func start() {
+    let initial = formValues
+    panel.closeForm = { [weak self] in
+      guard let self else { return .clean }
+      if pending != nil || parsing || reader != nil || checkingTarget { return .busy }
+      let values = formValues
+      guard values != initial || manual != nil else { return .clean }
+      return .form(values + mapping.map { String($0 ?? -1) })
+    }
     loadTarget()
     parse()
   }
@@ -211,7 +259,10 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     file.box(18, 11, w * 0.58, 18)
     databaseLabel.box(w * 0.60, 21, w * 0.40 - 21, 20)
     footer.box(0, 0, w, 56)
-    let edge = DialogActions(width: w, centerY: 28).trailing([(cancel, 90), (open, 131)])
+    var actions: [(NSButton, CGFloat)] = [(cancel, 86)]
+    if !open.isHidden { actions.append((open, 131)) }
+    if !run.isHidden { actions.append((run, 142)) }
+    let edge = DialogActions(width: w, centerY: 28).trailing(actions)
     message.box(17, 19, edge - 17 - DialogActions.gap, 20)
     let height = h - 119
     side.box(0, 56, 269, height)
@@ -221,8 +272,17 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
       labels[i].box(16, y + 4, 92, 20)
       control.box(106, y, 148, 27)
     }
+    rowTagLabel.box(16, height - 38, 92, 20)
+    rowTag.box(106, height - 42, 148, 27)
     headerRow.box(17, height - 226, 239, 22)
-    help.box(17, 14, 235, height - 303)
+    if format == .delimited {
+      help.box(17, 14, 235, height - 303)
+    } else {
+      let y = height - (format == .xml ? 84 : 42)
+      labels[5].box(16, y + 4, 92, 20)
+      policy.box(106, y, 148, 27)
+      help.box(17, 14, 235, max(52, y - 29))
+    }
     let x: CGFloat = 286
     let width = w - x - 18
     targetLabel.box(x, h - 106, 87, 21)
@@ -253,7 +313,7 @@ extension ImportSheet {
     guard tables.indices.contains(i) else { return }
     let name = tables[i].title
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.panel.sheetParent != nil, self.target.indexOfSelectedItem == i else {
+      guard let self, self.panel.presented, self.target.indexOfSelectedItem == i else {
         return
       }
       self.target.stringValue = name
@@ -282,7 +342,7 @@ extension ImportSheet {
           }
         }
       }
-    } else if notification.object as? NSTextField === skip {
+    } else if notification.object as? NSTextField === skip || notification.object as? NSTextField === rowTag {
       sequence += 1
       let token = sequence
       parsing = true
@@ -291,7 +351,7 @@ extension ImportSheet {
       mapping = []
       update()
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-        guard let self, self.sequence == token, self.panel.sheetParent != nil else { return }
+        guard let self, self.sequence == token, self.panel.presented else { return }
         self.parse()
       }
     }
@@ -390,15 +450,28 @@ extension ImportSheet {
     guard pending == nil else { return }
     sequence += 1
     let token = sequence
-    let data = data
+    let file = inputFile, format = format, stream = streaming, tag = rowTag.stringValue
     let options = options
+    parseProgress?.cancel()
+    let progress = Progress(totalUnitCount: -1)
+    parseProgress = progress
     inputs = nil
     mapping = []
     parsing = true
     parseIssue = nil
     update()
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let result = Result { try DelimitedImport(data: data, options: options) }
+      let result = Result { () throws -> DelimitedImport in
+        if stream {
+          let reader = try DelimitedStream(file, options: options, progress: progress)
+          guard let input = try reader.next(limit: 100) else { throw PierError(L("file.noRows")) }
+          return input
+        }
+        let data = try file.smallData()
+        if progress.isCancelled { throw CancellationError() }
+        if format == .delimited { return try DelimitedImport(data: data, options: options) }
+        return DelimitedImport(structured: try StructuredRows.read(data, format: format, rowTag: tag))
+      }
       DispatchQueue.main.async { [weak self] in
         guard let self, token == self.sequence else { return }
         self.parsing = false
@@ -522,7 +595,9 @@ extension ImportSheet {
 
   @objc func update() {
     open.isEnabled = false
+    run.isEnabled = false
     let busy = pending != nil
+    rowTag.isEnabled = !busy
     for control: NSControl in [
       encoding, delimiter, quote, nulls, headerRow, skip, policy, target, mode, refresh,
     ] {
@@ -549,6 +624,7 @@ extension ImportSheet {
     case .ignore: help.stringValue = L("file.ignoreNote")
     case .replace: help.stringValue = L("file.replaceNote")
     }
+    if streaming { help.stringValue += "\n" + L(run.isHidden ? "dataRun.unavailable" : "dataRun.sample") }
     if preview, let inputs, inputs.names.count > 40 || inputs.rows.count > 100 {
       help.stringValue += "\n" + L("file.previewLimit")
     }
@@ -574,7 +650,9 @@ extension ImportSheet {
             "used": String(n), "skipped": String(mapping.count - n),
           ])
         if n < mapping.count { message.textColor = .systemOrange }
-        open.isEnabled = true
+        open.isEnabled = !open.isHidden
+        run.isEnabled = !run.isHidden
+        if streaming { message.stringValue = L("dataRun.prefix") + " · " + message.stringValue }
       } catch {
         message.stringValue = error.localizedDescription
         message.textColor = .systemRed
@@ -584,10 +662,25 @@ extension ImportSheet {
     }
   }
 
+  @objc func review() {
+    guard let ws = workspace, ws.owner?.active === ws, SQL.sameName(ws.database, database),
+      let inputs, SQL.sameName(tableName, target.stringValue), !run.isHidden, run.isEnabled,
+      panel.presented, pending == nil, !ws.profile.flag("readonly") else { return }
+    if let directory = ws.directory, directory.service.knownKind(tableName) != "table" {
+      forceReload()
+      return
+    }
+    let shape = TableShape(database: database, table: tableName, lite: lite, view: false)
+    let target = ImportTarget(shape: shape, columns: targets, mapping: mapping, policy: method)
+    let source = TransferSource(file: inputFile, target: target, input: inputs,
+      stream: streaming ? options : nil)
+    TransferPage(ws, source: source).show()
+  }
+
   @objc func draft() {
     guard let ws = workspace, ws.owner?.active === ws, SQL.sameName(ws.database, database),
       tableName.utf8.elementsEqual(target.stringValue.utf8), let inputs, open.isEnabled,
-      let parent = panel.sheetParent, pending == nil
+      let parent = panel.visibleWindow, panel.presented, pending == nil
     else { return }
     let directory = ws.directory
     if let directory, directory.service.knownKind(tableName) != "table" {
@@ -610,7 +703,7 @@ extension ImportSheet {
           mapping: mapping, policy: policy, progress: token)
       }
       DispatchQueue.main.async { [weak self, weak parent, weak ws] in
-        guard let self, let parent, self.panel.sheetParent === parent, self.pending === token else {
+        guard let self, let parent, self.panel.visibleWindow === parent, self.panel.presented, self.pending === token else {
           return
         }
         self.pending = nil
@@ -622,7 +715,7 @@ extension ImportSheet {
             throw PierError(L("file.stale"))
           }
           let sql = try result.get()
-          parent.endSheet(self.panel)
+          self.panel.finishTool()
           ws.newTab(sql: sql, title: L("ui.csv_import_preview"), draft: true)
         } catch {
           self.update()
@@ -638,6 +731,7 @@ extension ImportSheet {
     pending?.cancel()
     pending = nil
     clearTable()
-    panel.sheetParent?.endSheet(panel)
+    parseProgress?.cancel()
+    panel.finishTool()
   }
 }

@@ -1,6 +1,18 @@
 """Build the app's resource tree and native Apple localization bundles from JSON."""
-import json, pathlib, plistlib, shutil, sys
+import json, pathlib, plistlib, shutil, subprocess, sys
 source=pathlib.Path(__file__).resolve().parents[1]
+# Resolve the exact package Cargo used for the bundled helper and MCP server.
+manifest = source / "Cargo.toml"
+metadata = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--manifest-path", str(manifest), "--format-version", "1",
+    "--no-deps", "--locked", "--offline",
+]))
+package, = (p for p in metadata["packages"] if pathlib.Path(p["manifest_path"]).resolve() == manifest)
+version = package["version"]
+build = package["metadata"]["sqlpier"]["build"]
+if type(build) is not int or build < 1:
+    raise ValueError("Expected a positive integer for package.metadata.sqlpier.build")
+
 app=pathlib.Path(sys.argv[1])
 resources=app/"Contents"/"Resources"
 resources.mkdir(parents=True,exist_ok=True)
@@ -22,7 +34,7 @@ shutil.copyfile(source/"design-system"/"logo"/"icon-light.svg",resources/"BrandM
 identifier="app.sqlpier.desktop.uitests" if sys.argv[2:]==["--ui-tests"] else "app.sqlpier.desktop"
 metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdentifier=identifier,
               CFBundleExecutable="SQLPier",CFBundleIconFile="AppIcon.icns",CFBundleInfoDictionaryVersion="6.0",
-              CFBundlePackageType="APPL",CFBundleShortVersionString="0.5.0",CFBundleVersion="23",
+              CFBundlePackageType="APPL",CFBundleShortVersionString=version,CFBundleVersion=str(build),
               LSMinimumSystemVersion="13.0",NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",
               CFBundleDevelopmentRegion="en",CFBundleLocalizations=locales)
 (app/"Contents/Info.plist").write_bytes(plistlib.dumps(metadata))

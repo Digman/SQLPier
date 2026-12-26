@@ -3,7 +3,7 @@ import AppKit
 extension MainWindow {
   func compareStructures() {
     guard let window, window.attachedSheet == nil else { return }
-    if let comparison { comparison.panel.makeKeyAndOrderFront(nil); return }
+    if let comparison { comparison.panel.displayTool(); return }
     let sources = workspaces
     guard sources.contains(where: \.hasCatalogObjects) else {
       notice(L("design.unknown"))
@@ -11,7 +11,7 @@ extension MainWindow {
     }
     let sheet = ComparisonSheet(self, sources: sources)
     comparison = sheet
-    sheet.panel.present(in: self, retaining: sheet, cancel: { [weak sheet] in sheet?.close() }) { [weak self] _ in
+    sheet.panel.present(in: self, for: tab, retaining: sheet, page: .comparison, cancel: { [weak sheet] in sheet?.close() }) { [weak self] _ in
       self?.comparison?.invalidate()
       self?.comparison = nil
     }
@@ -227,6 +227,8 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
   lazy var refresh = Button("", "arrow.clockwise", tip: L("diff.auto")) { [weak self] in
     self?.load()
   }
+  lazy var sync = NSButton(title: L("sync.preview"), target: self, action: #selector(previewSync))
+  private var preparingSync = false
   lazy var copy = NSButton(title: L("diff.copy"), target: self, action: #selector(copyRows))
   lazy var copyLeft = NSButton(
     title: L("diff.leftDDL"), target: self, action: #selector(copySource))
@@ -294,11 +296,12 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     pages.setAccessibilityLabel(L("diff.title"))
     filter.addItems(
       withTitles: [L("diff.changes"), L("diff.all")]
-        + [SchemaStatus.added, .removed, .changed, .moved, .same].map(\.title))
+        + SchemaStatus.filters.map(\.title))
     filter.target = self
     filter.action = #selector(filterRows)
     filter.setAccessibilityLabel(L("diff.status"))
     search.placeholderString = L("diff.search")
+    search.localHint(Chord("f", .command), title: search.placeholderString)
     search.delegate = self
     search.setAccessibilityLabel(L("diff.search"))
     search.sendsSearchStringImmediately = true
@@ -311,9 +314,13 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     hint.textColor = Design.muted
     hint.alignment = .right
     summary.add(detailTitle, hint)
-    footer.add(status, copy, done)
-    for button in [copyLeft, copyRight, copy, done] { button.bezelStyle = .rounded }
-    done.keyEquivalent = "\u{1b}"
+    list.allowsMultipleSelection = true
+    sync.toolTip = L("sync.schemaHint")
+    footer.add(status, sync, copy, done)
+    for button in [copyLeft, copyRight, sync, copy, done] { button.bezelStyle = .rounded }
+    done.useLocalKey("\u{1b}")
+    done.refreshLocalHint(Chord("w", .command))
+    refresh.localHint(Chord("r", .command))
     copy.toolTip = L("diff.copyHint")
     configure(
       list,
@@ -390,7 +397,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     hint.box(w * 0.49, 6, w * 0.51 - 16, 18)
     detailBox.box(0, 47, w, split)
     footer.box(0, 0, w, 47)
-    let edge = DialogActions(width: w, centerY: 24).trailing([(copy, 136), (done, 98)])
+    let edge = DialogActions(width: w, centerY: 24).trailing([(sync, 156), (copy, 136), (done, 98)])
     back.frame = copy.frame
     status.box(16, 14, edge - 16 - DialogActions.gap, 19)
     divider.box(w / 2, 47, 1, content)
@@ -422,6 +429,8 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     copyRight.isHidden = !isDDL
     copyLeft.isEnabled = loaded
     copyRight.isEnabled = loaded
+    sync.isHidden = showingText || (section != .columns && section != .indexes)
+    sync.isEnabled = canSync
     copy.isHidden = showingText
     if back.superview == nil { footer.add(back) }
     back.isHidden = !expanded
@@ -451,6 +460,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
   }
   func invalidate() {
     revision += 1
+    preparingSync = false
     loading = false
     readers.forEach { $0.cancel() }
     readers.removeAll()
@@ -480,6 +490,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     load()
   }
   func swapSides() {
+    if preparingSync { invalidate() }
     let a = left.workspace.indexOfSelectedItem
     let b = right.workspace.indexOfSelectedItem
     let x = left.table.stringValue
@@ -542,26 +553,53 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
         present()
         continue
       }
-      let task = source.workspace.readerForCatalog(sql: sql, database: source.shape.database)
-      readers.append(task)
-      var rows = Cells()
-      task.start { [weak self, weak task] batch, finished, error in
-        guard let self, let task, token == self.revision else { return }
-        guard self.valid() else {
-          self.fail(L("structure.changed"))
-          return
+      if source.id == "demo", source.workspace.current?.sampleChanged == true {
+        source.workspace.readSchema(sql, from: TableTarget(source.workspace)) { [weak self] reply in
+          guard let self, self.revision == token, self.valid() else { return }
+          do {
+            guard let object = try reply.get() as? Object, !object.flag("truncated") else {
+              throw PierError(L("structure.fail"))
+            }
+            self.snapshots[side] = try SchemaSnapshot(section, shape: source.shape,
+              columns: object.columns, rows: object.rows)
+            self.present()
+          } catch { self.fail(error.localizedDescription) }
         }
-        do {
-          if let error { throw error }
-          rows.append(contentsOf: batch)
-          guard finished else { return }
-          self.snapshots[side] = try SchemaSnapshot(
-            section, shape: source.shape, columns: task.headers, rows: rows)
-          self.present()
-        } catch {
-          self.fail(
-            (side == 0 ? L("design.left") : L("design.right")) + " · " + error.localizedDescription)
+        continue
+      }
+      readSection(sql, side: side, includeExpression: true)
+    }
+  }
+
+  private func readSection(_ sql: String, side: Int, includeExpression: Bool) {
+    let source = endpoints[side], token = revision, section = section
+    let task = source.workspace.readerForCatalog(sql: sql, database: source.shape.database)
+    readers.append(task)
+    var rows = Cells()
+    task.start { [weak self, weak task] batch, finished, error in
+      guard let self, let task, token == self.revision else { return }
+      guard self.valid() else {
+        self.fail(L("structure.changed"))
+        return
+      }
+      do {
+        if let error {
+          if includeExpression, rows.isEmpty, batch.isEmpty,
+            section.canOmitExpression(error, shape: source.shape),
+            let basic = section.query(source.shape, includeExpression: false)
+          {
+            self.readSection(basic, side: side, includeExpression: false)
+            return
+          }
+          throw error
         }
+        rows.append(contentsOf: batch)
+        guard finished else { return }
+        self.snapshots[side] = try SchemaSnapshot(
+          section, shape: source.shape, columns: task.headers, rows: rows)
+        self.present()
+      } catch {
+        self.fail((side == 0 ? L("design.left") : L("design.right")) + " · " + error.localizedDescription)
       }
     }
   }
@@ -591,7 +629,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     guard loaded && !isDDL else { return }
     let selected = visible.indices.contains(list.selectedRow) ? visible[list.selectedRow].name : nil
     let kind = filter.indexOfSelectedItem
-    let kinds: [SchemaStatus] = [.added, .removed, .changed, .moved, .same]
+    let kinds = SchemaStatus.filters
     let term = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     visible = all.filter { item in
       let keep =
@@ -619,7 +657,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     if visible.isEmpty {
       list.deselectAll(nil)
     } else {
-      let index = visible.firstIndex(where: { $0.name == selected }) ?? 0
+      let index = visible.firstIndex(where: { SQL.sameName(selected, $0.name) }) ?? 0
       list.selectRowIndexes([index], byExtendingSelection: false)
       list.scrollRowToVisible(index)
     }
@@ -630,6 +668,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     if notification.object as? NSTableView === list { selectDetails() }
   }
   private func selectDetails() {
+    sync.isEnabled = canSync
     guard visible.indices.contains(list.selectedRow) else {
       details = []
       attributes.reloadData()
@@ -641,13 +680,54 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     let previous = details.count
     details = row.details
     if previous != details.count { layout() }
-    detailTitle.stringValue = row.name + "   ·   " + row.status.title
+    detailTitle.stringValue = row.name + " · " + row.status.title
     detailTitle.toolTip = detailTitle.stringValue
     hint.stringValue = L("diff.detailHint")
     attributes.reloadData()
     attributes.deselectAll(nil)
     attributes.scrollRowToVisible(details.firstIndex(where: \.changed) ?? 0)
   }
+  private var selectedChanges: [SchemaDelta] {
+    list.selectedRowIndexes.compactMap { visible.indices.contains($0) ? visible[$0] : nil }
+  }
+
+  private var canSync: Bool {
+    guard !preparingSync, loaded, valid(), let first = endpoints.first, let last = endpoints.last,
+      !last.workspace.profile.flag("readonly"), last.id != "demo", !first.shape.view, !last.shape.view,
+      first.shape.lite == last.shape.lite else { return false }
+    return SchemaSync.accepts(section, changes: selectedChanges, lite: last.shape.lite)
+  }
+
+  @objc private func previewSync() {
+    guard canSync, let a = snapshots[0], let b = snapshots[1] else { return }
+    let source = endpoints[0], target = endpoints[1], token = revision, page = section
+    let changes = selectedChanges
+    preparingSync = true
+    sync.isEnabled = false
+    let show: (Result<Any, Error>) -> Void = { [weak self] response in
+      guard let self, token == self.revision else { return }
+      self.preparingSync = false
+      self.sync.isEnabled = self.canSync
+      guard self.valid(), self.section == page,
+        self.selectedChanges.map({ Data($0.name.utf8) }) == changes.map({ Data($0.name.utf8) }) else { return }
+      do {
+        var definition = ""
+        if page == .columns {
+          guard let data = try response.get() as? Object else { throw PierError(L("structure.fail")) }
+          definition = try source.shape.definition(data)
+        }
+        let plan = try SchemaSync.plan(section: page, changes: changes,
+          target: target.shape, from: a, to: b, ddl: definition)
+        plan.review(in: target.workspace, target: target.label, schema: true) {
+          token == self.revision && self.valid() && !target.workspace.profile.flag("readonly")
+        }
+      } catch { notice(L("sync.title"), error.localizedDescription) }
+    }
+    if page == .columns {
+      source.workspace.readSchema(source.shape.query(4), from: TableTarget(source.workspace), show)
+    } else { show(.success(Object())) }
+  }
+
   @objc private func copyRows() {
     guard loaded, valid(), !visible.isEmpty else { return }
     clipboard(SchemaDelta.report(visible, left: endpoints[0].label, right: endpoints[1].label))
@@ -706,6 +786,9 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
       let color: NSColor
       let icon: String
       switch value.status {
+      case .unverified:
+        color = .systemOrange
+        icon = "questionmark.circle"
       case .added:
         color = Design.positive
         icon = "plus.circle.fill"

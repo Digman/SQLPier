@@ -1,5 +1,22 @@
 import AppKit
 
+enum ToolbarGeometry {
+  static let button: CGFloat = 28
+  static let icon: CGFloat = 18
+  static let pickerMinimum: CGFloat = 116
+  static let pickerHeight = Design.size("input", "height", 24)
+
+  /// Match the side panel when space permits. Shrink the database picker
+  /// before AppKit moves query actions into its overflow menu.
+  static func pickerWidth(
+    sidebar: CGFloat, window: CGFloat, otherItems: CGFloat, labels: Bool
+  ) -> CGFloat {
+    let aligned = floor(sidebar) - (labels ? 84 : 58)
+    let available = floor(window - otherItems - 44)
+    return max(pickerMinimum, min(330, aligned, available))
+  }
+}
+
 extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
   struct Tool {
     let key: String
@@ -17,7 +34,7 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     Tool("ui.database", "cylinder.split.1x2") { _ in },
     Tool("ui.run", "play.fill") { $0.tab?.run() },
     Tool("ui.run_all", "forward.end.fill") { $0.tab?.run(all: true) },
-    Tool("ui.stop", "stop.fill") { $0.tab?.stop() },
+    Tool("ui.stop", "stop.fill") { $0.stopActive() },
     Tool("ui.refresh", "arrow.clockwise") { $0.active?.refresh() },
     Tool("ui.columns", "list.bullet.rectangle") { $0.active?.showStructure() },
     Tool("classic.table_data", "tablecells") { $0.active?.browseSelection() },
@@ -27,7 +44,7 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     Tool("ui.compare", "rectangle.split.2x1") { $0.splitCompare() },
     Tool("ui.tools", "ellipsis.circle") { $0.actions() },
     Tool("ui.open_sql", "folder") { $0.openSQL() },
-    Tool("ui.save_sql", "square.and.arrow.down") { $0.saveSQL() },
+    Tool("ui.save_sql", "square.and.arrow.down") { $0.saveCurrentPage() },
     Tool("ui.import_csv", "tray.and.arrow.down") { $0.importCSV() },
     Tool("ui.export_results", "tray.and.arrow.up") { $0.tab?.exportRows() },
     Tool("ui.query_favorites", "star") { $0.favorites() },
@@ -47,14 +64,27 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     if #available(macOS 15.0, *) {
       nativeBar.allowsDisplayModeCustomization = true
     }
-    toolbarDB.frame.size = NSSize(width: pickerWidth.constant, height: 24)
+    toolbarDB.frame.size = NSSize(width: pickerWidth.constant, height: ToolbarGeometry.pickerHeight)
+    pickerWidth.priority = .defaultHigh
     pickerWidth.isActive = true
-    toolbarDB.heightAnchor.constraint(equalToConstant: 24).isActive = true
+    toolbarDB.widthAnchor.constraint(greaterThanOrEqualToConstant: ToolbarGeometry.pickerMinimum)
+      .isActive = true
+    toolbarDB.heightAnchor.constraint(equalToConstant: ToolbarGeometry.pickerHeight).isActive = true
     window?.toolbarStyle = .expanded
   }
   func fitDatabasePicker(sidebar: CGFloat) {
-    let inset: CGFloat = nativeBar.displayMode == .iconAndLabel ? 84 : 58
-    let width = min(330, max(116, floor(sidebar) - inset))
+    guard let window, sidebar > 0 else { return }
+    let labels = nativeBar.displayMode != .iconOnly
+    var occupied: CGFloat = 0
+    for item in nativeBar.items {
+      if item.itemIdentifier == .space {
+        occupied += 20
+      } else if let tool = item as? ToolItem, tool.itemIdentifier.rawValue != "ui.database" {
+        occupied += (labels ? tool.labeledWidth : ToolbarGeometry.button) + DialogActions.gap
+      }
+    }
+    let width = ToolbarGeometry.pickerWidth(
+      sidebar: sidebar, window: window.contentLayoutRect.width, otherItems: occupied, labels: labels)
     if pickerWidth.constant != width { pickerWidth.constant = width }
   }
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -77,7 +107,10 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     item.owner = self
     item.label = L(action.key)
     item.paletteLabel = item.label
-    item.toolTip = item.label
+    Shortcuts.shared.hints.watch(item)
+    item.labeledWidth = max(
+      ToolbarGeometry.button,
+      ceil((item.label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width) + 8)
     if action.key == "ui.database" && flag {
       item.view = toolbarDB
       item.visibilityPriority = .high
@@ -87,9 +120,10 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
       ToolbarIcon.image(for: action.key)
       ?? NSImage(systemSymbolName: action.symbol, accessibilityDescription: item.label)?
       .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
-    if action.key == "ui.run" { item.toolTip = Shortcuts.shared.tips }
-    if ["ui.run", "ui.stop", "ui.connect"].contains(action.key) {
+    if ["ui.run", "ui.stop", "ui.connect", "ui.new_query"].contains(action.key) {
       item.visibilityPriority = .high
+    } else if ["ui.compare", "ui.explain", "ui.format"].contains(action.key) {
+      item.visibilityPriority = .low
     }
     item.target = self
     item.action = #selector(invokeTool(_:))
@@ -102,10 +136,13 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
       button.imagePosition = .imageOnly
       button.toolTip = item.toolTip
       button.setAccessibilityLabel(item.label)
+      button.setAccessibilityIdentifier(action.key)
+      button.setAccessibilityHelp(item.toolTip)
       button.contentTintColor = Design.glyph
-      button.box(0, 0, 28, 28)
-      button.widthAnchor.constraint(equalToConstant: 28).isActive = true
-      button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+      let side = ToolbarGeometry.button
+      button.box(0, 0, side, side)
+      button.widthAnchor.constraint(equalToConstant: side).isActive = true
+      button.heightAnchor.constraint(equalToConstant: side).isActive = true
       item.view = button
       item.validate()
     } else {
@@ -120,18 +157,7 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     action.run(self)
   }
   func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
-    switch item.itemIdentifier.rawValue {
-    case "ui.connect": return true
-    case "ui.stop": return tab?.canStop == true
-    case "ui.explain", "ui.run", "ui.run_all": return tab?.canRunEditor == true
-    case "classic.begin", "classic.commit", "classic.rollback":
-      return tab?.running == false && tab?.sessionLost == false && tab?.closedSession == false
-        && tab?.missingReceipt == false && active?.profile.flag("readonly") == false
-    case "ui.export_results": return tab?.canUseGrid == true
-    case "classic.table_data": return active?.canBrowseSelection == true
-    case "ui.columns", "structure.copy": return active?.shape != nil
-    case "ui.compare": return workspaces.count >= 2
-    default: return active != nil
-    }
+    let key = item.itemIdentifier.rawValue
+    return permits(key == "ui.history" ? "ui.query_history" : key)
   }
 }

@@ -11,10 +11,16 @@ struct TablePreviewRequest: Equatable {
   let limit: Int
   var filter: TableFilter = .none
   var sort: TableSort = .none
+  var navigation: TableNavigation?
 
   var sql: String {
-    "SELECT * FROM " + shape.target + filter.clause + sort.clause
-      + " LIMIT \(limit+1) OFFSET \(offset)"
+    var statement = "SELECT * FROM " + shape.target + filter.clause
+    if let cursor = navigation?.predicate {
+      statement += (filter.isEmpty ? " WHERE " : " AND ") + cursor
+    }
+    statement += (navigation?.order ?? sort.clause) + " LIMIT \(limit + 1)"
+    if navigation?.predicate == nil { statement += " OFFSET \(offset)" }
+    return statement
   }
 
   func sameObject(_ shape: TableShape, revision: Int, refresh: Int) -> Bool {
@@ -33,9 +39,12 @@ struct TablePreviewRequest: Equatable {
     guard !data.columns.isEmpty, let rows = data["rows"] as? Cells,
       rows.count <= limit + 1, rows.allSatisfy({ $0.count == data.columns.count })
     else { throw PierError(L("ui.invalid_result")) }
+    var slice = Array(rows.prefix(limit))
+    let reversed = navigation?.backwards == true
+    if reversed { slice.reverse() }
     return TablePreview(
-      request: self, columns: data.columns, rows: Array(rows.prefix(limit)),
-      more: rows.count > limit, typed: data.flag("typed"))
+      request: self, columns: data.columns, rows: slice,
+      more: reversed || rows.count > limit, typed: data.flag("typed"))
   }
 }
 
@@ -43,12 +52,14 @@ struct TablePreview {
   // This follows the page through tab switches and F5. Only loading a new
   // page can make a draft for a reclassified object editable again.
   enum CatalogState { case current, checking, changed }
+  let snapshotID = UUID()
   let request: TablePreviewRequest
   let columns: [String]
   let rows: Cells
   let more: Bool
   var typed: Bool = false
   var fields: Cells = []
+  var rowIDColumn: Int?
   var catalogState: CatalogState = .current
   var range: String {
     guard !rows.isEmpty else { return L("browse.none") }
@@ -70,9 +81,9 @@ final class TableBrowseBar: NSView {
   private(set) lazy var total = Button(L("counts.now"), "number", tip: L("counts.help")) {
     [weak self] in
     guard let self, let request, self.isCurrent(request), let ws = tab?.workspace,
-      let node = ws.tableNode
+      let node = ws.browserNode
     else { return }
-    if ws.counts.counting(node) { ws.counts.cancel() } else { ws.counts.exact() }
+    if ws.counts.counting(node) { ws.counts.cancel() } else { ws.counts.exact(browser: true) }
   }
   private lazy var previous = Button("", "chevron.left", tip: L("ui.previous_page")) {
     [weak self] in self?.move(-1)
@@ -80,9 +91,8 @@ final class TableBrowseBar: NSView {
   private lazy var next = Button("", "chevron.right", tip: L("ui.next_page")) { [weak self] in
     self?.move(1)
   }
-  private lazy var refresh = Button("", "arrow.clockwise", tip: L("grid.refreshPreview")) {
-    [weak self] in
-    self?.tab?.showSection("classic.table_data", refresh: true)
+  private lazy var refresh = Button("", "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
+    [weak self] in self?.tab?.refreshView("classic.table_data")
   }
   private lazy var separate = Button(
     "", "plus.square.on.square", tip: L("browse.keep")
@@ -90,7 +100,8 @@ final class TableBrowseBar: NSView {
     guard let self, let tab, let ws = tab.workspace, let request, self.isCurrent(request) else {
       return
     }
-    ws.openTable(request.shape)
+    if tab.isTablePage { self.showPageActions() }
+    else { ws.openTable(request.shape) }
   }
   var limit: Int { TablePreviewRequest.sizes[max(0, size.indexOfSelectedItem)] }
 
@@ -102,9 +113,10 @@ final class TableBrowseBar: NSView {
     target.textColor = Design.text
     icon.contentTintColor = Design.accent
     icon.imageScaling = .scaleProportionallyUpOrDown
-    range.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    range.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     range.textColor = Design.muted
     range.alignment = .center
+    range.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(jump)))
     range.lineBreakMode = .byTruncatingMiddle
     size.controlSize = .small
     size.isBordered = false
@@ -113,7 +125,8 @@ final class TableBrowseBar: NSView {
     size.toolTip = L("browse.size")
     size.target = self
     size.action = #selector(changeSize)
-    for button in [previous, next, refresh, separate] { button.iconSize = 12 }
+    for button in [previous, next] { button.iconSize = 12 }
+    for button in [refresh, separate] { button.iconSize = 14 }
     separate.font = .systemFont(ofSize: 11, weight: .medium)
     separate.setAccessibilityLabel(L("menu.stickyTab"))
     total.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
@@ -150,14 +163,14 @@ final class TableBrowseBar: NSView {
 
   func isCurrent(_ value: TablePreviewRequest) -> Bool {
     guard let tab, tab.mode == "classic.table_data", let ws = tab.workspace,
-      ws.current === tab, !tab.closedSession, let shape = ws.shape
+      ws.current === tab, !tab.closedSession, let shape = ws.browserShape
     else { return false }
     return value.sameObject(shape, revision: ws.profile.num("revision"), refresh: ws.refreshID)
   }
   var interactiveRequest: TablePreviewRequest? {
     guard let request, isCurrent(request), !isHidden, let tab, !tab.pendingStart,
       !tab.running, !tab.pageLoading, !tab.previewLoading, !tab.gridEditing.pending,
-      tab.window?.attachedSheet == nil, let ws = tab.workspace, ws.owner?.active === ws
+      tab.window?.attachedSheet == nil, let ws = tab.workspace, ws.activeTool == nil, ws.owner?.active === ws
     else { return nil }
     return request
   }
@@ -166,6 +179,10 @@ final class TableBrowseBar: NSView {
     let same =
       request?.sameObject(value.shape, revision: value.revision, refresh: value.refresh) == true
     request = value
+    let dedicated = tab?.isTablePage == true
+    separate.symbol = dedicated ? "ellipsis.circle" : "plus.square.on.square"
+    separate.toolTip = L(dedicated ? "browse.actions" : "browse.keep")
+    separate.setAccessibilityLabel(separate.toolTip)
     isHidden = false
     let loading = page == nil && !failed
     filtering.update(value, page: page, sameObject: same)
@@ -194,14 +211,16 @@ final class TableBrowseBar: NSView {
     {
       size.selectItem(at: index)
     }
-    previous.isEnabled = available && (request?.offset ?? 0) > 0
-    next.isEnabled = available && more
+    if tab?.previewLoading != true || tab?.previewActive != true {
+      previous.isEnabled = available && (request?.offset ?? 0) > 0
+      next.isEnabled = available && more
+    }
     refresh.isEnabled = available
     size.isEnabled = available
     filtering.setAvailable(available)
   }
   func updateCount() {
-    guard let request, isCurrent(request), let ws = tab?.workspace, let node = ws.tableNode else {
+    guard let request, isCurrent(request), let ws = tab?.workspace, let node = ws.browserNode else {
       return
     }
     let busy = ws.counts.counting(node)
@@ -230,8 +249,39 @@ final class TableBrowseBar: NSView {
       menu.addItem(item)
     }
   }
+  private func showPageActions() {
+    guard let tab, let request = interactiveRequest else { return }
+    let menu = NSMenu()
+    menu.entry("browse.jump", "arrow.right.to.line") { [weak self] in self?.jump() }
+    menu.entry("browse.resetColumns", "rectangle.split.3x1") { [weak tab] in
+      tab?.resetPreviewColumns()
+    }
+    menu.entry("browse.inSQL", "chevron.left.forwardslash.chevron.right") { [weak tab] in
+      tab?.workspace?.openTableResult(request.shape)
+    }
+    menu.divide()
+    menu.entry("ui.export_results", "tray.and.arrow.up", tab.canExportPreview) { [weak tab] in
+      tab?.exportPreview(as: nil)
+    }
+    menu.requireTarget { [weak self] in self?.interactiveRequest == request }
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: separate.bounds.maxY), in: separate)
+  }
+
+  @objc private func jump() {
+    guard let before = interactiveRequest,
+      let raw = inputValue(L("browse.jump"), detail: before.shape.target, placeholder: "1",
+        action: L("browse.go"), symbol: "arrow.right.to.line", initial: String(before.offset + 1)),
+      interactiveRequest == before else { return }
+    guard let row = Int(raw.trimmingCharacters(in: .whitespaces)), row > 0,
+      row < Int.max - 1000 else {
+      notice(L("browse.invalidRow"))
+      return
+    }
+    tab?.showSection("classic.table_data", refresh: true, offset: row - 1)
+  }
+
   private func move(_ direction: Int) {
-    guard let request, isCurrent(request), direction < 0 ? request.offset > 0 : more else { return }
+    guard let request = interactiveRequest, direction < 0 ? request.offset > 0 : more else { return }
     tab?.showSection(
       "classic.table_data", refresh: true,
       offset: max(0, request.offset + direction * request.limit))
@@ -240,7 +290,7 @@ final class TableBrowseBar: NSView {
   private var paged: Bool { (request?.offset ?? 0) > 0 || more }
   private var rangeWidth: CGFloat {
     guard paged else { return 0 }
-    return min(bounds.width < 560 ? 76 : 124, max(58, ceil(range.intrinsicContentSize.width) + 10))
+    return bounds.width < 560 ? 76 : 112
   }
   private var pageWidth: CGFloat {
     bounds.width < 540 ? 0 : min(100, max(70, size.intrinsicContentSize.width + 4))
@@ -266,7 +316,7 @@ final class TableBrowseBar: NSView {
     size.box(end - 60 - pageWidth, 5, pageWidth, 25)
     for item: NSView in [next, previous, range] { item.isHidden = !paged }
     previous.box(toolsStart, 3, 28, 28)
-    range.box(toolsStart + 28, 8, rangeWidth, 18)
+    range.centerPageNumber(x: toolsStart + 28, width: rangeWidth, middle: previous.frame.midY)
     next.box(toolsStart + 28 + rangeWidth, 3, 28, 28)
 
     filtering.button.box(toolsStart - 33, 3, 28, 28)
@@ -332,31 +382,62 @@ final class PreviewReadQueue {
 }
 
 extension QueryPane {
-  func readPreview(
-    _ sql: String, in ws: Workspace, refresh: Bool, table: TablePreviewRequest? = nil,
+  func stopTableRead() {
+    guard previewLoading, mode == "classic.table_data", previewStop == nil else { return }
+    stoppedPreview = tableBar.request
+    if let previewReader {
+      let request = QueryStop()
+      previewStop = request
+      showStopProgress()
+      indicateWait(for: request)
+      previewReader.cancel()
+    } else {
+      // 尚在排队或读取字段时使本次请求失效，不取消共享的元数据或编辑器 SQL。
+      requestNumber += 1
+      finishStoppedPreview()
+    }
+  }
+
+  func finishStoppedPreview(_ error: Error? = nil) {
+    previewLoading = false
+    let title = error?.localizedDescription ?? L("query.stoppedPreview")
+    gridEditing.returnTo = nil
+    if let page = tableSnapshot, page.request == stoppedPreview, !preview.boxView.isHidden {
+      tableBar.show(page.request, page: page)
+      gridEditing.note(title, problem: error != nil)
+    } else {
+      preview.boxView.isHidden = true
+      detailBox.isHidden = false
+      detail.string = title
+      if let request = tableBar.request { tableBar.show(request, failed: true) }
+      summary.stringValue = title
+      summary.toolTip = title
+      summary.textColor = error == nil ? Design.muted : .systemRed
+    }
+    layoutRegions()
+    if workspace?.current === self { workspace?.updateRun() }
+  }
+
+  private func readPreview(
+    _ table: TablePreviewRequest, in ws: Workspace, refresh: Bool,
     receive: @escaping PreviewReadQueue.Completion
   ) {
     let number = requestNumber
     let target = previewTarget
     let revision = ws.profile.num("revision")
     let generation = ws.refreshID
-    let request: Object = [
-      "op": "query", "id": ws.profile.str("id"), "revision": revision, "sql": sql,
-    ]
     let current = { [weak self, weak ws] in
       guard let self, let ws, ws.current === self, !self.closedSession,
         self.requestNumber == number, self.previewLoading, ws.refreshID == generation,
         ws.profile.num("revision") == revision, let target,
-        SQL.sameName(self.previewTarget, target), SQL.sameName(ws.shape?.target, target)
+        SQL.sameName(self.previewTarget, target), SQL.sameName(ws.browserShape?.target, target)
       else { return false }
       return true
     }
     previewLoading = true
-    if table != nil {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-        guard current() else { return }
-        self?.tableBar.showActivity()
-      }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+      guard current() else { return }
+      self?.tableBar.showActivity()
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + (refresh ? 0 : 0.1)) { [weak self, weak ws] in
       guard current() else { return }
@@ -365,23 +446,66 @@ extension QueryPane {
         self?.previewLoading = false
         receive(response)
       }
-      guard let table else {
-        if self?.sampleChanged == true {
-          ws.previewReads.enqueue(current: current, receive: complete) { done in
-            ws.readSchema(sql, done)
-          }
-        } else {
-          ws.previewReads.submit(request, current: current, receive: complete)
-        }
-        return
-      }
       ws.previewReads.enqueue(current: current, receive: complete) { [weak self] done in
         guard let self else {
           done(.failure(PierError(L("row.stale"))))
           return
         }
-        self.readTablePage(table, done: done)
+        self.readOrderedPage(table, in: ws, refresh: refresh, current: current, done: done)
       }
+    }
+  }
+
+  private func readOrderedPage(
+    _ request: TablePreviewRequest, in ws: Workspace, refresh: Bool, current: @escaping () -> Bool,
+    done: @escaping PreviewReadQueue.Completion
+  ) {
+    let previous = tableSnapshot.flatMap { candidate in
+      candidate.request.sameObject(request.shape, revision: request.revision, refresh: request.refresh)
+        && candidate.catalogState == .current ? candidate : nil
+    }
+    let stale = PierError(L("row.stale"))
+    func run(_ fields: Cells, alias: Int?) {
+      guard current() else { done(.failure(stale)); return }
+      if tableSnapshot == nil, !fields.isEmpty {
+        preview.prepareTable(fields.map { cellText($0[0]) })
+      }
+      var ordered = request
+      ordered.navigation = TableNavigation.make(request, fields: fields, from: previous)
+      let planned = ordered
+      readTablePage(planned) { result in
+        done(result.flatMap { raw in
+          guard let data = raw as? Object else { return .failure(PierError(L("ui.invalid_result"))) }
+          do {
+            var output = try planned.page(data)
+            if fields.map({ cellText($0[0]) }).elementsEqual(output.columns, by: SQL.sameName) {
+              output.fields = fields
+              output.rowIDColumn = alias
+            }
+            return .success(output)
+          } catch { return .failure(error) }
+        })
+      }
+    }
+    if request.shape.view { run([], alias: nil); return }
+    if let previous, !previous.fields.isEmpty,
+      !refresh || previous.request.offset != request.offset || previous.request.sort != request.sort
+        || previous.request.filter != request.filter {
+      run(previous.fields, alias: previous.rowIDColumn)
+      return
+    }
+    // One fields read serves ordering and editing, including read-only tables.
+    // Losing SHOW COLUMNS permission must not prevent a simple SELECT.
+    ws.readPart(request.shape.lite ? .tableColumns : .columns, shape: request.shape,
+      sql: request.columnMetadataQuery, valid: current) { result in
+      guard let response = try? result.get() as? Object, !response.flag("truncated"),
+        response.rows.allSatisfy({ $0.count >= 6 && $0[0] is String && $0[1] is String })
+      else { run([], alias: nil); return }
+      let rows = response.rows
+      if request.shape.lite {
+        let alias = rows.firstIndex { $0.count > 6 && cellText($0[6]) == "1" }
+        run(rows.map { Array($0.prefix(6)) }, alias: alias)
+      } else { run(rows, alias: nil) }
     }
   }
 
@@ -389,6 +513,11 @@ extension QueryPane {
     _ shape: TableShape, in ws: Workspace, refresh: Bool, offset: Int?,
     filter: TableFilter?, sort: TableSort?
   ) {
+    stoppedPreview = nil
+    if refresh && offset == nil && filter == nil && sort == nil {
+      SchemaStore.shared.invalidate(in: ws, tab: self, shape: shape)
+      ws.expireSchemaViews(shape: shape, source: self)
+    }
     let previous = tableBar.request.flatMap { tableBar.isCurrent($0) ? $0 : nil }
     let start = filter == nil && sort == nil ? (offset ?? previous?.offset ?? 0) : 0
     let request = TablePreviewRequest(
@@ -401,22 +530,28 @@ extension QueryPane {
       return
     }
     let keepingPage = previewActive && previous != nil
+    previewPaging = keepingPage && (previous?.limit != request.limit || (offset != nil && previous?.offset != start))
     if !keepingPage {
       tableSnapshot = nil
+      detail.string = ""
+      detailBox.isHidden = true
+      preview.boxView.isHidden = false
       tableBar.show(request)
-      detail.string = L("ui.loading_2")
-      summary.stringValue = request.sql
+      let fields = ws.browserNode?.children.first { $0.kind == "fields" }?.children ?? []
+      preview.prepareTable(fields.map(\.title))
+      preview.table.setAccessibilityLabel(L("ui.loading_2") + " " + shape.target)
+      marks.needsDisplay = true
+      summary.stringValue = ""
       summary.toolTip = request.sql
     }
-    readPreview(request.sql, in: ws, refresh: refresh, table: request) { [weak self] reply in
+    readPreview(request, in: ws, refresh: refresh) { [weak self] reply in
       guard let self, self.tableBar.isCurrent(request) else { return }
       do {
-        guard let values = try reply.get() as? Object else {
+        guard let page = try reply.get() as? TablePreview else {
           throw PierError(L("ui.invalid_result"))
         }
-        let page = try request.page(values)
         if refresh && offset == nil && filter == nil && sort == nil && request.filter.isEmpty,
-          let ws = self.workspace, let node = ws.tableNode
+          let ws = self.workspace, let node = ws.browserNode
         {
           ws.counts.resetPage(node)
         }
@@ -430,6 +565,8 @@ extension QueryPane {
             L("browse.refreshFailed", ["error": error.localizedDescription]), problem: true)
           return
         }
+        self.preview.boxView.isHidden = true
+        self.detailBox.isHidden = false
         self.tableBar.show(request, failed: true)
         self.detail.string = error.localizedDescription
         self.summary.stringValue = error.localizedDescription
@@ -437,7 +574,7 @@ extension QueryPane {
         self.gridEditing.refreshFailed(error)
       }
     }
-    if keepingPage { gridEditing.note() }
+    gridEditing.note()
   }
 
   private func presentTablePreview(_ page: TablePreview) {
@@ -446,7 +583,7 @@ extension QueryPane {
     tableBar.show(page.request, page: page)
     preview.table.deselectAll(nil)
     preview.table.setAccessibilityLabel(L("classic.table_data") + " " + page.request.shape.target)
-    let fields = workspace?.tableNode?.children.first { $0.kind == "fields" }?.children ?? []
+    let fields = workspace?.browserNode?.children.first { $0.kind == "fields" }?.children ?? []
     let types =
       fields.map(\.title).elementsEqual(page.columns, by: SQL.sameName) ? fields.map(\.detail) : []
     preview.set(

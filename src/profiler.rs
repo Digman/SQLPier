@@ -15,16 +15,25 @@ use uuid::Uuid;
 const PLAN_BYTES: usize = 64 << 10;
 const PLAN_ROWS: usize = 256;
 const COLUMNS: usize = 32;
-const COUNTERS: &[&str] = &[
+const READ_COUNTERS: &[&str] = &[
     "Handler_read_first",
     "Handler_read_key",
+    "Handler_read_last",
     "Handler_read_next",
     "Handler_read_prev",
     "Handler_read_rnd",
     "Handler_read_rnd_next",
+];
+const COUNTERS: &[&str] = &[
     "Select_scan",
+    "Select_full_join",
+    "Select_range_check",
     "Sort_rows",
     "Sort_merge_passes",
+    "Sort_range",
+    "Sort_scan",
+    "Created_tmp_tables",
+    "Created_tmp_disk_tables",
 ];
 type Counters = BTreeMap<String, u64>;
 
@@ -150,6 +159,11 @@ pub(crate) struct Report {
     rewritten: Option<String>,
     counters: Option<Counters>,
     statement: Option<Counters>,
+    // 只返回固定原因，不带服务器错误文本、标记或其他语句。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement_issue: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stages_denied: bool,
     stages: Vec<Stage>,
     stage_source: Option<&'static str>,
     interrupted: bool,
@@ -165,6 +179,8 @@ impl Report {
             rewritten: None,
             counters: None,
             statement: None,
+            statement_issue: None,
+            stages_denied: false,
             stages: Vec::new(),
             stage_source: None,
             interrupted: false,
@@ -229,21 +245,27 @@ impl Report {
         self.read_micros = self.started.elapsed().as_micros() as u64;
         let stopped = || cancel.load(Ordering::Acquire);
         let after = status_sql("end");
+        self.statement_issue = probe.issue;
         if !stopped()
             && let Some(before) = probe.counters
-            && let Some(current) = optional(status(conn, &after))?
+            && let Some(current) = sample_status(conn, &after, &mut self.statement_issue)?
         {
             self.counters = difference(&before, &current);
             let bracket = [probe.marker.as_str(), sql, after.as_str()];
-            if !stopped()
-                && let Some((thread, id, statement)) = optional(statement(conn, bracket))?
-            {
-                self.statement = Some(statement);
-                if !stopped() {
-                    self.stages = optional(stages(conn, thread, id))?.unwrap_or_default();
-                    if !self.stages.is_empty() {
-                        self.stage_source = Some("performance_schema");
+            if !stopped() {
+                let event = statement(conn, bracket, &mut self.statement_issue);
+                if let Some((thread, id, statement)) = optional(event)? {
+                    self.statement = Some(statement);
+                    if !stopped() {
+                        let timed = stages(conn, thread, id);
+                        self.stages_denied = denied(&timed);
+                        self.stages = optional(timed)?.unwrap_or_default();
+                        if !self.stages.is_empty() {
+                            self.stage_source = Some("performance_schema");
+                        }
                     }
+                } else if self.statement_issue.is_none() {
+                    self.statement_issue = Some("historyUnavailable");
                 }
             }
             if !stopped()
@@ -289,22 +311,52 @@ fn optional<T>(sample: Result<T>) -> Result<Option<T>> {
     }
 }
 
+fn denied<T>(sample: &Result<T>) -> bool {
+    matches!(
+        sample.as_ref().err().and_then(|e| e.downcast_ref::<mysql::Error>()),
+        Some(mysql::Error::MySqlError(e)) if matches!(e.code, 1044 | 1142 | 1143 | 1227)
+    )
+}
+
+fn sample_status(
+    conn: &mut Conn,
+    sql: &str,
+    issue: &mut Option<&'static str>,
+) -> Result<Option<Counters>> {
+    let sample = status(conn, sql);
+    if sample.is_err() {
+        *issue = Some(if denied(&sample) {
+            "statusDenied"
+        } else {
+            "statusMissing"
+        });
+    }
+    optional(sample)
+}
+
 pub(crate) struct Probe {
     marker: String,
     counters: Option<Counters>,
+    issue: Option<&'static str>,
 }
 impl Probe {
     pub fn before(conn: &mut Conn) -> Result<Self> {
         // A never-matching value binds the before snapshot to this execution,
         // even for identical statements in an old or disabled history buffer.
         let marker = status_sql(&Uuid::new_v4().simple().to_string());
-        let counters = optional(status(conn, &marker))?;
-        Ok(Self { marker, counters })
+        let mut issue = None;
+        let counters = sample_status(conn, &marker, &mut issue)?;
+        Ok(Self {
+            marker,
+            counters,
+            issue,
+        })
     }
 }
 fn status_sql(marker: &str) -> String {
+    // SHOW PROFILES 只保留前 300 字节；按前缀查询，仍只接收白名单中的指标。
     format!(
-        "SHOW SESSION STATUS WHERE Variable_name IN ('sqlpier_{marker}','{}')",
+        "SHOW SESSION STATUS WHERE Variable_name IN ('sqlpier_{marker}','{}') OR Variable_name LIKE 'Handler_read_%'",
         COUNTERS.join("','")
     )
 }
@@ -319,7 +371,7 @@ fn status(conn: &mut Conn, sql: &str) -> Result<Counters> {
     for r in conn.query_iter(sql)? {
         let row = r?;
         if let Some(name) = text(&row, 0)
-            && COUNTERS.contains(&name.as_str())
+            && (READ_COUNTERS.contains(&name.as_str()) || COUNTERS.contains(&name.as_str()))
             && let Some(value) = number(&row, 1)
         {
             result.insert(name, value);
@@ -339,15 +391,32 @@ fn difference(before: &Counters, after: &Counters) -> Option<Counters> {
     Some(values)
 }
 
-// History must contain the complete, consecutive triple for this measurement.
-// Missing/truncated text or a purged marker cannot be matched by SQL alone.
-fn matched<'a>(rows: &'a [Row], sql_column: usize, bracket: [&str; 3]) -> Option<&'a Row> {
-    let found = rows.windows(3).find(|w| {
-        w.iter()
-            .zip(bracket)
-            .all(|(row, expected)| text(row, sql_column).as_deref() == Some(expected))
-    })?;
-    Some(&found[1])
+/// 只允许服务器在记录单条语句时移除尾部分隔符及 ASCII 空白。
+/// 不改发出的 SQL，不匹配任意前缀，也不对前后探针做归一化。
+fn same_statement(recorded: &str, sent: &str) -> bool {
+    !recorded.is_empty()
+        && (recorded == sent
+            || recorded == sent.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace()))
+}
+
+fn matched<'a>(rows: &'a [Row], bracket: [&str; 3]) -> Result<&'a Row, &'static str> {
+    if rows.is_empty() {
+        return Err("historyMissing");
+    }
+    if rows.len() < 3 {
+        return Err("historyShort");
+    }
+    let found = rows
+        .windows(3)
+        .find(|w| {
+            text(&w[0], 2).as_deref() == Some(bracket[0])
+                && text(&w[2], 2).as_deref() == Some(bracket[2])
+        })
+        .ok_or("historyMismatch")?;
+    if !text(&found[1], 2).is_some_and(|s| same_statement(&s, bracket[1])) {
+        return Err("textMismatch");
+    }
+    Ok(&found[1])
 }
 
 const METRICS: &[&str] = &[
@@ -367,7 +436,11 @@ const METRICS: &[&str] = &[
     "SELECT_SCAN",
 ];
 
-fn statement(conn: &mut Conn, bracket: [&str; 3]) -> Result<(u64, u64, Counters)> {
+fn statement(
+    conn: &mut Conn,
+    bracket: [&str; 3],
+    issue: &mut Option<&'static str>,
+) -> Result<(u64, u64, Counters)> {
     // Limit the read to the current session. Never inspect other users' text.
     let sql = format!(
         "SELECT THREAD_ID,EVENT_ID,SQL_TEXT,{} FROM performance_schema.events_statements_history \
@@ -375,9 +448,16 @@ fn statement(conn: &mut Conn, bracket: [&str; 3]) -> Result<(u64, u64, Counters)
         AND (NESTING_EVENT_ID IS NULL OR NESTING_EVENT_TYPE='TRANSACTION') ORDER BY EVENT_ID DESC LIMIT 3",
         METRICS.join(",")
     );
-    let mut rows: Vec<Row> = conn.query(sql)?;
+    let sample: Result<Vec<Row>> = conn.query(sql).map_err(Into::into);
+    if denied(&sample) {
+        *issue = Some("historyDenied");
+    }
+    let mut rows = sample?;
     rows.reverse();
-    let row = matched(&rows, 2, bracket).context("No exact history match")?;
+    let row = matched(&rows, bracket).map_err(|reason| {
+        *issue = Some(reason);
+        anyhow::anyhow!(reason)
+    })?;
     let values = METRICS
         .iter()
         .enumerate()
@@ -406,7 +486,7 @@ fn stages(conn: &mut Conn, thread: u64, event: u64) -> Result<Vec<Stage>> {
 }
 fn legacy_stages(conn: &mut Conn, bracket: [&str; 3], cancel: &AtomicBool) -> Result<Vec<Stage>> {
     let profiles: Vec<Row> = conn.query("SHOW PROFILES")?;
-    let entry = matched(&profiles, 2, bracket).context("No matching session profile")?;
+    let entry = matched(&profiles, bracket).map_err(anyhow::Error::msg)?;
     let query_id = number(entry, 0).context("Missing query id")?;
     ensure!(!cancel.load(Ordering::Acquire), "Stopped");
     let rows: Vec<Row> = conn.query(format!("SHOW PROFILE FOR QUERY {query_id} LIMIT 128"))?;
@@ -424,6 +504,32 @@ fn legacy_stages(conn: &mut Conn, bracket: [&str; 3], cancel: &AtomicBool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_server_terminators_are_optional() {
+        for sql in ["SELECT 42", "SELECT 42;", "SELECT 42 \n;\t", "SELECT 42;;"] {
+            assert!(same_statement("SELECT 42", sql));
+            assert!(same_statement(sql, sql));
+        }
+        assert!(same_statement("SELECT ';'", "SELECT ';';"));
+        for value in [
+            "",
+            "SELECT 4",
+            "SELECT 42; DROP",
+            "SELECT  42",
+            "select 42",
+            "SELECT 42;;",
+        ] {
+            assert!(!same_statement(value, "SELECT 42;"));
+        }
+        assert!(!same_statement("SELECT 42", "SELECT 42 /*...*/;"));
+        assert!(status_sql(&"0".repeat(32)).len() <= 300);
+        assert!(status_sql("end").len() <= 300);
+        assert_eq!(
+            matched(&[], ["before", "sql", "after"]).unwrap_err(),
+            "historyMissing"
+        );
+    }
+
     #[test]
     fn counters_do_not_underflow_or_invent_missing_samples() {
         let base = Counters::from([("key".into(), 5), ("other".into(), 2)]);

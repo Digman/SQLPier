@@ -40,6 +40,16 @@ final class DelimitedImportTests: XCTestCase {
     XCTAssertEqual(noHeader.rows.last, ["2", "\"a\"", "\\\\N"])
   }
 
+  func testAutomaticMappingPreservesDistinctUnicodeNames() throws {
+    let composed = "é", decomposed = "e\u{301}"
+    let fields: Cells = [composed, decomposed].map { [$0, "TEXT", "0", "", NSNull(), ""] }
+    let dest = try DelimitedImport.schema(fields, lite: true).columns
+    let input = try DelimitedImport(data: Data("\(decomposed),\(composed)\n1,2".utf8), options: .init())
+    XCTAssertEqual(input.mapping(to: dest, byName: true), [1, 0])
+    XCTAssertEqual(input.mapping(to: [dest[0]], byName: true), [nil, 0])
+    XCTAssertEqual(input.mapping(to: [dest[1], dest[1]], byName: true), [nil, nil])
+  }
+
   func testGeneratedColumnInMiddleAndAmbiguousWidths() throws {
     let fields: Cells = [
       ["id", "int", "1", "PRI", NSNull(), ""],

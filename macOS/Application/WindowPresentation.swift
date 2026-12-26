@@ -7,6 +7,7 @@ extension MainWindow {
     let button = Button("", "slider.horizontal.3", tip: L("settings.title")) {
       (NSApp.delegate as? App)?.presentSettings(0)
     }
+    button.showTip(ShortcutHints.text(L("settings.title"), [Chord(",", .command).label]))
     button.box(0, 0, 32, 30)
     button.iconSize = 16
     button.contentTintColor = Design.glyph
@@ -44,7 +45,8 @@ extension MainWindow {
       }
       guard self.workspaces.isEmpty else { return }
       #if SQLPIER_UI_TESTS
-        if previewFolder != nil && (App.layoutReview || ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"] == "library") {
+        let fixture = ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"]
+        if previewFolder != nil && (App.layoutReview || fixture == "library" || fixture == "schema") {
           self.displayHome()
           return
         }

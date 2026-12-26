@@ -92,6 +92,36 @@ final class OutputTextTests: XCTestCase {
     XCTAssertFalse(text.contains("�"))
   }
 
+  func testMessageRangesPreserveMultilineErrorsAndSQL() {
+    var log = QueryMessages()
+    let failure = "错误 🧭\n\nSELECT 'not SQL' · 说明"
+    let sql = "/* 🧩 */\nSELECT 'a\n\nb';\n"
+    log.record(job: "a", text: failure, sql: sql, failed: true)
+    log.record(job: "b", text: "100 行 · 15 毫秒", sql: "SELECT 1", failed: false)
+    log.rejected("refused")
+    let output = log.output(transientFailure: "unknown")
+    XCTAssertEqual(output.text, "unknown\n\nrefused\n\n100 行 · 15 毫秒\nSELECT 1\n\n" + failure + "\n" + sql)
+    XCTAssertEqual(output.rows.map(\.state), [.warning, .failure, .success, .failure])
+    XCTAssertNil(output.rows[0].sql)
+    XCTAssertNil(output.rows[1].sql)
+    let text = output.text as NSString
+    XCTAssertEqual(text.substring(with: output.rows[3].summary), failure)
+    XCTAssertEqual(text.substring(with: output.rows[3].sql!), sql)
+    log.errorsOnly = true
+    XCTAssertEqual(log.output().text, "refused\n\n" + failure + "\n" + sql)
+  }
+
+  func testMessageWarningsDoNotChangeErrorFiltering() {
+    var log = QueryMessages()
+    log.record(job: "partial", text: "truncated", sql: "SELECT 1", failed: false, warning: true)
+    log.record(job: "lost", text: "lost", sql: "SELECT 2", failed: true, warning: true)
+    XCTAssertEqual(log.output().rows.map(\.state), [.warning, .warning])
+    log.errorsOnly = true
+    XCTAssertEqual(log.output().text, "lost\nSELECT 2")
+    log.clear()
+    XCTAssertTrue(log.output().rows.isEmpty)
+  }
+
   func testHistoryPreservesSQLAndClientDirectives() {
     let body = ["SELECT '中文';", "DELIMITER $$\nSELECT 1$$\nDELIMITER ;"]
     XCTAssertEqual(

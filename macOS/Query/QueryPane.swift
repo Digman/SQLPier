@@ -1,11 +1,9 @@
 import AppKit
 
 final class ResultSummary: NSTextField {
-  var visibilityChanged: (() -> Void)?
+  var textChanged: (_ emptyChanged: Bool) -> Void = { _ in }
   override var stringValue: String {
-    didSet {
-      if oldValue.isEmpty != stringValue.isEmpty { visibilityChanged?() }
-    }
+    didSet { textChanged(oldValue.isEmpty != stringValue.isEmpty) }
   }
 }
 
@@ -28,12 +26,17 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var missingReceipt: Bool { delivery?.missing == true || gridEditing.uncertain }
   #if SQLPIER_UI_TESTS
     var sendSubmission: StartDelivery.Sender = RPC.send
+    var sendCancellation: StartDelivery.Sender = RPC.send
+    var sendTableRead: CatalogReader.Sender = RPC.catalog
+    var resultLayoutCount = 0
   #endif
   private(set) var editRevision = 0
   func syncPresentation(_ source: Object) {
-    for key in ["name", "mode", "viewRevision"] { profile[key] = source[key] }
+    for key in ["name", "mode", "environment", "viewRevision"] { profile[key] = source[key] }
   }
-  var caption: String, tableName = "", dbName = "", job = "", running = false
+  var caption: String, tableName = "", dbName = "", job = ""
+  var running = false { didSet { if oldValue != running { updateTabIcon() } } }
+  var dedicatedObject: Node?
   var catalogObject: Node? {
     didSet {
       // An existing result never gains editability from a change of type.
@@ -49,25 +52,49 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var lease = "", pendingStart = false, pendingCancel = false
   var page = 0, pages = 0, set = 0, resultCount = 0, rows: Cells = [], display: Cells = [],
     cols = [String]()
+  var logicalPages = false, pageSize = 250, pageLimit = 1000
+  let sizeChoice = popup(LogicalPage.sizes.map { L("browse.perPage", ["n": String($0)]) })
   var fieldSheet: FieldSheet?
   var rowSheet: RowEditor?
   var exportSheet: ExportSheet?
   var schemaExport: SchemaExportSheet?
-  var definitionSheet: ObjectDefinitionSheet?
   var resultTruncated = false
   var rowChange: RowChange?
   var rowCheck: CatalogReader?
   var typedPage = false
-  var gridVersion = 0, inlineLimit = Int.max
+  let cellHover = CellHover()
+  var gridVersion = 0 { didSet { cellHover.dismiss() } }
+  var inlineLimit = Int.max
   var selectionRead: (progress: Progress, previous: String)?
-  var history = [String](), tableResult = false, queryWasTable = false
-  weak var tabButton: Button?
+  var timeline = QueryTimeline()
+  var history: [String] {
+    get { timeline.entries.map(\.sql) }
+    set {
+      timeline = QueryTimeline()
+      for sql in newValue.reversed() {
+        timeline.begin(sql, job: "", profile: profile, database: dbName, date: Date())
+      }
+    }
+  }
+  var tableResult = false, queryWasTable = false
+  weak var tabButton: WorkPageButton?
   var changed = false { didSet { if changed != oldValue { updateTabIcon() } } }
+  // 标签增删或重排可能重建按钮，延迟从任务开始而非新按钮创建时计算。
+  private var activityDeadline: DispatchTime?
   func updateTabIcon() {
-    tabButton?.symbol = changed ? "circle.fill" : tableName.isEmpty ? "doc.text" : "tablecells"
-    tabButton?.iconSize = changed ? 8 : 13
-    tabButton?.toolTip = changed ? caption + " · " + L("result.unsaved") : caption
-    tabButton?.needsDisplay = true
+    let busy = !statusUnknown && !closedSession && (running || pageLoading || previewLoading)
+    if busy != (activityDeadline != nil) { activityDeadline = busy ? .now() + 0.18 : nil }
+    guard let button = tabButton else { return }
+    let symbol = button.page?.symbol ?? "doc.text"
+    if button.symbol != symbol {
+      button.symbol = symbol
+      button.needsDisplay = true
+    }
+    button.iconSize = symbol == "circle.fill" ? 8 : 13
+    let activity = stopNotice ?? (statusUnknown ? L("query.readStatus") : busy ? L("ui.loading_2") : nil)
+    button.toolTip = [caption, changed ? L("result.unsaved") : nil, activity].compactMap { $0 }.joined(separator: " · ")
+    button.setAccessibilityHelp(button.toolTip)
+    button.showActivity(at: activityDeadline)
   }
   var document: SQLDocument?
   let editor = Editor(), divider = NSSplitView(), top = Panel(Design.canvas),
@@ -75,9 +102,16 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   let grid = CellGrid(), filter = NSSearchField(), summary = ResultSummary(labelWithString: ""),
     pager = label("", 11)
   var message = "", lastSQL = ""
+  private(set) var reportSource: (job: String, database: String, sql: String)?
   var refreshedRows: (text: String, partial: Bool)?
-  var pageLoading = false, closedSession = false, statusUnknown = false
-  lazy var checkStatus = Button(L("query.readStatus"), "arrow.clockwise") { [weak self] in
+  var pageLoading = false { didSet { if oldValue != pageLoading && !running { updateTabIcon() } } }
+  var closedSession = false { didSet { if closedSession { updateTabIcon() } } }
+  var statusUnknown = false { didSet { if oldValue != statusUnknown { updateTabIcon() } } }
+  var stopRequest: QueryStop?
+  weak var previewReader: CatalogReader?
+  var previewStop: QueryStop?
+  var stoppedPreview: TablePreviewRequest?
+  lazy var checkStatus = Button(L("query.readStatus"), "arrow.clockwise", shortcut: "query.readStatus") { [weak self] in
     self?.checkExecutionStatus()
   }
   var canUseGrid: Bool {
@@ -86,26 +120,35 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       && !cols.isEmpty
   }
   var executionMS = 0, totalMS = 0, resultRows = 0, failed = false, started = Date()
-  let tip = label(Shortcuts.shared.tips, 11), resultTabs = Strip(),
+  let tip = EditorShortcutBar(), resultTabs = Strip(),
     resultBand = Panel(Design.tabBand), scope = label("", 11, .medium)
   let detail = OutputText(), preview = PreviewGrid()
   var messages = QueryMessages()
   var submissionRefused = false
   var previewTarget: String?
   var tableSnapshot: TablePreview?
+  var isolatesCount: Bool { profile.str("id") == "demo" || closeRisk.mayRollback }
+  var localMeasurement: (node: Node, refresh: Int, generation: Int, value: TableMeasurement)?
   lazy var tableBar = TableBrowseBar(self)
   lazy var gridEditing = GridEditing(self)
   var profilerPane: ProfilerPane?
-  enum Disconnect { case beforeQuery, afterQuery }
+  var infoPane: InfoPane?
+  var infoPosition: InfoPane.Position?
+  private var invalidatesInfo = false
+  var schemaMutationPending: Bool { invalidatesInfo }
+  var schemaUncertain: Bool { invalidatesInfo || statusUnknown || missingReceipt }
+  enum Disconnect { case beforeQuery, duringQuery, afterQuery }
+  // 会话也可能因另一个借用任务失效，不改变原查询的结果和历史。
   private(set) var disconnect: Disconnect?
-  var sessionLost: Bool { disconnect != nil }
+  private(set) var sessionLost = false
   func interruptSample() {
     closeRisk.willSend(confirmed: true)
-    recordGridDisconnect(before: false)
+    markDisconnected()
     workspace?.updateRun()
   }
-  func recordGridDisconnect(before: Bool) {
-    disconnect = before ? .beforeQuery : .afterQuery
+  func markDisconnected() {
+    sessionLost = true
+    workspace?.invalidateInfo(from: self)
     lostMessage.stringValue = lostCaption
     layoutLossNotice()
   }
@@ -117,11 +160,23 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   lazy var detailBox = scrollPane(detail)
   lazy var marks = RowChecks(self)
   var mode = "", tabSignature = "", textMode = false
+  var previewPaging = false
   var previewLoading = false {
-    didSet { if oldValue && !previewLoading { tableBar.stopActivity() } }
+    didSet {
+      guard previewLoading != oldValue else { return }
+      if !previewLoading {
+        previewPaging = false
+        previewStop = nil
+        previewReader = nil
+        tableBar.stopActivity()
+      }
+      updateTabIcon()
+      if workspace?.current === self { workspace?.updateRun() }
+    }
   }
   var requestNumber = 0 {
     didSet {
+      cellHover.dismiss()
       previewLoading = false
       gridEditing.requestedCell = nil
       gridEditing.waitingFields = false
@@ -166,15 +221,9 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     divider.addArrangedSubview(bottom)
     add(divider)
     top.add(textBox, tip)
-    tip.textColor = Design.muted
-    tip.toolTip = tip.stringValue
-    tip.maximumNumberOfLines = 1
-    editor.isRichText = false
-    editor.isAutomaticQuoteSubstitutionEnabled = false
-    editor.isAutomaticDashSubstitutionEnabled = false
-    editor.isAutomaticTextReplacementEnabled = false
-    editor.isAutomaticSpellingCorrectionEnabled = false
-    editor.isContinuousSpellCheckingEnabled = false
+    Shortcuts.shared.hints.watch(tip)
+    tip.onChange = { [weak self] in self?.layoutLossNotice() }
+    editor.configureLiteralInput()
     editor.usesFindPanel = true
     editor.usesFindBar = true
     editor.allowsUndo = true
@@ -235,6 +284,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     grid.doubleAction = #selector(inspectClicked)
     grid.columnAutoresizingStyle = .noColumnAutoresizing
     grid.setAccessibilityLabel(L("ui.query_results"))
+    cellHover.attach(to: self)
     filter.placeholderString = L("ui.filter_page")
     filter.delegate = self
     filter.isEnabled = false
@@ -266,7 +316,10 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     top.addSubview(lostBar)
     summary.lineBreakMode = .byTruncatingTail
     summary.maximumNumberOfLines = 1
-    summary.visibilityChanged = { [weak self] in self?.needsLayout = true }
+    summary.textChanged = { [weak self] emptyChanged in
+      guard let self, emptyChanged || self.mode == "classic.profiler" else { return }
+      self.needsLayout = true
+    }
     summary.isSelectable = true
     bottom.add(
       gridBox, marks, filter, summary, scope, clearCondition, back, next, pager, detailBox,
@@ -278,15 +331,27 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     summary.font = .systemFont(ofSize: 11)
     resultBand.edges = .minYEdge
     refreshOutput()
-    bottom.add(viewChoice, viewDivider)
+    sizeChoice.target = self
+    sizeChoice.action = #selector(choosePageSize)
+    sizeChoice.setAccessibilityLabel(L("browse.size"))
+    bottom.add(viewChoice, viewDivider, sizeChoice)
     applyPreferences()
     pager.alignment = .center
+    pager.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     pager.textColor = Design.muted
     filter.bezelStyle = .roundedBezel
     top.onResize = { [weak self] in self?.layoutLossNotice() }
     bottom.onResize = { [weak self] in self?.layoutResults() }
   }
   required init?(coder: NSCoder) { fatalError() }
+  override func viewDidHide() {
+    cellHover.dismiss()
+    super.viewDidHide()
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    cellHover.dismiss()
+    super.viewWillMove(toWindow: newWindow)
+  }
   override func layout() {
     super.layout()
     if divider.frame != bounds {
@@ -302,36 +367,58 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   }
 
   private func layoutResults() {
+    #if SQLPIER_UI_TESTS
+      resultLayoutCount += 1
+    #endif
     let w = bottom.bounds.width
     let h = bottom.bounds.height
-    let bandHeight = resultTabs.itemHeight + 1
+    resultBand.isHidden = isTablePage
+    let bandHeight = isTablePage ? 0 : resultTabs.itemHeight + 1
     let controlsHeight: CGFloat = mode.isEmpty ? 35 : 0
     let y = h - bandHeight - controlsHeight
     resultBand.box(0, h - bandHeight, w, bandHeight)
-    resultTabs.box(0, 1, w - 39, bandHeight - 1)
+    resultTabs.box(0, 1, w - 39, max(0, bandHeight - 1))
     resultMore.box(w - 35, 2, 30, 28)
     let choiceWidth = max(84, viewChoice.intrinsicContentSize.width + 15)
     viewChoice.isHidden = !mode.isEmpty
     viewChoice.box(2, y + 3, choiceWidth, 29)
     viewDivider.box(choiceWidth + 6, y + 9, 1, 17)
     let start = choiceWidth + 17
-    let filterWidth = max(115, min(190, w - 380))
-    filter.isHidden = w < 470 || !mode.isEmpty
-    filter.box(w - filterWidth - 135, y + 5, filterWidth, 25)
-    let room = (filter.isHidden ? w - 128 : filter.frame.minX) - start - 6
-    scope.isHidden = room < 55 || !mode.isEmpty || columnFilter != nil
+    // 等宽数字按总页数预留左右两组，跨位数翻页不改变箭头位置。
+    let total = visiblePages
+    for control in [pager, back, next] { control.isHidden = !mode.isEmpty || total <= 1 }
+    let digits = String(total).count
+    let pagerWidth = max(65, CGFloat(digits * 16 + 24))
+    let extra = pagerWidth - 65
+    let right = total > 1 ? w - 135 - extra : w - 8
+    let sizeWidth = max(96, sizeChoice.intrinsicContentSize.width + 4)
+    sizeChoice.isHidden = !logicalPages || !mode.isEmpty || cols.isEmpty || pages == 0
+      || right - start < sizeWidth + 196
+    if requestedPage == nil && sizeChoice.isEnabled != canResizeResult {
+      sizeChoice.isEnabled = canResizeResult
+    }
+    sizeChoice.box(right - sizeWidth, y + 5, sizeWidth, 25)
+    let end = sizeChoice.isHidden ? right : sizeChoice.frame.minX - 6
+    let filterWidth = max(115, min(190, end - start - 110))
+    filter.isHidden = end - start < 165 || !mode.isEmpty
+    filter.box(end - filterWidth, y + 5, filterWidth, 25)
+    let room = (filter.isHidden ? end : filter.frame.minX) - start - 6
+    scope.isHidden = room < 55 || !mode.isEmpty || hasActiveRule
     scope.box(start, y + 8, min(230, max(0, room)), 18)
-    clearCondition.isHidden = columnFilter == nil || !mode.isEmpty || room < 24
+    clearCondition.isHidden = !hasActiveRule || !mode.isEmpty || room < 24
     clearCondition.box(start, y + 4, min(245, room), 27)
     viewDivider.isHidden = scope.isHidden && clearCondition.isHidden
-    back.box(w - 125, y + 3, 28, 28)
-    pager.box(w - 98, y + 8, 64, 18)
+    back.box(w - 125 - extra, y + 3, 28, 28)
     next.box(w - 32, y + 3, 28, 28)
+    pager.centerPageNumber(x: back.frame.maxX, width: next.frame.minX - back.frame.maxX, middle: back.frame.midY)
     let browsing = mode == "classic.table_data" && !preview.boxView.isHidden
     let gutter: CGFloat = 42
     let strip = gridEditing.visible
-    let statusHeight: CGFloat =
-      (browsing || mode.isEmpty && summary.stringValue.isEmpty) && !statusUnknown ? 0 : 22
+    let repeatedNote = mode == "classic.profiler"
+      && profilerPane?.coversSummary(summary.stringValue, availableHeight: y) == true
+    let showingInfo = mode == "classic.info" && infoPane?.isHidden == false
+    let hideStatus = browsing || showingInfo || (mode.isEmpty && summary.stringValue.isEmpty) || repeatedNote
+    let statusHeight: CGFloat = hideStatus && !statusUnknown ? 0 : 22
     let footer: CGFloat = strip ? 31 : statusHeight
     gridEditing.isHidden = !strip
     gridEditing.box(0, 0, w - (gridEditing.uncertain ? 198 : 0), strip ? 31 : 0)
@@ -347,22 +434,27 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     previewFind.box(0, y - sourceHeight - bar, w, bar)
     let previewHeight = y - footer - sourceHeight - bar
     let previewGutter = browsing ? tableBar.gutter : 0
-    preview.boxView.box(previewGutter, footer, w - previewGutter, previewHeight)
+    if showingInfo { infoPane?.box(0, footer, w, previewHeight) }
+    else { preview.boxView.box(previewGutter, footer, w - previewGutter, previewHeight) }
     marks.isHidden = !browsing && (!mode.isEmpty || textMode)
     marks.box(0, footer, browsing ? previewGutter : gutter, browsing ? previewHeight : y - footer)
-    profilerPane?.box(0, 22, w, h - bandHeight - 22)
+    profilerPane?.box(0, footer, w, h - bandHeight - footer)
   }
   func textViewDidChangeSelection(_ notification: Notification) {
+    editor.userSelectionChanged()
     editor.needsDisplay = true
-    if workspace?.current === self { workspace?.updateRun() }
+    if let owner = workspace?.owner, owner.tab === self, acceptsEditorCommands {
+      owner.caret.stringValue = editor.position
+    }
   }
   func textDidChange(_ notification: Notification) {
-    if Preferences.hints && !sessionLost && tip.isHidden != (editor.textStorage?.length != 0) {
-      layoutLossNotice()
-    }
+    if tip.isHidden == showsShortcutBar { layoutLossNotice() }
     editRevision += 1
     changed = true
-    editor.highlight()
+    editor.userEdited()
+    if let owner = workspace?.owner, owner.tab === self, acceptsEditorCommands {
+      owner.nativeBar.validateVisibleItems()
+    }
   }
   func controlTextDidChange(_ obj: Notification) {
     guard obj.object as? NSSearchField === filter else { return }
@@ -395,14 +487,18 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     return cell
   }
   var sortIndex: Int?, ascending = true
+  var cacheOrder: CacheOrder?
+  // page 始终对应当前显示的数据，目标页校验成功后才一起切换。
+  var requestedPage: Int?
   var columnFilter: ColumnFilter?
   var filteredResult: ResultFilter?
   var filterRead: Progress?
   var filterIssue: String?
   lazy var clearCondition: Button = {
     let button = Button("", "xmark.circle.fill", tip: L("grid.clearColumn")) { [weak self] in
-      self?.columnFilter = nil
-      self?.applyFilter()
+      guard let self else { return }
+      if self.columnFilter != nil { self.columnFilter = nil } else { self.cacheOrder = nil }
+      self.applyFilter()
     }
     button.selected = true
     button.iconSize = 13
@@ -416,10 +512,13 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       notice(L("large.sort"))
       return
     }
-    ascending = sortIndex == i ? !ascending : true
-    sortIndex = i
-    renderGrid()
+    sortPage(column: i, ascending: sortIndex == i ? !ascending : true)
   }
+  var canExplainExtended: Bool {
+    SQLDialect(lite: profile.lite, serverVersion: workspace?.profile.str("serverVersion") ?? "")
+      .supportsExtendedExplain
+  }
+
   func run(all: Bool = false, explain: Bool = false, extended: Bool = false) {
     guard !running else { return }
     do {
@@ -428,7 +527,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       let raw = try script.executable(range, all: all)
       guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
       if explain || extended {
-        runSQL(try SQLScript.plan(raw, lite: profile.lite, extended: extended))
+        runSQL(try SQLScript.plan(raw, lite: profile.lite, extended: extended && canExplainExtended))
       } else {
         let collect = profileQueries && QueryAnalysis.eligible(raw, lite: profile.lite)
         runSQL(
@@ -451,7 +550,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     var request: Object = [
       "op": "start", "deferCells": true, "revision": profile.num("revision"), "session": session,
       "lease": lease, "requestID": UUID().uuidString,
-      "database": dbName, "id": profile.str("id"), "sql": sql,
+      "database": dbName, "id": profile.executionID, "sql": sql,
     ]
     for (k, v) in origin.flags(readOnly: profile.flag("readonly"), profile: collect) {
       request[k] = v
@@ -466,16 +565,19 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   }
   var canReadStatus: Bool {
     // A lost database connection still permits reading a cached job by ID.
-    !pendingStart && !pageLoading && !closedSession
-      && ((!sessionLost && missingReceipt)
-        || (delivery == nil && !job.isEmpty && (!submissionRefused || statusUnknown)))
+    guard !pendingStart, !pageLoading, !closedSession, !reconnecting else { return false }
+    if gridEditing.uncertain { return true }
+    // 普通回读会切页、改变 generation，不能使尚未提交的网格草稿失效。
+    guard !gridEditing.pending, gridEditing.borrowed == nil, rowCheck == nil else { return false }
+    return (!sessionLost && missingReceipt)
+      || (delivery == nil && !job.isEmpty && (!submissionRefused || statusUnknown))
   }
   func checkExecutionStatus() {
+    guard canReadStatus else { return }
     if let action = gridEditing.operation {
       action.check()
       return
     }
-    guard canReadStatus else { return }
     guard let delivery, delivery.missing else {
       if !mode.isEmpty { showResult(set) }
       reloadPage()
@@ -529,6 +631,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     pageLoading = false
     pendingStart = true
     pendingCancel = false
+    stopRequest = nil
     running = true
     summary.stringValue = L("ui.running_2")
     workspace?.updateRun()
@@ -542,6 +645,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       invalidatePreview()
       if change?.affected == nil { lastSQL = sql }
     }
+    invalidatesInfo = mayChange && origin == .editor
+    if invalidatesInfo { workspace?.invalidateInfo(from: self) }
     let previous = closeRisk
     closeRisk.willSend(confirmed: mayChange)
     #if SQLPIER_UI_TESTS
@@ -549,7 +654,10 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     #else
       let sender = RPC.send
     #endif
-    let submission = StartDelivery(request, send: sender) { [weak self] res in
+    let archiveToken = origin == .editor && !table && change == nil ? QueryArchive.shared.token : nil
+    // The RPC uses a short-lived execution handle. Capture the original favorite
+    // and revision separately so a recovered receipt has the same history scope.
+    let submission = StartDelivery(request, send: sender) { [weak self, profile] res in
       guard let self, self.generation == g else { return }
       self.pendingStart = false
       switch res {
@@ -560,22 +668,36 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.checkStatus.isHidden = false
         self.checkStatus.isEnabled = true
         self.invalidatePreview()
+        // 回读时用户可能正在本标签查看信息；先退出运行态再协调显示。
+        if self.invalidatesInfo {
+          self.workspace?.invalidateInfo(from: self)
+        } else if self.mode == "classic.info" {
+          // 回读期间被拦截的分区回复不会再到达，只恢复本标签未完成的读取。
+          if self.previewLoading { self.invalidateInfoPreview(keepLoaded: true) }
+          else { self.reconcilePreview() }
+        }
         if let change, change.affected != nil {
           self.message =
-            change.outcome + "  ·  " + L("row.noReload") + "  ·  " + L("query.receiptMissing")
+            change.outcome + " · " + L("row.noReload") + " · " + L("query.receiptMissing")
         } else {
           self.message = L("query.receiptMissing")
         }
         self.summary.stringValue = self.message
         self.summary.toolTip = self.message
+        if self.mode == "ui.messages" {
+          self.detail.showMessages(self.messages.output(transientFailure: self.message))
+        }
         self.summary.textColor = .systemOrange
         self.layoutRegions()
         self.workspace?.updateRun()
       case .refused(let e):
+        self.invalidatesInfo = false
+        self.stopRequest = nil
         self.delivery = nil
         self.closeRisk = previous
         self.running = false
         self.failed = true
+        if e.invalidLease { self.markDisconnected() }
         self.workspace?.updateRun()
         self.summary.stringValue = e.localizedDescription
         let text = e.localizedDescription
@@ -596,6 +718,10 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.summary.toolTip = text
         self.summary.textColor = .systemRed
       case .accepted(let j, let acceptedLease):
+        self.logicalPages = self.delivery?.logicalPages == true
+        self.pageLimit = 1000
+        self.resultRows = 0
+        self.publishedPage = nil
         self.delivery = nil
         self.statusUnknown = false
         self.checkStatus.isHidden = true
@@ -603,18 +729,20 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.running = true
         if !self.job.isEmpty { RPC.send(["op": "release", "job": self.job]) { _ in } }
         self.lease = acceptedLease
-        if self.profile.str("id") == "demo" && origin == .editor && mayChange {
+        if self.profile.str("id") == "demo" && (origin == .rowEditor || (origin == .editor && mayChange)) {
           self.sampleChanged = true
         }
         self.job = j
+        self.reportSource = (j, request.str("database"), sql)
         self.submissionRefused = false
         self.refreshedRows = nil
         self.closeRisk.accepted(job: j, sql: sql, confirmed: mayChange)
         self.lastSQL = sql
         self.analysis = nil
         self.askedForAnalysis = request.flag("profileQuery")
-        self.history.insert(historySource ?? sql, at: 0)
-        if self.history.count > 100 { self.history.removeLast() }
+        self.timeline.begin(
+          historySource ?? sql, job: j, profile: profile, database: request.str("database"),
+          date: self.started, token: archiveToken)
         self.set = 0
         self.page = 0
         self.resultCount = 0
@@ -625,6 +753,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.queryWasTable = table
         self.tableResult = false
         self.sortIndex = nil
+        self.cacheOrder = nil
         self.columnFilter = nil
         self.filter.stringValue = ""
         self.messages.deliveryFailure = nil
@@ -635,55 +764,91 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.typedPage = false
         self.back.isEnabled = false
         self.next.isEnabled = false
-        self.renderGrid()
+        self.reloadGridRows()
         self.pager.stringValue = ""
         self.refreshOutput()
-        if self.pendingCancel { self.stop() }
-        self.reloadPage()
+        self.sendStopIfNeeded()
+        if !self.pageLoading { self.reloadPage() }
       }
     }
     delivery = submission
     submission.submit()
   }
-  func reloadPage() {
+  func reloadPage(observedRows: Int? = nil) {
     guard delivery == nil, !pendingStart, !job.isEmpty else { return }
     // A filtered display page may span several physical pages.
-    if !running && !failed && hasGridFilter && pages > 1 {
+    if !running && !failed && hasGridFilter && needsProjection {
       reloadFilteredPage()
       return
     }
     pageLoading = true
     back.isEnabled = false
     next.isEnabled = false
-    pager.stringValue = "…"
+    if pager.stringValue.isEmpty { pager.stringValue = "…" }
     checkStatus.isEnabled = false
     workspace?.updateRun()
     cancelSelectionRead()
     generation += 1
     let g = generation
     var request: Object = ["op": "page", "job": job, "set": set, "page": page, "typed": true]
+    if logicalPages {
+      request["op"] = "resultPage"
+      request["pageSize"] = pageSize
+      if running {
+        request["waitMs"] = rows.isEmpty ? 500 : (rows.count < effectiveSize ? 160 : 750)
+        request["observed"] = observedRows ?? 0
+        if publishedPage == resultPage { request["offset"] = rows.count }
+      }
+    }
     if askedForAnalysis && analysis == nil { request["includeAnalysis"] = true }
-    RPC.send(request) {
-      [weak self] res in
-      guard let self, g == self.generation else { return }
+    if running, let observedRows {
+      if logicalPages && rows.count < min(resultRows, effectiveSize) {
+        // 还有已发布的段没取完，即使没有新行也要继续读取。
+        request.removeValue(forKey: "waitMs")
+      } else {
+        if !logicalPages { request["waitMs"] = 750 }
+        request["observed"] = observedRows
+        request["skipUnchanged"] = true
+      }
+    }
+    let source = resultPage
+    let receive: (Result<Any, Error>) -> Void = { [weak self] res in
+      guard let self, g == self.generation, self.resultPage == source, !self.closedSession else { return }
       do {
-        guard let r = try res.get() as? Object else { throw PierError(L("ui.invalid_result")) }
+        let value = try res.get()
+        let logical = value as? LogicalPage
+        guard let r = logical?.header ?? (value as? Object) else { throw PierError(L("ui.invalid_result")) }
         self.pageLoading = false
         self.statusUnknown = false
         self.checkStatus.isHidden = true
-        self.showPage(r)
-        self.layoutRegions()
+        let total = r.num("total")
+        if !r.flag("waiting") { self.showPage(r, segment: logical) }
         if self.running && !self.statusUnknown {
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             guard let self, g == self.generation else { return }
-            self.reloadPage()
+            self.reloadPage(observedRows: total)
           }
         }
       } catch { self.pageFailure(error) }
     }
+    if logicalPages {
+      let frame = request, lite = profile.lite
+      DispatchQueue.global(qos: .userInitiated).async {
+        let result = Result<Any, Error> { try LogicalPage.read(frame, lite: lite, progress: Progress(totalUnitCount: 1)) }
+        DispatchQueue.main.async { receive(result) }
+      }
+    } else {
+      RPC.page(request, cancellation: nil, receive)
+    }
   }
   func pageFailure(_ error: Error) {
     let expired = (error as? PierError)?.expired == true
+    if invalidatesInfo {
+      workspace?.invalidateInfo(from: self)
+      if expired { invalidatesInfo = false }
+    }
+    timeline.markUnknown(job: job)
+    publishedPage = nil
     pageLoading = false
     invalidateFilter()
     filter.isEnabled = false
@@ -694,11 +859,16 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     pager.stringValue = "—"
     tableResult = false
     failed = true
-    if expired { running = false }
+    if expired {
+      stopRequest = nil
+      running = false
+      closeRisk.completed(job: job, success: false)
+    }
     statusUnknown = !expired
     checkStatus.isEnabled = !expired && canReadStatus
     checkStatus.isHidden = expired
-    message = expired ? L("connection.lost") : L("query.unknown") + " " + error.localizedDescription
+    let unknown = L(stoppingQuery ? "query.stopUnknown" : "query.unknown")
+    message = expired ? L("connection.lost") : unknown + " " + error.localizedDescription
     if let change = rowChange {
       if expired {
         rowChangeFailed(change, message)
@@ -706,7 +876,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         layoutRegions()
         return
       } else if change.affected != nil {
-        message = change.outcome + "  ·  " + message
+        message = change.outcome + " · " + message
       }
     }
     messages.deliveryFailure = message
@@ -717,16 +887,36 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     workspace?.updateRun()
     layoutRegions()
   }
-  func showPage(_ r: Object) {
-    let result = TypedRows(r, lite: profile.lite)
-    guard result.validWidth else {
+  // 缓存页发布后不可变。仅在同一次执行的连续轮询期间复用，不跨任务或结果集。
+  private var publishedPage: ResultPage?
+
+  func showPage(_ r: Object, segment: LogicalPage? = nil) {
+    let legacy = segment == nil ? TypedRows(r, lite: profile.lite) : nil
+    let incoming = segment?.rows ?? legacy?.rows ?? []
+    let reliable = legacy?.reliable ?? !r.flag("nonFinite")
+    let sameColumns = cols.elementsEqual(r.columns, by: SQL.sameName)
+    let offset = segment?.offset ?? 0
+    guard legacy?.validWidth != false, offset == 0 || (running && publishedPage == resultPage
+      && sameColumns && (typedPage || r.flag("nonFinite")) && offset <= rows.count) else {
       pageFailure(PierError(L("ui.invalid_result")))
       return
     }
     let awaitingCompletion = running
-    running = !r.flag("done")
-    if !running && r.flag("sessionLost") {
-      disconnect = r.str("error").isEmpty ? .afterQuery : .beforeQuery
+    let previousPages = visiblePages
+    let stopRequested = stopRequest?.job == job
+    let ended = r.flag("done")
+    if ended {
+      stopRequest = nil
+      if invalidatesInfo {
+        invalidatesInfo = false
+        workspace?.invalidateInfo(from: self)
+      }
+    }
+    running = !ended
+    let unknownOutcome = ended && r.flag("sessionLost") && r.flag("outcomeUnknown")
+    if ended && r.flag("sessionLost") {
+      disconnect = unknownOutcome ? .duringQuery : (r.str("error").isEmpty ? .afterQuery : .beforeQuery)
+      markDisconnected()
     }
     if askedForAnalysis && analysis == nil && !running {
       analysis = QueryAnalysis.decode(r, lite: profile.lite)
@@ -739,15 +929,23 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     resultTruncated = r.flag("truncated")
     failed = !r.str("error").isEmpty
     if r["done"] as? Bool == true, r["error"] is NSNull || r["error"] is String {
-      closeRisk.completed(
-        job: job, success: !failed && !resultTruncated,
-        transactionActive: profile.lite ? r["transactionActive"] as? Bool : nil,
-        manualCommit: !profile.lite && r.flag("manualCommit"))
+      if unknownOutcome {
+        timeline.markUnknown(job: job)
+      } else {
+        timeline.finish(
+          job: job, state: failed ? .failed : (resultTruncated || disconnect != nil ? .partial : .success),
+          milliseconds: totalMS)
+      }
+      closeRisk.completed(job: job, page: r, lite: profile.lite)
     }
-    workspace?.updateRun()
     resultCount = r.num("sets")
     pages = r.num("pages")
-    if !cols.elementsEqual(r.columns, by: SQL.sameName) {
+    if segment != nil { pageLimit = r.num("pageLimit") }
+    let reuse = awaitingCompletion && publishedPage == resultPage && sameColumns
+      && !rows.isEmpty && typedPage == reliable
+      && (segment == nil ? rows.count == incoming.count : offset == rows.count)
+    publishedPage = running && (offset > 0 || !incoming.isEmpty) ? resultPage : nil
+    if !sameColumns {
       cols = r.columns
       for col in grid.tableColumns { grid.removeTableColumn(col) }
       for (i, c) in cols.enumerated() {
@@ -755,25 +953,46 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         col.headerCell = ColumnTitle(textCell: c)
         col.title = c
         col.minWidth = 54
-        let maxLen = result.rows.prefix(20).map { cellText($0[i]).prefix(40).count }.max() ?? 0
+        let maxLen = incoming.prefix(20).map { cellText($0[i]).prefix(40).count }.max() ?? 0
         col.width = CGFloat(max(68, min(400, max(c.count, maxLen) * 8 + 35)))
         col.isEditable = false
         grid.addTableColumn(col)
       }
     }
-    rows = result.rows
-    let deferred = r["deferredCells"] != nil
+    if offset == 0 { rows = incoming }
+    else {
+      if offset < rows.count { rows.removeLast(rows.count - offset) }
+      if !incoming.isEmpty { rows.append(contentsOf: incoming) }
+    }
+    if reuse && offset > 0 && !incoming.isEmpty {
+      display = rows
+      grid.noteNumberOfRowsChanged()
+      marks.needsDisplay = true
+    }
+    if reuse && running && segment != nil && tabSignature == "\(mode)/\(resultCount)/\(set)" {
+      updateResultNavigation()
+      if (previousPages <= 1) != (visiblePages <= 1) || String(previousPages).count != String(visiblePages).count {
+        layoutRegions()
+      }
+      if textMode && !incoming.isEmpty { renderText() }
+      return
+    }
+    let deferred = segment == nil ? r["deferredCells"] != nil : rows.contains { $0.contains { $0 is DeferredCell } }
     let limit = r.num("inlineLimit")
-    inlineLimit = result.reliable && (1...(128 << 10)).contains(limit) ? limit : .max
+    inlineLimit = reliable && (1...(128 << 10)).contains(limit) ? limit : .max
     filter.placeholderString = L(deferred ? "large.filter" : "ui.filter_page")
     filter.isEnabled = !running && !failed && !cols.isEmpty
     filter.toolTip = L("grid.searchHelp") + (deferred ? "\n" + L("grid.searchDeferred") : "")
     filter.setAccessibilityLabel(filter.placeholderString)
-    typedPage = result.reliable
+    typedPage = reliable
     let err = r.str("error")
-    failed = !err.isEmpty
-    tableResult = queryWasTable && err.isEmpty && !running && !tableName.isEmpty && set == 0
-    renderGrid(resetScroll: true)
+    tableResult = queryWasTable && !failed && !running && !tableName.isEmpty && set == 0
+    if reuse {
+      updateResultNavigation()
+      if ended { gridEditing.resultLoaded() }
+    } else {
+      reloadGridRows(resetScroll: true)
+    }
     message = L(
       "result.summary",
       [
@@ -783,17 +1002,27 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     if r.num("affected") == 0 && !cols.isEmpty {
       message = L("result.read", ["rows": String(r.num("count")), "ms": String(r.num("ms"))])
     }
-    if r.flag("truncated") { message += "  ·  " + L("ui.truncated") }
-    if !err.isEmpty { message = L("ui.verify_outcome") + displayError(err) }
-    if let disconnect {
+    if r.flag("truncated") { message += " · " + L("ui.truncated") }
+    if !err.isEmpty {
+      if stopRequested && ended && (err == "已停止" || err == "查询已中断，写入结果须回读") {
+        message = displayError(err)
+      } else {
+        message = L("ui.verify_outcome") + displayError(err)
+      }
+    } else if stopRequested && ended {
+      message = L("query.stopFinished") + " · " + message
+    }
+    if disconnect == .duringQuery {
+      message = L("query.lostDuring")
+    } else if let disconnect {
       message = QueryReport.disconnectMessage(
         before: disconnect == .beforeQuery, truncated: resultTruncated)
     }
-    if let refreshedRows { message = refreshedRows.text + "  ·  " + message }
+    if let refreshedRows { message = refreshedRows.text + " · " + message }
     if !running && rowChange == nil {
-      messages.record(job: job, text: message, sql: lastSQL, failed: failed || sessionLost)
+      messages.record(job: job, text: message, sql: lastSQL, failed: failed || disconnect != nil,
+        warning: disconnect != nil || (!failed && resultTruncated) || err == "查询已中断，写入结果须回读")
     }
-    refreshResultCount()
     scope.toolTip = profile.flag("readonly") ? L("ui.read_only_connection") : L("result.editHelp")
     scope.textColor = tableResult && !profile.flag("readonly") ? Design.positive : Design.muted
     if sessionLost {
@@ -803,13 +1032,17 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       scope.toolTip = message
       scope.textColor = .systemOrange
     }
-    summary.stringValue =
-      (running ? L("ui.loading") : "")
-      + (r.flag("truncated") || !err.isEmpty || sessionLost || cols.isEmpty || refreshedRows != nil
-        ? message : "")
+    if let notice = stopNotice {
+      summary.stringValue = notice
+      summary.toolTip = notice
+      summary.textColor = stopRequest?.failure == nil ? Design.muted : .systemOrange
+    } else {
+      let showDetails = stopRequested || resultTruncated || failed || sessionLost || cols.isEmpty || refreshedRows != nil
+      summary.stringValue = (running ? L("ui.loading") : "") + (showDetails ? message : "")
+      summary.toolTip = message
+      summary.textColor = failed ? .systemRed : (sessionLost ? .systemOrange : Design.accent)
+    }
     refreshOutput()
-    summary.toolTip = message
-    summary.textColor = err.isEmpty ? (sessionLost ? .systemOrange : Design.accent) : .systemRed
     if !running && rowChange == nil && (failed || mode == "ui.messages") {
       if failed && bottom.isHidden {
         bottom.isHidden = false
@@ -819,57 +1052,39 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       if failed { summary.stringValue = message }
     }
     if rowChange == nil && !failed && !running {
-      if hasGridFilter && pages > 1 {
+      if hasGridFilter && needsProjection {
         // Recovering an unknown receipt may have replaced an expired index.
         applyFilter()
-      } else if refreshedRows != nil || hasGridFilter {
+      } else if refreshedRows != nil || hasGridFilter || (logicalPages && pageLimit < pageSize) {
         updateFilterSummary()
       }
     }
     finishRowChange(r)
   }
   func pickHistory() { workspace?.owner?.favorites(history: true) }
-  func stop() {
-    if let action = gridEditing.operation {
-      action.stop()
-      return
-    }
-    if let rowCheck {
-      pendingCancel = true
-      rowCheck.cancel()
-      return
-    }
-    if pendingStart {
-      pendingCancel = true
-      return
-    }
-    guard running, !job.isEmpty else { return }
-    let token = job
-    RPC.send(["op": "cancel", "job": token]) { [weak self] result in
-      guard let self, self.job == token, self.running else { return }
-      if case .failure(let error) = result { self.summary.toolTip = error.localizedDescription }
-      if self.statusUnknown && !self.pageLoading { self.reloadPage() }
-    }
-  }
   func close() {
+    if invalidatesInfo, let ws = workspace, profile.str("id") != "demo" {
+      // 用户放弃未确认批次后，原标签不再有完成回调。共享窗口须继续实读。
+      ws.infoNeedsVerification = true
+      SchemaStore.shared.invalidate(in: ws, tab: self)
+    }
+    if profile.str("id") == "demo" { SchemaStore.shared.invalidate("demo", session: session) }
+    discardInfo()
+    stopRequest = nil
+    tabButton?.showActivity(at: nil)
     invalidateFilter()
     cancelSelectionRead()
     generation += 1
     requestNumber += 1
-    guard !lease.isEmpty, !closedSession else { return }
+    guard let target = DesktopSession(self) else { return }
     let app = NSApp.delegate as? App
     app?.pendingCloses += 1
-    RPC.send(["op": "close", "id": profile.str("id"), "session": session, "lease": lease]) {
+    RPC.send(target.close) {
       result in
-      if case .failure(let e) = result {
-        app?.pendingCloseFailure = true
+      if case .failure(let e) = result, app?.terminating != true {
         notice(L("ui.outcome_unknown_verify_state"), e.localizedDescription)
       }
-      app?.pendingCloses -= 1
-      if let app, app.pendingCloses == 0 {
-        app.drain?()
-        app.drain = nil
-      }
+      app?.finishedClose()
     }
   }
   var selectedRows: Cells {
@@ -955,8 +1170,10 @@ final class CellGrid: NSTableView {
     return pane?.rowMenu(r, c)
   }
   var anchor: (Int, Int)?
+  private(set) var explicitRange = false
   var cellColumns = IndexSet() {
     didSet {
+      explicitRange = cellColumns.count > 1
       guard oldValue != cellColumns else { return }
       pane?.cancelSelectionRead()
       pane?.gridEditing.update()
@@ -978,6 +1195,7 @@ final class CellGrid: NSTableView {
         pane?.gridEditing.pending != true
       {
         cellColumns = IndexSet(integersIn: min(c, from)...max(c, from))
+        explicitRange = true
         let range = IndexSet(integersIn: min(r, start)...max(r, start))
         selectRowIndexes(
           pane?.gridEditing.selection(in: self, proposed: range) ?? range,
@@ -1004,7 +1222,7 @@ final class GridField: NSTextField {
     alignment = value is SQLiteNumber || value is NSNumber ? .right : .left
     let deferred = value is DeferredCell
     textColor = value is NSNull ? .tertiaryLabelColor : (deferred ? Design.accent : Design.text)
-    toolTip = deferred ? L("large.open") : nil
+    setAccessibilityHelp(deferred ? L("large.open") : nil)
     lineBreakMode = .byTruncatingTail
     stringValue = String(cellText(value).prefix(512)).replacingOccurrences(of: "\n", with: " ↵ ")
   }
@@ -1030,7 +1248,7 @@ final class GridHeader: NSTableHeaderView {
 
   override func mouseDown(with event: NSEvent) {
     (tableView as? PreviewTable)?.output?.workspace?.owner?.selectFocus(self)
-    extendingSort = event.modifierFlags.contains(.command)
+    extendingSort = !event.modifierFlags.intersection([.command, .shift]).isEmpty
     defer { extendingSort = false }
     super.mouseDown(with: event)
   }
@@ -1050,12 +1268,13 @@ final class GridHeader: NSTableHeaderView {
     Design.chrome.setFill()
     dirtyRect.intersection(bounds).fill()
     guard let table = tableView else { return }
-    for (i, column) in table.tableColumns.enumerated() {
+    for (i, column) in table.tableColumns.enumerated() where !column.isHidden {
       let rect = headerRect(ofColumn: i)
       if rect.intersects(dirtyRect) {
         column.headerCell.draw(withFrame: rect, in: self)
-        if let t = table.delegate as? QueryPane, t.sortIndex == i {
-          ((t.ascending ? "↑" : "↓") as NSString).draw(
+        if let t = table.delegate as? QueryPane, t.sortIndex == i || t.cacheOrder?.column == i {
+          let forward = t.cacheOrder?.ascending ?? t.ascending
+          ((forward ? "↑" : "↓") as NSString).draw(
             at: NSPoint(x: rect.maxX - 18, y: rect.midY - 8),
             withAttributes: [.foregroundColor: Design.accent])
         }
@@ -1071,10 +1290,13 @@ final class ColumnTitle: NSTableHeaderCell {
   override func draw(withFrame rect: NSRect, in view: NSView) {
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = .byTruncatingTail
+    let centered = alignment == .center && sortMark == nil
+    style.alignment = centered ? .center : .left
+    let reserve: CGFloat = centered ? 14 : sortMark == nil ? 22 : 35
     (stringValue as NSString).draw(
       in: NSRect(
         x: rect.minX + 7, y: round(rect.midY - 8),
-        width: max(1, rect.width - (sortMark == nil ? 22 : 35)), height: 17),
+        width: max(1, rect.width - reserve), height: 17),
       withAttributes: [
         .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Design.text,
         .paragraphStyle: style,

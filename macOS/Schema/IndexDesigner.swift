@@ -61,7 +61,7 @@ struct IndexDraft {
     }
     return candidate
   }
-  func sql() throws -> String {
+  private func checked() throws -> (name: String, keyword: String, parts: String) {
     guard !columns.isEmpty else { throw PierError(L("index.pick")) }
     guard Set(columns.map { Data($0.name.utf8) }).count == columns.count, !shape.view,
       !(shape.lite && (kind == .primary || kind == .fullText)), !(kind == .primary && hasPrimary)
@@ -72,7 +72,7 @@ struct IndexDraft {
       throw PierError(L("index.unsupportedEdit"))
     }
     if kind == .primary {
-      return "ALTER TABLE " + shape.target + " ADD PRIMARY KEY (" + parts + ");"
+      return ("PRIMARY", "PRIMARY KEY", parts)
     }
     let entered = original == nil ? name.trimmingCharacters(in: .whitespacesAndNewlines) : name
     let n = entered.isEmpty ? suggestion : entered
@@ -83,7 +83,21 @@ struct IndexDraft {
       throw PierError(L("index.duplicate"))
     }
     let keyword = kind == .unique ? "UNIQUE " : kind == .fullText ? "FULLTEXT " : ""
+    return (n, keyword, parts)
+  }
+
+  func declaration() throws -> String {
+    guard !shape.lite, original == nil else { throw PierError(L("index.invalid")) }
+    let (name, keyword, parts) = try checked()
+    if kind == .primary { return "PRIMARY KEY (" + parts + ")" }
+    return keyword + "INDEX " + SQL.ident(name) + " (" + parts + ")"
+  }
+
+  func sql() throws -> String {
+    let (n, keyword, parts) = try checked()
+    if kind == .primary { return "ALTER TABLE " + shape.target + " ADD PRIMARY KEY (" + parts + ");" }
     if let original {
+      let entered = name
       guard !entered.isEmpty, entered.last != " ",
         entered.rangeOfCharacter(from: .controlCharacters) == nil
       else { throw PierError(L("index.invalid")) }
@@ -105,7 +119,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 {
   let root = Panel(.windowBackgroundColor)
   let name = field(), search = NSSearchField(), kind = NSPopUpButton()
-  let left = NSTableView(), right = NSTableView(), preview = NSTextView()
+  let left = NSTableView(), right = NSTableView(), preview = SQLPreview()
   lazy var available = scrollPane(left)
   lazy var selected = scrollPane(right)
   lazy var statement = scrollPane(preview, horizontal: false)
@@ -129,6 +143,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   let all: [IndexColumn]
   var remaining = [IndexColumn]()
   var model: IndexDraft
+  var inNewTable = false
   var finish: ((String?) -> Void)?
   private let rowType = NSPasteboard.PasteboardType("app.sqlpier.index-row")
   init(shape: TableShape, fields: [IndexColumn], existing: [String], primary: Bool) {
@@ -182,18 +197,15 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     right.registerForDraggedTypes([rowType])
     right.setDraggingSourceOperationMask(.move, forLocal: true)
     for pane in [available, selected, statement] { pane.borderType = .bezelBorder }
-    preview.isEditable = false
     preview.isRichText = false
-    preview.isSelectable = true
     preview.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     preview.textContainerInset = NSSize(width: 9, height: 6)
     preview.autoresizingMask = [.width]
     preview.backgroundColor = Design.canvas
-    preview.textColor = Design.keyword
-    cancel.keyEquivalent = "\u{1b}"
+    preview.setAccessibilityLabel(sqlTitle.stringValue)
+    cancel.useLocalKey("\u{1b}")
     apply.bezelStyle = .rounded
-    apply.keyEquivalent = "\r"
-    apply.keyEquivalentModifierMask = .command
+    apply.useLocalKey("\r", .command)
     root.add(
       title, target, nameTitle, name, typeTitle, kind, search, sourceTitle, chosenTitle, available,
       selected, include, exclude, up, down, sqlTitle, statement, message, cancel, apply)
@@ -291,7 +303,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       right.selectRowIndexes([i], byExtendingSelection: false)
       right.scrollRowToVisible(i)
     }
-    chosenTitle.stringValue = L("index.right") + "  ·  " + String(model.columns.count)
+    chosenTitle.stringValue = L("index.right") + " · " + String(model.columns.count)
     refresh()
   }
   func edit(_ index: ExistingIndex) {
@@ -312,12 +324,13 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     if model.kind != .primary { model.name = name.stringValue }
     buttons()
     do {
-      preview.string = try model.sql()
+      let sql = try inNewTable && !model.shape.lite ? model.declaration() : model.sql()
+      preview.showSQL(sql, lite: model.shape.lite)
       apply.isEnabled = true
       message.textColor = Design.muted
       message.stringValue = L(model.original == nil ? "index.tip" : "index.replaceHint")
     } catch {
-      preview.string = ""
+      preview.showSQL("", lite: model.shape.lite)
       apply.isEnabled = false
       message.textColor = model.columns.isEmpty ? Design.muted : .systemRed
       message.stringValue = model.columns.isEmpty ? L("index.hint") : error.localizedDescription

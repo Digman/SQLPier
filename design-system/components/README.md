@@ -37,6 +37,10 @@ Use the active background for selected table rows with standard text colors. Res
 
 A sorted column shows an arrow followed by its priority. Reserve space at the trailing edge and truncate the title first. Provide the column name, direction and priority to assistive technologies. Include the ⌘-click gesture in the tooltip and sorting actions in the context menu.
 
+## Schema design
+
+Keep the table comment on the Columns page and column comments in the grid. The sidebar table-plus action opens the designer for its own database. Use native text and combo cells with the standard inline focus cue. Keep length, default and comment within reach before optional encoding and storage attributes. Tab navigates editable text cells, never toggles a flag and never submits DDL. Reordering changes the draft. The resizable SQL preview shows the pending statement, not the original DDL. Disable saving and copying invalid or pending previews.
+
 ## Database fields
 
 The outline and the value inspector share 18 vector paths, cached separately at two sizes. Use a 14 pt canvas. Center an 8 pt optical box with 1 pt round strokes for sidebar fields and a 10 pt box with 1.15 pt strokes in inspectors. Keep text as a drawn T in every locale. Show a key in the number color for primary keys. On emphasized rows use the system selection foreground for the symbol, name and type, then restore each color on reuse.

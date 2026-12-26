@@ -29,8 +29,52 @@ const TYPES: &str =
 const EXACT: &str = "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?";
 const IDLE: Duration = Duration::from_secs(60 * 60);
 
+/// Only fixed read-only metadata can consume a login preflight, once. An
+/// edited profile may advance one revision between test and save. A new
+/// profile gets its UUID on save. In both cases compare the whole endpoint
+/// again, plus the resolved password inside Link, before allowing reuse.
+struct Preflight {
+    target: Profile,
+    link: Link,
+    expires: Instant,
+}
+impl Preflight {
+    fn matches(&self, p: &Profile) -> bool {
+        let a = &self.target;
+        self.expires > Instant::now()
+            && (if a.id.is_empty() {
+                p.revision == 0
+            } else {
+                a.id == p.id
+                    && (a.revision == p.revision || a.revision.checked_add(1) == Some(p.revision))
+            })
+            && a.database == p.database
+            && a.host == p.host
+            && a.port == p.port
+            && a.user == p.user
+            && a.ssh == p.ssh
+            && a.tls == p.tls
+            && a.ca == p.ca
+            && p.readonly
+            && p.sqlite.is_empty()
+    }
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Timings {
+    reused: bool,
+    identity_ms: Option<u128>,
+    cache_ms: Option<u128>,
+    first_name_ms: Option<u128>,
+    first_exact_ms: Option<u128>,
+    names_ms: Option<u128>,
+    complete_ms: Option<u128>,
+}
+
 #[derive(Default)]
 struct Progress {
+    timings: Timings,
     index: Arc<Index>,
     version: u64,
     unpublished: Option<Instant>,
@@ -44,7 +88,15 @@ struct Progress {
     identity: Option<String>,
 }
 
+/// The runtime ID isolates jobs. Only a current saved revision can populate
+/// the stable profile cache; changing the favorite does not cancel its readers.
+pub(crate) struct CatalogSource {
+    pub id: String,
+    pub current: std::sync::atomic::AtomicBool,
+}
+
 pub(crate) struct Load {
+    source: Option<Arc<CatalogSource>>,
     pub id: String,
     pub revision: u64,
     pub database: String,
@@ -61,6 +113,8 @@ struct Ticket {
 
 #[derive(Default)]
 struct Registry {
+    prepared: HashMap<String, Preflight>,
+    sweeping: bool,
     tickets: HashMap<String, Ticket>,
     running: Vec<Weak<Load>>,
     // Keep probes accounted for until the RPC returns, even after release.
@@ -69,12 +123,68 @@ struct Registry {
 }
 
 #[derive(Default)]
-pub(crate) struct Catalogs(Mutex<Registry>);
+pub(crate) struct Catalogs(Arc<Mutex<Registry>>);
 
 impl Catalogs {
+    /// A single timer drops unused logins when a sheet is dismissed or a
+    /// save fails. No timer runs when there are no more pending tickets.
+    pub fn prepare(&self, target: Profile, link: Link) -> Option<String> {
+        // Idle desktop channels can outlive the stop acknowledgement. Drop an
+        // SSH child while the test request still holds the shutdown read lock.
+        if !target.ssh.is_empty() {
+            return None;
+        }
+        let mut registry = self.0.lock().unwrap();
+        if registry.prepared.len() >= 8 {
+            return None;
+        }
+        if !registry.sweeping {
+            let owner = Arc::downgrade(&self.0);
+            std::thread::Builder::new()
+                .name("catalog-login-expiry".into())
+                .spawn(move || {
+                    while let Some(owner) = owner.upgrade() {
+                        let mut registry = owner.lock().unwrap();
+                        let now = Instant::now();
+                        let expired: Vec<_> = registry
+                            .prepared
+                            .extract_if(|_, p| p.expires <= now)
+                            .collect();
+                        let wake = registry.prepared.values().map(|p| p.expires).min();
+                        registry.sweeping = wake.is_some();
+                        drop(registry);
+                        drop(owner);
+                        drop(expired);
+                        let Some(due) = wake else { break };
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                })
+                .ok()?;
+            registry.sweeping = true;
+        }
+        let token = Uuid::new_v4().to_string();
+        registry.prepared.insert(
+            token.clone(),
+            Preflight {
+                target,
+                link,
+                expires: Instant::now() + Duration::from_secs(8),
+            },
+        );
+        Some(token)
+    }
+
     /// Called under the same profile lock as desktop query admission. Reuse
     /// in-flight work only. A new opening after completion authenticates anew.
-    pub fn open(&self, root: PathBuf, p: Profile, pass: String, force: bool) -> Result<Value> {
+    pub fn open(
+        &self,
+        root: PathBuf,
+        p: Profile,
+        pass: String,
+        force: bool,
+        ticket: Option<&str>,
+        source: Option<Arc<CatalogSource>>,
+    ) -> Result<Value> {
         let mut registry = self.0.lock().unwrap();
         ensure!(registry.tickets.len() < 64, "Too many open catalogs");
         registry
@@ -91,6 +201,7 @@ impl Catalogs {
                 "Too many concurrent catalog reads"
             );
             let load = Arc::new(Load {
+                source,
                 id: p.id.clone(),
                 revision: p.revision,
                 database: p.database.clone(),
@@ -102,11 +213,15 @@ impl Catalogs {
                 changed: Condvar::new(),
             });
             let worker = load.clone();
+            let prepared = ticket.and_then(|t| registry.prepared.remove(t));
+            let started = load.job.store.lock().unwrap().started;
             std::thread::Builder::new()
                 .name("object-catalog".into())
                 .spawn(move || {
-                    let result = run_background(|| worker.refresh(&root, p, pass));
+                    let result =
+                        run_background(|| worker.refresh(&root, p, pass, prepared, started));
                     worker.update(|state| {
+                        state.timings.complete_ms = Some(started.elapsed().as_millis());
                         state.finished = true;
                         state.error = result.err().map(|e| format!("{e:#}"));
                     });
@@ -169,6 +284,7 @@ impl Catalogs {
             "Catalog expired"
         );
         if let Some(result) = load.confirmed(name) {
+            load.record_exact(&result);
             return Ok(result);
         }
         ensure!(
@@ -185,12 +301,14 @@ impl Catalogs {
                 p.id == load.id && p.revision == load.revision,
                 "Catalog expired"
             );
-            run_background(|| load.exact(p, pass, name, &job))
+            run_background(|| load.exact(p, pass, name, &job, r["awaitIdentity"] == true))
         });
         self.0.lock().unwrap().probes.remove(token);
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
         // The final typed scan may have superseded an earlier equality probe.
-        load.confirmed(name).map_or(result, Ok)
+        let resolution = load.confirmed(name).map_or(result, Ok)?;
+        load.record_exact(&resolution);
+        Ok(resolution)
     }
 
     /// Only the last subscriber stops the server query. Never hold a global
@@ -227,6 +345,20 @@ impl Catalogs {
         Ok(json!(true))
     }
 
+    /// Snapshot the loaders before cancelling them on loss of the desktop.
+    /// Never hold the catalog registry across a driver call.
+    pub(crate) fn pending_jobs(&self) -> Vec<Arc<Job>> {
+        let registry = self.0.lock().unwrap();
+        registry
+            .running
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|load| !load.finished())
+            .map(|load| load.job.clone())
+            .chain(registry.probes.values().cloned())
+            .collect()
+    }
+
     pub fn busy(&self, id: Option<&str>) -> bool {
         let registry = self.0.lock().unwrap();
         registry
@@ -251,6 +383,9 @@ impl Catalogs {
     pub fn forget(&self, root: &Path, id: &str) {
         let mut registry = self.0.lock().unwrap();
         registry.tickets.retain(|_, t| t.load.id != id);
+        if id.contains(':') {
+            registry.prepared.retain(|_, p| p.target.id != id);
+        }
         let mut cancelled = Vec::new();
         for load in registry
             .running
@@ -271,12 +406,19 @@ impl Catalogs {
         drop(registry);
         // The profile lock is held by the caller. Do not wait for network cancellation here.
         for job in cancelled {
-            std::thread::spawn(move || {
-                let _ = job.stop();
-            });
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = job.stop();
+                })
+                .is_err()
+            {
+                crate::service::diagnostic(c"catalog.cancel: thread unavailable");
+            }
         }
         // A failed cleanup never makes an old revision readable.
-        let _ = cache::forget(root, id);
+        if !id.contains(':') {
+            let _ = cache::forget(root, id);
+        }
     }
 }
 
@@ -359,6 +501,7 @@ impl Load {
         Ok(json!({
             "version":s.version, "count":s.index.len(), "cached":s.cached, "namesReady":s.names_ready,
             "verified":s.verified, "finished":s.finished, "error":s.error,
+            "timings":s.timings,
             "groups":s.index.page(&page.query, page.starts, page.limit, &page.anchor, &page.selected)
         }))
     }
@@ -384,7 +527,7 @@ impl Load {
             return Ok(None);
         };
         let identity = serde_json::to_string(&(
-            &self.id,
+            self.source.as_ref().map_or(&self.id, |s| &s.id),
             self.revision,
             &p.host,
             p.port,
@@ -399,6 +542,18 @@ impl Load {
         Ok(Some(identity))
     }
 
+    fn record_exact(&self, found: &Value) {
+        if found.is_object() {
+            let elapsed = self.job.store.lock().unwrap().started.elapsed().as_millis();
+            self.state
+                .lock()
+                .unwrap()
+                .timings
+                .first_exact_ms
+                .get_or_insert(elapsed);
+        }
+    }
+
     fn confirmed(&self, name: &str) -> Option<Value> {
         let s = self.state.lock().unwrap();
         s.verified.then(|| {
@@ -411,16 +566,37 @@ impl Load {
 
     /// A separate connection lets an exact lookup finish before the server
     /// sends the first row of its directory scan. No LIKE, wildcards or retries.
-    fn exact(&self, mut p: Profile, pass: String, name: &str, job: &Job) -> Result<Value> {
-        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
-        // Only the primary scan may establish the expected server and account.
-        let expected = self
-            .state
-            .lock()
-            .unwrap()
+    fn exact(
+        &self,
+        mut p: Profile,
+        pass: String,
+        name: &str,
+        job: &Job,
+        wait: bool,
+    ) -> Result<Value> {
+        // A search typed during a cold login waits for the same main scan,
+        // without opening a second socket before identity is available.
+        let mut state = self.state.lock().unwrap();
+        if wait && state.timings.identity_ms.is_none() {
+            (state, _) = self
+                .changed
+                .wait_timeout_while(state, Duration::from_secs(8), |s| {
+                    s.timings.identity_ms.is_none()
+                        && !s.finished
+                        && !self.cancelled()
+                        && !job.cancel.load(Ordering::Acquire)
+                })
+                .unwrap();
+        }
+        ensure!(
+            !job.cancel.load(Ordering::Acquire) && !self.cancelled(),
+            "已停止"
+        );
+        let expected = state
             .identity
             .clone()
             .context("服务器标识不完整，请等待对象列表加载完成")?;
+        drop(state);
         p.database = self.database.clone();
         p.databases.clear();
         p.readonly = true;
@@ -481,13 +657,17 @@ fn cache_allowed(conn: &mut Conn, database: &str) -> Result<bool> {
 }
 
 impl Load {
-    fn read_names(&self, conn: &mut Conn, warm: bool) -> Result<Index> {
+    fn read_names(&self, conn: &mut Conn, warm: bool, started: Instant) -> Result<Index> {
         let mut next = Index::default();
         for row in conn.query_iter(NAMES)? {
             ensure!(!self.cancelled(), "已停止");
             let name: String = mysql::from_row_opt(row?)?;
             if warm {
                 next.append(&name, Kind::Pending)?;
+                if next.len() == 1 {
+                    self.state.lock().unwrap().timings.first_name_ms =
+                        Some(started.elapsed().as_millis());
+                }
                 continue;
             }
             // The next read may block indefinitely. Make every arrived name
@@ -496,6 +676,9 @@ impl Load {
             let index = Arc::get_mut(&mut state.index).context("Catalog already published")?;
             index.append(&name, Kind::Pending)?;
             let count = index.len();
+            if count == 1 {
+                state.timings.first_name_ms = Some(started.elapsed().as_millis());
+            }
             if count == 1 || count == 250 {
                 state.version += 1;
                 state.unpublished = None;
@@ -512,13 +695,57 @@ impl Load {
         Ok(next)
     }
 
-    fn refresh(&self, root: &Path, p: Profile, pass: String) -> Result<()> {
+    fn refresh(
+        &self,
+        root: &Path,
+        mut p: Profile,
+        pass: String,
+        prepared: Option<Preflight>,
+        started: Instant,
+    ) -> Result<()> {
         ensure!(!self.cancelled(), "已停止");
-        let mut link = Link::open(&p, pass, LinkUse::Session)?;
+        if let Some(source) = &self.source {
+            p.id.clone_from(&source.id);
+        }
+        let cache_current = || {
+            !self.cancelled()
+                && self
+                    .source
+                    .as_ref()
+                    .is_none_or(|s| s.current.load(Ordering::Acquire))
+        };
+        let mut link = if let Some(mut probe) = prepared
+            && probe.matches(&p)
+            && probe.link.activate_catalog(&pass)?
+        {
+            self.state.lock().unwrap().timings.reused = true;
+            probe.link
+        } else {
+            Link::open(&p, pass, LinkUse::Session)?
+        };
         link.catalog(&self.job, |conn, server| {
             let identity = self.identify(conn, server, &p)?;
-            self.state.lock().unwrap().identity = identity.clone();
-            let cache_key = identity.filter(|_| cache_allowed(conn, &p.database).unwrap_or(false));
+            {
+                let mut state = self.state.lock().unwrap();
+                state.identity = identity.clone();
+                state.timings.identity_ms = Some(started.elapsed().as_millis());
+                self.changed.notify_all();
+            }
+            // Exact lookups still need the live identity, but a Quick Connect workspace
+            // must neither open the snapshot database nor request cache privileges.
+            let identity = identity.filter(|_| !p.is_live() && cache_current());
+            // If there is no snapshot file, don't wait for SHOW GRANTS
+            // before displaying names from the live, authenticated connection.
+            let check_later = identity
+                .as_deref()
+                .is_some_and(|key| !cache::has_candidate(root, &p, key).unwrap_or(false));
+            let mut cache_key = if check_later {
+                None
+            } else {
+                identity
+                    .clone()
+                    .filter(|_| cache_allowed(conn, &p.database).unwrap_or(false))
+            };
             let cached = cache_key
                 .as_deref()
                 .and_then(|key| cache::read(root, &p, key).ok().flatten());
@@ -529,11 +756,12 @@ impl Load {
                 self.update(|s| {
                     s.index = index.clone();
                     s.cached = true;
+                    s.timings.cache_ms = Some(started.elapsed().as_millis());
                 });
                 index
             });
             ensure!(!self.cancelled(), "已停止");
-            let names = self.read_names(conn, old.is_some())?;
+            let names = self.read_names(conn, old.is_some(), started)?;
             ensure!(!self.cancelled(), "已停止");
             let same = old.filter(|prior| prior.matches(&names));
             let unchanged = same.is_some();
@@ -543,12 +771,19 @@ impl Load {
                 s.index = current.clone();
                 s.cached = false;
                 s.names_ready = true;
+                s.timings.names_ms = Some(started.elapsed().as_millis());
                 s.verified = current.len() == 0;
                 skip = !s.force && unchanged && fresh && current.typed();
                 s.skipping_types = skip;
             });
-            if let Some(key) = cache_key.as_deref().filter(|_| !unchanged) {
-                let _ = cache::write(root, &p, key, &current, || !self.cancelled());
+            if check_later && cache_current() {
+                cache_key = identity.filter(|_| cache_allowed(conn, &p.database).unwrap_or(false));
+            }
+            if let Some(key) = cache_key
+                .as_deref()
+                .filter(|_| !unchanged && cache_current())
+            {
+                let _ = cache::write(root, &p, key, &current, cache_current);
             }
             if current.len() == 0 || skip {
                 return Ok(());
@@ -573,8 +808,8 @@ impl Load {
                 s.index = typed.clone();
                 s.verified = true;
             });
-            if let Some(key) = cache_key.as_deref() {
-                let _ = cache::write(root, &p, key, &typed, || !self.cancelled());
+            if let Some(key) = cache_key.as_deref().filter(|_| cache_current()) {
+                let _ = cache::write(root, &p, key, &typed, cache_current);
             }
             Ok(())
         })

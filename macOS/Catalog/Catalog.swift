@@ -82,6 +82,8 @@ final class CatalogReader {
   private let send: Sender
   private(set) var headers: [String] = []
   private(set) var hasCellTypes = true
+  // 即使取消了数据交付，借用方仍须知道原租约已失效。
+  private(set) var lostLease = false
   private let typed: Bool, lite: Bool
   private(set) var finalCount: Int?
   private let id: String, session: String
@@ -89,6 +91,7 @@ final class CatalogReader {
   private var token = "", lease = "", cursor = 0, idle = 0
   private var delivery: Delivery?
   private var cancelled = false, sentStop = false, releasing = false, finished = false
+  var wasCancelled: Bool { cancelled }
   private let request: Object
   var onFinish: ((Error?) -> Void)?
   private var watchdog: Timer?
@@ -104,7 +107,7 @@ final class CatalogReader {
     self.typed = typed
     lite = profile.lite
     self.send = send
-    id = profile.str("id")
+    id = profile.executionID
     // A borrowed session owns the user's transaction. Release just the
     // metadata result, never close the caller's connection on any path.
     session = borrowing?.session ?? UUID().uuidString
@@ -130,6 +133,7 @@ final class CatalogReader {
         self.token = job.str("job")
         self.lease = job.str("lease")
         if let expected = self.borrowedLease, expected != self.lease {
+          self.lostLease = true
           self.cleanupFailure = PierError(L("row.stale"))
           self.stopIfNeeded()
         }
@@ -141,7 +145,13 @@ final class CatalogReader {
         }
         self.read()
       } catch {
-        self.complete([], error)
+        self.lostLease = self.borrowedLease != nil && (error as? PierError)?.invalidLease == true
+        // 取消期间丢失 start 回执，无法用任务号确认借用会话已经空闲。
+        if self.cancelled && (error as? PierError)?.serverReply != true {
+          self.finish([], error: error, cleanup: PierError(L("catalog.unconfirmed")))
+        } else {
+          self.complete([], error)
+        }
       }
     }
   }
@@ -219,9 +229,14 @@ final class CatalogReader {
     let page = cursor
     let size = page == 0 || sentStop ? 1 : 12
     var frame: Object = ["op": "page", "job": token, "page": page]
+    if page == 0 && !sentStop {
+      frame["waitMs"] = 350
+      frame["observed"] = 0
+    }
     // The batched catalog window has no per-cell type tags. Read editable
     // pages individually so BLOBs and SQLite numbers retain their identity.
-    if typed { frame["typed"] = true } else { frame["take"] = size }
+    // 只有带类型的单页携带会话失效标志，借用读取也必须检查终态。
+    if typed || borrowedLease != nil { frame["typed"] = true } else { frame["take"] = size }
     send(frame) { result in
       guard !self.finished else {
         // A delayed page can prove the job has ended after cancellation timed out.
@@ -236,6 +251,11 @@ final class CatalogReader {
           throw PierError(L("ui.invalid_result"))
         }
         let done = response.flag("done")
+        if done && self.borrowedLease != nil && response.flag("sessionLost") {
+          self.lostLease = true
+          self.complete([], PierError(L("perf.transaction")))
+          return
+        }
         if self.sentStop {
           if done {
             self.complete([], self.cleanupFailure)
@@ -273,6 +293,10 @@ final class CatalogReader {
         self.idle = next > page ? 0 : min(self.idle + 1, 10)
         let delay = next < total ? 0 : 0.035 * Double(1 + self.idle)
         self.schedule(delay) { self.read() }
+      } catch let error as PierError where error.serviceOffline {
+        // There is no job left to cancel. A transport timeout is ambiguous
+        // and still takes the bounded cleanup path below.
+        self.finish([], error: error, cleanup: error)
       } catch {
         // Poll the same job for shutdown. Never submit the SQL a second time.
         if self.cleanupFailure == nil { self.cleanupFailure = error }
@@ -324,7 +348,7 @@ extension Workspace {
       menu.addItem(item)
     }
     menu.addItem(.separator())
-    menu.addItem(CommandItem(L("menu.refresh")) { [weak self] in self?.refresh() })
+    menu.entry("menu.refresh") { [weak self] in self?.refresh() }
     if catalogBusy {
       menu.addItem(CommandItem(L("catalog.stop")) { [weak self] in self?.cancelLoading() })
     }
@@ -347,10 +371,11 @@ extension Workspace {
   }
 
   func stopBrowser() {
+    // 关闭或切库只让本窗口的订阅失效，不能取消同一运行连接上另一窗口的合并读取。
     refreshID += 1
     previewReads.discardWaiting()
-    counts.cancel()
     for tab in tabs {
+      tab.discardInfo()
       tab.catalogObject = nil
       // Keep the draft bound to its original object until saved or reverted.
       if tab.gridEditing.browsing && tab.gridEditing.pending { continue }
@@ -361,14 +386,35 @@ extension Workspace {
       }
     }
     filterID += 1
+    releaseCatalogReaders()
+    catalogLoadError = nil
+    updateCatalogSpinner()
+  }
+
+  private func releaseCatalogReaders() {
+    counts.cancel()
     catalogReader?.cancel()
     catalogReader = nil
     directory?.close()
     directory = nil
     databaseReader?.cancel()
     databaseReader = nil
-    catalogLoadError = nil
+  }
+
+  /// A refused quit must preserve the selected table, grid drafts and loaded
+  /// preview. Only release the readers whose jobs can prevent shutdown.
+  func pauseBrowserForQuit() -> () -> Void {
+    let generation = refreshID
+    let databases = databaseReader != nil
+    let tables = !catalogInterrupted && (directory != nil || catalogReader != nil)
+    releaseCatalogReaders()
     updateCatalogSpinner()
+    return { [weak self] in
+      guard let self, self.refreshID == generation else { return }
+      if databases { self.loadDatabaseNames() }
+      if tables { self.loadTables() }
+      self.updateCatalogStatus()
+    }
   }
 
   func cancelLoading() {
@@ -402,14 +448,17 @@ extension Workspace {
     startBrowser()
   }
 
-  func refresh() { startBrowser(force: true) }
+  func refresh() {
+    SchemaStore.shared.verifiedByUser(self)
+    startBrowser(force: true)
+  }
 
   func startBrowser(force: Bool = false, selecting name: String? = nil) {
     let retaining = force && directory != nil && SQL.sameName(selectedDB?.title, database)
+    if force { SchemaStore.shared.invalidate(in: self, tab: current) }
     stopBrowser()
     sampleCatalogSession = current?.sampleChanged == true ? current?.session : nil
     revealTable = name
-    let generation = refreshID
     catalogInterrupted = false
     if !retaining {
       nodes = []
@@ -441,33 +490,34 @@ extension Workspace {
       updateCatalogStatus(L("ui.press_f5_to_load_objects"))
       return
     }
-    if scoped.isEmpty && (force || !databaseNamesComplete) {
-      databaseNamesComplete = false
-      let reader = readerForCatalog(sql: "SHOW DATABASES", database: "")
-      databaseReader = reader
-      var names = [String]()
-      reader.start { [weak self] rows, done, error in
-        guard let self, self.refreshID == generation else { return }
-        let first = names.isEmpty
-        names.append(contentsOf: rows.compactMap { $0.first as? String })
-        if done {
-          self.databaseReader = nil
-          self.databaseNamesComplete = error == nil && !names.isEmpty
-        }
-        if first || done {
-          if !names.isEmpty {
-            self.installDatabases(names)
-            if first && self.catalogReader == nil && self.nodes.isEmpty {
-              self.loadTables(force: force)
-            }
-          }
-        }
-        if let error { self.catalogLoadError = error.localizedDescription }
-        self.updateCatalogStatus()
-      }
-    }
+    if scoped.isEmpty && (force || !databaseNamesComplete) { loadDatabaseNames(force: force) }
     if !database.isEmpty && nodes.isEmpty { loadTables(force: force) }
     updateCatalogStatus()
+  }
+
+  private func loadDatabaseNames(force: Bool = false) {
+    let generation = refreshID
+    databaseNamesComplete = false
+    let reader = readerForCatalog(sql: "SHOW DATABASES", database: "")
+    databaseReader = reader
+    var names = [String]()
+    reader.start { [weak self] rows, done, error in
+      guard let self, self.refreshID == generation else { return }
+      let first = names.isEmpty
+      names.append(contentsOf: rows.compactMap { $0.first as? String })
+      if done {
+        self.databaseReader = nil
+        self.databaseNamesComplete = error == nil && !names.isEmpty
+      }
+      if (first || done) && !names.isEmpty {
+        self.installDatabases(names)
+        if first && self.catalogReader == nil && self.nodes.isEmpty {
+          self.loadTables(force: force)
+        }
+      }
+      if let error { self.catalogLoadError = error.localizedDescription }
+      self.updateCatalogStatus()
+    }
   }
 
   func readerForCatalog(sql: String, database: String) -> CatalogReader {
@@ -480,16 +530,7 @@ extension Workspace {
     if let app = NSApp.delegate as? App {
       app.pendingCloses += 1
       reader.onFinish = { [weak app] error in
-        guard let app else { return }
-        app.pendingCloses -= 1
-        if let error, app.drain != nil {
-          app.pendingCloseFailure = true
-          notice(L("ui.outcome_unknown_verify_state"), error.localizedDescription)
-        }
-        if app.pendingCloses == 0 {
-          app.drain?()
-          app.drain = nil
-        }
+        app?.finishedClose(error?.localizedDescription)
       }
     }
     return reader
@@ -716,8 +757,9 @@ extension Workspace {
       (detail ?? hintText)
       + (objectCount > 0 ? "\n" + L("catalog.first", ["ms": String(firstBatchMS)]) : "")
     loadAction.symbol = catalogBusy ? "stop.circle" : "arrow.clockwise"
-    loadAction.toolTip = L(catalogBusy ? "catalog.stop" : "menu.refresh")
-    loadAction.setAccessibilityLabel(loadAction.toolTip)
+    let description = L(catalogBusy ? "catalog.stop" : "menu.refresh")
+    Shortcuts.shared.hints.watch(loadAction, title: description, ids: catalogBusy ? [] : ["ui.refresh"])
+    loadAction.setAccessibilityLabel(description)
     loadAction.needsDisplay = true
   }
 }
@@ -751,7 +793,7 @@ extension Workspace {
     let query = search.stringValue
     searchReady = false
     guard server != nil else {
-      if !query.isEmpty { updateSearchSummary(emptyCatalogMessage) }
+      updateSearchSummary(query.isEmpty ? "" : emptyCatalogMessage)
       return
     }
     if let directory {

@@ -8,10 +8,18 @@
 
   func runWindowFixtureIfRequested() {
     guard let mode = ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"] else { return }
+    if mode == "engine-metadata" {
+      verifyEngineMetadata()
+      exit(0)
+    }
     let app = mode == "controls" ? KeyboardNavigationApp.shared : NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let owner = App()
     app.delegate = owner
+    if mode == "schema" {
+      owner.checkSchemaConnection()
+      exit(0)
+    }
     owner.checkWindowInputs()
     exit(0)
   }
@@ -182,6 +190,7 @@
   }
 
   private func checkConnectionTraversal(_ manager: Connections) {
+    manager.checkHeaderLayout()
     let host = manager.hostWindow
     let draft = manager.editor!
     precondition(focused(draft.user, in: host))
@@ -254,6 +263,8 @@
         NSApp.activationPolicy() == .prohibited
       else { exit(91) }
       installMenus()
+      precondition(windows.isEmpty && !terminating)
+      precondition(!NSApp.windows.contains { $0.windowController is Settings })
       if ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"] == "library" {
         let owner = makeWindow()!
         waitForWindow("library startup") { !owner.loadingStart }
@@ -381,7 +392,8 @@
       third.connectionForm("")
       precondition(parent.attachedSheet === unrelated && chooser.editor == nil)
       parent.endSheet(unrelated)
-      precondition(!NSApp.isActive)
+      precondition(!NSApp.isActive && !terminating)
+      precondition(!NSApp.windows.contains { $0.windowController is Settings })
       print("Window inputs OK", Language.current.locale)
     }
   }

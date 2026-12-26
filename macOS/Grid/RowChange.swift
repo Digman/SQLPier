@@ -38,7 +38,7 @@ struct RowContext {
   }
 
   func matches(_ tab: QueryPane) -> Bool {
-    guard let ws = tab.workspace, ws.owner?.active === ws, ws.current === tab,
+    guard let ws = tab.workspace, ws.owner?.active === ws, ws.current === tab, ws.activeTool == nil,
       SQL.sameName(ws.database, tab.dbName), tab.canUseGrid, tab.baseTableMetadata, tab.typedPage,
       !tab.profile.flag("readonly"), !tab.statusUnknown, !lease.isEmpty, lease == tab.lease,
       job == tab.job, session == tab.session, target.utf8.elementsEqual(tab.target.utf8),
@@ -173,7 +173,8 @@ extension QueryPane {
     workspace?.updateRun()
     var fields = [[FieldValue]]()
     check.onFinish = { [weak self, weak check] error in
-      guard let self, self.rowCheck === check else { return }
+      guard let self, let check, self.rowCheck === check else { return }
+      if check.lostLease { self.markDisconnected() }
       self.rowCheck = nil
       self.running = false
       self.pendingStart = false
@@ -244,7 +245,7 @@ extension QueryPane {
         return
       }
       change.affected = result.num("affected")
-      message = change.outcome + "  ·  " + message
+      message = change.outcome + " · " + message
       messages.record(
         job: job, text: message, sql: lastSQL,
         failed: change.affected != change.expected || sessionLost)
@@ -254,9 +255,9 @@ extension QueryPane {
       columnFilter = change.columnFilter
       sortIndex = change.sort
       ascending = change.ascending
-      let outcome = change.outcome + "  ·  " + L("row.reload")
+      let outcome = change.outcome + " · " + L("row.reload")
       refreshedRows = (outcome, change.affected != change.expected)
-      message = outcome + "  ·  " + message
+      message = outcome + " · " + message
       messages.record(
         job: job, text: message, sql: lastSQL,
         failed: change.affected != change.expected || sessionLost)
@@ -269,8 +270,8 @@ extension QueryPane {
     rowChange = nil
     gridEditing.returnTo = nil
     let prefix =
-      change.affected == nil ? L("row.unknown") : change.outcome + "  ·  " + L("row.noReload")
-    message = prefix + "  ·  " + detail
+      change.affected == nil ? L("row.unknown") : change.outcome + " · " + L("row.noReload")
+    message = prefix + " · " + detail
     if job.isEmpty {
       messages.deliveryFailure = message
     } else {

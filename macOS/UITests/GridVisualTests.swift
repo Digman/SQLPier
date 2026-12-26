@@ -157,6 +157,17 @@
         precondition(table.row(at: point) == row && table.column(at: point) == column)
         table.mouseDown(with: event)
       }
+      func blockedRefresh() {
+        let previous = menuTestWindow, number = pane.requestNumber, count = writes, activeJob = pane.job
+        menuTestWindow = w
+        defer { menuTestWindow = previous }
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+          isARepeat: false, keyCode: 15)!
+        precondition(!pane.canRefreshView && routeViewShortcut(event))
+        precondition(pane.requestNumber == number && editing.pending)
+        precondition(writes == count && pane.job == activeJob)
+      }
       func command(_ selector: Selector) {
         guard let input = editing.editor, let field = input.currentEditor() as? NSTextView
         else { exit(233) }
@@ -199,6 +210,21 @@
             precondition(w.rowCount.stringValue == L("gridEdit.editable"))
             table.selectRowIndexes([0], byExtendingSelection: false)
             self.checkEditStrip(editing)
+            precondition(editing.editCell.toolTip?.contains("F2") == true)
+            precondition(editing.save.toolTip?.contains("⌘S") == true)
+            precondition(table.window?.makeFirstResponder(table) == true)
+            let editKey = Chord.function(2).key
+            let f2 = NSEvent.keyEvent(
+              with: .keyDown, location: .zero, modifierFlags: [.function], timestamp: 0,
+              windowNumber: table.window!.windowNumber, context: nil, characters: editKey,
+              charactersIgnoringModifiers: editKey, isARepeat: false, keyCode: 120)!
+            precondition(!Shortcuts.shared.handleAlternate(f2, workspace: pane.workspace))
+            table.fieldColumn = editing.visualColumn(1)
+            precondition(editing.column == 1 && editing.move(to: 0, column: 1))
+            table.keyDown(with: f2)
+            precondition(editing.editor?.currentEditor()?.string == "Customer 001")
+            command(#selector(NSResponder.cancelOperation(_:)))
+            precondition(!editing.pending && writes == 0)
             let appearance = editing.appearance
             for (mode, style) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
               editing.appearance = NSAppearance(named: style)
@@ -274,6 +300,16 @@
             guard !editing.saving else { return retry() }
             precondition(editing.hasEdits && editing.error && value(1, 3) == "20")
             precondition(editing.draft?.model.inputs[3].text == "-1" && writes == 2)
+            let sibling = QueryPane(ws, "Draft", sql: "")
+            sibling.gridEditing.draft = editing.draft
+            let both = CloseRequest(w, [ws], only: [pane, sibling])
+            precondition(both.review?.message.contains(L("close.rows", ["count": "2"])) == true)
+            self.respondToAlert(false)
+            precondition(!both.confirm() && sibling.gridEditing.hasEdits && editing.hasEdits)
+            self.checkCloseDrift(whileConfirming: {
+              editing.draft?.model.stage(.init(mode: .text, text: "-2"), at: 3)
+            }) { w.disconnect() }
+            precondition(w.active === ws && editing.draft?.model.inputs[3].text == "-2" && writes == 2)
             precondition(!editing.move(to: 5, column: 1) && editing.operation == nil && writes == 2)
             pane.showResult(0)
             precondition(pane.previewActive)
@@ -284,6 +320,8 @@
             editing.begin(0, 4)
             guard let viewer = pane.fieldSheet else { exit(236) }
             viewer.replace(.text("{\"active\":false}"))
+            self.respondToAlert(false)
+            precondition(!w.canClose([ws]) && viewer.panel.presented && viewer.dirty && writes == 2)
             guard let original = editing.draft else { exit(236) }
             editing.draft = .init(source: original.source, row: original.row, model: original.model)
             viewer.preview()
@@ -298,6 +336,10 @@
           case 4:
             guard editing.uncertain else { return retry() }
             precondition(writes == 3 && pane.missingReceipt && !editing.save.isEnabled)
+            let request = CloseRequest(w, [ws])
+            precondition(request.review?.message.contains(L("close.receiptMissing")) == true)
+            self.respondToAlert(false)
+            precondition(!request.confirm() && editing.uncertain && writes == 3)
             editing.commit()
             precondition(writes == 3)
             pane.checkExecutionStatus()
@@ -406,6 +448,10 @@
             guard pane.previewActive, rows.count == 100 else { return retry() }
             editing.begin(3, 3)
             type("996", in: editing)
+            let generation = pane.generation
+            precondition(!pane.canReadStatus)
+            pane.checkExecutionStatus()
+            precondition(pane.generation == generation && editing.hasEdits && !pane.pageLoading)
             dropCheck = true
             editing.commit()
           case 19:
@@ -444,6 +490,7 @@
             precondition(pane.tableBar.request?.filter.text == "Customer 01" && writes == 12)
             precondition(table.selectedRow == 0 && editing.editor?.stringValue == "Customer 011")
             type("draft after refresh", in: editing)
+            blockedRefresh()
             let old = ws.index
             ws.newTab()
             ws.stopBrowser()
@@ -471,6 +518,7 @@
           case 26:
             guard editing.uncertain else { return retry() }
             precondition(writes == 13 && pane.missingReceipt)
+            blockedRefresh()
             editing.commit()
             precondition(writes == 13)
             pane.checkExecutionStatus()
@@ -502,31 +550,58 @@
             }
             ws.openSelected(separate: true)
           case 31:
-            guard let separate = w.tab, separate !== pane, separate.canUseGrid,
-              separate.baseTableMetadata, separate.tableResult
+            guard let separate = w.tab, separate !== pane, separate.isTablePage,
+              separate.previewActive, !separate.previewLoading, separate.gridEditing.ready,
+              separate.preview.rows.count == 100
             else { return retry() }
             let grid = separate.gridEditing
-            separate.grid.selectAll(nil)
-            precondition(separate.grid.selectedRowIndexes == IndexSet(separate.display.indices))
-            doubleClick(separate.grid, 2, 3)
+            let page = separate.preview.table
+            precondition(separate.editor.string.isEmpty && separate.tableBar.more)
+            page.selectAll(nil)
+            precondition(page.selectedRowIndexes == IndexSet(separate.preview.rows.indices))
+            doubleClick(page, 2, 3)
             precondition(grid.editor?.currentEditor()?.string == "30")
             type("91", in: grid)
             self.checkEditStrip(grid)
             grid.commit()
           case 32:
-            guard let separate = w.tab, !separate.running, separate.canUseGrid,
-              !separate.gridEditing.pending && separate.display.count == 224
+            guard let separate = w.tab, !separate.running, separate.isTablePage,
+              separate.previewActive, !separate.previewLoading, !separate.gridEditing.pending,
+              separate.preview.rows.count == 100
             else { return retry() }
             precondition(
-              cellText(separate.display[2][3]) == "91" && !separate.closeRisk.mayRollback)
+              cellText(separate.preview.rows[2][3]) == "91" && !separate.closeRisk.mayRollback)
             print(
               "QA: insert cancel, typed required JSON, explicit NULL, select all, no automatic retry, preflight recovery, concurrent writer, filter identity, draft across catalog refresh OK"
             )
+            // 字段预检断线时尚未下发 DML，保留草稿且不允许再次提交。
+            let grid = separate.gridEditing
+            var checks = 0
+            let expectedLease = separate.lease
+            separate.sendSubmission = { frame, reply in
+              if frame.str("op") == "start" {
+                precondition(!frame.flag("confirmed") && frame.str("lease") == expectedLease)
+                checks += 1
+                reply(.success(["job": "lost-check", "lease": expectedLease]))
+              } else {
+                precondition(frame.str("op") == "page" && frame.str("job") == "lost-check")
+                reply(.success(["done": true, "error": "offline", "sessionLost": true, "outcomeUnknown": true]))
+              }
+            }
+            grid.begin(2, 3)
+            type("92", in: grid)
+            grid.commit()
+            precondition(separate.sessionLost && grid.hasEdits && grid.message == L("row.notSent"))
+            precondition(!grid.save.isEnabled && grid.revert.isEnabled && !separate.canReadStatus)
+            grid.commit()
+            precondition(checks == 1)
+            grid.discard()
+            separate.sendSubmission = RPC.send
             pane.sendSubmission = RPC.send
             print(
-              "QA: native cell, Tab, Esc, multi-column save, constraints, JSON, lost receipt, insert, duplicate, delete, rollback, pagination, no key, view, separate table OK"
+              "QA: native cell, Tab, Esc, multi-column save, constraints, JSON, lost receipt, lost preflight, insert, duplicate, delete, rollback, pagination, no key, view, separate table OK"
             )
-            done()
+            self.checkTransferJobs(pane.profile, fixture: fixture, done: done)
             return
           default: exit(238)
           }

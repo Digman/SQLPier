@@ -11,14 +11,16 @@
       let controls = bar.filtering
       let table = pane.preview.table
       let job = pane.job
-      let total = workspace.tableNode?.measurement?.count
+      let total = workspace.tableNode.flatMap { workspace.counts.measurement($0)?.count }
       let original = pane.grid.selectedRowIndexes
       let header = pane.previewMenu(row: 1, column: 4)
       let oldOptions = header.items.first { $0.identifier?.rawValue == "tableFilter.byValue" }?
         .submenu
       let stale = oldOptions?.items.first { $0.identifier?.rawValue == "grid.eq" } as? CommandItem
       precondition(stale != nil)
-      precondition(bar.request?.offset == 100 && total == .minimum(201))
+      precondition(bar.request?.offset == 100 && bar.request?.navigation?.predicate != nil)
+      // A keyset page does not prove the preceding rows still exist.
+      precondition(total == .minimum(101))
 
       func search(_ text: String) {
         let previous = pane.requestNumber
@@ -39,7 +41,7 @@
             return
           }
           precondition(pane.job == job && pane.grid.selectedRowIndexes == original)
-          precondition(workspace.tableNode?.measurement?.count == total)
+          precondition(workspace.tableNode.flatMap { workspace.counts.measurement($0)?.count } == total)
           let rows = pane.preview.rows
           switch stage {
           case 0:
@@ -113,7 +115,7 @@
             precondition(
               rows.allSatisfy { cellText($0[2]) == "Seattle" && cellText($0[4]) == "Refunded" })
             precondition(controls.matches.title == L("tableFilter.matches", ["n": "52"]))
-            precondition(bar.total.title == L("tableFilter.whole", ["n": "≥201"]))
+            precondition(bar.total.title == L("tableFilter.whole", ["n": "≥101"]))
             table.selectRowIndexes([2], byExtendingSelection: false)
             self.captureLayout(w, "table-filtered", folder)
             pane.showResult(pane.set)
@@ -121,7 +123,19 @@
             pane.showSection("classic.table_data")
             precondition(
               pane.previewActive && bar.request == request && pane.preview.rows.count == 52)
-            pane.showSection("classic.table_data", refresh: true)
+            let keys = Shortcuts.shared, prior = self.menuTestWindow
+            self.menuTestWindow = w
+            let shortcut = Chord.function(16, .option)
+            precondition(keys.change(Shortcuts.refreshView, shortcut) == nil)
+            let button = bar.subviews.compactMap { $0 as? Button }.first { $0.symbol == "arrow.clockwise" }
+            precondition(button?.toolTip?.hasSuffix(shortcut.label) == true && button?.iconSize == 14)
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .option], timestamp: 0,
+              windowNumber: w.window!.windowNumber, context: nil, characters: shortcut.key,
+              charactersIgnoringModifiers: shortcut.key, isARepeat: false, keyCode: 106)!
+            w.focus(.output)
+            precondition(self.routeViewShortcut(event) && pane.previewLoading)
+            precondition(keys.change(Shortcuts.refreshView, nil) == nil && button?.toolTip?.hasSuffix("⌘R") == true)
+            self.menuTestWindow = prior
           case 9:
             precondition(
               rows.count == 52 && request.filter.rules.count == 2

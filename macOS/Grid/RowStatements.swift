@@ -119,3 +119,79 @@ extension RowMutation {
     return (try plan.update(assignments, records: pending), pending.count)
   }
 }
+extension RowStatements {
+  /// One UPDATE even for a heterogeneous paste. CASE selects by immutable keys.
+  /// Every affected row is compared against its original values in the WHERE.
+  func rectangle(_ block: GridTransfer, positions: [Int], records: Cells, fields: Cells,
+    inlineLimit: Int = .max) throws -> (sql: String, expected: Int)
+  {
+    guard !positions.isEmpty, Set(positions).count == positions.count,
+      positions.allSatisfy(fields.indices.contains), fields.count == names.count,
+      (1...100).contains(records.count), block.rows.count == records.count,
+      block.rows.allSatisfy({ $0.count == positions.count })
+    else { throw Issue("row.rect") }
+    guard positions.allSatisfy({ !keys.contains($0) }) else { throw Issue("row.lockedKey") }
+    let baseline = try RowMutation(action: .update, target: target, lite: lite, fields: fields,
+      keys: keys, row: records.first, inlineLimit: inlineLimit, additionalRows: Array(records.dropFirst()))
+    guard positions.allSatisfy({ !baseline.columns[$0].rule.generated }) else {
+      throw Issue("row.generatedSelection")
+    }
+    var original: [[FieldValue]] = []
+    var assignments = Array(repeating: "", count: positions.count)
+    var remaining = Self.limit
+    for (r, record) in records.enumerated() {
+      var edit = try RowMutation(action: .update, target: target, lite: lite, fields: fields,
+        keys: keys, row: record, inlineLimit: inlineLimit)
+      var values = [RowMutation.Assignment?](repeating: nil, count: names.count)
+      for (index, value) in block.rows[r].enumerated() {
+        let column = positions[index]
+        if lite && !block.names.isEmpty {
+          // A typed copy carries its own SQLite storage class, including when
+          // the target value is NULL or has a different storage class.
+          values[column] = try edit.checkedAssignment(value, at: column)
+          continue
+        }
+        switch value {
+        case .null: edit.stage(.init(mode: .null), at: column)
+        case .encodedText:
+          guard lite, case .encodedText? = edit.columns[column].original else {
+            throw Issue("row.encoded", column)
+          }
+          fallthrough
+        case .binary: edit.stage(.init(mode: .hex, text: FieldCodec.hex(value.data)), at: column)
+        case .text, .number: edit.stage(.init(mode: .text, text: value.raw), at: column)
+        }
+        values[column] = try edit.assignment(at: column)
+      }
+      guard values.contains(where: { $0 != nil }) else { continue }
+      let row = record.map(FieldValue.init)
+      var bytes = 0
+      var predicate = ""
+      for key in keys {
+        guard row[key].predicateSize(names[key], lite: lite, indexed: true) + predicate.utf8.count <= remaining
+        else { throw Issue("field.sqlLimit", key) }
+        if !predicate.isEmpty { predicate += " AND " }
+        predicate += row[key].predicate(names[key], lite: lite, indexed: true)
+      }
+      for i in row.indices {
+        bytes += (values[i]?.literalValue ?? row[i]).pageBytes(lite: lite, inlineLimit: inlineLimit)
+        guard bytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
+      }
+      for (index, column) in positions.enumerated() {
+        guard let assignment = values[column] else { continue }
+        remaining -= predicate.utf8.count + assignment.size(lite: lite) + 16
+        guard remaining > 0 else { throw Issue("field.sqlLimit", column) }
+        assignments[index] += "\n    WHEN \(predicate) THEN \(assignment.sql(lite: lite))"
+      }
+      original.append(row)
+    }
+    let changes = assignments.enumerated().compactMap { index, clauses -> String? in
+      guard !clauses.isEmpty else { return nil }
+      let name = SQL.ident(names[positions[index]])
+      return "\(name) = CASE\(clauses)\n    ELSE \(name) END"
+    }
+    guard !changes.isEmpty else { throw Issue("row.noChange") }
+    let sql = "UPDATE \(target)\nSET " + changes.joined(separator: ",\n    ")
+    return (try guarded(sql, checking: positions, records: original, budget: Self.limit), original.count)
+  }
+}

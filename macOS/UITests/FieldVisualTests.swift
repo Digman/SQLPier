@@ -43,6 +43,25 @@
           tab.showResult(tab.set)
           ws.openSelected(separate: true)
         case -1:
+          if tab.isTablePage {
+            guard tab.previewActive, let snapshot = tab.tableSnapshot else { return retry() }
+            precondition(tab !== original && tab.top.isHidden && tab.resultBand.isHidden)
+            precondition(!tab.acceptsEditorCommands && tab.mode == "classic.table_data")
+            precondition(tab.editor.string.isEmpty && tab.job.isEmpty && snapshot.request.shape.view)
+            precondition(SQL.sameName(snapshot.request.shape.table, "sales"))
+            let session = tab.session
+            ws.togglePin()
+            precondition(ws.pagePinned && ws.pageIndex == 0)
+            ws.togglePin()
+            ws.closeCurrent()
+            precondition(ws.current === original && ws.canReopenPage)
+            ws.reopenLastPage()
+            guard let restored = ws.current, restored.isTablePage else { exit(134) }
+            precondition(restored.session != session && restored.job.isEmpty && restored.isView)
+            ws.closeCurrent()
+            ws.openTableResult(snapshot.request.shape)
+            return retry()
+          }
           guard tab !== original, tab.canUseGrid, tab.tableName == "sales", !tab.fields.isEmpty
           else { return retry() }
           precondition(tab.isView && FieldSelection(tab: tab, row: 0, column: 0)?.edit == nil)
@@ -71,6 +90,42 @@
           ws.tree.selectRowIndexes([ws.tree.row(forItem: item)], byExtendingSelection: false)
           ws.openSelected(separate: true)
         case 3:
+          if tab.isTablePage {
+            guard tab.previewActive, let snapshot = tab.tableSnapshot, !tab.previewLoading else { return retry() }
+            precondition(tab !== original && tab.gridEditing.visible && tab.gridEditing.browsing)
+            precondition(snapshot.typed && snapshot.columns.count == 6 && !snapshot.fields.isEmpty)
+            precondition(tab.gridEditing.ready && !tab.isView && tab.editor.string.isEmpty)
+            if let sales = ws.nodes[1].children.first(where: { $0.title == "sales" }),
+              ws.tree.row(forItem: sales) >= 0 {
+              ws.tree.selectRowIndexes([ws.tree.row(forItem: sales)], byExtendingSelection: false)
+              precondition(ws.shape?.table == "sales" && ws.browserShape?.table == "orders")
+              precondition(tab.tableBar.isCurrent(snapshot.request))
+              let sender = ws.schemaSender
+              var copied = ""
+              ws.schemaSender = { request, _ in copied = request.str("sql") }
+              let copy = ws.tabMenu(tab).items.first { $0.identifier?.rawValue == "structure.copy" } as! CommandItem
+              copy.invoke()
+              ws.schemaSender = sender
+              precondition(copied == snapshot.request.shape.query(4))
+            }
+            self.snapshot(ws.right, "table-browser-page", folder)
+            let prior = self.menuTestWindow, number = tab.requestNumber, generation = ws.refreshID
+            self.menuTestWindow = w
+            w.focus(.output)
+            precondition(tab.canRefreshView && !w.editorHasFocus)
+            Shortcuts.shared.invoke(Shortcuts.refreshView)
+            self.menuTestWindow = prior
+            precondition(tab.requestNumber == number + 1 && tab.previewLoading && tab.job.isEmpty)
+            precondition(ws.refreshID == generation && tab.browserShape?.table == "orders")
+            self.waitForLayout("dedicated table refresh") { !tab.previewLoading && tab.previewActive } then: {
+              precondition(tab.tableSnapshot?.request == snapshot.request && tab.job.isEmpty)
+              ws.closeCurrent()
+              precondition(ws.current === original)
+              ws.openTableResult(snapshot.request.shape)
+              retry()
+            }
+            return
+          }
           guard tab !== original, tab.tableName == "orders", !tab.running, !tab.fields.isEmpty,
             tab.canUseGrid, tab.typedPage
           else { return retry() }
@@ -110,6 +165,9 @@
           viewer.convert("ui.base64_encode")
           precondition(viewer.text.string == source.data.base64EncodedString() && !viewer.dirty)
           viewer.show(.text)
+          viewer.convert("ui.unicode_decode")
+          precondition(!viewer.dirty && !viewer.text.isEditable && viewer.value == source)
+          viewer.show(.text)
           viewer.move(-1)
           precondition(viewer.selection.name == "status")
           viewer.move(1)
@@ -118,6 +176,25 @@
           precondition(viewer.value == .null && viewer.dirty && !viewer.text.isEditable)
           viewer.nullButton.performClick(nil)
           precondition(viewer.value == source && !viewer.dirty)
+          let escaped = #"{"message":"\u6210\u529f","detail":{"description":"\u6b63\u5e38"}}"#
+          viewer.replace(.text(escaped))
+          viewer.show(.json)
+          let before = viewer.text.string
+          precondition(before.contains(#"\u6210"#) && viewer.apply.isEnabled)
+          viewer.convert("ui.unicode_decode")
+          let decoded = viewer.text.string
+          precondition(decoded.contains("\n  \"message\": \"成功\"") && decoded.contains("正常"))
+          precondition(!viewer.text.isEditable && !viewer.apply.isEnabled && !viewer.nullButton.isEnabled)
+          precondition(!viewer.open.isEnabled && viewer.copy.isEnabled && viewer.value == .text(escaped))
+          let key = (decoded as NSString).range(of: "message")
+          precondition(viewer.text.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: key.location,
+            effectiveRange: nil) as? NSColor == Design.keyword)
+          viewer.preview()
+          precondition(viewer.panel.presented && viewer.dirty && viewer.selection.value == source)
+          viewer.show(.json)
+          precondition(viewer.text.string == before && viewer.text.isEditable && viewer.apply.isEnabled)
+          viewer.show(.text)
+          precondition(viewer.text.string == escaped)
           let json =
             #"{"order_id":10241,"customer":"林青","region":"香港","items":[{"sku":"J-018","name":"手冲咖啡壶","price":129.90,"qty":1},{"sku":"M-042","name":"白瓷杯","price":55.00,"qty":2}],"payment":{"currency":"HKD","paid":true,"reference":123456789012345678901234567890},"note":null}"#
           viewer.replace(.text(json))

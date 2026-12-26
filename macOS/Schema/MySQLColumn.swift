@@ -118,11 +118,11 @@ struct MySQLColumn {
     }
     func render(
       required: Bool, kind: Int, value: String, comment: String, spec: String,
-      timestamp: String? = nil
+      editedDefault: FieldDefault? = nil, onUpdate: Bool? = nil
     ) throws
       -> String
     {
-      guard !required || kind != 2, comment.unicodeScalars.count <= 1024 else {
+      guard !required || kind != 2 || editedDefault != nil, comment.unicodeScalars.count <= 1024 else {
         throw PierError(
           L(required && kind == 2 ? "column.invalidDefault" : "options.badColumnComment"))
       }
@@ -132,26 +132,37 @@ struct MySQLColumn {
       {
         throw PierError(L("design.autoHint"))
       }
-      if kind == 3 || extra.uppercased().contains("ON UPDATE") {
+      let update = onUpdate ?? extra.uppercased().contains("ON UPDATE")
+      if (editedDefault == nil && kind == 3) || update {
         guard FieldIcon.type(spec) == .dateTime else { throw PierError(L("column.invalidDefault")) }
       }
-      if kind == 3, let timestamp {
-        guard let time = MySQLColumn.capture(#"^CURRENT_TIMESTAMP(?:\(([0-6]?)\))?\z"#, timestamp),
-          let column = MySQLColumn.capture(#"^(?:TIMESTAMP|DATETIME)(?:\(([0-6])\))?\z"#, spec),
-          (Int(time[1]) ?? 0) == (Int(column[1]) ?? 0)
-        else { throw PierError(L("column.invalidDefault")) }
-        result += " DEFAULT " + timestamp.uppercased()
+      if let editedDefault {
+        result += try editedDefault.clause(required: required, lite: false)
+      } else if kind == 3 {
+        let time = self.kind == 3 ? defaultRaw : FieldSpec.clock(spec) ?? ""
+        try FieldSpec.checkClock(time, type: spec)
+        result += " DEFAULT " + time
       } else if kind == self.kind && value.utf8.elementsEqual(self.value.utf8) && kind != 0 {
         result += " DEFAULT " + defaultRaw
       } else {
         switch kind {
         case 1: result += " DEFAULT " + (try ColumnDraft.literal(value, lite: false))
         case 2: result += " DEFAULT NULL"
-        case 3: result += " DEFAULT CURRENT_TIMESTAMP"
         default: break
         }
       }
-      result += extra
+      if let onUpdate {
+        guard !extra.uppercased().contains("AUTO_INCREMENT") else { throw PierError(L("inline.attributes")) }
+        if onUpdate {
+          guard let time = FieldSpec.clock(spec) else { throw PierError(L("column.invalidDefault")) }
+          result += " ON UPDATE " + time
+        }
+      } else {
+        if update, let time = extra.split(separator: " ").last {
+          try FieldSpec.checkClock(String(time), type: spec)
+        }
+        result += extra
+      }
       if !commentRaw.isEmpty && SQL.sameName(comment, self.comment) {
         result += " COMMENT " + commentRaw
       } else if !comment.isEmpty {

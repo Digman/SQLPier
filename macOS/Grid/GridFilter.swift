@@ -6,6 +6,7 @@ private struct PageKey {
   let value: FieldValue
   let numeric: Double?
   let rank: Int
+  private let folded: [UInt8]
 
   init(_ value: FieldValue) {
     self.value = value
@@ -17,11 +18,13 @@ private struct PageKey {
       scalar = Double(value.raw)
     case .text(let s):
       scalar = Double(s)
-      rank = scalar?.isFinite == true ? 2 : 3
+      // Swift 额外接受 0x…p…，后台只接受十进制数字文本。
+      rank = scalar?.isFinite == true && !s.utf8.contains(120) && !s.utf8.contains(88) ? 2 : 3
     case .encodedText: rank = 4
     case .binary: rank = 5
     }
     numeric = scalar
+    folded = rank == 3 ? value.raw.uppercased().utf8.map { (65...90).contains($0) ? $0 + 32 : $0 } : []
   }
 
   func compare(_ other: Self) -> ComparisonResult {
@@ -32,24 +35,64 @@ private struct PageKey {
       return value.data.lexicographicallyPrecedes(other.value.data)
         ? .orderedAscending : .orderedDescending
     }
-    if rank <= 2, let lhs = numeric, let rhs = other.numeric {
-      if lhs != rhs { return lhs < rhs ? .orderedAscending : .orderedDescending }
-      // Two distinct BIGINTs can round to the same Double.
-      if let x = Decimal(string: value.raw, locale: Self.posix),
-        let y = Decimal(string: other.value.raw, locale: Self.posix), x != y
-      {
-        return x < y ? .orderedAscending : .orderedDescending
-      }
-      if rank == 1 { return .orderedSame }
+    if rank <= 2, let lhs = numeric, let rhs = other.numeric, lhs != rhs {
+      return lhs < rhs ? .orderedAscending : .orderedDescending
     }
     let a = value.raw
     let b = other.value.raw
     if a.utf8.elementsEqual(b.utf8) { return .orderedSame }
-    let order = a.localizedStandardCompare(b)
-    if order != .orderedSame { return order }
+    if rank <= 2 {
+      let order = Self.decimalOrder(a, b)
+      if order != .orderedSame || rank == 1 { return order }
+    }
+    if rank == 3 {
+      let order = Self.natural(folded[...], other.folded[...])
+      if order != .orderedSame { return order }
+    }
     return a.utf8.lexicographicallyPrecedes(b.utf8) ? .orderedAscending : .orderedDescending
   }
-  private static let posix = Locale(identifier: "en_US_POSIX")
+
+  /// 与后台 projection::sort::natural 一致。数字段按有效长度与字节比较，不转换为有限位数的整数。
+  private static func natural(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>) -> ComparisonResult {
+    var left = a, right = b
+    let digit = { (c: UInt8) in (48...57).contains(c) }
+    while let x = left.first, let y = right.first {
+      if digit(x) && digit(y) {
+        let l = left.prefix(while: digit), r = right.prefix(while: digit)
+        let lhs = l.drop(while: { $0 == 48 }), rhs = r.drop(while: { $0 == 48 })
+        if lhs.count != rhs.count { return lhs.count < rhs.count ? .orderedAscending : .orderedDescending }
+        if !lhs.elementsEqual(rhs) { return lhs.lexicographicallyPrecedes(rhs) ? .orderedAscending : .orderedDescending }
+        left = left.dropFirst(l.count)
+        right = right.dropFirst(r.count)
+      } else {
+        if x != y { return x < y ? .orderedAscending : .orderedDescending }
+        left = left.dropFirst()
+        right = right.dropFirst()
+      }
+    }
+    if left.isEmpty && right.isEmpty { return .orderedSame }
+    return left.isEmpty ? .orderedAscending : .orderedDescending
+  }
+  /// 仅在 Double 相等时按十进制原文消除舍入误差，与 projection::sort::exact 一致。
+  private static func decimalOrder(_ a: String, _ b: String) -> ComparisonResult {
+    func parts(_ text: String) -> (sign: Int, power: Int, digits: ArraySlice<UInt8>) {
+      let body = text.drop { $0 == "-" || $0 == "+" }
+      let mantissa = body.prefix { $0 != "e" && $0 != "E" }
+      var digits = mantissa.utf8.filter { $0 != 46 }[...]
+      while digits.first == 48 { digits.removeFirst() }
+      guard !digits.isEmpty else { return (0, 0, []) }
+      while digits.last == 48 { digits.removeLast() }
+      let exponent = mantissa.endIndex == body.endIndex ? 0 : Int(body[mantissa.endIndex...].dropFirst()) ?? Int.min
+      let places = mantissa.utf8.prefix { $0 != 46 }.count - digits.startIndex
+      let (power, overflow) = exponent.addingReportingOverflow(places)
+      return (text.first == "-" ? -1 : 1, overflow ? (places < 0 ? .min : .max) : power, digits)
+    }
+    let lhs = parts(a), rhs = parts(b)
+    if lhs.sign != rhs.sign { return lhs.sign < rhs.sign ? .orderedAscending : .orderedDescending }
+    if lhs.power == rhs.power && lhs.digits == rhs.digits { return .orderedSame }
+    let smaller = lhs.power == rhs.power ? lhs.digits.lexicographicallyPrecedes(rhs.digits) : lhs.power < rhs.power
+    return smaller == (lhs.sign > 0) ? .orderedAscending : .orderedDescending
+  }
 }
 
 enum RowCondition: String, CaseIterable {
@@ -88,6 +131,7 @@ struct ColumnFilter {
   let name: String
   let condition: RowCondition
   private let reference: PageKey
+  var operand: FieldValue { reference.value }
 
   init(column: Int, name: String, condition: RowCondition, value: FieldValue) {
     self.column = column
@@ -146,11 +190,13 @@ struct ColumnFilter {
     rows.allSatisfy { $0.indices.contains(column) && !($0[column] is DeferredCell) }
   }
 
-  static func includes(_ row: [Any], search: String, condition: ColumnFilter?) -> Bool {
+  /// Keep the same locale-independent Unicode expansion as the result cache.
+  static func includes(_ row: [Any], uppercaseSearch: String, condition: ColumnFilter?) -> Bool {
     guard condition?.matches(row) != false else { return false }
-    return search.isEmpty
+    return uppercaseSearch.isEmpty
       || row.contains {
-        !($0 is DeferredCell) && cellText($0).localizedCaseInsensitiveContains(search)
+        !($0 is DeferredCell)
+          && cellText($0).uppercased().range(of: uppercaseSearch, options: .literal) != nil
       }
   }
 
@@ -159,7 +205,8 @@ struct ColumnFilter {
   ) -> Cells {
     var filtered = rows
     if condition != nil || !search.isEmpty {
-      filtered = rows.filter { includes($0, search: search, condition: condition) }
+      let uppercaseSearch = search.uppercased()
+      filtered = rows.filter { includes($0, uppercaseSearch: uppercaseSearch, condition: condition) }
     }
     guard let order, loaded(order, rows: rows) else { return filtered }
     let keys = filtered.map { PageKey(FieldValue($0[order])) }

@@ -12,7 +12,15 @@ enum SchemaSection: Int, CaseIterable {
     }
   }
 
-  func query(_ shape: TableShape) -> String? {
+  /// 仅对字段查询中明确缺少生成列表达式的错误降级，不探测版本或重试其他错误。
+  func canOmitExpression(_ error: Error, shape: TableShape) -> Bool {
+    guard self == .columns, !shape.lite, let error = error as? PierError else { return false }
+    let text = error.message
+    return text.contains("ERROR 1054 (42S22)")
+      && text.range(of: "'GENERATION_EXPRESSION'", options: .caseInsensitive) != nil
+  }
+
+  func query(_ shape: TableShape, includeExpression: Bool = true) -> String? {
     if shape.view && (self == .indexes || self == .references) { return nil }
     if self == .columns {
       if shape.lite { return TableShape.sqliteFields(table: shape.table, definitions: true) }
@@ -20,7 +28,7 @@ enum SchemaSection: Int, CaseIterable {
       let table = SQL.literal(shape.table, lite: false)
       return """
         SELECT COLUMN_NAME,COLUMN_TYPE,COLLATION_NAME,IS_NULLABLE,COLUMN_KEY,COLUMN_DEFAULT,
-               EXTRA,ORDINAL_POSITION,COLUMN_COMMENT,GENERATION_EXPRESSION
+               EXTRA,ORDINAL_POSITION,COLUMN_COMMENT\(includeExpression ? ",GENERATION_EXPRESSION" : "")
         FROM information_schema.COLUMNS
         WHERE TABLE_SCHEMA=\(db) AND TABLE_NAME=\(table) ORDER BY ORDINAL_POSITION
         """
@@ -42,8 +50,8 @@ enum SchemaSection: Int, CaseIterable {
     if self == .indexes && shape.lite {
       let name = SQL.literal(shape.table, lite: true)
       return """
-        SELECT i.name,i.`unique`,c.seqno,c.name,i.origin,i.partial,s.sql
-        FROM pragma_index_list(\(name)) i LEFT JOIN pragma_index_info(i.name) c
+        SELECT i.name,i.`unique`,c.seqno,c.name,i.origin,i.partial,s.sql,c.`desc`,c.coll
+        FROM pragma_index_list(\(name)) i LEFT JOIN pragma_index_xinfo(i.name) c ON c.`key`=1
         LEFT JOIN sqlite_schema s ON s.type='index' AND s.name=i.name ORDER BY i.seq,c.seqno
         """
     }
@@ -75,9 +83,13 @@ struct SchemaProperty: Equatable {
 
 struct SchemaEntry {
   let name: String
+  var identity: Data { Data(name.utf8) }
   let ordinal: Int?
   let summary: String
   let properties: [SchemaProperty]
+  var collation: String?
+  var missingExpression = false
+  var syncIndex: SyncIndex?
   init(_ name: String, _ summary: String, _ properties: [SchemaProperty], ordinal: Int? = nil) {
     self.name = name
     self.summary = summary
@@ -97,9 +109,9 @@ struct SchemaSnapshot {
   let ddl: String
   let repeatedReferences: Bool
   init(entries: [SchemaEntry], ddl: String = "", sqliteReferences: Bool = false) throws {
-    var names = Set<String>()
+    var names = Set<Data>()
     for entry in entries {
-      guard !entry.name.isEmpty, names.insert(entry.name).inserted || sqliteReferences else {
+      guard !entry.name.isEmpty, names.insert(entry.identity).inserted || sqliteReferences else {
         throw PierError(L("diff.invalid"))
       }
     }
@@ -117,14 +129,14 @@ struct SchemaSnapshot {
       return text
     }
     func grouped(_ name: Int, _ order: Int) throws -> [(String, Cells)] {
-      var result = [String: Cells]()
+      var result = [Data: Cells]()
       for row in rows {
         guard Int(cellText(row[order])) != nil else { throw PierError(L("diff.invalid")) }
-        result[try key(row[name]), default: []].append(row)
+        result[Data(try key(row[name]).utf8), default: []].append(row)
       }
-      return result.keys.sorted().map { name in
+      return result.keys.sorted { $0.lexicographicallyPrecedes($1) }.map { name in
         (
-          name,
+          String(decoding: name, as: UTF8.self),
           (result[name] ?? []).sorted {
             (Int(cellText($0[order])) ?? 0) < (Int(cellText($1[order])) ?? 0)
           }
@@ -164,12 +176,21 @@ struct SchemaSnapshot {
           properties.append(SchemaProperty(L("structure.extra"), row[5]))
           properties.append(SchemaProperty(L("structure.definition"), declarations[pos]))
         }
-        if !lite && row.count > 9, let formula = row[9] as? String, !formula.isEmpty {
-          properties.append(SchemaProperty(L("diff.expression"), formula))
+        var missingExpression = false
+        if !lite {
+          if row.count > 9, let formula = row[9] as? String, !formula.isEmpty {
+            properties.append(SchemaProperty(L("diff.expression"), formula))
+          } else if cellText(row[6]).uppercased().split(separator: " ").contains("GENERATED") {
+            missingExpression = true
+            properties.append(SchemaProperty(L("diff.expression"), L("diff.unknownExpression")))
+          }
         }
         let summary = [type, nullable ? "" : "NOT NULL", keyName].filter { !$0.isEmpty }.joined(
           separator: "  ")
-        return SchemaEntry(try key(row[0]), summary, properties, ordinal: pos + 1)
+        var item = SchemaEntry(try key(row[0]), summary, properties, ordinal: pos + 1)
+        item.missingExpression = missingExpression
+        if !lite { item.collation = row[2] as? String }
+        return item
       }
       try self.init(entries: fields)
     case .indexes:
@@ -220,7 +241,10 @@ struct SchemaSnapshot {
           attrs.append(SchemaProperty(L("structure.definition"), definition))
         }
         let title = (isUnique ? "UNIQUE  " : "") + members.joined(separator: ", ")
-        output.append(SchemaEntry(id, title, attrs))
+        var item = SchemaEntry(id, title, attrs)
+        item.syncIndex = SyncIndex(lite: lite, name: id, unique: isUnique, member: member,
+          headers: headers, rows: group)
+        output.append(item)
       }
       try self.init(entries: output)
     case .references:
@@ -267,9 +291,11 @@ struct SchemaSnapshot {
 }
 
 enum SchemaStatus: Int, CaseIterable {
-  case same, changed, moved, added, removed
+  case same, changed, moved, added, removed, unverified
+  static let filters: [Self] = [.added, .removed, .changed, .moved, .same, .unverified]
   var title: String {
     switch self {
+    case .unverified: return L("diff.unverified")
     case .same: return L("diff.same")
     case .changed: return L("diff.changed")
     case .moved: return L("diff.moved")
@@ -315,7 +341,8 @@ struct SchemaDelta {
     if status == .added { return L("diff.onlyRight") }
     if status == .removed { return L("diff.onlyLeft") }
     guard status != .same else { return "" }
-    return details.filter(\.changed).map(\.name).joined(separator: " · ")
+    return details.filter { $0.changed || (status == .unverified && $0.name == L("diff.expression")) }
+      .map(\.name).joined(separator: " · ")
   }
   func matches(_ search: String) -> Bool {
     if search.isEmpty || name.localizedCaseInsensitiveContains(search)
@@ -334,13 +361,13 @@ struct SchemaDelta {
   /// SQLite foreign key IDs are local to each declaration. Multiple keys can
   /// share endpoints, so preserve identical actions before pairing changes.
   private static func alignReferences(_ a: [SchemaEntry], _ b: [SchemaEntry]) -> [Self] {
-    let lhs = Dictionary(grouping: a, by: \.name)
-    let rhs = Dictionary(grouping: b, by: \.name)
-    var seen = Set<String>()
+    let lhs = Dictionary(grouping: a, by: \.identity)
+    let rhs = Dictionary(grouping: b, by: \.identity)
+    var seen = Set<Data>()
     var rows = [Self]()
-    for entry in a + b where seen.insert(entry.name).inserted {
-      let left = lhs[entry.name] ?? []
-      var remaining = rhs[entry.name] ?? []
+    for entry in a + b where seen.insert(entry.identity).inserted {
+      let left = lhs[entry.identity] ?? []
+      var remaining = rhs[entry.identity] ?? []
       var matches: [SchemaEntry?] = left.map { item in
         guard let i = remaining.firstIndex(where: { $0.properties == item.properties }) else {
           return nil
@@ -358,7 +385,7 @@ struct SchemaDelta {
         } else {
           status = source == nil ? .added : .removed
         }
-        let label = i == 0 ? entry.name : "\(entry.name)  ·  \(i+1)"
+        let label = i == 0 ? entry.name : "\(entry.name) · \(i+1)"
         rows.append(
           Self(
             name: label, status: status, left: source, right: target,
@@ -372,23 +399,25 @@ struct SchemaDelta {
   /// not turn all the following columns into apparent moves.
   static func align(_ a: SchemaSnapshot, _ b: SchemaSnapshot) -> [Self] {
     if a.repeatedReferences || b.repeatedReferences { return alignReferences(a.entries, b.entries) }
-    let lhs = Dictionary(uniqueKeysWithValues: a.entries.map { ($0.name, $0) })
-    let rhs = Dictionary(uniqueKeysWithValues: b.entries.map { ($0.name, $0) })
-    func ranks(_ names: [SchemaEntry], other: [String: SchemaEntry]) -> [String: Int] {
+    let lhs = Dictionary(uniqueKeysWithValues: a.entries.map { ($0.identity, $0) })
+    let rhs = Dictionary(uniqueKeysWithValues: b.entries.map { ($0.identity, $0) })
+    func ranks(_ names: [SchemaEntry], other: [Data: SchemaEntry]) -> [Data: Int] {
       Dictionary(
-        uniqueKeysWithValues: names.filter { other[$0.name] != nil }.enumerated().map {
-          ($0.element.name, $0.offset)
+        uniqueKeysWithValues: names.filter { other[$0.identity] != nil }.enumerated().map {
+          ($0.element.identity, $0.offset)
         })
     }
     let before = ranks(a.entries, other: rhs)
     let after = ranks(b.entries, other: lhs)
-    let order = a.entries.map(\.name) + b.entries.filter { lhs[$0.name] == nil }.map(\.name)
+    let order = a.entries.map(\.identity) + b.entries.filter { lhs[$0.identity] == nil }.map(\.identity)
     return order.map { name in
       let left = lhs[name]
       let right = rhs[name]
       let status: SchemaStatus
       if let left, let right {
-        if left.properties != right.properties {
+        if left.missingExpression || right.missingExpression {
+          status = .unverified
+        } else if left.properties != right.properties {
           status = .changed
         } else if left.ordinal != nil && before[name] != after[name] {
           status = .moved
@@ -399,7 +428,7 @@ struct SchemaDelta {
         status = left == nil ? .added : .removed
       }
       return Self(
-        name: name, status: status, left: left, right: right, leftRank: before[name],
+        name: String(decoding: name, as: UTF8.self), status: status, left: left, right: right, leftRank: before[name],
         rightRank: after[name])
     }
   }
@@ -413,7 +442,7 @@ struct SchemaDelta {
     }
     var lines = [row([L("diff.status"), L("ui.name"), L("diff.property"), left, right])]
     for entry in rows {
-      for detail in entry.details where entry.status == .same || detail.changed {
+      for detail in entry.details where entry.status == .same || entry.status == .unverified || detail.changed {
         lines.append(
           row([
             entry.status.title, entry.name, detail.name, detail.left?.display ?? "—",

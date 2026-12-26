@@ -133,6 +133,12 @@
             precondition(
               request.offset == 0 && sort.position("status") == 0 && sort.terms.count == 1)
             precondition(action(0, "tableSort.addDescending").isEnabled)
+            let column = table.tableColumns[4]
+            let single = pane.tableSortMenu(for: column)!.items.compactMap { $0.identifier?.rawValue }
+            precondition(single.contains("tableSort.clear") && !single.contains("tableSort.remove"))
+            precondition(single.contains("browse.hideColumn"))
+            let cell = pane.tableSortMenu(for: column, onHeader: false)!
+            precondition(!cell.items.contains { $0.identifier?.rawValue == "browse.hideColumn" })
             click(0, extending: true)
           case 6:
             precondition(sort.position("status") == 0 && sort.position("id") == 1)
@@ -146,7 +152,18 @@
             precondition(
               menu.items.first { $0.identifier?.rawValue == "tableSort.title" }?.submenu != nil)
             self.captureLayout(w, "table-sort", folder)
-            pane.showSection("classic.table_data", refresh: true)
+            let prior = self.menuTestWindow, originalSender = pane.sendSubmission
+            self.menuTestWindow = w
+            pane.sendSubmission = { _, _ in preconditionFailure("刷新不应提交编辑器 SQL") }
+            let tree = pane.workspace!.refreshID, number = pane.requestNumber
+            w.focus(.output)
+            let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+              windowNumber: w.window!.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+              isARepeat: false, keyCode: 15)!
+            precondition(self.routeViewShortcut(key) && pane.requestNumber == number + 1 && pane.previewLoading)
+            precondition(self.routeViewShortcut(key) && pane.requestNumber == number + 1 && pane.workspace!.refreshID == tree)
+            pane.sendSubmission = originalSender
+            self.menuTestWindow = prior
           case 8:
             precondition(marks() == ["↓2", "↑1"] && id(0) == "11488")
             click(0)

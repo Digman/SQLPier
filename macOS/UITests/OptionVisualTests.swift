@@ -39,18 +39,28 @@
       encoding.selectCollation()
       options.engine.selectItem(withTitle: "InnoDB")
       options.engineChanged()
-      form.columnSet.charset.selectItem(withTitle: "utf8mb4")
-      form.columnSet.selectCharset()
-      form.columnSet.collation.selectItem(withTitle: "utf8mb4_bin")
-      form.columnSet.selectCollation()
-      form.fieldNote.stringValue = "Product name"
-      form.saveColumnOptions()
+      form.toggleAdvanced()
+      func choose(_ key: TableDesigner.Property, _ value: String) {
+        let col = form.grid.column(withIdentifier: .init(key.rawValue))
+        let control = form.grid.view(atColumn: col, row: 1, makeIfNecessary: true) as! FieldChoice
+        precondition(control.isEnabled && control.choices().contains(where: { $0.value == value }))
+        control.changed(value)
+      }
+      choose(.charset, "utf8mb4")
+      choose(.collation, "utf8mb4_bin")
+      form.toggleAdvanced()
+      let comment = checkInlineControl(form.grid, 1, form.grid.column(withIdentifier: .init("structure.comment")))
+      comment.stringValue = "Product name"
+      form.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: comment))
       precondition(
         form.preview.string.contains(
           "`title` VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'Product name'"
         ))
-      form.tabs.selectedSegment = 1
+      form.tabs.selectedSegment = TableSections.optionsPage
       form.chooseSection()
+      precondition(form.storageVisible && !options.body.isHidden && !options.header.isHidden && form.keyGrid.boxView.isHidden)
+      precondition(form.tableNote.superview === form.body && !form.tableNote.isHiddenOrHasHiddenAncestor)
+      precondition(!form.tableName.frame.intersects(form.tableNote.frame))
       options.format.selectItem(withTitle: "COMPRESSED")
       options.engine.selectItem(at: 0)
       options.engineChanged()
@@ -95,8 +105,32 @@
       form.tabs.selectedSegment = 0
       form.chooseSection()
       form.select(1)
-      precondition(form.apply.isEnabled && form.columnSet.value.collation == "utf8mb4_bin")
+      precondition(form.apply.isEnabled && form.fields[1].encoding.collation == "utf8mb4_bin")
+      precondition(form.tableNote.stringValue == "Product catalog" && form.fields[1].comment == "Product name")
+      precondition(form.tableNote.frame.midY == form.tableName.frame.midY)
+      precondition(form.heading.frame.width >= form.heading.intrinsicContentSize.width + 4)
+      let commentColumn = form.grid.column(withIdentifier: .init("structure.comment"))
+      precondition(form.grid.rect(ofColumn: commentColumn).maxX <= form.rows.contentSize.width + 1)
+      let preview = form.preview.string
+      let height = form.sqlPane.frame.height
+      form.grip.resize(24)
+      precondition(form.sqlPane.frame.height == height + 24 && !form.sqlPane.frame.intersects(form.rows.frame))
+      form.sqlTitle.performAction()
+      precondition(form.sqlPane.isHidden && form.preview.string == preview)
+      form.sqlTitle.performAction()
+      precondition(!form.sqlPane.isHidden && form.copyPreview.isEnabled && form.prepared?.sql == preview)
+      form.preview.scrollToBeginningOfDocument(nil)
+      form.preview.layoutManager?.ensureLayout(for: form.preview.textContainer!)
+      form.preview.viewWillDraw()
+      precondition(form.preview.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: 0, effectiveRange: nil) != nil)
       snapshot(form.body, "designer", folder)
+      let normal = form.panel.contentView!.bounds.size
+      form.panel.setContentSize(form.panel.contentMinSize)
+      form.layout()
+      precondition(form.grid.rect(ofColumn: commentColumn).maxX <= form.rows.contentSize.width + 1)
+      precondition(form.down.frame.maxX < form.advanced.frame.minX && form.tableNote.frame.maxX < form.target.frame.minX)
+      form.panel.setContentSize(normal)
+      form.layout()
       form.select(3)
       let readOnly = TableOptionControls()
       let existing = options.value

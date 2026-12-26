@@ -4,6 +4,7 @@ import AppKit
 /// A copy has no reference to the source's credential or MCP authorization.
 final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   weak var manager: Connections?
+  private var probe = ConnectionProbe(nil)
   var path: String
   let original: Object?
   let isCopy: Bool
@@ -26,13 +27,18 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   let transportNote = label(L("ui.unencrypted_connection"), 11.5, .medium)
   private let transportIcon = NSImageView()
   let status = NSTextField(wrappingLabelWithString: ""), spinner = NSProgressIndicator()
-  let test = NSButton(), cancel = NSButton(), save = Button("") {}, saveOnly = NSButton()
-  private var retryConnection = false
+  let test = NSButton(), cancel = NSButton(), connectButton = Button("") {}, saveOnly = NSButton()
+  lazy var more: Button = Button("", "chevron.down", tip: L("quick.more")) { [weak self] in
+    guard let self else { return }
+    self.connectionActions().popUp(positioning: nil, at: NSPoint(x: 0, y: -3), in: self.more)
+  }
+  private(set) var editRevision = 0
   let file = label("")
   private(set) var page = 0
   private(set) var pageButtons = [Button]()
   var testing = false, saving = false, dismissed = false, pendingSave = false, uncertain = false
-  var successful = false, previousReadOnly = false, production = false
+  var successful = false
+  private var production = false, autoReadOnly = false
   var before = NSDictionary()
   var mysql: Bool { path.isEmpty }
   var profileChanged: Bool {
@@ -43,71 +49,84 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     isCopy || (original == nil && !mysql) || profileChanged
       || (!password.stringValue.isEmpty && keep.state != .on)
   }
+  // A password alone can unlock a locked connection without editing it. Only an
+  // explicit Save should turn that input into a versioned profile update.
   var needsSave: Bool {
     original == nil || profileChanged || (dirty && original?.flag("locked") != true)
   }
+  private var hasLocalChanges: Bool { original == nil || dirty }
   var attached: Bool {
     guard let original, let app = NSApp.delegate as? App else { return false }
     return app.windows.contains { window in
       window.workspaces.contains { $0.profile.str("id") == original.str("id") }
     }
   }
+  private var displayedAttached = false
   var presentationOnly: Bool {
     guard original != nil, keep.state == initialKeep, password.stringValue.isEmpty,
       !mysql || DatabaseScope.parse(database.stringValue) != nil
     else { return false }
     var actual = values()
     guard !before.isEqual(to: actual) else { return false }
-    for key in ["name", "mode"] { actual[key] = before[key] }
+    for key in ["name", "mode", "environment"] { actual[key] = before[key] }
     return before.isEqual(to: actual)
   }
-  private var displayedAttached = false
   func refreshActions() {
     updateTransportNote()
-    displayedAttached = attached
     let enabled = !testing && !saving && !uncertain
-    let activeEdit = displayedAttached && needsSave
-    let asCopy = activeEdit && !presentationOnly
-    if retryConnection && !needsSave {
-      save.title = L("connection.retry")
-    } else if activeEdit {
-      save.title = L(asCopy ? "profiles.saveDraft" : "profiles.apply")
-    } else {
-      save.title = L(needsSave ? "ui.save_connect" : "ui.connect")
-    }
-    save.isEnabled = enabled
-    saveOnly.isEnabled = enabled && needsSave && !asCopy
+    connectButton.isEnabled = enabled
+    connectButton.refreshLocalHint()
+    connectButton.setAccessibilityHelp(usesQuickConnect ? L("quick.hint") : L("ui.connect"))
+    more.isEnabled = enabled && needsSave
+    more.setAccessibilityLabel(L("quick.more"))
+    saveOnly.isEnabled = enabled && hasLocalChanges
+    saveOnly.toolTip = L("profiles.saveOnly")
+    saveOnly.setAccessibilityHelp(saveOnly.toolTip)
     let inline = manager?.embedded == true
-    saveOnly.isHidden = inline && (!needsSave || asCopy)
     cancel.isHidden = inline && !dirty && original != nil && !testing && !uncertain
-    save.setAccessibilityLabel(save.title)
-    let width = max(98, save.intrinsicContentSize.width + 14)
     let row = DialogActions(width: root.bounds.width, centerY: 29)
-    let actions: [(NSButton, CGFloat)] = [(cancel, 100), (saveOnly, 92), (save, width)]
+    let actions: [(NSButton, CGFloat)] = [(cancel, 92), (saveOnly, 92), (connectButton, 92), (more, 30)]
     row.trailing(actions.filter { !$0.0.isHidden })
     row.leading([(test, 118)])
   }
   private func changed() {
+    editRevision += 1
     if !dirty { manager?.replayWhenReady() }
     guard !testing && !saving && !uncertain else { return }
-    if retryConnection || successful { status.stringValue = "" }
-    retryConnection = false
     successful = false
+    probe = ConnectionProbe(nil)
+    showUsage()
+  }
+
+  func refreshUsage() {
+    guard !dismissed, !testing, !saving, !uncertain, original != nil else { return }
+    if displayedAttached != attached { showUsage() }
+  }
+
+  func showUsage() {
+    displayedAttached = attached
     if presentationOnly {
       update(L("profiles.display"))
-    } else if attached {
-      update(L("profiles.inUse"))
+    } else if displayedAttached && hasLocalChanges {
+      update(L("profiles.futureOnly"))
+    } else if usesQuickConnect {
+      update(isCopy ? L("profiles.noSecret") : L(original == nil ? "quick.hint" : "quick.draft"))
     } else if original?.flag("mcp") == true {
       update(L("profiles.revoke"))
+    } else if original?.flag("locked") == true {
+      update(L("ui.unlock_this_profile_with_its_password"))
     } else {
-      refreshActions()
+      update("")
     }
   }
   func controlTextDidChange(_ n: Notification) {
     if n.object as? NSTextField === ca { updateCertificateHelp() }
     changed()
   }
-  @objc func optionChanged() { changed() }
+  @objc func optionChanged(_ sender: NSControl) {
+    if sender === ro { autoReadOnly = false }
+    changed()
+  }
   @objc private func transportChanged() {
     toggleTLS()
     changed()
@@ -170,11 +189,11 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     title.setFrameOrigin(NSPoint(x: 53, y: round(497 - title.frame.height / 2)))
     let caption = label("")
     caption.textColor = Design.muted
-    if original == nil { caption.stringValue = L("profiles.add") }
+    if original == nil { caption.stringValue = L(duplicate ? "profiles.add" : "quick.title") }
     if !manager.pendingFolder.isEmpty {
       let path = manager.library.path(manager.pendingFolder)
       caption.stringValue = [caption.stringValue, path].filter { !$0.isEmpty }.joined(
-        separator: "  ·  ")
+        separator: " · ")
     }
     caption.toolTip = caption.stringValue
     let captionX = title.frame.maxX + 12
@@ -206,36 +225,30 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     for (button, key, action) in [
       (test, "ui.test", #selector(check)), (cancel, "ui.cancel", #selector(dismiss)),
       (saveOnly, "ui.save", #selector(storeOnly)),
-      (save, original == nil ? "ui.save_connect" : "ui.connect", #selector(connect)),
+      (connectButton, "ui.connect", #selector(connect)),
     ] {
       button.title = L(key)
       button.bezelStyle = .rounded
       button.target = self
       button.action = action
     }
-    save.style = .primary
-    save.toolTip = nil
-    cancel.keyEquivalent = "\u{1b}"
-    save.keyEquivalent = "\r"
+    connectButton.style = .primary
+    connectButton.setAccessibilityLabel(L("ui.connect"))
+    more.style = .primary
+    more.iconSize = 12
+    cancel.useLocalKey("\u{1b}")
+    connectButton.useLocalKey("\r")
     let line = Panel(Design.rule)
     line.box(12, 59, 565, 1)
     root.add(
       icon, title, caption, rule, group, spinner, status, transportIcon, transportNote, line, test,
-      cancel, saveOnly, save)
+      cancel, saveOnly, connectButton, more)
     env.target = self
     env.action = #selector(environmentChanged)
     environmentChanged()
     before = values() as NSDictionary
     select(0)
-    if duplicate {
-      update(L("profiles.noSecret"))
-    } else if attached {
-      update(L("profiles.inUse"))
-    } else if original?.flag("mcp") == true {
-      update(L("profiles.revoke"))
-    } else if original?.flag("locked") == true {
-      update(L("ui.unlock_this_profile_with_its_password"))
-    }
+    showUsage()
   }
   private func layoutPages() {
     let modeTitles = loadingModes.map { L("start.mode", ["mode": profileLabel($0)]) }
@@ -468,22 +481,26 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       self?.path = url.path
       self?.file.stringValue = url.path
       self?.file.toolTip = url.path
-      self?.refreshActions()
+      self?.changed()
     }
   }
   @objc func environmentChanged() {
-    let enforced = environmentNames[env.indexOfSelectedItem] == "Production"
-    if enforced && !production {
-      previousReadOnly = ro.state == .on
-      ro.state = .on
+    let next = environmentNames[env.indexOfSelectedItem] == "Production"
+    if next != production {
+      // 已保存的权限是显式选择。只在新选生产时默认勾选，离开时仅撤销自动勾选。
+      if next && ro.state == .off && (before.count != 0 || original == nil) {
+        ro.state = .on
+        autoReadOnly = true
+      } else if !next && autoReadOnly {
+        ro.state = .off
+        autoReadOnly = false
+      }
+      production = next
     }
-    if !enforced && production { ro.state = previousReadOnly ? .on : .off }
-    production = enforced
-    refreshActions()
-    ro.isEnabled = !enforced && !testing && !saving
+    if before.count == 0 { refreshActions() } else { changed() }
   }
   @objc func toggleTLS() {
-    ro.isEnabled = !production && !testing && !saving
+    ro.isEnabled = !testing && !saving && !uncertain
     ca.isEnabled = tls.state == .on && !testing && !saving && !uncertain
     caBrowse.isEnabled = ca.isEnabled
     updateCertificateHelp()
@@ -501,23 +518,41 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     password.stringValue = ""
     manager?.finish(nil)
   }
+  var usesQuickConnect: Bool { original == nil || needsSave }
+
   @objc func connect() {
-    guard !saving, !testing, !uncertain else { return }
-    if let original, !dirty, !original.flag("locked") {
-      if manager?.embedded == true {
-        submit(saveAfterTest: false, open: true)
-      } else {
-        manager?.finish(.open(original))
-      }
-      return
+    guard !saving, !testing, !uncertain, !dismissed else { return }
+    if usesQuickConnect {
+      submit(.quick)
+    } else if let original, !original.flag("locked"), manager?.embedded != true {
+      manager?.finish(.open(original))
+    } else {
+      submit(.connect)
     }
-    submit(saveAfterTest: true, open: true)
   }
-  @objc func check() { submit(saveAfterTest: false, open: false) }
-  @objc func storeOnly() {
+
+  func connectionActions() -> NSMenu {
+    let menu = NSMenu()
+    let revision = editRevision
+    menu.entry("ui.save_connect", "externaldrive", needsSave) { [weak self] in self?.saveAndConnect() }
+    menu.requireTarget { [weak self] in
+      guard let self else { return false }
+      return self.manager?.editor === self && self.editRevision == revision && self.more.isEnabled
+    }
+    return menu
+  }
+
+  func saveAndConnect() {
     guard needsSave else { return }
-    submit(saveAfterTest: true, open: false)
+    submit(.saveAndConnect)
   }
+  @objc func check() { submit(.test) }
+  @objc func storeOnly() {
+    guard hasLocalChanges else { return }
+    submit(.save)
+  }
+
+  private enum Action { case test, save, connect, quick, saveAndConnect }
   private func updateTransportNote() {
     let address = host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let direct = ssh.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -527,7 +562,12 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     transportIcon.isHidden = !show
     transportNote.isHidden = !show
     let busy = testing || saving
-    status.box(busy ? 40 : 13, show ? 85 : 65, busy ? 532 : 557, show ? 34 : 48)
+    let available: CGFloat = busy ? 532 : 557
+    let center: CGFloat = show ? 102 : 89
+    status.lineBreakMode = .byWordWrapping
+    status.preferredMaxLayoutWidth = available
+    let height = min(show ? 34 : 48, ceil(status.intrinsicContentSize.height))
+    status.box(busy ? 40 : 13, center - height / 2, available, height)
     spinner.box(13, show ? 99 : 94, 18, 18)
   }
   func update(_ message: String, error: Bool = false) {
@@ -559,16 +599,25 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       "ssh": ssh.stringValue, "remember": remember.state == .on, "sqlite": path,
     ]
   }
-  private func submit(saveAfterTest: Bool, open: Bool) {
-    guard !testing, !saving, !dismissed, !(saveAfterTest && uncertain) else { return }
-    retryConnection = false
+  private func submit(_ action: Action) {
+    guard !testing, !saving, !dismissed, manager?.owner?.reopening != true, !uncertain || action == .test else { return }
+    let unlock = action == .connect && original?.flag("locked") == true
+    let shouldSave = action == .save || action == .saveAndConnect || unlock
+    let open = action != .test && action != .save
     successful = false
+    probe = ConnectionProbe(nil)
     guard !mysql || DatabaseScope.parse(database.stringValue) != nil else {
       select(0)
       update(L("catalog.invalid"), error: true)
       return
     }
-    let p = values()
+    var p = values()
+    if action == .quick || action == .test {
+      p["remember"] = false
+      if p.str("name").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        p["name"] = mysql ? p.str("host") : URL(fileURLWithPath: path).lastPathComponent
+      }
+    }
     guard !p.str("name").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !mysql
         || ((1...65535).contains(p.num("port")) && !p.str("user").isEmpty && !p.str("host").isEmpty)
@@ -577,42 +626,22 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       update(L("connection.invalid"), error: true)
       return
     }
-    if p.str("environment") == "Production" && !p.flag("readonly") {
-      select(0)
-      update(L("ui.production_profiles_must_be_read_only"), error: true)
-      return
-    }
     if p.flag("tls") && !p.str("ssh").isEmpty {
       select(2)
       update(L("ui.use_direct_tls_or_ssh_separately"), error: true)
       return
     }
-    let unlock = original?.flag("locked") == true && before.isEqual(to: p) && open
-    if let original, saveAfterTest, !unlock {
-      guard needsSave else { return }
-      guard displayedAttached == attached else {
-        update(L("profiles.stateChanged"))
-        return
-      }
+    if let original, shouldSave, !unlock {
+      guard open ? needsSave : hasLocalChanges else { return }
       if presentationOnly {
-        saving = true
-        update(L("connection.saving"))
-        commitProfile(
-          [
-            "op": "presentation", "id": original.str("id"), "revision": original.num("revision"),
-            "viewRevision": original.num("viewRevision"), "name": p.str("name"),
-            "mode": p.str("mode"),
-          ], unlock: false, open: open)
-        return
-      }
-      if attached {
-        guard open, let manager else {
-          update(L("profiles.attached"), error: true)
-          return
+        var change: Object = [
+          "op": "presentation", "id": original.str("id"), "revision": original.num("revision"),
+          "viewRevision": original.num("viewRevision"), "name": p.str("name"), "mode": p.str("mode"),
+        ]
+        if original.str("environment") != p.str("environment") {
+          change["environment"] = p.str("environment")
         }
-        manager.startDraft(in: manager.library.parent(original.str("id")))
-        manager.showEditor(p, path: path, copy: true)
-        manager.hostWindow.makeFirstResponder(manager.editor?.name)
+        persist(change, unlock: false, open: open)
         return
       }
     }
@@ -625,8 +654,21 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       update(L("profiles.password"), error: true)
       return
     }
-    let localCopy = isCopy && saveAfterTest && !open
-    if saveAfterTest, !unlock,
+    if action == .quick, keep.state == .on, original?.flag("readonly") == true, !p.flag("readonly") {
+      select(0)
+      update(L("quick.access"), error: true)
+      return
+    }
+    let saveLocally = action == .save
+    if saveLocally, mysql, let original, keep.state != .on, password.stringValue.isEmpty {
+      guard !original.flag("locked") else {
+        update(L("profiles.needPassword"), error: true)
+        return
+      }
+      guard CompactAlert(L("profiles.saveEmpty"), L("profiles.emptyPassword"),
+        confirm: L("profiles.saveEmpty"), destructive: true).run() else { return }
+    }
+    if shouldSave, !unlock,
       original?.flag("mcp") == true
         && !alert(
           L("profiles.edit"), L("profiles.revoke"), confirm: L(open ? "ui.save_connect" : "ui.save")
@@ -634,23 +676,32 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     {
       return
     }
+    guard !dismissed, !saving, !testing else { return }
     var request: Object = [
-      "op": "test", "profile": p, "password": password.stringValue, "reuse": keep.state == .on,
+      "profile": p, "password": password.stringValue, "reuse": mysql && keep.state == .on,
     ]
     if let original {
       request["id"] = original.str("id")
       request["revision"] = original.num("revision")
       request["viewRevision"] = original.num("viewRevision")
     }
-    if localCopy {
-      if mysql && password.stringValue.isEmpty && !p.flag("remember") {
+    if saveLocally {
+      if original == nil && mysql && password.stringValue.isEmpty && !p.flag("remember") {
         request["op"] = "save_locked"
         request["password"] = nil
       }
       persist(request, unlock: false, open: false)
       return
     }
-    pendingSave = saveAfterTest
+    request["prepareCatalog"] = open && mysql && p.str("mode") != "Manual"
+    if action == .quick {
+      request["op"] = "quickOpen"
+      openQuick(request)
+      return
+    }
+    request["op"] = "test"
+    request["includeVersion"] = true
+    pendingSave = shouldSave
     testing = true
     update(L("ui.connecting"))
     RPC.send(request) { [weak self] result in
@@ -660,14 +711,14 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       switch result {
       case .failure(let e):
         self.pendingSave = false
-        self.retryConnection = open && !saveAfterTest
         self.update(connectionError(e), error: true)
-      case .success:
+      case .success(let reply):
+        self.probe = ConnectionProbe(reply)
         if !self.pendingSave {
-          self.successful = true
-          self.update(L("ui.connected"))
-          if open, !saveAfterTest, let original = self.original {
-            self.manager?.finish(.connected(original))
+          self.successful = !shouldSave
+          self.update(L(shouldSave ? "profiles.saveCancelled" : "ui.connected"))
+          if open, !shouldSave, let original = self.original {
+            self.manager?.finish(.connected(self.probe.workspaceProfile(original)))
           }
           return
         }
@@ -675,6 +726,27 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       }
     }
   }
+  private func openQuick(_ request: Object) {
+    let revision = editRevision
+    testing = true
+    update(L("ui.connecting"))
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = Result { try WorkspaceConnection.quick(request) }
+      DispatchQueue.main.async {
+        guard let self, !self.dismissed, let manager = self.manager, manager.editor === self else { return }
+        self.testing = false
+        defer { manager.replayWhenReady() }
+        guard revision == self.editRevision, let owner = manager.owner,
+          owner.connectionManager === manager, (NSApp.delegate as? App)?.terminating == false
+        else { self.update(L("profiles.stateChanged")); return }
+        switch result {
+        case .success(let connection): manager.finish(.quick(connection))
+        case .failure(let error): self.update(connectionError(error), error: true)
+        }
+      }
+    }
+  }
+
   private func persist(_ request: Object, unlock: Bool, open: Bool) {
     self.saving = true
     self.update(L("connection.saving"))
@@ -683,7 +755,6 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   private func commitProfile(_ request: Object, unlock: Bool, open: Bool) {
     var commit = request
     let presentation = request.str("op") == "presentation"
-    let finishActive = presentation && attached && open
     if request.str("op") != "save_locked" && !presentation {
       commit["op"] = unlock ? "unlock" : self.original == nil ? "save" : "update"
     }
@@ -691,12 +762,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       commit["folder"] = manager.pendingFolder
     }
     if commit.str("op") == "update" {
-      guard !attached else {
-        saving = false
-        pendingSave = false
-        update(L("profiles.stateChanged"))
-        return
-      }
+      commit["accessRevision"] = original?.num("accessRevision") ?? 0
       commit["expectedMCP"] = original?.flag("mcp") ?? false
     }
     RPC.send(commit) { [weak self] reply in
@@ -713,22 +779,34 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
           throw PierError(L("ui.outcome_unknown_verify_state"))
         }
         if unlock { profile["locked"] = false }
+        if commit.str("op") == "update" {
+          guard let target = request["profile"] as? Object, profile.str("id") == request.str("id"),
+            profile.num("revision") == request.num("revision") + 1, !profile.flag("mcp"),
+            profile.flag("readonly") == target.flag("readonly"), profile.lite == target.lite,
+            profile.str("environment") == target.str("environment")
+          else { throw PierError(L("ui.outcome_unknown_verify_state")) }
+          let app = NSApp.delegate as? App
+          for window in app?.windows ?? [] { window.favoriteUpdated(profile) }
+          app?.refreshVisibleAccess()
+        }
         if presentation {
           guard profile.str("id") == request.str("id"),
             profile.num("revision") == request.num("revision"),
             profile.num("viewRevision") == request.num("viewRevision") + 1,
-            profile.str("mode") == request.str("mode"), profile.str("name") == request.str("name")
+            profile.str("mode") == request.str("mode"), profile.str("name") == request.str("name"),
+            profile.str("environment") == (request["environment"] as? String ?? self.original?.str("environment"))
           else { throw PierError(L("ui.outcome_unknown_verify_state")) }
           for w in (NSApp.delegate as? App)?.windows ?? [] { w.applyPresentation(profile) }
+          (NSApp.delegate as? App)?.refreshVisibleAccess()
         }
         self.manager?.owner?.reloadProfiles()
         if presentation && open {
           // Saving presentation fields never preflights credentials or remote transport.
-          self.manager?.finish(finishActive ? nil : .open(profile))
+          self.manager?.finish(.open(profile))
           return
         }
         if profile.flag("credentialCleanupRequired") { notice(L("profiles.cleanup")) }
-        self.manager?.saved(profile, connect: open, offline: self.isCopy && !open)
+        self.manager?.saved(profile, connect: open, offline: self.isCopy && !open, probe: self.probe)
       } catch {
         self.uncertain = !((error as? PierError)?.serverReply ?? false)
         self.update(
@@ -738,18 +816,54 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   }
 }
 
+/// Probe results live only for the transition to the new workspace. A legacy
+/// service can return a boolean and the directory opens on its usual path.
+struct ConnectionProbe {
+  private let version: String
+  private let ticket: String
+  init(_ response: Any?) {
+    let data = response as? Object
+    version = data?.str("serverVersion") ?? ""
+    ticket = data?.str("catalogTicket") ?? ""
+  }
+  func workspaceProfile(_ profile: Object) -> Object {
+    var result = profile
+    result["serverVersion"] = version.isEmpty ? nil : version
+    result["catalogTicket"] = ticket.isEmpty ? nil : ticket
+    return result
+  }
+}
+
+enum ConnectionIssue: String {
+  case authentication = "connection.auth"
+  case tls = "connection.cert"
+  case timeout = "connection.timedOut"
+  case dns = "connection.dns"
+  case ssh = "connection.sshError"
+  case tcp = "connection.tcp"
+  case database = "connection.schema"
+  case transport = "connection.interrupted"
+  static func diagnose(_ text: String) -> Self? {
+    let lower = text.lowercased()
+    func has(_ strings: [String]) -> Bool { strings.contains(where: lower.contains) }
+    if has(["ssh", "port forwarding", "隧道"]) { return .ssh }
+    if has(["1045", "access denied for user", "密码错误"]) { return .authentication }
+    if has(["1049", "1044", "unknown database", "no database selected"]) { return .database }
+    if has(["certificate", "ssl handshake", "tls handshake", "证书"]) { return .tls }
+    if has(["name or service not known", "nodename nor servname", "resolve host",
+            "lookup address", "getaddrinfo", "dns", "域名解析"]) { return .dns }
+    if has(["timeout", "timed out", "超时"]) { return .timeout }
+    if has(["connection refused", "network is unreachable", "no route to host",
+            "can't connect to mysql server", "拒绝连接"]) { return .tcp }
+    if has(["unexpected eof", "connection reset", "broken pipe", "server has gone away",
+            "lost connection", "请求断开"]) { return .transport }
+    return nil
+  }
+}
+
 func connectionError(_ error: Error) -> String {
   let reason = error.localizedDescription
-  let lower = reason.lowercased()
-  let key: String
-  if lower.contains("1045") {
-    key = "connection.auth"
-  } else if lower.contains("timeout") || lower.contains("timed out") {
-    key = "connection.timedOut"
-  } else if lower.contains("certificate") {
-    key = "connection.cert"
-  } else {
-    return reason
-  }
-  return L(key) + "\n" + reason
+  guard let cause = ConnectionIssue.diagnose(reason) else { return reason }
+  let tip = L(cause.rawValue)
+  return reason == tip ? reason : tip + "\n" + reason
 }

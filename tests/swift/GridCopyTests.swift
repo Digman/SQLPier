@@ -120,6 +120,37 @@ final class GridCopyTests: XCTestCase {
     XCTAssertTrue(small.matches([SQLiteNumber.integer(Int64.max - 1)]))
   }
 
+  func testFormattedRowsAndRectangleKeepRawValuesAndDuplicateTitles() throws {
+    let names = ["id", "title", "title", "create_time"]
+    let page: Cells = [["7", "a|b\nsecond", NSNull(), "1798082100"], ["8", "", "NULL", "0"]]
+    func render(_ scope: GridTransfer.Scope, as format: ResultFormat) throws -> String {
+      let (rows, indexes) = try XCTUnwrap(
+        scope.resolve(page, selected: [1, 0], columns: names, rectangle: [1, 2]))
+      let copy = ResultExport(
+        source: .init(job: "fixture", set: 0, page: 1), names: names, indexes: indexes,
+        snapshot: rows, typed: true, allPages: nil, expected: rows.count, truncated: false)
+      let options = ResultFile(format, columns: indexes.map { names[$0] }, target: "", lite: true)
+      return try copy.clipboardText(options, progress: Progress(totalUnitCount: 2)) { _ in
+        XCTFail("A loaded selection must not issue a page read")
+        throw CancellationError()
+      }
+    }
+    let raw = try render(.rows, as: .json)
+    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? Object)
+    XCTAssertEqual(object.columns, names)
+    XCTAssertEqual(object.rows.count, 2)
+    XCTAssertTrue(object.rows[0][2] is NSNull)
+    XCTAssertEqual(object.rows[1][2] as? String, "NULL")
+    XCTAssertEqual(object.rows[0][3] as? String, "1798082100")
+    let block = try render(.selection, as: .markdown)
+    XCTAssertEqual(block, "| title | title |\n| --- | --- |\n| a\\|b<br>second | NULL |\n|  | NULL |")
+    let json = try render(.selection, as: .json)
+    let selected = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? Object)
+    XCTAssertEqual(selected.columns, ["title", "title"])
+    XCTAssertEqual(selected.rows[0].count, 2)
+    XCTAssertEqual(selected.rows[0][0] as? String, "a|b\nsecond")
+  }
+
   func testCompleteCopyUsesOnlyCachedTypedPagesAndRejectsPartialResults() throws {
     func export(truncated: Bool = false) -> ResultExport {
       ResultExport(
@@ -129,6 +160,7 @@ final class GridCopyTests: XCTestCase {
     let format = ResultFile(.json, columns: ["id", "text"], target: "", lite: true)
     for state in [
       "ready", "stale", "empty", "corrupt", "expired", "cancel", "overflow", "truncated",
+      "noStatus", "wrongSet", "missingTypes", "wrongPage",
     ] {
       let progress = Progress(totalUnitCount: 2)
       var ops = [String]()
@@ -145,7 +177,7 @@ final class GridCopyTests: XCTestCase {
         XCTAssertEqual(request.str("op"), "page")
         XCTAssertTrue(request.flag("typed"))
         var record: Object = [
-          "done": true, "rows": [[String(page), ""]], "columns": ["id", "text"],
+          "done": true, "sets": 3, "error": NSNull(), "rows": [[String(page), ""]], "columns": ["id", "text"],
           "page": page, "pages": 2, "count": 2, "truncated": false, "sqliteTypes": ["it"],
           "binaryCells": [],
         ]
@@ -159,6 +191,10 @@ final class GridCopyTests: XCTestCase {
           case "cancel": progress.cancel()
           case "empty": record["rows"] = []
           case "corrupt": record["truncated"] = true
+          case "noStatus": record["error"] = nil
+          case "wrongSet": record["sets"] = 2
+          case "missingTypes": record["sqliteTypes"] = nil
+          case "wrongPage": record["page"] = 0
           default: break
           }
         }

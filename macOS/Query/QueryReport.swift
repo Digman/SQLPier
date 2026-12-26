@@ -22,6 +22,23 @@ struct QueryAnalysis: Decodable {
   let stages: [Stage]
   let stageSource: String?
   let interrupted: Bool
+  var statementIssue: String?
+  var stagesDenied: Bool?
+
+  /// 旧服务无原因字段。未知值不直接进入界面或导出报告。
+  var statementNote: String {
+    switch statementIssue {
+    case "statusDenied": return L("perf.statusDenied")
+    case "statusMissing": return L("perf.statusMissing")
+    case "historyDenied": return L("perf.historyDenied")
+    case "historyMissing": return L("perf.historyMissing")
+    case "historyShort": return L("perf.historyShort")
+    case "historyMismatch": return L("perf.historyMismatch")
+    case "textMismatch": return L("perf.textMismatch")
+    case "historyUnavailable": return L("perf.historyUnavailable")
+    default: return L("perf.noStatement")
+    }
+  }
 
   static func eligible(_ input: String, lite: Bool) -> Bool {
     let sql = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,10 +97,11 @@ enum ProfileAvailability: Equatable {
 
 struct QueryReport {
   enum Section: Int, CaseIterable {
-    case overview, plan, stages, timeline, counters, sql
+    case overview, diagnostics, plan, stages, timeline, counters, sql
     var title: String {
       switch self {
       case .overview: return L("perf.overview")
+      case .diagnostics: return L("perf.diagnostics")
       case .plan: return L("perf.plan")
       case .stages: return L("perf.stages")
       case .timeline: return L("perf.timeline")
@@ -108,6 +126,9 @@ struct QueryReport {
   let requested: Bool
   let analysis: QueryAnalysis?
   var sessionLost = false
+  var outcomeUnknown = false
+
+  var serviceDuration: String { Self.duration(Double(serviceMS) * 1000) }
 
   static func duration(_ micros: Double) -> String {
     if micros < 1_000 { return micros.formatted(.number.precision(.fractionLength(0...2))) + " µs" }
@@ -117,20 +138,21 @@ struct QueryReport {
   }
   static func disconnectMessage(before: Bool, truncated: Bool) -> String {
     let notice = L(before ? "perf.lostBefore" : "perf.lostAfter")
-    return truncated ? L("perf.partial") + "  ·  " + notice : notice
+    return truncated ? L("perf.partial") + " · " + notice : notice
   }
   var shouldCheckProfiler: Bool {
     analysis == nil && !sessionLost && !truncated
   }
 
   var summary: String {
+    if outcomeUnknown { return L("query.lostDuring") }
     if sessionLost { return Self.disconnectMessage(before: sql.isEmpty, truncated: truncated) }
     if sql.isEmpty { return L("perf.notRun") }
     if truncated { return L("perf.partial") }
     guard let analysis else { return L(requested ? "perf.unsupported" : "perf.noProfile") }
     if analysis.interrupted { return L("perf.cancelled") }
     if analysis.engine == "sqlite" { return L("perf.sqliteHint") }
-    return L(analysis.statement == nil ? "perf.noStatement" : "perf.serverHint")
+    return analysis.statement == nil ? analysis.statementNote : L("perf.serverHint")
   }
   var stats: [[String]] {
     let client = L("perf.sourceClient")
@@ -143,7 +165,7 @@ struct QueryReport {
       }
       values.append([L("perf.driver"), Self.duration(Double(a.readMicros)), driver])
     }
-    values.append([L("perf.service"), Self.duration(Double(serviceMS) * 1000), core])
+    values.append([L("perf.service"), serviceDuration, core])
     values.append([L("perf.total"), Self.duration(Double(totalMS) * 1000), client])
     values.append([L("perf.rows"), rows.formatted(), L("perf.sourceRows")])
     values.append([L("perf.sets"), sets.formatted(), client])
@@ -193,6 +215,8 @@ struct QueryReport {
       return Table(
         columns: [L("perf.metric"), L("perf.value"), L("perf.source")],
         rows: sql.isEmpty ? [] : stats, note: summary)
+    case .diagnostics:
+      return diagnostics
     case .plan:
       guard let plan = analysis?.plan else {
         return Table(
@@ -203,10 +227,15 @@ struct QueryReport {
         note: L(plan.clipped ? "perf.planClipped" : "perf.estimate"))
     case .stages, .timeline:
       guard let a = analysis, !a.stages.isEmpty, let source = a.stageSource else {
-        return Table(
-          columns: [], rows: [],
-          note: analysis == nil
-            ? summary : L(analysis?.engine == "sqlite" ? "perf.noRealStages" : "perf.noStages"))
+        guard let analysis, !analysis.interrupted, !sessionLost, !truncated else {
+          return Table(columns: [], rows: [], note: summary)
+        }
+        let note: String
+        if analysis.engine == "sqlite" { note = L("perf.noRealStages") }
+        else if analysis.stagesDenied == true { note = L("perf.stagesDenied") }
+        else if analysis.statement == nil { note = analysis.statementNote }
+        else { note = L("perf.noStages") }
+        return Table(columns: [], rows: [], note: note)
       }
       return stageTable(a.stages, source: source, grouped: section == .stages)
     case .counters:
@@ -235,6 +264,33 @@ struct QueryReport {
         columns: [L("perf.raw"), L("perf.value"), L("perf.source")], rows: data, note: note)
     case .sql: return Table(columns: [], rows: [], note: L("perf.privacy"))
     }
+  }
+
+  /// Only report facts from the completed statement. Session deltas and
+  /// estimated plan rows are not evidence of a problem in this execution.
+  private var diagnostics: Table {
+    guard let analysis, !analysis.interrupted, !sessionLost, !truncated else {
+      return Table(columns: [], rows: [], note: summary)
+    }
+    let sqlite = analysis.engine == "sqlite"
+    let metrics = sqlite ? analysis.counters : analysis.statement
+    guard let metrics else { return Table(columns: [], rows: [], note: summary) }
+    let checks: [(String, String)] = sqlite
+      ? [("FullscanStep", "perf.inspectScan"), ("Sort", "perf.inspectSort"),
+         ("AutoIndex", "perf.inspectAutoIndex"), ("RePrepare", "perf.inspectPrepare")]
+      : [("NO_INDEX_USED", "perf.inspectScan"), ("NO_GOOD_INDEX_USED", "perf.inspectIndex"),
+         ("SELECT_FULL_JOIN", "perf.inspectJoin"), ("CREATED_TMP_DISK_TABLES", "perf.inspectDisk"),
+         ("SORT_MERGE_PASSES", "perf.inspectSort"), ("WARNINGS", "perf.inspectWarnings")]
+    var rows = [[String]]()
+    for (key, label) in checks {
+      if let count = metrics[key], count > 0 {
+        rows.append([key, count.formatted(), L(label)])
+      }
+    }
+    let available = checks.contains { metrics[$0.0] != nil }
+    let note = !available ? L("perf.noSignals") :
+      (rows.isEmpty ? L("perf.noFindings") : L("perf.inspectHint"))
+    return Table(columns: [L("perf.raw"), L("perf.value"), L("perf.review")], rows: rows, note: note)
   }
 
   private func stageTable(_ stages: [QueryAnalysis.Stage], source: String, grouped: Bool) -> Table {
@@ -286,31 +342,56 @@ struct QueryReport {
   /// with no remote styles, scripts or embedded database result cells.
   var html: String {
     let escape = ResultFile.escape
+    let sections = Section.allCases.filter { $0 != .sql }
+    let links = sections.map { "<a href=\"#s\($0.rawValue)\">\(escape($0.title))</a>" }.joined()
+    let time = Self.duration(Double(totalMS) * 1000)
     var body = """
       <!doctype html><html lang="\(escape(Language.current.locale))"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
       <title>\(escape(L("perf.title")))</title>
       <style>
-      :root{color-scheme:light dark}body{font:14px/1.5 system-ui;margin:3% auto;max-width:1140px;padding:0 28px}
-      h1{font-size:23px}h2{font-size:17px;border-bottom:2px solid #3c7cdc;padding-bottom:.4em;margin-top:1.8em}
-      p{opacity:.8}div{overflow:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-      th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #80808045;vertical-align:top;white-space:pre-wrap}
-      th,pre{background:#5987da16}pre{padding:14px;white-space:pre-wrap;overflow-wrap:anywhere}
-      </style></head><body><h1>\(escape(L("perf.title")))</h1>
+      :root{color-scheme:light dark;--ink:#18293c;--soft:#52647b;--paper:#fff;--panel:#f3f6fa;--rule:#dbe3eb;--accent:#27685f}
+      @media(prefers-color-scheme:dark){:root{--ink:#e1e9f4;--soft:#a4b4c7;--paper:#171b23;--panel:#1f2733;--rule:#344354;--accent:#74d8c8}}
+      *{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:14px/1.55 system-ui;margin:30px auto;max-width:1120px;padding:0 20px}
+      header,nav{display:flex;flex-wrap:wrap;align-items:baseline;gap:9px 20px}
+      header{justify-content:space-between;border-bottom:1px solid var(--rule);padding:8px 0 16px}
+      nav{margin-top:12px}a{color:var(--accent);text-underline-offset:4px}h1{font-size:23px;margin:0}
+      h2{font-size:17px;margin:29px 0 0}p{color:var(--soft);margin:4px 0 10px}
+      div,pre{overflow:auto;border:1px solid var(--rule);border-radius:9px}
+      pre{padding:15px;background:var(--panel);white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}
+      table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+      th,td{padding:7px 13px;vertical-align:top}th{font-size:12px;color:var(--soft);white-space:nowrap}
+      th,tr:nth-child(even){background:var(--panel)}td{border-top:1px solid var(--rule);white-space:pre-wrap}
+      meter{width:68px;margin-right:10px}strong{font-size:16px;color:var(--accent)}
+      @media print{nav{display:none}div{overflow:visible}tr{break-inside:avoid}}
+      </style></head><body>
+      <header><h1>\(escape(L("perf.title")))</h1>
+      <strong>\(escape(L("perf.total"))) · \(escape(time))</strong></header>
+      <nav>\(links)<a href="#sql">SQL</a></nav>
       """
-    for section in Section.allCases where section != .sql {
+    for section in sections {
       let t = table(section)
-      body += "<h2>\(escape(section.title))</h2><p>\(escape(t.note))</p>"
+      body += "<h2 id=\"s\(section.rawValue)\">\(escape(section.title))</h2><p>\(escape(t.note))</p>"
       guard !t.columns.isEmpty else { continue }
-      body +=
-        "<div><table><thead><tr>" + t.columns.map { "<th>" + escape($0) + "</th>" }.joined()
-        + "</tr></thead><tbody>"
-      for row in t.rows {
-        body += "<tr>" + row.map { "<td>" + escape($0) + "</td>" }.joined() + "</tr>"
+      body += "<div><table><thead><tr>"
+      body += t.columns.map { "<th scope=\"col\">" + escape($0) + "</th>" }.joined()
+      body += "</tr></thead><tbody>"
+      for (rowIndex, row) in t.rows.enumerated() {
+        body += "<tr>"
+        for (index, value) in row.enumerated() {
+          body += "<td>"
+          if index == 2, t.shares.indices.contains(rowIndex) {
+            body += "<meter aria-hidden=\"true\" max=\"1\" value=\"\(t.shares[rowIndex])\"></meter>"
+          }
+          body += escape(value) + "</td>"
+        }
+        body += "</tr>"
       }
       body += "</tbody></table></div>"
     }
+    body += "<section id=\"sql\">"
     for (name, text) in queries { body += "<h2>\(escape(name))</h2><pre>\(escape(text))</pre>" }
-    return body + "</body></html>"
+    return body + "</section></body></html>"
   }
 }

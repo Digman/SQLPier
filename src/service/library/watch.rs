@@ -11,7 +11,8 @@ fn stamp(path: &Path) -> Option<Stamp> {
         .map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.size()))
 }
 pub(in crate::service) struct Watcher {
-    queue: OwnedFd,
+    queue: Arc<OwnedFd>,
+    _pressure: Option<pressure::Source>,
     root: fs::File,
     path: PathBuf,
     watched: Option<fs::File>,
@@ -23,8 +24,10 @@ impl Watcher {
         // kqueue returns a new owned descriptor or -1, never a borrowed fd.
         let fd = unsafe { libc::kqueue() };
         ensure!(fd >= 0, "Cannot create a configuration watcher");
+        let queue = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let mut watcher = Self {
-            queue: unsafe { OwnedFd::from_raw_fd(fd) },
+            _pressure: pressure::Source::new(&queue),
+            queue,
             root: fs::File::open(root)?,
             path: root.join(FILE),
             watched: None,
@@ -77,7 +80,7 @@ impl Watcher {
             self.watched = Some(file);
         }
     }
-    fn drain(&mut self) -> io::Result<()> {
+    fn drain(&mut self, state: &State) -> io::Result<()> {
         let mut events = [libc::kevent {
             ident: 0,
             filter: 0,
@@ -103,9 +106,13 @@ impl Watcher {
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
-        let file_changed = events[..n as usize]
+        let events = &events[..n as usize];
+        if events.iter().any(|e| e.filter == libc::EVFILT_USER) {
+            state.trim_mcp(true);
+        }
+        let file_changed = events
             .iter()
-            .any(|e| e.ident != self.root.as_raw_fd() as usize);
+            .any(|e| e.filter == libc::EVFILT_VNODE && e.ident != self.root.as_raw_fd() as usize);
         if file_changed || stamp(&self.path) != self.stamp {
             self.bind();
             if self.due.is_none() {
@@ -119,11 +126,19 @@ impl Watcher {
         listener: &UnixListener,
         state: &State,
     ) -> Result<()> {
-        let mut events = [listener.as_raw_fd(), self.queue.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        // A desktop helper observes owner loss in the existing blocking poll.
+        // Standalone servers have no owner and ignore stdin, including /dev/null.
+        let owner = if state.desktop_owner.is_some() {
+            libc::STDIN_FILENO
+        } else {
+            -1
+        };
+        let mut events =
+            [listener.as_raw_fd(), self.queue.as_raw_fd(), owner].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
         let idle = if state.workers.load(Ordering::Acquire) == 0 {
             60_000
         } else {
@@ -136,7 +151,19 @@ impl Watcher {
             .due
             .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1)
             .unwrap_or(idle);
-        let n = unsafe { libc::poll(events.as_mut_ptr(), 2, timeout) };
+        let timeout = state
+            .metadata
+            .lock()
+            .unwrap()
+            .remaining()
+            .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
+        let timeout = state
+            .mcp_pool
+            .lock()
+            .unwrap()
+            .remaining()
+            .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
+        let n = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -144,8 +171,12 @@ impl Watcher {
             }
             return Err(err.into());
         }
+        if events[2].revents != 0 {
+            state.quit.store(true, Ordering::Release);
+            return Ok(());
+        }
         if events[1].revents & libc::POLLIN != 0 {
-            self.drain()?;
+            self.drain(state)?;
         }
         if self.due.is_some_and(|t| t <= Instant::now()) {
             self.due = None;

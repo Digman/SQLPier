@@ -14,6 +14,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
   let settingsAccessory = NSTitlebarAccessoryViewController()
   lazy var directory = ConnectionLibrary(self)
   var transferring = false
+  var restoringWorkspace = false
   var startPage: StartPage?
   var embedded: Connections?
   var previousFrame: NSRect?
@@ -26,8 +27,8 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
   }
   var pendingConnection: ConnectionRequest?
   let lamp = label("●", 10, .semibold), status = label("", 11.5, .medium)
-  let times = label("", 11), rowCount = label("", 11), caret = label("", 11),
-    connectionsCount = label("", 11)
+  let transactionStrip = TransactionStrip()
+  let times = label(""), rowCount = label(""), caret = label(""), connectionsCount = label("")
   let tabBand = Panel(Design.tabBand), toolbarDB = Panel(.clear)
   let nativeBar = NSToolbar(identifier: "SQLPier.Main")
   lazy var pickerWidth = toolbarDB.widthAnchor.constraint(equalToConstant: 204)
@@ -78,22 +79,21 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       guard let self, self.workspaces.indices.contains(index) else { return }
       self.disconnect(self.workspaces[index])
     }
-    workbench.add(content, status, lamp, times, rowCount, caret, connectionsCount)
+    workbench.add(content, status, lamp, transactionStrip, times, rowCount, caret, connectionsCount)
     tabBand.add(strip)
     tabBand.onResize = { [weak self] in self?.layoutTitleTabs() }
     workbench.onResize = { [weak self] in self?.resize() }
     for item in [times, rowCount, caret, connectionsCount] {
       item.textColor = Design.muted
       item.alignment = .center
-      item.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+      item.font = .monospacedDigitSystemFont(ofSize: InterfaceType.caption, weight: .regular)
     }
     buildToolbar()
     installStartControls()
     loadStart()
   }
   func transaction(_ statement: String) {
-    guard let t = tab, !t.running, !t.profile.flag("readonly") else { return }
-    t.runSQL(statement, origin: .editor)
+    transactionTarget?.runSQL(statement, origin: .editor)
   }
   func resize() {
     guard !workbench.isHidden else { return }
@@ -101,21 +101,36 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     let h = workbench.bounds.height
     let bar = layoutConnectionBand()
     content.box(0, 22, w, h - bar - 22)
-    lamp.box(10, 3, 14, 16)
-    let fields = [(connectionsCount, 92), (caret, 132), (rowCount, 112)]
-    var edge = w - 4
-    for (field, width) in fields {
-      edge -= CGFloat(width)
-      field.box(edge, 2, CGFloat(width), 18)
-    }
-    let boundary = min(max(active?.side.frame.width ?? 264, 240), edge - 200)
-    status.box(26, 2, boundary - 35, 18)
-    times.box(boundary + 12, 2, edge - boundary - 16, 18)
-    times.alignment = .left
+    layoutFooter()
     content.adjustSubviews()
   }
+  private func layoutFooter() {
+    let w = workbench.bounds.width
+    lamp.box(10, 3, 14, 16)
+    let fields = [(connectionsCount, 92), (caret, 132), (rowCount, 112)]
+    let stripWidth = transactionStrip.preferredWidth
+    let reserved = stripWidth > 0 ? stripWidth + 14 : 0
+    var edge = w - 4
+    for (field, width) in fields.reversed() {
+      field.isHidden = edge - CGFloat(width) < reserved + 415
+      if field.isHidden { continue }
+      edge -= CGFloat(width)
+    }
+    var x = edge
+    for (field, width) in fields.reversed() where !field.isHidden {
+      field.box(x, 2, CGFloat(width), 18)
+      x += CGFloat(width)
+    }
+    let boundary = max(40, min(max(active?.side.frame.width ?? 264, 264), edge - reserved - 200))
+    status.box(26, 2, boundary - 35, 18)
+    transactionStrip.box(boundary + 6, 0, stripWidth, 22)
+    times.box(boundary + reserved + 12, 2, max(0, edge - boundary - reserved - 16), 18)
+    times.alignment = .left
+  }
   func windowDidResize(_ n: Notification) { resize() }
+  var shiftGesture = ShiftGesture()
   func windowDidResignKey(_ n: Notification) {
+    shiftGesture = ShiftGesture()
     for ws in workspaces { ws.pendingSearchActivation = nil }
   }
   func windowDidBecomeKey(_ n: Notification) {
@@ -149,15 +164,64 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     }
   }
 
-  func open(_ p: Object) {
-    if p.flag("locked") {
-      reopen(p)
+  func favoriteUpdated(_ next: Object) {
+    if let i = profiles.firstIndex(where: { $0.str("id") == next.str("id") }),
+      profiles[i].num("revision") < next.num("revision") { profiles[i] = next }
+    var changed = false
+    for ws in workspaces where ws.markUpdated(next) { changed = true }
+    if changed {
+      tabs()
+      updateToolbar()
+    }
+  }
+
+  /// Duplicating an existing workspace carries its binding, even after the
+  /// favorite changed. Only a fresh opening may acquire the current version.
+  func open(_ p: Object, binding: WorkspaceConnection? = nil) {
+    if let binding {
+      guard binding.profile.executionID == p.executionID,
+        binding.profile.str("id") == p.str("id"), binding.profile.num("revision") == p.num("revision")
+      else { notice(L("profiles.expired")); return }
+    } else if p.str("id") != "demo" {
+      guard !p.isQuick, p["workspaceID"] == nil else { notice(L("profiles.expired")); return }
+      guard !reopening else { return }
+      if p.flag("locked") { reopen(p); return }
+      bindWorkspace(p, replacing: nil)
       return
     }
     let ws = Workspace(p, owner: self)
+    ws.connectionOwner = binding
+    if let latest = profiles.first(where: { $0.str("id") == p.str("id") }) {
+      _ = ws.markUpdated(latest)
+    }
     workspaces.append(ws)
     activate(ws)
   }
+  private func bindWorkspace(_ profile: Object, replacing plan: WorkspaceReconnect?) {
+    let manager = embedded, form = manager?.editor, revision = form?.editRevision
+    reopening = true
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = Result {
+        let owner = try WorkspaceConnection.bind(profile)
+        try plan?.check(owner)
+        return owner
+      }
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.reopening = false
+        guard let app = NSApp.delegate as? App, !app.terminating, app.windows.contains(where: { $0 === self })
+        else { return }
+        do {
+          let owner = try result.get()
+          if let plan { try plan.install(owner); return }
+          guard self.embedded === manager, manager?.editor === form, form?.editRevision == revision,
+            self.window?.attachedSheet == nil else { throw PierError(L("profiles.stateChanged")) }
+          self.open(owner.profile, binding: owner)
+        } catch { notice(L("ui.open_failed"), connectionError(error)) }
+      }
+    }
+  }
+
   func activate(_ selected: Workspace) {
     displayWorkspace()
     if peer != nil {
@@ -166,6 +230,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
         w.split.adjustSubviews()
       }
     }
+    let hidden = [active, peer].compactMap { $0 }.filter { $0 !== selected }
     if active !== selected {
       active?.current?.cancelSelectionRead()
       active?.counts.cancel()
@@ -173,20 +238,29 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     if peer !== selected { peer?.counts.cancel() }
     peer = nil
     active = selected
+    selected.updateConnectionLabel()
+    selected.needsLayout = true
     for w in content.arrangedSubviews {
       content.removeArrangedSubview(w)
       w.removeFromSuperview()
     }
+    for ws in hidden { ws.releaseHiddenMetadata() }
     selected.frame = content.bounds
     content.addArrangedSubview(selected)
     content.adjustSubviews()
-    tabs()
+    selectConnectionTab()
     updateToolbar()
-    if let q = tab {
-      q.reconcilePreview()
-      window?.makeFirstResponder(q.editor)
-    }
+    if selected.activeTool == nil { tab?.reconcilePreview() }
+    else { (selected.activeTool?.controller as? Structure)?.resumeMetadata() }
+    selected.focusPage()
   }
+  private func selectConnectionTab() {
+    guard strip.buttons.dropLast().elementsEqual(workspaces, by: { $0 === $1.connectionButton }),
+      let index = workspaces.firstIndex(where: { $0 === active }) else { tabs(); return }
+    strip.selectButton(index)
+    layoutConnectionBand()
+  }
+
   func tabs() {
     if workspaces.isEmpty {
       strip.populate([], selected: -1)
@@ -195,22 +269,44 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     }
     let views = workspaces.map { ws in
       let p = ws.profile
-      let b = Button(p.str("name"), p.flag("readonly") ? "lock" : "cylinder") {
+      let b = Button(ws.connectionTitle, p.flag("readonly") ? "lock" : "cylinder") {
         [weak self, weak ws] in if let ws { self?.activate(ws) }
       }
+      ws.connectionButton = b
+      let hint = ws.configurationUpdated ? L("profiles.originalAccess") : (p.isQuick ? L("quick.hint") : "")
+      b.toolTip = [ws.connectionTitle, ws.connectionDetail, hint].filter { !$0.isEmpty }.joined(separator: "\n")
       b.makeContext = { [weak self, weak ws] in
         guard let ws else { return nil }
         return self?.connectionMenu(ws)
       }
       return b
     }
+    Shortcuts.shared.hints.navigation(views, connections: true)
     strip.populate(
       views + [
-        Button("", "plus", tip: L("ui.open_connection")) { [weak self] in self?.connections() }
+        Button("", "plus", tip: L("ui.open_connection"), shortcut: "ui.connect") { [weak self] in self?.connections() }
       ], selected: workspaces.firstIndex(where: { $0 === active }) ?? -1)
     _ = layoutConnectionBand()
   }
+  // 编辑器移动光标也会刷新工具栏；只在可见内容改变时构造带颜色的状态文本。
+  func showStatus(_ state: String, environment: String = "", access: String = "") {
+    let name = profileLabel(environment)
+    let text = [state, name, access].filter { !$0.isEmpty }.joined(separator: " · ")
+    guard status.stringValue != text else { return }
+    let line = NSMutableAttributedString(string: text, attributes: [
+      .font: status.font ?? NSFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: Design.muted,
+    ])
+    if !name.isEmpty {
+      let range = NSRange(location: (state + " · ").utf16.count, length: name.utf16.count)
+      line.addAttribute(.foregroundColor, value: Design.environmentColor(environment), range: range)
+    }
+    status.attributedStringValue = line
+    status.toolTip = text
+  }
+
   func updateToolbar() {
+    active?.updateCreateTable()
+    peer?.updateCreateTable()
     if let active, !active.side.isHidden {
       fitDatabasePicker(sidebar: active.side.frame.width)
     }
@@ -232,7 +328,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
           source.map { $0.keys.isEmpty ? "gridEdit.insertOnly" : "gridEdit.editable" }
             ?? (stats.gridEditing.waitingFields ? "row.checkFields" : "browse.preview"))
         rowCount.toolTip = stats.gridEditing.reason(source)
-      } else if let node = ws.tableNode, node.measurement != nil || ws.counts.counting(node) {
+      } else if let node = ws.browserNode, ws.counts.measurement(node) != nil || ws.counts.counting(node) {
         rowCount.stringValue = ws.counts.summary(node)
         rowCount.toolTip = node.measurement?.detail ?? rowCount.stringValue
       } else {
@@ -245,15 +341,21 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
         ["n": String(stats?.resultRows ?? 0)])
       rowCount.toolTip = rowCount.stringValue
     }
-    caret.stringValue = stats?.editor.position ?? ""
+    caret.stringValue = stats?.acceptsEditorCommands == true ? stats?.editor.position ?? "" : ""
+    if let tool = active?.activeTool {
+      times.stringValue = tool.pageTitle
+      rowCount.stringValue = ""
+      rowCount.toolTip = nil
+    }
     if let stats, stats.gridEditing.visible { stats.gridEditing.update() }
     nativeBar.validateVisibleItems()
+    if transactionStrip.update(active?.activeTool == nil ? stats : nil) { layoutFooter() }
     let idle = tab?.running != true
     guard let p = active?.profile else {
       toolbarDB.subviews.forEach { $0.removeFromSuperview() }
       if embedded == nil { window?.title = "SQLPier" }
       lamp.textColor = Design.muted
-      status.stringValue = L("ui.disconnected")
+      showStatus(L("ui.disconnected"))
       return
     }
     let engine =
@@ -264,19 +366,16 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     let failed = tab?.failed == true || tab?.statusUnknown == true
     lamp.textColor =
       failed ? .systemRed : idle && tab?.sessionLost != true ? Design.positive : .systemOrange
-    status.stringValue = [
-      idle
-        ? (tab?.sessionLost == true
-          ? L("perf.lost")
-          : failed
-            ? L("ui.execution_details")
-            : L("layout.connected"))
-        : L("ui.running"), profileLabel(p.str("environment")),
-      p.flag("readonly") ? L("ui.read_only") : L("ui.read_write"),
-    ].filter { !$0.isEmpty }.joined(separator: "   ·   ")
-    status.toolTip = status.stringValue
-    window?.title = [p.str("name"), tab?.dbName ?? "", engine, "SQLPier"].filter { !$0.isEmpty }
-      .joined(separator: "  ·  ")
+    if active?.activeTool == nil, let notice = stats?.stopNotice {
+      showStatus(notice)
+    } else {
+      let state = !idle ? "ui.running" : tab?.sessionLost == true ? "perf.lost"
+        : failed ? "ui.execution_details" : "layout.connected"
+      showStatus(L(state), environment: p.str("environment"),
+        access: L(p.flag("readonly") ? "ui.read_only" : "ui.read_write"))
+    }
+    window?.title = [active?.connectionTitle ?? p.str("name"), tab?.dbName ?? "", engine, "SQLPier"].filter { !$0.isEmpty }
+      .joined(separator: " · ")
   }
   func splitCompare() {
     if let active, peer != nil {
@@ -300,8 +399,8 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     let menu = NSMenu(title: L("ui.right_hand_connection"))
     var titles = Set<String>()
     for other in workspaces where other !== left {
-      let base = [other.profile.str("name"), other.database].filter { !$0.isEmpty }
-        .joined(separator: "  ·  ")
+      let base = [other.connectionTitle, other.database].filter { !$0.isEmpty }
+        .joined(separator: " · ")
       var title = base
       var n = 1
       while !titles.insert(title).inserted {
@@ -324,12 +423,16 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     else { return }
     peer = other
     for w in [left, other] {
+      w.updateConnectionLabel()
+      w.needsLayout = true
       w.side.isHidden = true
       w.split.adjustSubviews()
     }
     content.addArrangedSubview(other)
     content.setPosition(content.bounds.width / 2, ofDividerAt: 0)
     content.adjustSubviews()
+    if let inspector = other.activeTool?.controller as? Structure { inspector.resumeMetadata() }
+    else if other.current?.mode == "classic.info" { other.current?.reconcilePreview() }
   }
   func selectFocus(_ view: NSView) {
     guard let peer, let active else { return }
@@ -337,7 +440,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       active.current?.cancelSelectionRead()
       self.active = peer
       self.peer = active
-      tabs()
+      selectConnectionTab()
       updateToolbar()
     }
   }
@@ -435,10 +538,14 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
         }
       }
     case .connected(let profile): open(profile)
+    case .quick(let connection):
+      guard let app = NSApp.delegate as? App, !app.terminating,
+        app.windows.contains(where: { $0 === self }) else { return }
+      open(connection.profile, binding: connection)
     case .open(let profile): reopen(profile)
     }
   }
-  func reopen(_ profile: Object) {
+  func reopen(_ profile: Object, replacing plan: WorkspaceReconnect? = nil) {
     guard !reopening, let window, window.attachedSheet == nil else { return }
     if profile.str("id") == "demo" {
       open(profile)
@@ -448,7 +555,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     var password = ""
     if locked {
       let target = [profile.str("name"), profile.str("host")].filter { !$0.isEmpty }
-        .joined(separator: "  ·  ")
+        .joined(separator: " · ")
       guard let value = inputValue(L("ui.password"), detail: target, placeholder: L("ui.password"),
         action: L("ui.connect"), symbol: "lock", secure: true) else {
         return
@@ -468,18 +575,17 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     panel.accessoryView = progress
     reopening = true
     var completed = false
-    panel.beginSheetModal(for: window) { [weak self] _ in if !completed { self?.reopening = false }
+    panel.beginSheetModal(for: window) { [weak self] _ in
+      if !completed {
+        self?.reopening = false
+      }
     }
-    let request: Object =
-      locked
-      ? [
-        "op": "test", "id": profile.str("id"), "revision": profile.num("revision"),
-        "profile": profile, "password": password, "viewRevision": profile.num("viewRevision"),
-      ]
-      : [
-        "op": "query", "id": profile.str("id"), "revision": profile.num("revision"),
-        "sql": "SELECT 1",
-      ]
+    let request: Object = [
+      "op": "test", "id": profile.str("id"), "revision": profile.num("revision"),
+      "viewRevision": profile.num("viewRevision"), "profile": Object(),
+      "password": password, "reuse": !locked && !profile.lite,
+      "includeVersion": true, "prepareCatalog": !profile.lite && profile.str("mode") != "Manual",
+    ]
     RPC.send(request) { [weak self, weak window] result in
       guard let self, let window, panel.window.sheetParent === window else { return }
       completed = true
@@ -494,28 +600,37 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
         failure.addButton(withTitle: L("ui.cancel"))
         failure.beginSheetModal(for: window) { [weak self] result in
           if result == .alertFirstButtonReturn {
-            DispatchQueue.main.async { [weak self] in self?.reopen(profile) }
+            DispatchQueue.main.async { [weak self] in
+              if let plan { self?.reconnectWorkspace(plan.workspace) }
+              else { self?.reopen(profile) }
+            }
           }
         }
-      case .success:
+      case .success(let reply):
+        let opened = ConnectionProbe(reply).workspaceProfile(profile)
         if !locked {
-          self.open(profile)
+          self.bindWorkspace(opened, replacing: plan)
           return
         }
-        RPC.doCall([
+        self.reopening = true
+        RPC.send([
           "op": "unlock", "id": profile.str("id"), "revision": profile.num("revision"),
           "viewRevision": profile.num("viewRevision"),
           "password": password,
-        ]) { [weak self] _ in
-          var unlocked = profile
+        ]) { [weak self] reply in
+          guard let self else { return }
+          self.reopening = false
+          do {
+            guard try reply.get() as? Bool == true else { throw PierError(L("ui.invalid_result")) }
+          } catch { notice(L("ui.open_failed"), connectionError(error)); return }
+          var unlocked = opened
           unlocked["locked"] = false
-          self?.open(unlocked)
-          self?.reloadProfiles()
+          self.bindWorkspace(unlocked, replacing: plan)
+          self.reloadProfiles()
         }
       }
     }
   }
-  var editorSheet: ConnectionEditor? { connectionManager?.editor }
   func connectionForm(_ path: String) {
     guard canManageConnections else { return }
     if loadingStart {
@@ -536,9 +651,12 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     if let active { disconnect(active) }
   }
   private func disconnect(_ w: Workspace) {
-    guard canClose([w]), workspaces.contains(where: { $0 === w }) else { return }
+    let request = CloseRequest(self, [w])
+    guard request.confirm(), workspaces.contains(where: { $0 === w }) else { return }
+    request.releaseTools()
     w.stopBrowser()
     w.tabs.forEach { $0.close() }
+    w.connectionOwner = nil
     w.removeFromSuperview()
     workspaces.removeAll { $0 === w }
     if let first = workspaces.first(where: { $0 === active }) ?? workspaces.first {
@@ -551,60 +669,16 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     }
   }
   func canClose(_ items: [Workspace], only: [QueryPane]? = nil) -> Bool {
-    guard mayReleaseTools(for: items, only: only) else { return false }
-    if items.contains(where: { $0.tableWrite != nil }) {
-      notice(L("tableChange.running"))
-      return false
-    }
-    if window?.attachedSheet != nil && chooser == nil {
-      window?.makeKeyAndOrderFront(nil)
-      notice(L("design.finish"))
-      return false
-    }
-    if (chooser ?? embedded)?.busy == true {
-      notice(L("connection.saveBusy"))
-      return false
-    }
-    let before = WindowCloseTarget(self)
-    if transferring { return false }
-    if let manager = chooser ?? embedded, !manager.canSwitch() { return false }
-    guard before == WindowCloseTarget(self) else { return false }
-    let affected = only ?? items.flatMap(\.tabs)
-    for tab in affected where tab.gridEditing.pending && !tab.gridEditing.saving {
-      tab.gridEditing.finishEditor()
-      if tab.gridEditing.hasEdits {
-        guard
-          CompactAlert(
-            L("gridEdit.discard"), L("gridEdit.discardNote"),
-            confirm: L("close.discard"), destructive: true
-          ).run(),
-          before == WindowCloseTarget(self)
-        else { return false }
-      }
-    }
-    if affected.contains(where: \.savingOutput) {
-      notice(L("perf.saving"))
-      return false
-    }
-    if affected.contains(where: { $0.running || $0.gridEditing.borrowed != nil || !$0.sampleReads.isEmpty }) {
-      notice(L("ui.stop_running_queries_before_closing"))
-      return false
-    }
-    let connection = items.count == 1 ? items.first?.profile.str("name") : nil
-    guard
-      let review = SessionCloseReview(
-        tabs: affected, subset: only != nil, connection: connection
-      )
-    else { return true }
-    return review.dialog().run() && before == WindowCloseTarget(self)
-      && (window?.attachedSheet == nil || chooser != nil)
+    CloseRequest(self, items, only: only).confirm()
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool { canClose(workspaces) }
   func windowWillClose(_ n: Notification) {
+    toolsOpen.forEach { $0.closeReviewed() }
     embedded?.clearEditor()
     for w in workspaces {
       w.stopBrowser()
       w.tabs.forEach { $0.close() }
+      w.connectionOwner = nil
     }
     (NSApp.delegate as? App)?.closed(self)
   }

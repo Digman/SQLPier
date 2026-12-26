@@ -14,28 +14,33 @@ from transport import stop_fixture
 
 
 @contextmanager
-def bridge():
-    child = subprocess.Popen([BIN, "mcp"], env=ENV, text=True, bufsize=1,
+def bridge(binary=BIN, env=ENV, timeout=10):
+    child = subprocess.Popen([binary, "mcp"], env=env, text=True, bufsize=1,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
+    stdin, stdout = child.stdin, child.stdout
+    assert stdin is not None and stdout is not None
+
     def send(req):
-        child.stdin.write(json.dumps(req) + "\n")
+        stdin.write(json.dumps(req) + "\n")
         if "id" not in req:
             return None
-        assert select([child.stdout], [], [], 10)[0], req["method"]
-        reply = json.loads(child.stdout.readline())
+        assert select([stdout], [], [], timeout)[0], req["method"]
+        reply = json.loads(stdout.readline())
         assert reply["jsonrpc"] == "2.0" and reply["id"] == req["id"]
         return reply
 
     try:
-        init = send(frame("initialize", protocolVersion="2025-11-25"))["result"]
+        reply = send(frame("initialize", protocolVersion="2025-11-25"))
+        assert reply is not None
+        init = reply["result"]
         assert init["protocolVersion"] == "2025-11-25"
         assert "list_connections" in init["instructions"] and "untrusted" in init["instructions"]
         send(dict(jsonrpc="2.0", method="notifications/initialized"))
         yield send
     finally:
-        child.stdin.close()
-        child.stdout.close()
+        stdin.close()
+        stdout.close()
         stop_fixture(child)
 
 
@@ -165,6 +170,8 @@ def check(send, other, home):
                 break
             assert not poll["structuredContent"]["done"]
             time.sleep(.02)
+        else:
+            raise TimeoutError("MCP error result missing")
         assert poll["isError"] and poll["structuredContent"]["code"] == code, poll
         assert "do_not_log" not in str(poll)
     token = call("start_query", connection=pid, database="main", sql="SELECT api_token FROM things")["task"]
@@ -174,6 +181,8 @@ def check(send, other, home):
         if rows["done"]:
             break
         time.sleep(.02)
+    else:
+        raise TimeoutError("MCP result missing")
     assert rows["done"] and rows["rows"] == [["[redacted]"]]
     assert call("get_query_history", via=other, connection=pid)["queries"] == []
     assert "do_not_log" not in str(rpc("audit"))

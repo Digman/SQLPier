@@ -48,8 +48,8 @@
       window.contentView?.layoutSubtreeIfNeeded()
       let original = tab.editor.string
       let tools = left.tableToolsMenu()
-      precondition(
-        tools.items.filter { !$0.isSeparatorItem }.count == Workspace.tableToolKeys.count)
+      let actions = tools.items.compactMap { $0.identifier?.rawValue }
+      precondition(actions == Workspace.TableTool.allCases.map(\.rawValue))
       precondition(
         tools.items.contains { $0.identifier?.rawValue == "ui.create_table" && $0.isEnabled })
       precondition(
@@ -246,6 +246,7 @@
       sheet.dialog.apply.performClick(nil)
       sheet.dialog.accept()
       precondition(!sheet.dialog.cancel.isEnabled && !sheet.dialog.apply.isEnabled)
+      precondition(sheet.dialog.panel.closeState == .busy)
       precondition(window.attachedSheet == nil && workspace.current === originalTab)
       precondition(sheet.dialog.panel.host === workspace.owner && sheet.dialog.panel.isMovable)
       precondition(!sheet.dialog.panel.styleMask.contains(.resizable))

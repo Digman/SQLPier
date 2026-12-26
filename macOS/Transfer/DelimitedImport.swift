@@ -10,7 +10,7 @@ enum FileEncoding: String, CaseIterable {
   case western = "ISO Latin 1"
 
   var title: String { self == .auto ? L("file.detect") : rawValue }
-  private var encoding: String.Encoding {
+  var encoding: String.Encoding {
     switch self {
     case .utf8, .auto: return .utf8
     case .little: return .utf16LittleEndian
@@ -33,7 +33,7 @@ enum FileEncoding: String, CaseIterable {
       offset = bom.count
       break
     }
-    guard let text = String(data: data.dropFirst(offset), encoding: format.encoding),
+    guard let text = String(exactBytes: data.dropFirst(offset), encoding: format.encoding),
       !(format == .auto && text.utf8.contains(0))
     else { throw PierError(L("file.encodingError")) }
     return text
@@ -79,7 +79,11 @@ struct DelimitedImport {
     let text = try options.encoding.decode(data)
     let records = try SQL.csv(
       text, delimiter: UInt8(options.delimiter.rawValue),
-      quote: options.quote, nullToken: options.nullToken, cellLimit: 1_000_000)
+      quote: options.quote, nullToken: options.nullToken, cellLimit: 1_000_000, stripBOM: false)
+    try self.init(records: records, options: options)
+  }
+
+  init(records: [[String?]], options: Options) throws {
     guard options.skip >= 0, records.indices.contains(options.skip) else {
       throw PierError(L("file.noRows"))
     }
@@ -102,6 +106,26 @@ struct DelimitedImport {
       if options.header, let name = first[i], !name.isEmpty { return name }
       return L("file.sourceColumn", ["n": String(i + 1)])
     }
+  }
+
+  init(structured: StructuredRows) {
+    names = structured.names
+    rows = structured.rows
+    hasHeader = true
+    headers = structured.names.map(Optional.some)
+  }
+
+  func replacingRows(_ records: [[String?]]) throws -> Self {
+    guard !records.isEmpty, records.allSatisfy({ $0.count == names.count }) else {
+      throw PierError(L("file.stale"))
+    }
+    return Self(copying: self, records: records)
+  }
+  private init(copying source: Self, records: [[String?]]) {
+    names = source.names
+    rows = records
+    hasHeader = source.hasHeader
+    headers = source.headers
   }
 
   /// Preserve physical positions even where a generated column cannot be assigned.
@@ -132,10 +156,11 @@ struct DelimitedImport {
       }
       return names.indices.map { columns.indices.contains($0) ? $0 : nil }
     }
-    let lookup = Dictionary(grouping: columns.indices, by: { columns[$0].name.lowercased() })
+    // 保留不区分大小写的匹配，但不能合并数据库允许同时存在的不同 UTF-8 拼写。
+    let lookup = Dictionary(grouping: columns.indices) { Data(columns[$0].name.lowercased().utf8) }
     return headers.map { input in
       guard let name = input, !name.isEmpty else { return nil }
-      let candidates = lookup[name.lowercased()] ?? []
+      let candidates = lookup[Data(name.lowercased().utf8)] ?? []
       return candidates.count == 1 ? candidates[0] : nil
     }
   }

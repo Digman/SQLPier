@@ -1,5 +1,30 @@
 import AppKit
 
+private final class FontSampleCell: NSTableCellView {
+  let name = label("", InterfaceType.body)
+  let mark = NSImageView()
+  var hasMarkColumn = false
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    mark.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+    mark.contentTintColor = Design.accent
+    mark.setAccessibilityElement(false)
+    textField = name
+    add(mark, name)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func layout() {
+    super.layout()
+    let left: CGFloat = hasMarkColumn ? 22 : 0
+    let height = min(bounds.height, ceil(name.intrinsicContentSize.height))
+    name.box(left, bounds.midY - height / 2, bounds.width - left, height)
+    mark.box(2, bounds.midY - 7, 14, 14)
+  }
+}
+
 /// Keep names in a system font. Only visible rows construct a sample in their
 /// actual typeface, including families with limited symbol coverage.
 final class FontPicker: NSViewController, NSTableViewDelegate, NSTableViewDataSource,
@@ -76,27 +101,24 @@ final class FontPicker: NSViewController, NSTableViewDelegate, NSTableViewDataSo
   func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
     guard let id = column?.identifier, matches.indices.contains(row) else { return nil }
     let rowView =
-      tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? NSTableCellView()
+      tableView.makeView(withIdentifier: id, owner: self) as? FontSampleCell ?? FontSampleCell(frame: .zero)
     rowView.identifier = id
-    let cell = rowView.textField ?? label("", 12)
-    if cell.superview == nil {
-      rowView.frame.size = NSSize(width: column?.width ?? 120, height: tableView.rowHeight)
-      cell.box(0, (tableView.rowHeight - 18) / 2, rowView.bounds.width, 18)
-      cell.autoresizingMask = [.width, .minYMargin, .maxYMargin]
-      rowView.addSubview(cell)
-      rowView.textField = cell
-    }
+    let cell = rowView.name
     let name = matches[row]
     let selected = name == role.style.family
-    if id.rawValue == "family" {
-      cell.stringValue = (selected ? "✓  " : "     ") + (name.isEmpty ? role.system : name)
+    rowView.hasMarkColumn = id.rawValue == "family"
+    rowView.mark.isHidden = !selected || !rowView.hasMarkColumn
+    if rowView.hasMarkColumn {
+      cell.stringValue = name.isEmpty ? role.system : name
       cell.font = .systemFont(ofSize: 12.5, weight: selected ? .semibold : .regular)
+      cell.setAccessibilityLabel(selected ? L("fonts.current", ["font": cell.stringValue]) : cell.stringValue)
       cell.toolTip = cell.stringValue
     } else {
       cell.stringValue = "Aa 09 中文"
       cell.alignment = .center
       cell.font = role.makeFont(name, 13)
     }
+    rowView.needsLayout = true
     return rowView
   }
   func filter() {
@@ -115,7 +137,10 @@ final class FontPicker: NSViewController, NSTableViewDelegate, NSTableViewDataSo
       table.scrollRowToVisible(row)
     }
   }
-  func controlTextDidChange(_ obj: Notification) { filter() }
+  func controlTextDidChange(_ obj: Notification) {
+    if (search.currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
+    filter()
+  }
 
   func control(_ control: NSControl, textView: NSTextView, doCommandBy action: Selector) -> Bool {
     guard !textView.hasMarkedText() else { return false }
@@ -178,8 +203,11 @@ final class FontControl: NSControl {
 
   override func layout() {
     super.layout()
-    family.box(0, 0, bounds.width - 89, bounds.height)
-    points.box(bounds.width - 82, 0, 82, bounds.height)
+    let width = max(82, ceil(points.intrinsicContentSize.width))
+    let height = min(bounds.height, ceil(family.intrinsicContentSize.height))
+    let pointHeight = min(bounds.height, ceil(points.intrinsicContentSize.height))
+    family.box(0, bounds.midY - height / 2, bounds.width - width - SettingLayout.gap, height)
+    points.box(bounds.width - width, bounds.midY - pointHeight / 2, width, pointHeight)
   }
 
   func synchronize() {

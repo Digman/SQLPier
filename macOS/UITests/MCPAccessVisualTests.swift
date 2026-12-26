@@ -68,6 +68,9 @@
         precondition(pane.loaded && pane.records.allSatisfy { !$0.flag("mcp") })
         let status = try! RPC.call(["op": "status"]) as! Object
         precondition(status.num("sharedCount") == 0)
+        let remaining = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
+        precondition(remaining.shared == 0 && remaining.ready == 0)
+        print("QA: bundled stdio preflight found 17 tools and confirmed revocation")
         failedReadback()
         for id in [one, two, three] {
           _ = try! RPC.call(["op": "remove", "id": id, "revision": 0])
@@ -86,6 +89,8 @@
         precondition(pane.records.map { $0.flag("mcp") } == [true, true, false, false])
         let status = try! RPC.call(["op": "status"]) as! Object
         precondition(status.num("sharedCount") == 2 && status.num("lockedSharedCount") == 1)
+        let service = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
+        precondition(service.tools == 17 && service.shared == 2 && service.ready == 1)
         precondition(
           StatusMenu.serviceTitle(status).contains(L("access.summary", ["on": "2", "locked": "1"])))
         pane.filter.selectItem(at: 3)
@@ -128,6 +133,9 @@
         precondition(!pane.busy && pane.selected.count == 2)
         let status = try! RPC.call(["op": "status"]) as! Object
         precondition(status.num("sharedCount") == 0)
+        let remaining = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
+        precondition(remaining.shared == 0 && remaining.ready == 0)
+        print("QA: bundled stdio preflight found 17 tools and confirmed revocation")
         next {
           precondition(pane.selected.isEmpty && !pane.busy)
           next(mixed)

@@ -1,11 +1,33 @@
 """Run the window tests against a fresh private file and verify from another connection."""
+import csv
 import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 from contextlib import closing
 from pathlib import Path
+
+
+def write_transfer_inputs(folder):
+    with (folder / "records.csv").open("x", encoding="utf-8", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow(("note", "id"))
+        for i in range(1, 404):
+            writer.writerow((f'{i} "O\'Neil",\n港' if i != 201 else r"\N", i))
+    (folder / "records.json").write_text(
+        '[{"id":404,"note":"中文 🧭"},{"note":null,"id":405}]', encoding="utf-8")
+    (folder / "records.xml").write_text(
+        "<data><row><id>406</id><note>A &amp; B</note></row></data>", encoding="utf-8")
+    (folder / "fail.sql").write_text(
+        "INSERT INTO stream_feed VALUES(407,'one;line');\n"
+        "INSERT INTO stream_feed VALUES(405,'duplicate');\n"
+        "INSERT INTO stream_feed VALUES(408,'must not run');\n", encoding="utf-8")
+    with (folder / "cancel.csv").open("x", encoding="utf-8") as out:
+        out.write("id,note\n")
+        for i in range(501, 706):
+            out.write(f"{i},before stop\n")
 
 
 def main():
@@ -23,6 +45,7 @@ def main():
                   amount INTEGER NOT NULL CHECK(amount>=0), details JSON NOT NULL DEFAULT '{}', attachment BLOB,
                   total INTEGER GENERATED ALWAYS AS (amount * 2) STORED
                 );
+                CREATE TABLE stream_feed(id INTEGER PRIMARY KEY, note TEXT);
                 CREATE TABLE no_key(description TEXT);
                 CREATE TABLE composite(
                   tenant TEXT NOT NULL, sequence INTEGER NOT NULL, note TEXT DEFAULT 'new',
@@ -37,8 +60,10 @@ def main():
                   '{"active":true}', b"\0\x7f\xff") for i in range(1, 225)),
             )
             db.commit()
-        env = dict(os.environ, SQLPIER_GRID_FIXTURE=str(path))
-        subprocess.run([sys.argv[1]], env=env, check=True, timeout=100)
+        with tempfile.TemporaryDirectory(dir=home, prefix="transfer-") as folder:
+            write_transfer_inputs(Path(folder))
+            env = dict(os.environ, SQLPIER_GRID_FIXTURE=str(path), SQLPIER_TRANSFER_FIXTURE=folder)
+            subprocess.run([sys.argv[1]], env=env, check=True, timeout=100)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             row = db.execute("SELECT customer,region,amount,total FROM orders WHERE id=1").fetchone()
@@ -54,6 +79,12 @@ def main():
             assert db.execute("SELECT * FROM composite").fetchall() == [
                 ("O'Neil", 7, "首行 🧭", b"\x00\x7f\x01")
             ]
+            imported = db.execute("SELECT id,note FROM stream_feed ORDER BY id").fetchall()
+            expected = [(i, f'{i} "O\'Neil",\n港' if i != 201 else None) for i in range(1, 404)]
+            expected.extend([(404, "中文 🧭"), (405, None), (406, "A & B"), (407, "one;line")])
+            expected.extend((i, "before stop") for i in range(501, 701))
+            assert imported == expected
+            print("Transfer: independent readback of 607 rows, failed SQL tail and cancelled batch absent")
             print("Grid: independent SQLite readback, rollback, generated column and integrity OK")
     finally:
         if not path.is_symlink() and path.is_file() and path.stat().st_ino == identity:

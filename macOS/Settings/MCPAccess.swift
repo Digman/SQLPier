@@ -165,7 +165,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       + (tunnel.isEmpty ? "" : " · SSH " + tunnel)
   }
   static func identity(_ p: Object) -> String {
-    [name(p) + "  ·  " + profileLabel(p.str("environment")), target(p), "ID   " + p.str("id")]
+    [name(p) + " · " + profileLabel(p.str("environment")), target(p), "ID   " + p.str("id")]
       .joined(separator: "\n")
   }
   static func state(_ p: Object) -> String {
@@ -390,7 +390,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     text.frame = box.contentView.bounds
     text.autoresizingMask = [.width]
     text.string = change.profiles.enumerated().map { i, p in
-      "\(i+1).  " + Self.identity(p) + (p.flag("locked") ? "  ·  " + L("access.locked") : "")
+      "\(i+1).  " + Self.identity(p) + (p.flag("locked") ? " · " + L("access.locked") : "")
     }.joined(separator: "\n\n")
     text.scrollRangeToVisible(NSRange(location: 0, length: 0))
     let review = FormDialog(

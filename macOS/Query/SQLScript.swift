@@ -14,11 +14,19 @@ struct SQLScript {
   private(set) var statements = [NSRange]()
   private(set) var spans = [Span]()
 
-  init(_ sql: String, lite: Bool) {
+  // The file runner carries a client delimiter across buffers and consumes only
+  // terminated statements. The editor may still execute the last incomplete line.
+  private(set) var completeThrough = 0
+  private(set) var activeDelimiter = ";"
+  private let lite: Bool
+  private var escapedQuote = false
+
+  init(_ sql: String, lite: Bool, initialDelimiter: String = ";", backslashEscapes: Bool = true) {
+    self.lite = lite
     text = sql as NSString
     let units = Array(sql.utf16)
     let count = units.count
-    var delimiter: [UInt16] = [59]
+    var delimiter = Array((lite || initialDelimiter.isEmpty ? ";" : initialDelimiter).utf16)
     var i = 0
     var start = 0
     var code = false
@@ -84,7 +92,8 @@ struct SQLScript {
           i += 1
           if v == close {
             if c != 91 && at(i) == close { i += 1 } else { break }
-          } else if !lite && c != 96 && v == 92 && i < count {
+          } else if backslashEscapes && !lite && c != 96 && v == 92 && i < count {
+            if units[i] == close { escapedQuote = true }
             i += 1
           }
         }
@@ -104,6 +113,8 @@ struct SQLScript {
       }
       spans.append(Span(range: NSRange(location: begin, length: i - begin), kind: kind))
     }
+    completeThrough = start
+    activeDelimiter = String(decoding: delimiter, as: UTF16.self)
     if code { statements.append(NSRange(location: start, length: count - start)) }
   }
 
@@ -154,6 +165,13 @@ struct SQLScript {
     }
   }
 
+  /// 会话可在任意语句中切换 NO_BACKSLASH_ESCAPES。只在出现被转义的引号时
+  /// 比较两种词法规则；需要自动切分时，不能猜测应用层分隔符的位置。
+  func alternateBoundaries(initialDelimiter: String = ";") -> SQLScript? {
+    guard escapedQuote else { return nil }
+    return SQLScript(text as String, lite: false, initialDelimiter: initialDelimiter, backslashEscapes: false)
+  }
+
   /// Strip only recognized client commands. SQL literals, comments and stored
   /// program bodies remain byte-for-byte intact inside the execution preview.
   func executable(_ selection: NSRange, all: Bool = false) throws -> String {
@@ -165,6 +183,15 @@ struct SQLScript {
       throw PierError(L("script.delimiter"))
     }
     guard let range = range(selection, scope: all ? .all : .automatic) else { return "" }
+    if lite {
+      // 选区可能只覆盖一个字符串或注释的一部分，必须以实际发送的文本计数。
+      let count = all ? statements.count : selection.length == 0 ? 1
+        : SQLScript(text.substring(with: range), lite: true).statements.count
+      guard count <= 128 else { throw PierError(L("script.sqliteLimit")) }
+    } else if !all, selection.length == 0, let alternate = alternateBoundaries(),
+      alternate.range(selection, scope: .automatic) != range {
+      throw PierError(L("script.ambiguous"))
+    }
     let end = NSMaxRange(range)
     var offset = range.location
     var result = ""

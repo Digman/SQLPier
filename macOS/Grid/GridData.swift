@@ -12,12 +12,38 @@ extension QueryPane {
       !lease.isEmpty && !sessionLost && !missingReceipt && !statusUnknown
       && SQL.sameName(dbName, request.shape.database)
       && (profile.str("id") == "demo" || closeRisk.mayRollback || gridEditing.returnTo != nil)
+    if local && (!canReadSample || !sampleReads.isEmpty) {
+      done(.failure(PierError(L("tableChange.busy"))))
+      return
+    }
+    #if SQLPIER_UI_TESTS
+      let send = sendTableRead
+    #else
+      let send = RPC.catalog
+    #endif
     let reader = CatalogReader(
       profile: profile, database: request.shape.database, sql: request.sql,
-      borrowing: local ? (session, lease) : nil, typed: true)
+      borrowing: local ? (session, lease) : nil, typed: true, send: send)
     var rows: Cells = []
     var remaining = 64 << 20
     if local { gridEditing.borrowed = reader }
+    previewReader = reader
+    // cancel() 会移除数据回调。由清理回调释放原队列，不能让新预览卡在旧任务后。
+    reader.onFinish = { [weak self, weak reader] error in
+      guard let reader else { return }
+      if self?.gridEditing.borrowed === reader, reader.lostLease { self?.markDisconnected() }
+      guard reader.wasCancelled else { return }
+      if let self, self.gridEditing.borrowed === reader {
+        self.gridEditing.borrowed = nil
+        if error != nil { self.interruptSample() }
+        self.workspace?.updateRun()
+      }
+      // 离屏时队列不交付数据，按读取器身份结束原标签的等待，再让队列释放槽位。
+      if let self, self.previewReader === reader, self.previewStop != nil {
+        self.finishStoppedPreview(error)
+      }
+      done(.failure(error ?? CancellationError()))
+    }
     reader.start { [weak self] batch, finished, error in
       if remaining >= 0 {
         for row in batch {

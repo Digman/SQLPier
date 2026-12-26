@@ -6,12 +6,37 @@ typealias Cells = [[Any]]
 extension Dictionary where Key == String, Value == Any {
   func str(_ k: String) -> String { self[k] as? String ?? "" }
   func flag(_ k: String) -> Bool { self[k] as? Bool ?? false }
+  /// 事务回执须区分 JSON 布尔值、数值 0/1 和缺失字段。
+  func strictFlag(_ key: String) -> Bool? {
+    guard let n = self[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
   func num(_ k: String) -> Int { self[k] as? Int ?? 0 }
   var rows: Cells { self["rows"] as? Cells ?? [] }
   var columns: [String] { self["columns"] as? [String] ?? [] }
   var lite: Bool { str("id") == "demo" || !str("sqlite").isEmpty }
+  var isQuick: Bool { str("id").hasPrefix("quick:") }
+  // Execution must never follow a favorite to its next revision. History and
+  // workspace files continue to use the stable ID, never the runtime handle.
+  var executionID: String { self["workspaceID"] as? String ?? str("id") }
 }
 func cellText(_ x: Any) -> String { x is NSNull ? "NULL" : String(describing: x) }
+extension NSTextView {
+  /// SQL and cell values must retain the exact characters the user enters.
+  func configureLiteralInput() {
+    isRichText = false
+    importsGraphics = false
+    isAutomaticQuoteSubstitutionEnabled = false
+    isAutomaticDashSubstitutionEnabled = false
+    isAutomaticTextReplacementEnabled = false
+    isAutomaticSpellingCorrectionEnabled = false
+    isContinuousSpellCheckingEnabled = false
+    isAutomaticLinkDetectionEnabled = false
+    isAutomaticDataDetectionEnabled = false
+    isAutomaticTextCompletionEnabled = false
+  }
+}
+
 enum Design {
   static func tokens(_ name: String) -> Object {
     guard let url = Bundle.main.url(forResource: name, withExtension: "json"),
@@ -151,7 +176,19 @@ final class InlineTextField: NSTextField {
   }
 }
 
+/// 输入 VARCHAR( 时不能自动补上任意一个预设长度并生成可提交的 SQL。
+private final class FieldTypeCell: NSComboBoxCell {
+  override func completedString(_ string: String) -> String? {
+    string.contains("(") ? nil : super.completedString(string)
+  }
+}
+
 final class InlineTypePicker: NSComboBox {
+  // 必须由 AppKit 初始化 cell；事后替换会断开选项变更通知。
+  override class var cellClass: AnyClass? {
+    get { FieldTypeCell.self }
+    set {}
+  }
   override func becomeFirstResponder() -> Bool { beginInlineFocus(super.becomeFirstResponder()) }
   override func textDidEndEditing(_ notification: Notification) {
     (superview as? InlineFieldCell)?.editing = false
@@ -261,6 +298,12 @@ class Button: NSButton {
   var style: Style = .action { didSet { needsDisplay = true } }
   var alignsLeading = false
   var iconSize: CGFloat = 15
+  var replacesIcon: Bool { false }
+  func iconInset(for width: CGFloat) -> CGFloat {
+    if alignsLeading { return 11 }
+    return max(6, round((bounds.width - trailingInset - (disclosure ? 15 : 0)
+      - width - (symbol.isEmpty ? 0 : 22)) / 2))
+  }
   var trailingInset: CGFloat = 0
   var topIndicator = false
   var disclosure = false
@@ -362,15 +405,8 @@ class Button: NSButton {
           width: chevron.size.width, height: chevron.size.height),
         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
-    let inset =
-      alignsLeading
-      ? 11
-      : max(
-        6,
-        round(
-          (bounds.width - trailingInset - (disclosure ? 15 : 0)
-            - size.width - (symbol.isEmpty ? 0 : 22)) / 2))
-    if !symbol.isEmpty,
+    let inset = iconInset(for: size.width)
+    if !symbol.isEmpty, !replacesIcon,
       let img = iconImage()?.withSymbolConfiguration(
         NSImage.SymbolConfiguration(pointSize: iconSize - 1, weight: .medium).applying(
           .init(paletteColors: [tint])))
@@ -397,7 +433,8 @@ class Button: NSButton {
     }
   }
   convenience init(
-    _ title: String, _ symbol: String = "", tip: String? = nil, action: @escaping () -> Void
+    _ title: String, _ symbol: String = "", tip: String? = nil, shortcut: String? = nil,
+    action: @escaping () -> Void
   ) {
     self.init(frame: .zero)
     self.title = title
@@ -413,7 +450,11 @@ class Button: NSButton {
       imagePosition = title.isEmpty ? .imageOnly : .imageLeading
     }
     setAccessibilityLabel(description)
-    toolTip = description
+    if let shortcut {
+      Shortcuts.shared.hints.watch(self, title: description, ids: [shortcut])
+    } else {
+      toolTip = description
+    }
     target = self
     self.action = #selector(performAction)
     sizeToFit()
@@ -482,6 +523,15 @@ struct PierError: LocalizedError {
   var errorDescription: String? { displayError(message) }
   let policy: Bool, serverReply: Bool
   var expired: Bool { message == "结果已过期，请重新执行" }
+  var serviceOffline: Bool { message == "服务未运行" }
+  // 只有后台明确拒绝旧租约才判定失效。结果过期、提交超时不能推断会话状态。
+  var invalidLease: Bool {
+    guard serverReply else { return false }
+    switch serviceKeys[message] {
+    case "server.expired", "server.session": return true
+    default: return false
+    }
+  }
   init(_ m: String, policy: Bool = false, serverReply: Bool = false) {
     message = m
     self.policy = policy
@@ -492,15 +542,16 @@ enum RPC {
   static var engine: URL {
     return Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sqlpier")
   }
-  /// Use the bundled, signed transport. No user query, path or password is passed on argv.
+  /// Use the private channel or bundled signed helper. No user query, path or
+  /// password is passed on argv.
   static func call(_ request: Object) throws -> Any {
     try invoke(request, cancellation: nil)
   }
 
-  /// Cancellation is restricted to the short-lived client waiting for
-  /// immutable page or cell bytes. A query, DDL or daemon never enters this path.
+  /// Only immutable reads can cancel their own waiting channel or helper.
+  /// A query, DDL or daemon never enters this path.
   static func readResult(_ request: Object, progress: Progress?) throws -> Any {
-    guard ["cell", "page"].contains(request.str("op")) else {
+    guard ["cell", "page", "resultPage"].contains(request.str("op")) else {
       throw PierError(L("ui.invalid_result"))
     }
     if progress?.isCancelled == true { throw CancellationError() }
@@ -545,29 +596,71 @@ enum RPC {
     return data
   }
 
+  // JSONSerialization 会丢掉字符串开头的 U+FEFF。serde_json 原样输出该字符，
+  // 只对包含它的响应使用保留原文的解码，普通结果页仍走批量解析。
+  private static let marker = Data("\u{feff}".utf8)
+  static func decodeReply(_ bytes: Data) throws -> Object {
+    if bytes.range(of: marker) != nil {
+      return try JSONDecoder().decode([String: ReplyValue].self, from: bytes).mapValues(\.value)
+    }
+    guard let reply = try JSONSerialization.jsonObject(with: bytes) as? Object else {
+      throw PierError(L("ui.invalid_result"))
+    }
+    return reply
+  }
+
+  private struct ReplyValue: Decodable {
+    let value: Any
+    init(from decoder: Decoder) throws {
+      let item = try decoder.singleValueContainer()
+      if item.decodeNil() { value = NSNull() }
+      else if let text = try? item.decode(String.self) { value = text }
+      else if let flag = try? item.decode(Bool.self) { value = flag }
+      else if let n = try? item.decode(Int64.self) { value = NSNumber(value: n) }
+      else if let n = try? item.decode(UInt64.self) { value = NSNumber(value: n) }
+      else if let n = try? item.decode(Double.self) { value = NSNumber(value: n) }
+      else if let list = try? item.decode([ReplyValue].self) { value = list.map(\.value) }
+      else { value = try item.decode([String: ReplyValue].self).mapValues(\.value) }
+    }
+  }
+
   private static func invoke(_ request: Object, cancellation: Progress?, pageBatch: Bool = false)
     throws -> Any
   {
+    let data = try frame(request)
+    // Status must never launch the daemon. Use a fresh one-shot connection
+    // for stop so it always wakes the listener, even with idle channels.
+    let op = request.str("op")
+    if !["status", "stop", "desktopQuit", "receipt"].contains(op) {
+      let payload = pageBatch ? try frame(["op": "pageBatch", "batch": request]) : data
+      if let response = try DesktopChannelPool.shared.exchange(payload, progress: cancellation) {
+        return try checkedReply(response)
+      }
+      // An existing job, catalog or leased session lives in one service only.
+      // A replacement cannot serve its handles, even during cancellation.
+      if !pageBatch, request["job"] == nil, request["catalog"] == nil,
+        request.str("lease").isEmpty, op != "close", op != "reconnect"
+      {
+        try DesktopService.shared.prepare()
+      }
+    }
     let proc = Process()
     let stdin = Pipe()
     let stdout = Pipe()
     let stderr = Pipe()
     proc.executableURL = engine
-    proc.arguments = [pageBatch ? "page-batch" : "rpc"]
+    proc.arguments = [pageBatch ? "page-batch" : "desktop-rpc"]
     proc.standardInput = stdin
     proc.standardOutput = stdout
     proc.standardError = stderr
-    let data = try frame(request)
     try proc.run()
     try stdin.fileHandleForWriting.write(contentsOf: data)
     try stdin.fileHandleForWriting.close()
     let bytes = try readOutput(stdout, client: proc, cancellation: cancellation)
     let err = stderr.fileHandleForReading.readDataToEndOfFile()
     proc.waitUntilExit()
-    guard proc.terminationStatus == 0,
-      let response = try JSONSerialization.jsonObject(with: bytes) as? Object
-    else { throw transportError(err) }
-    return try checkedReply(response)
+    guard proc.terminationStatus == 0 else { throw transportError(err) }
+    return try checkedReply(decodeReply(bytes))
   }
 
   static func transportError(_ stderr: Data) -> PierError {
@@ -592,6 +685,15 @@ enum RPC {
   static func send(_ req: Object, _ completion: @escaping (Result<Any, Error>) -> Void) {
     deliver(req, duringTermination: req.str("op") == "close", completion)
   }
+  static func page(
+    _ request: Object, cancellation: Progress?, _ completion: @escaping (Result<Any, Error>) -> Void
+  ) {
+    guard let cancellation else { send(request, completion); return }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result { try readResult(request, progress: cancellation) }
+      DispatchQueue.main.async { completion(result) }
+    }
+  }
   static func catalog(_ req: Object, _ completion: @escaping (Result<Any, Error>) -> Void) {
     deliver(req, duringTermination: true, completion)
   }
@@ -601,13 +703,20 @@ enum RPC {
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
       let result = Result { try call(req) }
+      let tracked = ["start", "receipt", "close"].contains(req.str("op")) ? req : nil
+      let finish = {
+        if let tracked {
+          (NSApp?.delegate as? App)?.desktopLeases.received(tracked, result)
+        }
+        completion(result)
+      }
       // Termination runs a nested loop. Replies that release jobs and leases
       // must be able to arrive even when terminate(_:) owns the main queue.
       if duringTermination {
-        RunLoop.main.perform(inModes: [.default, .common, .modalPanel]) { completion(result) }
+        RunLoop.main.perform(inModes: [.default, .common, .modalPanel]) { finish() }
         CFRunLoopWakeUp(CFRunLoopGetMain())
       } else {
-        DispatchQueue.main.async { completion(result) }
+        DispatchQueue.main.async { finish() }
       }
     }
   }
@@ -654,7 +763,6 @@ final class Strip: NSScrollView {
   var itemHeight: CGFloat {
     connections ? 28 : closeSelected != nil ? Design.size("tabs", "height", 32) : 30
   }
-  var tabWidth: CGFloat { content.frame.width }
   override init(frame: NSRect) {
     super.init(frame: frame)
     drawsBackground = false
@@ -664,44 +772,56 @@ final class Strip: NSScrollView {
     documentView = content
   }
   required init?(coder: NSCoder) { fatalError() }
-  func populate(_ views: [NSView], selected: Int) {
+  private(set) var buttons = [Button]()
+  private var closers = [Button]()
+
+  func populate(_ views: [Button], selected: Int) {
     content.subviews.forEach { $0.removeFromSuperview() }
+    buttons = views
+    closers.removeAll()
+    for (i, button) in views.enumerated() {
+      button.style = connections ? .connection : .tab
+      button.topIndicator = closeSelected != nil
+      if button.symbol != "circle.fill" { button.iconSize = connections ? 14 : 13 }
+      content.addSubview(button)
+      guard (closeConnection != nil && i < views.count - 1) || (closeSelected != nil && i == selected) else { continue }
+      let close = Button(
+        "", "xmark", tip: L(connections ? "ui.disconnect" : "ui.close_tab"),
+        shortcut: connections ? nil : "ui.close_tab"
+      ) { [weak self] in
+        if let closeConnection = self?.closeConnection { closeConnection(i) }
+        else { self?.closeSelected?() }
+      }
+      close.iconSize = 9
+      close.contentTintColor = Design.muted
+      closers.append(close)
+    }
+    for close in closers { content.addSubview(close) }
+    selectButton(selected, initial: true)
+  }
+
+  /// 结构不变时保留原生控件、快捷键提示及在途进度，只移动当前页的关闭按钮。
+  func selectButton(_ selected: Int, initial: Bool = false) {
     var x: CGFloat = 0
-    var selectedFrame = NSRect.zero
-    for (i, v) in views.enumerated() {
-      let hasClose =
-        (i == selected && closeSelected != nil) || (i < views.count - 1 && closeConnection != nil)
-      let closeWidth: CGFloat = hasClose ? 24 : 0
-      if let b = v as? Button {
-        b.style = connections ? .connection : .tab
-        b.selected = i == selected
-        b.topIndicator = closeSelected != nil
-        b.trailingInset = closeWidth
-        b.font = .systemFont(ofSize: 12, weight: b.selected ? .semibold : .regular)
-        b.setAccessibilityValue(b.selected ? 1 : 0)
-        if b.symbol != "circle.fill" { b.iconSize = connections ? 14 : 13 }
+    let height = itemHeight
+    for (i, button) in buttons.enumerated() {
+      let close: Button?
+      if connections { close = i < closers.count ? closers[i] : nil }
+      else { close = i == selected ? closers.first : nil }
+      var width = button.frame.width
+      if initial || button.selected != (i == selected) {
+        button.selected = i == selected
+        button.trailingInset = close == nil ? 0 : 24
+        button.font = .systemFont(ofSize: 12, weight: button.selected ? .semibold : .regular)
+        button.setAccessibilityValue(button.selected ? 1 : 0)
+        width = min(245, max(30, button.intrinsicContentSize.width + button.trailingInset))
       }
-      let width = min(245, max(30, v.intrinsicContentSize.width + closeWidth))
-      content.addSubview(v)
-      v.box(x, 0, width, itemHeight)
+      button.box(x, 0, width, height)
       x += width
-      if selected == i { selectedFrame = v.frame }
-      if hasClose {
-        let close = Button("", "xmark", tip: L("ui.close_tab")) { [weak self] in
-          if let closeConnection = self?.closeConnection {
-            closeConnection(i)
-          } else {
-            self?.closeSelected?()
-          }
-        }
-        close.iconSize = 9
-        close.contentTintColor = Design.muted
-        close.box(x - closeWidth - 1, floor((itemHeight - 22) / 2), 22, 22)
-        content.addSubview(close)
-      }
+      close?.box(x - 25, floor((height - 22) / 2), 22, 22)
       x += connections ? 4 : 1
     }
-    content.frame.size = NSSize(width: x, height: itemHeight)
-    if !selectedFrame.isEmpty { content.scrollToVisible(selectedFrame) }
+    content.frame.size = NSSize(width: x, height: height)
+    if buttons.indices.contains(selected) { content.scrollToVisible(buttons[selected].frame) }
   }
 }

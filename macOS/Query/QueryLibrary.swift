@@ -3,22 +3,41 @@ import AppKit
 struct SavedQuery: Equatable {
   let title: String
   let sql: String
+  let group: String
+  let record: QueryRecord?
+
+  init(title: String, sql: String, group: String = "", record: QueryRecord? = nil) {
+    self.title = title
+    self.sql = sql
+    self.group = group
+    self.record = record
+  }
 
   func contains(_ search: String) -> Bool {
     search.isEmpty || title.localizedCaseInsensitiveContains(search)
-      || sql.localizedCaseInsensitiveContains(search)
+      || sql.localizedCaseInsensitiveContains(search) || group.localizedCaseInsensitiveContains(search)
   }
 
   static func == (a: Self, b: Self) -> Bool {
-    a.title == b.title && a.sql.utf8.elementsEqual(b.sql.utf8)
+    a.title == b.title && a.group == b.group && a.record?.id == b.record?.id
+      && a.sql.utf8.elementsEqual(b.sql.utf8)
   }
 }
 
-/// Preserve the existing favorites dictionary. Query history is never persisted.
+/// Keep named SQL and group membership separate. A group is optional and
+/// cannot turn a history result into a saved favorite without a user action.
 final class FavoriteStore {
   static let shared = FavoriteStore(previewFolder == nil ? Preferences.storage : nil)
   private let defaults: UserDefaults?
   private var memory = [String: String]()
+  private var memoryGroups = [String: String]()
+  private var assignments: [String: String] {
+    get { defaults?.dictionary(forKey: "favoriteGroups") as? [String: String] ?? memoryGroups }
+    set {
+      if let defaults { defaults.set(newValue, forKey: "favoriteGroups") }
+      else { memoryGroups = newValue }
+    }
+  }
   init(_ defaults: UserDefaults?) { self.defaults = defaults }
 
   private var entries: [String: String] {
@@ -29,26 +48,35 @@ final class FavoriteStore {
   }
 
   var all: [SavedQuery] {
-    entries.map { SavedQuery(title: $0.key, sql: $0.value) }.sorted {
+    let groups = assignments
+    return entries.map { SavedQuery(title: $0.key, sql: $0.value, group: groups[$0.key] ?? "") }.sorted {
       $0.title.localizedStandardCompare($1.title) == .orderedAscending
     }
   }
 
   func change(_ old: SavedQuery?, to new: SavedQuery?) throws {
     var values = entries
+    var groups = assignments
     if let old {
-      guard let current = values[old.title], current.utf8.elementsEqual(old.sql.utf8)
+      guard let current = values[old.title], current.utf8.elementsEqual(old.sql.utf8),
+        (groups[old.title] ?? "") == old.group
       else { throw PierError(L("library.changed")) }
       values[old.title] = nil
+      groups[old.title] = nil
     }
     if let new {
       let title = new.title.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !title.isEmpty, !new.sql.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else { throw PierError(L("library.invalid")) }
       guard values[title] == nil else { throw PierError(L("library.exists")) }
+      let group = new.group.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard group.count <= 64 && group.rangeOfCharacter(from: .controlCharacters) == nil
+      else { throw PierError(L("library.groupHelp")) }
+      groups[title] = group.isEmpty ? nil : group
       values[title] = new.sql
     }
     entries = values
+    assignments = groups
   }
 }
 
@@ -81,7 +109,8 @@ extension MainWindow {
       return nil
     }
     do {
-      try FavoriteStore.shared.change(previous, to: SavedQuery(title: title, sql: body))
+      try FavoriteStore.shared.change(
+        previous, to: SavedQuery(title: title, sql: body, group: previous?.group ?? ""))
       return title
     } catch {
       notice(L("ui.save_failed"), error.localizedDescription)
@@ -120,16 +149,19 @@ final class LibraryCell: NSTableCellView {
   let mark = NSImageView()
   let name = label("", 12, .medium)
   let hint = label("", 11)
+  let detail = label("", 11)
   init() {
     super.init(frame: .zero)
-    add(mark, name, hint)
+    add(mark, name, hint, detail)
+    detail.textColor = Design.muted
     hint.textColor = Design.muted
   }
   required init?(coder: NSCoder) { fatalError() }
   override func layout() {
     super.layout()
-    mark.box(9, 23, 14, 14)
-    name.box(30, 21, bounds.width - 38, 18)
+    mark.box(9, bounds.height - 21, 14, 14)
+    name.box(30, bounds.height - 23, bounds.width - 38, 18)
+    detail.box(30, bounds.height - 40, bounds.width - 38, 16)
     hint.box(30, 4, bounds.width - 38, 16)
   }
   override var backgroundStyle: NSView.BackgroundStyle {
@@ -157,6 +189,7 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     summary = label("", InterfaceType.caption), note = label("", 11),
     empty = label("", 13, .medium)
   let search = NSSearchField()
+  private let filters = QueryLibraryFilters(frame: .zero)
   let section = NSSegmentedControl(
     labels: [L("library.favorites"), L("library.history")],
     trackingMode: .selectOne, target: nil, action: nil)
@@ -239,9 +272,16 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     empty.alignment = .center
     for value in [summary, note, empty] { value.textColor = Design.muted }
     for button in [done, insertButton, openButton] { button.bezelStyle = .rounded }
-    done.keyEquivalent = "\u{1b}"
-    (preferInsert ? insertButton : openButton).keyEquivalent = "\r"
-    top.add(section, search, add, rename, trash, reload)
+    done.useLocalKey("\u{1b}")
+    done.refreshLocalHint(Chord("w", .command))
+    reload.localHint(Chord("r", .command))
+    (preferInsert ? insertButton : openButton).useLocalKey("\r")
+    insertButton.refreshLocalHint(Chord("\r", .command))
+    filters.changed = { [weak self] in self?.filter() }
+    filters.moveTo = { [weak self] group in self?.moveFavorite(to: group) }
+    top.add(section, search, add, rename, trash, reload, filters)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(archiveChanged(_:)), name: QueryArchive.changed, object: nil)
     header.add(caption, summary, copy)
     bottom.add(note, done, insertButton, openButton)
     root.add(rows, divider, preview, empty, top, header, bottom)
@@ -254,22 +294,27 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let width = root.bounds.width
     let height = root.bounds.height
     let left = min(370, max(255, (width * 0.335).rounded()))
-    top.box(0, height - 48, width, 48)
-    section.box(12, 10, 212, 28)
-    for (i, b) in [add, rename, trash, reload].enumerated() {
-      b.box(width - 145 + CGFloat(i) * 33, 10, 30, 29)
+    top.box(0, height - 84, width, 84)
+    section.box(12, 46, 212, 28)
+    filters.box(13, 8, width - 26, 28)
+    rename.isHidden = history
+    trash.isHidden = history
+    let actions = history ? [add, reload] : [add, rename, trash, reload]
+    let start = width - 13 - CGFloat(actions.count) * 33
+    for (i, b) in actions.enumerated() {
+      b.box(start + CGFloat(i) * 33, 46, 30, 29)
     }
-    search.box(238, 11, width - 395, 26)
-    rows.box(0, 48, left, height - 96)
+    search.box(238, 47, start - 250, 26)
+    rows.box(0, 48, left, height - 132)
     list.tableColumns.first?.width = rows.contentSize.width
-    divider.box(left, 48, 1, height - 96)
+    divider.box(left, 48, 1, height - 132)
     let right = width - left - 1
-    header.box(left + 1, height - 87, right, 39)
+    header.box(left + 1, height - 123, right, 39)
     caption.box(13, 10, right - 196, 19)
     summary.box(right - 182, 11, 142, 16)
     summary.alignment = .right
     copy.box(right - 37, 6, 29, 28)
-    preview.box(left + 1, 48, right, height - 135)
+    preview.box(left + 1, 48, right, height - 171)
     sql.frame.size = NSSize(
       width: preview.contentSize.width, height: max(preview.contentSize.height, sql.frame.height))
     empty.box(left + 13, (height - 32) / 2, right - 26, 20)
@@ -288,20 +333,38 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   func refresh(prefer: String? = nil) {
     guard let tab else { return close() }
     let preferred = prefer ?? selected?.title
-    all =
-      history
-      ? tab.history.enumerated().map {
-        SavedQuery(title: "\($0.offset+1)  ·  \(tab.caption)", sql: $0.element)
-      }
-      : FavoriteStore.shared.all
-    note.stringValue = L(history ? "library.historyHint" : "ui.stores_sql_text_locally_do_not")
+    let archive = QueryArchive.shared
+    if history {
+      let records = tab.timeline.merged(
+        with: archive.records, connection: tab.profile.str("id"), revision: tab.profile.num("revision"))
+      all = records.map { SavedQuery(title: $0.title, sql: $0.sql, record: $0) }
+      note.stringValue = L(archive.enabled ? "history.savedHint" : "library.historyHint")
+      search.placeholderString = L("history.find")
+    } else {
+      all = FavoriteStore.shared.all
+      note.stringValue = L("ui.stores_sql_text_locally_do_not")
+      search.placeholderString = L("library.find")
+    }
+    search.setAccessibilityLabel(search.placeholderString)
+    search.localHint(Chord("f", .command), title: search.placeholderString)
+    list.rowHeight = history ? 61 : 44
+    filters.configure(history: history, queries: all, canIncludeArchive: archive.enabled)
+    layout()
     note.toolTip = note.stringValue
     filter(prefer: preferred)
   }
-  func controlTextDidChange(_ obj: Notification) { filter(prefer: selected?.title) }
+  @objc private func archiveChanged(_ notification: Notification) {
+    if history { refresh() }
+  }
+  func controlTextDidChange(_ obj: Notification) {
+    if let text = search.currentEditor() as? NSTextView, text.hasMarkedText() { return }
+    filter(prefer: selected?.title)
+  }
   func filter(prefer: String? = nil) {
     let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    items = all.filter { $0.contains(query) }
+    let now = Date()
+    let ids = Set(tab?.timeline.entries.map(\.id) ?? [])
+    items = all.filter { filters.accepts($0, now: now, tab: ids) && $0.contains(query) }
     list.reloadData()
     if items.isEmpty {
       list.deselectAll(nil)
@@ -325,12 +388,23 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let view = tableView.makeView(withIdentifier: id, owner: self) as? LibraryCell ?? LibraryCell()
     view.identifier = id
     let item = items[row]
-    view.name.stringValue = item.title
+    view.detail.isHidden = item.record == nil
+    if let record = item.record {
+      view.name.stringValue = record.statusTitle
+      let stamp = record.date.formatted(date: .numeric, time: .standard)
+      view.detail.stringValue = record.database.isEmpty ? stamp : record.database + " · " + stamp
+    } else {
+      view.name.stringValue = item.group.isEmpty ? item.title : item.group + "  /  " + item.title
+    }
     view.hint.stringValue = String(item.sql.prefix(180)).split(whereSeparator: \.isWhitespace)
       .joined(separator: " ")
     view.mark.image = NSImage(
       systemSymbolName: history ? "clock" : "star.fill", accessibilityDescription: nil)
-    view.mark.contentTintColor = history ? Design.accent : .systemOrange
+    switch item.record?.state {
+    case .failed: view.mark.contentTintColor = .systemRed
+    case .partial, .unknown: view.mark.contentTintColor = .systemOrange
+    default: view.mark.contentTintColor = history ? Design.accent : .systemOrange
+    }
     view.toolTip = item.title
     return view
   }
@@ -339,6 +413,7 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let entry = selected
     let enabled = entry != nil
     for b in [rename, trash] { b.isEnabled = enabled && !history }
+    filters.canMove = enabled && !history
     add.isEnabled = history ? enabled : tab?.editor.string.isEmpty == false
     add.toolTip = L(history ? "library.pin" : "library.add")
     add.setAccessibilityLabel(add.toolTip)
@@ -350,8 +425,8 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       !search.stringValue.isEmpty
         ? "library.empty" : (history ? "library.noHistory" : "library.noSaved"))
     preview.isHidden = !enabled
-    caption.stringValue = entry?.title ?? L("library.title")
-    caption.toolTip = caption.stringValue
+    caption.stringValue = entry?.record?.statusTitle ?? entry?.title ?? L("library.title")
+    caption.toolTip = entry?.title
     let body = entry?.sql ?? ""
     if !sql.string.utf8.elementsEqual(body.utf8) {
       sql.string = body
@@ -372,8 +447,19 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       return
     }
     section.selectedSegment = 0
+    filters.selectGroup(nil)
     search.stringValue = ""
     refresh(prefer: name)
+  }
+  private func moveFavorite(to group: String) {
+    guard !history, let item = currentItem(), item.group != group else { return }
+    do {
+      try FavoriteStore.shared.change(
+        item, to: SavedQuery(title: item.title, sql: item.sql, group: group))
+      filters.selectGroup(group)
+      search.stringValue = ""
+      refresh(prefer: item.title)
+    } catch { notice(L("ui.save_failed"), error.localizedDescription) }
   }
   private func renameFavorite() {
     guard !history, let item = selected else { return }
@@ -390,7 +476,8 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard name != item.title else { return }
         do {
-          try FavoriteStore.shared.change(item, to: SavedQuery(title: name, sql: item.sql))
+          try FavoriteStore.shared.change(
+            item, to: SavedQuery(title: name, sql: item.sql, group: item.group))
           self.search.stringValue = ""
           self.refresh(prefer: name)
         } catch { notice(L("ui.save_failed"), error.localizedDescription) }
@@ -412,6 +499,12 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   }
   private func currentItem() -> SavedQuery? {
     guard let item = selected else { return nil }
+    if history, let record = item.record, let tab {
+      guard tab.timeline.entries.contains(where: { $0.id == record.id })
+        || (record.belongs(to: tab.profile.str("id"), revision: tab.profile.num("revision"))
+          && QueryArchive.shared.records.contains(where: { $0.id == record.id }))
+      else { refresh(); return nil }
+    }
     guard history || FavoriteStore.shared.all.contains(item) else {
       refresh()
       notice(L("library.changed"))
@@ -441,16 +534,15 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 /// Dynamic titles are taken from the store only when the user opens the menu.
 /// A stale item must not insert a different query after a rename or edit.
 final class FavoriteCommands: NSObject, NSMenuDelegate {
-  weak var menu: NSMenu?
   private var dynamic = [NSMenuItem]()
-  func menuNeedsUpdate(_ menu: NSMenu) { reload() }
-  func reload() {
-    guard let menu else { return }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
     for item in dynamic where item.menu === menu { menu.removeItem(item) }
     dynamic = []
     let contents = FavoriteStore.shared.all
     guard !contents.isEmpty else { return }
     dynamic.append(.separator())
+    var groups = [String: NSMenu]()
     for value in contents {
       let item = CommandItem(value.title) {
         guard let ws = (NSApp.delegate as? App)?.current?.active else { return }
@@ -462,7 +554,19 @@ final class FavoriteCommands: NSObject, NSMenuDelegate {
       }
       item.image = NSImage(systemSymbolName: "star", accessibilityDescription: nil)
       item.available = { (NSApp.delegate as? App)?.current?.active != nil }
-      dynamic.append(item)
+      if value.group.isEmpty {
+        dynamic.append(item)
+      } else {
+        if groups[value.group] == nil {
+          let header = NSMenuItem(title: value.group, action: nil, keyEquivalent: "")
+          header.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+          let child = NSMenu(title: value.group)
+          header.submenu = child
+          groups[value.group] = child
+          dynamic.append(header)
+        }
+        groups[value.group]?.addItem(item)
+      }
     }
     for item in dynamic { menu.addItem(item) }
   }

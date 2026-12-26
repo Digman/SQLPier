@@ -227,11 +227,16 @@ struct TransferSelection {
   private(set) var visible: [Int]
   private let insertable: Set<Int>
   let candidates: Set<Int>
+  let editable: Set<Int>
+  private(set) var editExisting = false
+  private var matched = Set<Int>()
+  var updating: Set<Int> { editExisting ? editable : [] }
+  var updateCount: Int { chosen.intersection(updating).count }
   private(set) var syncable = Set<Int>()
   var selectableVisible: [Int] { visible.filter(canSelect) }
   var syncCount: Int { chosen.intersection(syncable).count }
 
-  init(_ rows: [Object], layout: FavoriteFolders, exporting: Bool, ace: Bool = false) {
+  init(_ rows: [Object], layout: FavoriteFolders, exporting: Bool, ace: Bool = false, allowUpdates: Bool = false) {
     self.rows = rows
     let names = Dictionary(uniqueKeysWithValues: layout.folders.map { ($0.id, $0.name) })
     var byFolder = [String: [String]]()
@@ -251,6 +256,15 @@ struct TransferSelection {
     }
     chosen = Set(rows.indices.filter { exporting || !rows[$0].flag("duplicate") })
     insertable = ace && !exporting ? chosen : Set(rows.indices)
+    editable = Set(rows.indices.filter { i in
+      let row = rows[i]
+      guard !exporting, allowUpdates, row.flag("duplicate"), !row.str("updateID").isEmpty,
+        !row.str("updateName").isEmpty, let value = row["updateViewRevision"] as? Int,
+        row["updateRevision"] is Int, row["updateAccessRevision"] is Int,
+        row["updateReadonly"] is Bool, row["updateMCP"] is Bool, row["updateRemember"] is Bool,
+        value >= 0, value < Int.max, let fields = row["updateFields"] as? [String] else { return false }
+      return !fields.isEmpty && fields.allSatisfy { ["name", "mode", "folder"].contains($0) }
+    })
     candidates = Set(
       rows.indices.filter {
         let row = rows[$0]
@@ -259,11 +273,23 @@ struct TransferSelection {
       })
     visible = Array(rows.indices)
     searchable = rows.map { row in
-      (["name", "database", "host", "sqlite", "user", "ssh"].map { row.str($0) }
+      (["name", "database", "host", "sqlite", "user", "ssh", "updateName"].map { row.str($0) }
         + (row["databases"] as? [String] ?? []))
         .joined(separator: " ")
     }
   }
+  static func preserved(_ actual: Object, against expected: Object) -> Bool {
+    guard actual["readonly"] is Bool, actual["mcp"] is Bool, actual["remember"] is Bool,
+      let revision = actual["revision"] as? Int, let access = actual["accessRevision"] as? Int else {
+      return false
+    }
+    return revision == expected["updateRevision"] as? Int
+      && access == expected["updateAccessRevision"] as? Int
+      && actual.flag("readonly") == expected["updateReadonly"] as? Bool
+      && actual.flag("remember") == expected["updateRemember"] as? Bool
+      && actual.flag("mcp") == expected["updateMCP"] as? Bool
+  }
+
   mutating func filter(_ text: String, under parent: [String]) {
     let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
     visible = rows.indices.filter { index in
@@ -273,14 +299,26 @@ struct TransferSelection {
     }
   }
   func canSelect(_ index: Int) -> Bool {
-    insertable.contains(index) || syncable.contains(index)
+    if editExisting && rows.indices.contains(index) && rows[index].flag("duplicate") {
+      return editable.contains(index)
+    }
+    return insertable.contains(index) || syncable.contains(index)
+  }
+
+  /// Switching duplicate actions must never repurpose a previous selection.
+  mutating func setUpdateMode(_ on: Bool) {
+    guard on != editExisting else { return }
+    chosen = chosen.filter { !rows[$0].flag("duplicate") }
+    editExisting = on
+    syncable = on ? [] : matched
   }
 
   /// Opt-in selects eligible duplicates in the current filter only. Never turn
   /// a password-only selection into an insertion when switching the option off.
   mutating func setMatches(_ matches: [Int: AceCredential]) {
     chosen.subtract(syncable)
-    syncable = candidates.intersection(matches.keys)
+    matched = candidates.intersection(matches.keys)
+    syncable = editExisting ? [] : matched
     chosen.formUnion(syncable.intersection(visible))
   }
 
@@ -299,6 +337,7 @@ struct TransferSelection {
 struct TransferBatch {
   var indices = [Int]()
   var sync = [Object]()
+  var updates = [Object]()
   var credentials = [Object]()
   var missing = 0
 
@@ -309,7 +348,7 @@ struct TransferBatch {
     read: (AceCredential) throws -> String? = { try $0.read() }
   ) throws {
     let ordered = selection.chosen.sorted()
-    let lookups = ordered.filter { matches[$0] != nil }
+    let lookups = ordered.filter { matches[$0] != nil && !selection.updating.contains($0) }
     if !lookups.isEmpty {
       guard let original else { throw PierError(L("transfer.stale")) }
       let fresh = source.matchedCredentials(from: try reload(original))
@@ -319,6 +358,11 @@ struct TransferBatch {
     }
     for index in ordered {
       let row = selection.rows[index]
+      if selection.updating.contains(index) {
+        updates.append(["index": index, "id": row.str("updateID"),
+          "viewRevision": row.num("updateViewRevision")])
+        continue
+      }
       let update = selection.syncable.contains(index)
       guard !source.isAce || !row.flag("duplicate") || update else {
         throw PierError(L("transfer.stale"))

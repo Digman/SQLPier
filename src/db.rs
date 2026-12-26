@@ -15,7 +15,7 @@ use std::{
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -79,6 +79,11 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    // ':' is excluded from persistent connection and folder identifiers.
+    pub(crate) fn is_live(&self) -> bool {
+        self.id.contains(':')
+    }
+
     pub fn demo() -> Self {
         Self {
             id: "demo".into(),
@@ -143,10 +148,6 @@ impl Profile {
                 !self.name.trim().is_empty() && path.is_absolute() && !self.sqlite.contains('\0'),
                 "请选择现有 SQLite 文件"
             );
-            ensure!(
-                self.environment != "Production" || self.readonly,
-                "生产库仅只读"
-            );
             return Ok(());
         }
         ensure!(
@@ -173,10 +174,6 @@ impl Profile {
             "当前版本支持直连 TLS 或 SSH 隧道，请勿同时使用"
         );
         ensure!(self.tls || self.ca.is_empty(), "CA 需要 TLS");
-        ensure!(
-            self.environment != "Production" || self.readonly,
-            "生产连接须设置为只读"
-        );
         Ok(())
     }
 }
@@ -262,6 +259,9 @@ struct Server {
     session_lost: bool,
     profile_read_only: bool,
     forced_read_only: bool,
+    pending_transaction: bool,
+    /// 仅当最后下发的是用户命令时，下一条语句才能读取它的会话诊断。
+    diagnostics_ready: bool,
 }
 
 impl Server {
@@ -305,7 +305,10 @@ enum Backend {
     My(Box<Server>),
     Sample(Connection),
 }
-pub struct Link(Backend);
+pub struct Link {
+    backend: Backend,
+    usage: LinkUse,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkUse {
@@ -313,14 +316,21 @@ pub(crate) enum LinkUse {
     OneShot,
     /// Interactive queries and catalog scans support remote cancellation.
     Session,
+    /// 只执行服务构造的短元数据语句；保留服务器身份核验，禁止交互式执行。
+    Metadata,
+    /// Only a transient desktop job executing a complete fixed report.
+    Report,
     /// MCP reads additionally require the restricted SQLite access mode.
     Mcp,
 }
 
 pub struct Job {
     pub store: Mutex<Store>,
+    published: Condvar,
     pub cancel: Arc<AtomicBool>,
+    local_cancel_only: AtomicBool,
     active: Mutex<Option<(Opts, u32, Option<Identity>)>>,
+    desktop_stop: OnceLock<Result<(), String>>,
     pub profile: String,
     pub session: String,
 }
@@ -335,22 +345,55 @@ impl Job {
     pub fn new(profile: String, session: String, limit: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             store: Mutex::new(Store::new(limit)?),
+            published: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
+            local_cancel_only: AtomicBool::new(false),
             active: Mutex::new(None),
+            desktop_stop: OnceLock::new(),
             profile,
             session,
         }))
     }
+    /// 旧凭据不再允许新建控制连接。换密时持有收藏锁，不能等待已在执行的网络取消。
+    pub(crate) fn cancel_with_expired_credentials(&self) {
+        self.local_cancel_only.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+    }
+
     pub fn stop(&self) -> Result<()> {
-        self.stop_with(|opts, id, expected| {
-            let mut ctl = Conn::new(opts.clone()).context("取消请求未送达")?;
-            ensure!(
-                identity(&mut ctl)?.as_ref() == Some(expected),
-                "Database identity mismatch, cancellation not confirmed"
-            );
-            ctl.query_drop(format!("KILL QUERY {id}"))
-                .context("服务器未确认取消")
-        })
+        self.stop_with(|opts, id, expected| Self::interrupt(opts.clone(), id, expected))
+    }
+
+    /// 同一桌面任务的重复请求共用首次结果。控制连接异常也不重发 KILL。
+    pub(crate) fn stop_desktop(&self) -> Result<()> {
+        self.desktop_stop
+            .get_or_init(|| {
+                self.stop_with(|opts, id, expected| {
+                    Self::interrupt(Self::control_options(opts), id, expected)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn control_options(opts: &Opts) -> Opts {
+        let timeout = Some(Duration::from_secs(3));
+        OptsBuilder::from_opts(opts.clone())
+            .tcp_connect_timeout(timeout)
+            .read_timeout(timeout)
+            .write_timeout(timeout)
+            .into()
+    }
+
+    fn interrupt(opts: Opts, id: u32, expected: &Identity) -> Result<()> {
+        let mut ctl = Conn::new(opts).context("取消请求未送达")?;
+        ensure!(
+            identity(&mut ctl)?.as_ref() == Some(expected),
+            "Database identity mismatch, cancellation not confirmed"
+        );
+        ctl.query_drop(format!("KILL QUERY {id}"))
+            .context("服务器未确认取消")
     }
 
     fn stop_with(&self, send: impl FnOnce(&Opts, u32, &Identity) -> Result<()>) -> Result<()> {
@@ -359,6 +402,10 @@ impl Job {
         let Some((opts, id, expected)) = &*guard else {
             return Ok(());
         };
+        // 等待 active 期间凭据可能已失效。普通撤权同样置 cancel，但仍应允许远程停止。
+        if self.local_cancel_only.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let expected = expected
             .as_ref()
             .context("服务器标识不完整，未发送远程取消请求")?;
@@ -377,6 +424,35 @@ impl Job {
         ActiveQuery(self)
     }
 
+    /// Wait only for the first published rows or completion. Subsequent
+    /// batches update the desktop at most once per bounded waiting window.
+    pub(crate) fn wait_page(&self, elapsed: Duration, observed: usize) {
+        let store = self.store.lock().unwrap();
+        let _wait = self
+            .published
+            .wait_timeout_while(store, elapsed, |s| {
+                !s.finished && (observed != 0 || s.total == 0)
+            })
+            .unwrap();
+    }
+
+    /// 仅将确实被驱动中断的任务标记为已停止。取消与自然完成竞争时保留真实结果。
+    pub(crate) fn finish_desktop_query(&self, result: Result<()>) {
+        self.done(result.err().map(|error| {
+            let interrupted = matches!(error.downcast_ref::<mysql::Error>(),
+                Some(mysql::Error::MySqlError(e)) if e.code == 1317)
+                || error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code)
+                    == Some(rusqlite::ErrorCode::OperationInterrupted);
+            if interrupted && self.cancel.load(Ordering::Acquire) {
+                "查询已中断，写入结果须回读".to_owned()
+            } else {
+                format!("{error:#}")
+            }
+        }));
+    }
+
     pub fn done(&self, err: Option<String>) {
         let mut s = self.store.lock().unwrap();
         s.finished = true;
@@ -389,6 +465,7 @@ impl Job {
             }
         });
         s.touched = Instant::now();
+        self.published.notify_all();
     }
 }
 enum CellKind {
@@ -398,16 +475,95 @@ enum CellKind {
 }
 struct Batch<'a> {
     job: &'a Job,
+    store: &'a Mutex<Store>,
     rows: Vec<Row>,
     binary: Vec<BinaryMark>,
     sqlite_types: Vec<String>,
     size: usize,
     inline_limit: usize,
-    last: Instant,
+    first_row: Option<Instant>,
 }
-impl Batch<'_> {
+impl<'a> Batch<'a> {
+    fn new(job: &'a Job) -> Self {
+        Self {
+            job,
+            store: &job.store,
+            rows: vec![],
+            binary: vec![],
+            sqlite_types: vec![],
+            size: 0,
+            inline_limit: usize::MAX,
+            first_row: None,
+        }
+    }
+
+    fn mysql(&mut self, conn: &mut Conn, sql: &str, mut report: Option<&mut Report>) -> Result<()> {
+        let mut res = conn.query_iter(sql)?;
+        let mut failure = None;
+        while let Some(mut set) = res.iter() {
+            if failure.is_none() {
+                failure = self.mysql_set(&mut set, report.as_deref_mut()).err();
+            }
+            // 驱动的 Drop 会吞掉余包错误。本地缓存失败后不再发布行，但仍要核对
+            // 当前结果和后续语句的回执，保留首错并让外层识别断线。
+            if let Some(first) = &failure {
+                for row in set {
+                    if let Err(error) = row
+                        && error.is_connectivity_error()
+                    {
+                        return Err(anyhow::Error::new(error).context(first.to_string()));
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn mysql_set(
+        &mut self,
+        set: &mut mysql::ResultSet<'_, '_, '_, '_, mysql::Text>,
+        mut report: Option<&mut Report>,
+    ) -> Result<()> {
+        let binary: Vec<bool> = set.columns().as_ref().iter().map(binary_column).collect();
+        let names = set
+            .columns()
+            .as_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        self.begin(names, set.affected_rows())?;
+        for row in set {
+            let row = row?;
+            if let Some(stats) = report.as_mut() {
+                stats.first_row();
+            }
+            let row = row
+                .unwrap()
+                .into_iter()
+                .enumerate()
+                .map(|(column, v)| {
+                    Ok(match v {
+                        Value::NULL => None,
+                        Value::Bytes(v) => Some(self.cell(
+                            column,
+                            &v,
+                            if binary[column] {
+                                CellKind::MysqlBinary
+                            } else {
+                                CellKind::Text
+                            },
+                        )?),
+                        v => Some(v.as_sql(false)),
+                    })
+                })
+                .collect::<Result<_>>()?;
+            self.add(row)?;
+        }
+        self.flush()
+    }
+
     fn begin(&mut self, columns: Vec<String>, affected: u64) -> Result<()> {
-        let mut store = self.job.store.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
         self.inline_limit = store.inline_limit(columns.len());
         store.begin(columns, affected)
     }
@@ -426,8 +582,7 @@ impl Batch<'_> {
                 }
                 CellKind::Text => CellFormat::Text,
             };
-            self.job
-                .store
+            self.store
                 .lock()
                 .unwrap()
                 .stage_cell(self.rows.len(), col, data, format)?;
@@ -459,9 +614,11 @@ impl Batch<'_> {
         ensure!(n <= 4 << 20, "行超过 4 MiB，请使用投影或 SUBSTRING 查询");
         self.size += n;
         self.rows.push(row);
+        // 首行之前的执行和网络等待不属于本批的累积时间，不能把首行单独切成一页。
+        let first = self.first_row.get_or_insert_with(Instant::now);
         if self.rows.len() >= 250
             || self.size >= 256 * 1024
-            || self.last.elapsed().as_millis() >= 100
+            || first.elapsed() >= Duration::from_millis(100)
         {
             self.flush()?
         }
@@ -469,13 +626,24 @@ impl Batch<'_> {
     }
     fn flush(&mut self) -> Result<()> {
         self.size = 0;
-        self.last = Instant::now();
-        self.job.store.lock().unwrap().push_marked(
+        self.first_row = None;
+        let mut store = self.store.lock().unwrap();
+        let first = store.total == 0;
+        store.push_marked(
             std::mem::take(&mut self.rows),
             std::mem::take(&mut self.binary),
             std::mem::take(&mut self.sqlite_types),
-        )
+        )?;
+        if first && store.total > 0 {
+            self.job.published.notify_all();
+        }
+        Ok(())
     }
+}
+fn connection_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<mysql::Error>()
+        .is_some_and(mysql::Error::is_connectivity_error)
 }
 fn binary_column(column: &mysql::Column) -> bool {
     use mysql::consts::ColumnType::*;
@@ -498,7 +666,7 @@ impl Link {
         job: &Job,
         read: impl FnOnce(&mut Conn, Option<&Identity>) -> Result<T>,
     ) -> Result<T> {
-        let Backend::My(server) = &mut self.0 else {
+        let Backend::My(server) = &mut self.backend else {
             bail!("Invalid catalog engine")
         };
         ensure!(server.profile_read_only, "Invalid catalog connection");
@@ -508,17 +676,111 @@ impl Link {
         read(&mut server.conn, server.identity.as_ref())
     }
 
+    /// Replacing a live profile must not roll back an unreviewed transaction.
+    /// A failed or interrupted write has no trustworthy final status.
+    pub(crate) fn can_reconnect(&self) -> bool {
+        match &self.backend {
+            Backend::Sample(conn) => conn.is_autocommit(),
+            Backend::My(server) => !server.pending_transaction && !server.session_lost,
+        }
+    }
+    /// 租约已由服务校验；连接在整个调用期间由当前标签独占。断线后不重连、不重放。
+    pub(crate) fn execute_desktop(
+        &mut self,
+        sql: &str,
+        database: &str,
+        readonly: bool,
+        job: &Job,
+        collect: bool,
+        editor: bool,
+    ) -> Result<()> {
+        let interactive = editor && !readonly && self.usage == LinkUse::Session;
+        let result = (|| {
+            if let Backend::My(server) = &mut self.backend {
+                let ready = std::mem::take(&mut server.diagnostics_ready);
+                if interactive && let Some(command) = policy::session_diagnostic(sql) {
+                    ensure!(
+                        ready
+                            && !server.profile_read_only
+                            && !server.forced_read_only
+                            && !server.session_lost,
+                        "Previous statement diagnostics unavailable"
+                    );
+                    return self.previous_diagnostic(command, database, job);
+                }
+            }
+            // USE 改变目标后，只允许单独的 ROLLBACK 释放原事务，不能提交到不同的库。
+            let statement = sql.trim();
+            let command = statement.strip_suffix(';').unwrap_or(statement).trim_end();
+            if (readonly || !command.eq_ignore_ascii_case("ROLLBACK"))
+                && self.check_database(database)?
+                && !readonly
+            {
+                job.store.lock().unwrap().manual_commit = true;
+            }
+            self.execute(sql, readonly, job, collect)
+        })();
+        if let Backend::My(server) = &mut self.backend {
+            server.session_lost |= result.as_ref().is_err_and(connection_error);
+            server.diagnostics_ready &= interactive && !server.session_lost;
+            if server.session_lost {
+                job.store.lock().unwrap().session_lost = true;
+            }
+        }
+        result
+    }
+
+    /// 先在原会话读取固定诊断，再核对当前库。临时结果只在校验成功后发布，
+    /// 不让 SELECT DATABASE()、模式切换或性能采样覆盖上一条语句的诊断。
+    fn previous_diagnostic(&mut self, command: &str, database: &str, job: &Job) -> Result<()> {
+        let Backend::My(server) = &mut self.backend else {
+            bail!("Previous statement diagnostics unavailable");
+        };
+        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+        // 保持原任务的取消身份与行编码，只将缓存写入独立的受限 Store。
+        let staged = Mutex::new(Store::new(50_000)?);
+        {
+            let _active = job.activate(server);
+            let mut batch = Batch {
+                store: &staged,
+                ..Batch::new(job)
+            };
+            batch.mysql(&mut server.conn, command, None)?;
+        }
+        let mut staged = staged.into_inner().unwrap();
+        ensure!(!staged.clipped, "结果超出缓存上限，请缩小查询范围");
+        let flags = server.conn.last_status_flags();
+        staged.manual_commit = self.check_database(database)?;
+        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+        if let Some(flags) = flags {
+            staged.set_mysql_status(flags);
+        }
+        let mut store = job.store.lock().unwrap();
+        staged.started = store.started;
+        *store = staged;
+        Ok(())
+    }
+
     /// Detect an earlier USE or mismatched tab context before dispatching user SQL.
     /// Return whether the session was in manual commit mode before dispatch.
     /// This is a hint for closing the tab, not an active transaction indicator.
     pub fn check_database(&mut self, expected: &str) -> Result<bool> {
-        if let Backend::My(server) = &mut self.0 {
+        if let Backend::My(server) = &mut self.backend {
             ensure!(!server.session_lost, "Session lost. Open a new query tab.");
-            let (actual, autocommit): (Option<String>, u8) = server
+            // 必须读到 EOF。只取首行会在驱动丢弃余包时吞掉断线错误。
+            let mut result = server
                 .conn
-                .query_first_opt("SELECT DATABASE(), @@SESSION.autocommit")?
-                .context("Missing session information")?
+                .query_iter("SELECT DATABASE(), @@SESSION.autocommit")?;
+            let row = result
+                .next()
+                .transpose()?
+                .context("Missing session information")?;
+            let (actual, autocommit): (Option<String>, u8) = mysql::from_row_opt(row)
                 .map_err(|_| anyhow::anyhow!("Invalid session information"))?;
+            ensure!(
+                result.next().transpose()?.is_none(),
+                "Invalid session information"
+            );
             ensure!(
                 actual.unwrap_or_default() == expected,
                 "Database changed. Verify the current database and open a new tab."
@@ -528,18 +790,31 @@ impl Link {
         Ok(false)
     }
 
-    fn protect_sqlite(conn: &mut Connection, mcp: bool) -> Result<()> {
+    fn protect_sqlite(conn: &mut Connection, usage: LinkUse) -> Result<()> {
         conn.authorizer(Some(move |a: AuthContext<'_>| match a.action {
             AuthAction::Pragma {
                 pragma_name: "table_info" | "index_list" | "foreign_key_list" | "index_info",
                 ..
             } => Authorization::Allow,
             AuthAction::Pragma {
-                pragma_name: "table_xinfo",
+                pragma_name: "table_xinfo" | "index_xinfo",
                 ..
-            } if !mcp => Authorization::Allow,
+            } if usage != LinkUse::Mcp => Authorization::Allow,
+            AuthAction::Pragma {
+                pragma_name: "database_list" | "compile_options",
+                pragma_value: None,
+            } if usage == LinkUse::Report => Authorization::Allow,
+            // Table-valued PRAGMAs can be referenced without parentheses.
             AuthAction::Read { table_name, .. }
-                if mcp && table_name.eq_ignore_ascii_case("pragma_table_xinfo") =>
+                if usage == LinkUse::Mcp
+                    && [
+                        "pragma_table_xinfo",
+                        "pragma_index_xinfo",
+                        "pragma_database_list",
+                        "pragma_compile_options",
+                    ]
+                    .iter()
+                    .any(|name| table_name.eq_ignore_ascii_case(name)) =>
             {
                 Authorization::Deny
             }
@@ -572,8 +847,11 @@ impl Link {
             conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
                 row.get::<_, i64>(0)
             })?;
-            Self::protect_sqlite(&mut conn, mcp)?;
-            return Ok(Self(Backend::Sample(conn)));
+            Self::protect_sqlite(&mut conn, usage)?;
+            return Ok(Self {
+                backend: Backend::Sample(conn),
+                usage,
+            });
         }
         if p.id == "demo" {
             let mut conn = Connection::open_in_memory()?;
@@ -583,8 +861,11 @@ impl Link {
         WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1250)
         INSERT INTO orders SELECT 10240+x,name,city,round((x*73%91000)/100.0,2),CASE x%4 WHEN 1 THEN 'Pending' WHEN 2 THEN 'Refunded' ELSE 'Paid' END, '{"source":"store","verified":true}' FROM n JOIN customers ON customers.id=1+(x-1)%4;
         CREATE VIEW sales AS SELECT region,count(*) AS orders,round(sum(amount),2) AS revenue FROM orders GROUP BY region;"#)?;
-            Self::protect_sqlite(&mut conn, mcp)?;
-            return Ok(Self(Backend::Sample(conn)));
+            Self::protect_sqlite(&mut conn, usage)?;
+            return Ok(Self {
+                backend: Backend::Sample(conn),
+                usage,
+            });
         }
         p.check()?;
         // Keep a failing driver initialization local to this connection, including
@@ -612,7 +893,12 @@ impl Link {
             .local_infile_handler(Some(LocalInfileHandler::new(|_, _| {
                 Err(std::io::Error::other("LOCAL INFILE disabled"))
             })));
-        if !p.database.is_empty() {
+        if usage == LinkUse::Metadata {
+            // 固定短请求、同步结果至多 4 MiB。仅设置客户端包上限，省去探测服务器变量的往返。
+            b = b.max_allowed_packet(Some(12 << 20));
+        }
+        // 元数据语句始终使用已核准的全限定名称，不能依赖原默认库仍可访问。
+        if usage != LinkUse::Metadata && !p.database.is_empty() {
             b = b.db_name(Some(&p.database))
         }
         if p.tls {
@@ -625,20 +911,95 @@ impl Link {
         let opts: Opts = b.into();
         let mut conn = Conn::new(opts.clone()).context("连接失败")?;
         conn.query_drop("SET NAMES utf8mb4")?;
-        Ok(Self(Backend::My(Box::new(Server {
-            identity: if usage == LinkUse::OneShot {
-                None
-            } else {
-                identity(&mut conn)?
-            },
-            conn,
-            opts,
-            _tunnel: tunnel,
-            session_lost: false,
-            profile_read_only: p.readonly,
-            forced_read_only: false,
-        }))))
+        Ok(Self {
+            usage,
+            backend: Backend::My(Box::new(Server {
+                identity: if usage == LinkUse::OneShot {
+                    None
+                } else {
+                    identity(&mut conn)?
+                },
+                conn,
+                opts,
+                _tunnel: tunnel,
+                session_lost: false,
+                profile_read_only: p.readonly,
+                forced_read_only: false,
+                pending_transaction: false,
+                diagnostics_ready: false,
+            })),
+        })
     }
+    /// Desktop completion uses the handshake, not a second connection. MariaDB
+    /// compatibility handshakes can hide the actual release behind 5.5.5.
+    pub(crate) fn editor_version(&mut self) -> String {
+        let Backend::My(server) = &mut self.backend else {
+            return rusqlite::version().into();
+        };
+        // Some proxies send a non-numeric handshake. mysql::Conn unwraps
+        // the parsed version, so an optional hint must not fail a valid login.
+        let Ok((major, minor, patch)) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                server.conn.server_version()
+            }))
+        else {
+            return String::new();
+        };
+        if ((major, minor, patch) == (5, 5, 5) || major >= 10)
+            && let Ok(Some(version)) = server.conn.query_first::<String, _>("SELECT VERSION()")
+            && let Some((prefix, _)) = version.split_once("-MariaDB")
+            && prefix.len() <= 40
+            && prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b".-".contains(&byte))
+        {
+            return format!("{}-MariaDB", prefix.trim_start_matches("5.5.5-"));
+        }
+        format!("{major}.{minor}.{patch}")
+    }
+
+    /// 仅比对驱动已持有的凭据，不将密码复制到复用键或审计记录。
+    pub(crate) fn mcp_matches(&self, password: &str) -> bool {
+        self.usage == LinkUse::Mcp
+            && matches!(&self.backend, Backend::My(s) if s.opts.get_pass() == Some(password))
+    }
+
+    /// 身份探测不可用的服务器仍可单次读取，但不能保留其会话。
+    pub(crate) fn mcp_reusable(&self) -> bool {
+        self.usage == LinkUse::Mcp
+            && matches!(&self.backend, Backend::My(s) if s.profile_read_only
+                && s.forced_read_only && s.identity.is_some() && !s.session_lost
+                && !s.pending_transaction)
+    }
+
+    /// 空闲连接不应有待读数据。已收到 EOF、错误或意外数据时，在发出 SQL 前淘汰。
+    pub(crate) fn mcp_socket_idle(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let Backend::My(server) = &self.backend else {
+            return false;
+        };
+        let mut fd = libc::pollfd {
+            fd: server.conn.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // 只借用当前连接的描述符做一次非阻塞检查，不消费 TLS 或 MySQL 数据。
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    /// A login preflight can only become a dedicated read-only directory link.
+    /// Never promote it to an editor session, and never substitute credentials.
+    pub(crate) fn activate_catalog(&mut self, password: &str) -> Result<bool> {
+        let Backend::My(server) = &mut self.backend else {
+            return Ok(false);
+        };
+        if !server.profile_read_only || server.opts.get_pass() != Some(password) {
+            return Ok(false);
+        }
+        server.identity = identity(&mut server.conn)?;
+        Ok(true)
+    }
+
     /// The caller owns the tab's session exclusively. Never replay a failed statement.
     /// Diagnostics are allowed only for one checked, read-only SELECT on a
     /// persistent desktop connection. A diagnostic failure is not a SQL failure.
@@ -647,31 +1008,34 @@ impl Link {
             !sql.trim().is_empty() && sql.len() <= 8 << 20,
             "SQL 为空或超过 8 MiB"
         );
-        let sql = if readonly {
-            policy::desktop_read(sql, matches!(self.0, Backend::Sample(_)))?
+        let sqlite = matches!(self.backend, Backend::Sample(_));
+        let sql = if self.usage == LinkUse::Report {
+            ensure!(
+                readonly && !collect && policy::desktop_report(sql, sqlite),
+                "Invalid desktop report"
+            );
+            sql
+        } else if readonly {
+            policy::desktop_read(sql, sqlite)?
         } else {
             sql
         };
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
-        let mut batch = Batch {
-            job,
-            rows: vec![],
-            binary: vec![],
-            sqlite_types: vec![],
-            size: 0,
-            inline_limit: usize::MAX,
-            last: Instant::now(),
-        };
+        let mut batch = Batch::new(job);
         // For an interactive run a failed profiler eligibility check only
         // suppresses diagnostics. Never change or replay the user's statement.
         let collect = collect
             && profiler::select(sql)
-            && (readonly
-                || policy::desktop_read(sql, matches!(self.0, Backend::Sample(_))).is_ok());
-        match &mut self.0 {
+            && (readonly || policy::desktop_read(sql, sqlite).is_ok());
+        match &mut self.backend {
             Backend::My(server) => {
                 ensure!(!server.session_lost, "Session lost. Open a new query tab.");
                 server.prepare_mode(readonly)?;
+                // Keep a conservative fallback until the entire response arrives.
+                if !readonly && !server.pending_transaction {
+                    server.pending_transaction = job.store.lock().unwrap().manual_commit
+                        || policy::desktop_read(sql, false).is_err();
+                }
                 let _active = job.activate(server);
                 {
                     ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
@@ -685,48 +1049,33 @@ impl Link {
                         })?;
                     ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
                     let mut report = collect.then(|| Report::start("mysql"));
-                    let mut res = server.conn.query_iter(sql)?;
-                    while let Some(mut set) = res.iter() {
-                        let binary: Vec<bool> =
-                            set.columns().as_ref().iter().map(binary_column).collect();
-                        let names = set
-                            .columns()
-                            .as_ref()
-                            .iter()
-                            .map(|c| c.name_str().into_owned())
-                            .collect();
-                        batch.begin(names, set.affected_rows())?;
-                        for row in &mut set {
-                            let row = row?;
-                            if let Some(stats) = report.as_mut() {
-                                stats.first_row();
-                            }
-                            let row = row
-                                .unwrap()
-                                .into_iter()
-                                .enumerate()
-                                .map(|(column, v)| {
-                                    Ok(match v {
-                                        Value::NULL => None,
-                                        Value::Bytes(v) => Some(batch.cell(
-                                            column,
-                                            &v,
-                                            if binary[column] {
-                                                CellKind::MysqlBinary
-                                            } else {
-                                                CellKind::Text
-                                            },
-                                        )?),
-                                        v => Some(v.as_sql(false)),
-                                    })
-                                })
-                                .collect::<Result<_>>()?;
-                            batch.add(row)?;
+                    let read = batch.mysql(&mut server.conn, sql, report.as_mut());
+                    // 仅在原 SQL 已开始发送、且回执丢失时，才将结果标为未知。
+                    if let Err(error) = &read {
+                        if connection_error(error) {
+                            job.store.lock().unwrap().outcome_unknown = true;
                         }
-                        batch.flush()?;
+                        // 服务器返回的 SQL 错误仍然可用 SHOW WARNINGS 诊断。
+                        server.diagnostics_ready = matches!(
+                            error.downcast_ref::<mysql::Error>(),
+                            Some(mysql::Error::MySqlError(_))
+                        );
+                    } else {
+                        server.diagnostics_ready = true;
                     }
-                    drop(res);
+                    read?;
+                    // A subsequent EXPLAIN or SHOW has its own status flags. Capture
+                    // the last OK/EOF of the user's command before any diagnostics.
+                    if matches!(
+                        self.usage,
+                        LinkUse::Session | LinkUse::Metadata | LinkUse::Mcp
+                    ) && let Some(flags) = server.conn.last_status_flags()
+                    {
+                        server.pending_transaction =
+                            job.store.lock().unwrap().set_mysql_status(flags);
+                    }
                     if let (Some(probe), Some(mut report)) = (probe, report) {
+                        server.diagnostics_ready = false;
                         server.session_lost = report
                             .mysql(&mut server.conn, sql, probe, &job.cancel)
                             .is_err();
@@ -743,29 +1092,32 @@ impl Link {
                 let mut report = collect.then(|| Report::start("sqlite"));
                 let mut statements = rusqlite::Batch::new(c, sql);
                 let mut i = 0;
-                loop {
+                // 取消只阻止下一条待执行语句；末句成功后仍应发布真实事务状态。
+                while let Some(mut stmt) = statements.next()? {
+                    ensure!(i < 128, "需要 1 至 128 条语句");
+                    ensure!(!readonly || stmt.readonly(), "SQLite 连接只读");
+                    let n = stmt.column_count();
+                    let names = stmt.column_names().map(String::from).collect();
+                    // changes() 在事务控制和 DDL 后仍保留上一次 DML 的值。
+                    // 用总数判断本条是否写入，直接影响行数不含触发器的附带写入。
+                    let before = c.total_changes();
                     ensure!(
                         !job.cancel.load(Ordering::Acquire),
                         "已停止，之前已执行 {i} 条"
                     );
-                    let Some(mut stmt) = statements.next()? else {
-                        break;
-                    };
-                    ensure!(i < 128, "需要 1 至 128 条语句");
                     i += 1;
-                    ensure!(!readonly || stmt.readonly(), "SQLite 连接只读");
-                    let n = stmt.column_count();
-                    let names = stmt.column_names().map(String::from).collect();
                     if n == 0 {
-                        ensure!(
-                            !job.cancel.load(Ordering::Acquire),
-                            "已停止，之前已执行 {i} 条"
-                        );
-                        let affected = stmt.execute([])?;
-                        job.store.lock().unwrap().begin(names, affected as u64)?;
+                        stmt.execute([])?;
+                        let affected = if c.total_changes() == before {
+                            0
+                        } else {
+                            c.changes()
+                        };
+                        job.store.lock().unwrap().begin(names, affected)?;
                         continue;
                     }
                     batch.begin(names, 0)?;
+                    let mut non_finite = false;
                     let mut result = stmt.query([])?;
                     while let Some(row) = result.next()? {
                         if let Some(stats) = report.as_mut() {
@@ -784,7 +1136,13 @@ impl Link {
                             });
                             values.push(match value {
                                 ValueRef::Null => None,
-                                ValueRef::Real(x) => Some(x.to_string()),
+                                ValueRef::Real(x) => {
+                                    if x.is_infinite() && !non_finite {
+                                        job.store.lock().unwrap().mark_non_finite()?;
+                                        non_finite = true;
+                                    }
+                                    Some(x.to_string())
+                                }
                                 ValueRef::Integer(x) => Some(x.to_string()),
                                 ValueRef::Text(data) => {
                                     Some(batch.cell(col, data, CellKind::Text)?)
@@ -799,6 +1157,9 @@ impl Link {
                     }
                     batch.flush()?;
                     drop(result);
+                    if c.total_changes() != before {
+                        job.store.lock().unwrap().finish_returning(c.changes())?;
+                    }
                     if let Some(mut stats) = report.take() {
                         stats.sqlite(&stmt, c, sql, &job.cancel);
                         job.store.lock().unwrap().analysis = Some(stats);
@@ -821,6 +1182,51 @@ mod binary_tests {
     use serde_json::json;
 
     #[test]
+    fn desktop_stop_is_scoped_and_preserves_the_terminal_result() -> Result<()> {
+        let main: Opts = OptsBuilder::new()
+            .tcp_connect_timeout(Some(Duration::from_secs(8)))
+            .read_timeout(Some(Duration::from_secs(120)))
+            .write_timeout(Some(Duration::from_secs(30)))
+            .into();
+        let ctl = Job::control_options(&main);
+        let timeout = Duration::from_secs(3);
+        assert_eq!(ctl.get_tcp_connect_timeout(), Some(timeout));
+        assert_eq!(ctl.get_read_timeout(), Some(&timeout));
+        assert_eq!(ctl.get_write_timeout(), Some(&timeout));
+        assert_eq!(main.get_read_timeout(), Some(&Duration::from_secs(120)));
+        let job = Job::new("test".into(), "slow".into(), 1)?;
+        *job.active.lock().unwrap() = Some((main, 1, None));
+        let first = job.stop_desktop().unwrap_err().to_string();
+        assert!(first.contains("服务器标识不完整"));
+        *job.active.lock().unwrap() = None;
+        assert_eq!(job.stop_desktop().unwrap_err().to_string(), first);
+        job.finish_desktop_query(Ok(()));
+        let store = job.store.lock().unwrap();
+        assert!(store.finished && store.error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_expired_credentials_disable_remote_cancellation() -> Result<()> {
+        let job = Job::new("probe".into(), String::new(), 1)?;
+        *job.active.lock().unwrap() = Some((Opts::default(), 8, Some(("fixture".into(), 3306, 3))));
+        let mut sent = 0;
+        job.cancel.store(true, Ordering::Release);
+        job.stop_with(|_, _, _| {
+            sent += 1;
+            Ok(())
+        })?;
+        assert_eq!(sent, 1);
+        job.cancel_with_expired_credentials();
+        job.stop_with(|_, _, _| {
+            sent += 1;
+            Ok(())
+        })?;
+        assert_eq!(sent, 1);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_job_can_finish_after_control_driver_failure() -> Result<()> {
         let job = Job::new("probe".into(), "tab".into(), 1)?;
         *job.active.lock().unwrap() = Some((Opts::default(), 8, Some(("fixture".into(), 3306, 3))));
@@ -836,13 +1242,78 @@ mod binary_tests {
     }
 
     #[test]
+    fn sqlite_stop_at_commit_preserves_completion_but_blocks_next_statement() -> Result<()> {
+        for tail in [" -- done", " DELETE FROM t;"] {
+            let mut db = Connection::open_in_memory()?;
+            db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")?;
+            let job = Job::new("fixture".into(), "commit".into(), 100)?;
+            let cancel = job.cancel.clone();
+            db.commit_hook(Some(move || {
+                cancel.store(true, Ordering::Release);
+                false
+            }))?;
+            let mut link = Link {
+                backend: Backend::Sample(db),
+                usage: LinkUse::Session,
+            };
+            let sql = format!("BEGIN; INSERT INTO t VALUES (1); COMMIT;{tail}");
+            job.finish_desktop_query(link.execute(&sql, false, &job, false));
+            let page = job.store.lock().unwrap().read_page(2, 0, true)?;
+            assert_eq!(page["sets"], 3);
+            if tail.contains("DELETE") {
+                assert_eq!(page["error"], "已停止，之前已执行 3 条");
+            } else {
+                assert_eq!(page["error"], json!(null));
+                assert_eq!(page["transactionActive"], false);
+            }
+            let Backend::Sample(db) = &link.backend else {
+                unreachable!()
+            };
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?,
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_affected_counts_belong_to_one_statement() -> Result<()> {
+        let mut link = Link {
+            backend: Backend::Sample(Connection::open_in_memory()?),
+            usage: LinkUse::Session,
+        };
+        let job = Job::new("fixture".into(), "counts".into(), 100)?;
+        link.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE log(id INTEGER);
+             CREATE TRIGGER audit AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(new.id); END;
+             BEGIN; INSERT INTO t(v) VALUES ('a'),('b'); COMMIT; CREATE INDEX ix ON t(v);
+             UPDATE t SET v='c' RETURNING id; SELECT * FROM log;
+             BEGIN; DELETE FROM t WHERE id=1; ROLLBACK; UPDATE t SET v='d' WHERE 0;",
+            false,
+            &job,
+            false,
+        )?;
+        job.done(None);
+        let mut store = job.store.lock().unwrap();
+        let mut counts = vec![];
+        for index in 0..13 {
+            counts.push(store.page(index, 0)?["affected"].as_u64().unwrap());
+        }
+        assert_eq!(counts, [0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 1, 0, 0]);
+        assert_eq!(store.page(7, 0)?["count"], 2);
+        assert_eq!(store.page(8, 0)?["count"], 2);
+        Ok(())
+    }
+
+    #[test]
     fn sqlite_generated_columns_obey_client_access() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE t(x INT, y INT AS (x+1), z INT AS (x+2) STORED)")?;
-        Link::protect_sqlite(&mut db, false)?;
+        Link::protect_sqlite(&mut db, LinkUse::Session)?;
         let q = "SELECT count(*) FROM pragma_table_xinfo('t') WHERE hidden IN (2,3)";
         assert_eq!(db.query_row(q, [], |r| r.get::<_, i64>(0))?, 2);
-        Link::protect_sqlite(&mut db, true)?;
+        Link::protect_sqlite(&mut db, LinkUse::Mcp)?;
         assert!(db.query_row(q, [], |_| Ok(())).is_err());
         assert!(
             db.query_row(
@@ -859,6 +1330,53 @@ mod binary_tests {
         );
         Ok(())
     }
+    #[test]
+    fn report_pragmas_and_index_terms_stay_in_their_desktop_scopes() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE t(x TEXT); CREATE INDEX ix ON t(x COLLATE NOCASE DESC);")?;
+        let metadata =
+            "SELECT i.name,i.`unique`,c.seqno,c.name,i.origin,i.partial,s.sql,c.`desc`,c.coll
+          FROM pragma_index_list('t') i LEFT JOIN pragma_index_xinfo(i.name) c ON c.`key`=1
+          LEFT JOIN sqlite_schema s ON s.type='index' AND s.name=i.name ORDER BY i.seq,c.seqno";
+        assert!(policy::desktop_read(metadata, true).is_ok());
+        assert!(policy::desktop_read(metadata, false).is_err());
+        assert!(policy::read(metadata).is_err());
+        for usage in [LinkUse::Session, LinkUse::OneShot] {
+            Link::protect_sqlite(&mut db, usage)?;
+            let row = db.query_row(metadata, [], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?;
+            assert_eq!(row, ("ix".to_string(), 1, "NOCASE".to_string()));
+            for sql in ["PRAGMA database_list", "PRAGMA compile_options"] {
+                assert!(db.query_row(sql, [], |_| Ok(())).is_err());
+            }
+        }
+        Link::protect_sqlite(&mut db, LinkUse::Report)?;
+        for sql in ["PRAGMA database_list", "PRAGMA compile_options"] {
+            let stmt = db.prepare(sql)?;
+            assert!(stmt.readonly());
+            db.query_row(sql, [], |_| Ok(()))?;
+        }
+        assert!(db.prepare("PRAGMA database_list=1").is_err());
+        Link::protect_sqlite(&mut db, LinkUse::Mcp)?;
+        for sql in [
+            metadata,
+            "PRAGMA database_list",
+            "PRAGMA compile_options",
+            "SELECT * FROM pragma_database_list",
+            "SELECT * FROM pragma_compile_options",
+            "SELECT name FROM pragma_index_xinfo('ix')",
+            "SELECT name FROM pragma_index_xinfo WHERE arg='ix'",
+        ] {
+            assert!(db.query_row(sql, [], |_| Ok(())).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn distinguish_text_and_binary_metadata() {
         for (kind, charset, expected) in [
@@ -883,18 +1401,39 @@ mod binary_tests {
     }
 
     #[test]
+    fn page_timer_only_counts_time_with_buffered_rows() -> Result<()> {
+        let job = Job::new("test".into(), "pages".into(), 2_000)?;
+        let mut batch = Batch::new(&job);
+        batch.begin(vec!["n".into()], 0)?;
+        assert!(batch.first_row.is_none());
+        batch.add(vec![Some("1".into())])?;
+        assert!(batch.first_row.is_some());
+        // 模拟同一批内慢速到达的第二行，不依赖线程调度或真实等待。
+        batch.first_row = Some(Instant::now() - Duration::from_millis(150));
+        batch.add(vec![Some("2".into())])?;
+        assert!(batch.first_row.is_none());
+        assert_eq!(
+            job.store.lock().unwrap().page(0, 0)?["rows"],
+            json!([["1"], ["2"]])
+        );
+        batch.add(vec![Some("3".into())])?;
+        batch.flush()?;
+        assert!(batch.first_row.is_none());
+        batch.begin(vec!["next".into()], 0)?;
+        assert!(batch.first_row.is_none());
+        batch.add(vec![Some("4".into())])?;
+        batch.flush()?;
+        let mut store = job.store.lock().unwrap();
+        assert_eq!(store.page(0, 1)?["rows"], json!([["3"]]));
+        assert_eq!(store.page(1, 0)?["rows"], json!([["4"]]));
+        Ok(())
+    }
+
+    #[test]
     fn deferred_mysql_bytes_keep_their_column_type() -> Result<()> {
         let job = Job::new("test".into(), "binary".into(), 100_000)?;
         job.store.lock().unwrap().enable_deferred()?;
-        let mut batch = Batch {
-            job: &job,
-            rows: vec![],
-            binary: vec![],
-            sqlite_types: vec![],
-            size: 0,
-            inline_limit: usize::MAX,
-            last: Instant::now(),
-        };
+        let mut batch = Batch::new(&job);
         batch.begin(vec!["bin".into(), "text".into(), "encoded".into()], 0)?;
         let data = vec![b'A'; 128 << 10];
         let row = vec![
@@ -918,15 +1457,7 @@ mod binary_tests {
             vec!["bin".into(), "text".into(), "blob".into(), "bits".into()],
             0,
         )?;
-        let mut batch = Batch {
-            job: &job,
-            rows: vec![],
-            binary: vec![],
-            sqlite_types: vec![],
-            size: 0,
-            inline_limit: usize::MAX,
-            last: Instant::now(),
-        };
+        let mut batch = Batch::new(&job);
         let values = vec![
             Some(batch.cell(0, b"A", CellKind::MysqlBinary)?),
             Some(batch.cell(1, b"base64:QQ==", CellKind::Text)?),

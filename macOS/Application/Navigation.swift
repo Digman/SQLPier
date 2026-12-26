@@ -13,7 +13,7 @@ extension QueryPane {
   var outputCount: Int { max(1, resultCount) + Self.outputSections.count }
 
   func canSelectOutput(_ index: Int) -> Bool {
-    guard !pendingStart, !running, !pageLoading, (0..<outputCount).contains(index) else {
+    guard acceptsEditorCommands, !pendingStart, !running, !pageLoading, (0..<outputCount).contains(index) else {
       return false
     }
     let section = index - max(1, resultCount)
@@ -38,6 +38,7 @@ extension QueryPane {
 
   var outputResponder: NSView {
     if let profilerPane, !profilerPane.isHidden { return profilerPane.responder }
+    if let infoPane, infoPane.current { return infoPane.responder }
     if !gridBox.isHidden { return grid }
     if !preview.boxView.isHidden { return preview.table }
     return detail
@@ -54,10 +55,12 @@ extension MainWindow {
       active.split.adjustSubviews()
       responder = active.tree
     case .editor:
+      guard tab.acceptsEditorCommands else { active.focusPage(); return }
       tab.top.isHidden = false
       tab.divider.adjustSubviews()
       responder = tab.editor
     case .output:
+      guard active.activeTool == nil else { active.focusPage(); return }
       tab.bottom.isHidden = false
       tab.divider.adjustSubviews()
       responder = tab.outputResponder

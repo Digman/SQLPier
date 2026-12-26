@@ -70,8 +70,61 @@ pub fn read(sql: &str) -> Result<&str> {
     checked_read(sql, false, false)
 }
 
+/// 只接受不带参数、注释或附加语句的内置诊断。调用方仍须验证租约和目标库。
+pub(crate) fn session_diagnostic(sql: &str) -> Option<&'static str> {
+    if sql.len() > 8 << 20 {
+        return None;
+    }
+    let sql = sql.trim_ascii();
+    let mut words = sql
+        .strip_suffix(';')
+        .unwrap_or(sql)
+        .split_ascii_whitespace();
+    let (first, second) = (words.next()?, words.next()?);
+    if words.next().is_some() {
+        return None;
+    }
+    if first.eq_ignore_ascii_case("SELECT") {
+        if second.eq_ignore_ascii_case("ROW_COUNT()") {
+            return Some("SELECT ROW_COUNT()");
+        }
+        if second.eq_ignore_ascii_case("FOUND_ROWS()") {
+            return Some("SELECT FOUND_ROWS()");
+        }
+    } else if first.eq_ignore_ascii_case("SHOW") && second.eq_ignore_ascii_case("WARNINGS") {
+        return Some("SHOW WARNINGS");
+    }
+    None
+}
+
+/// Match the complete SQL emitted by ServerReport. Only an isolated desktop
+/// read can obtain a report connection. No parameters, suffix or alternate
+/// account can be supplied, including in a SHOW GRANTS request.
+pub(crate) fn desktop_report(sql: &str, sqlite: bool) -> bool {
+    if sqlite {
+        matches!(
+            sql,
+            "SELECT sqlite_version() AS version"
+                | "PRAGMA database_list"
+                | "PRAGMA compile_options"
+        )
+    } else {
+        matches!(
+            sql,
+            "SELECT VERSION() AS version, CURRENT_USER() AS account"
+                | "SHOW FULL PROCESSLIST"
+                | "SHOW GLOBAL VARIABLES"
+                | "SHOW GLOBAL STATUS"
+                | "SHOW GRANTS"
+                | "SHOW ENGINES"
+                | "SHOW CHARACTER SET"
+                | "SHOW COLLATION"
+        )
+    }
+}
+
 /// Desktop metadata extensions are engine-specific. SQLite can inspect
-/// generated columns. MySQL can inspect a fully qualified stored object or
+/// generated columns and index terms. MySQL can inspect a fully qualified stored object or
 /// the process list, variables and status visible to the connected account.
 /// MCP always runs the narrower read() check before a query reaches Link.
 pub fn desktop_read(sql: &str, sqlite: bool) -> Result<&str> {
@@ -257,7 +310,7 @@ fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
                                 | "PRAGMA_INDEX_LIST"
                                 | "PRAGMA_FOREIGN_KEY_LIST"
                                 | "PRAGMA_INDEX_INFO"
-                        ) || (sqlite && f == "PRAGMA_TABLE_XINFO"),
+                        ) || (sqlite && matches!(f, "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO")),
                         "此函数不在只读允许列表中"
                     );
                 }
@@ -270,6 +323,34 @@ fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_are_complete_fixed_requests_not_a_read_policy_exception() {
+        assert_eq!(
+            session_diagnostic(" select\nRow_Count() ; "),
+            Some("SELECT ROW_COUNT()")
+        );
+        assert_eq!(
+            session_diagnostic("SELECT FOUND_ROWS()"),
+            Some("SELECT FOUND_ROWS()")
+        );
+        assert_eq!(session_diagnostic("show warnings;"), Some("SHOW WARNINGS"));
+        for sql in [
+            "SHOW WARNINGS LIMIT 1",
+            "SELECT ROW_COUNT(); SELECT 1",
+            "SHOW WARNINGS;;",
+            "SHOW /*x*/ WARNINGS",
+            "SELECT ROW_COUNT() AS n",
+            "SELECT db.FOUND_ROWS()",
+            "SELECT OTHER()",
+        ] {
+            assert_eq!(session_diagnostic(sql), None);
+        }
+        for sql in ["SHOW WARNINGS", "SELECT ROW_COUNT()", "SELECT FOUND_ROWS()"] {
+            assert!(read(sql).is_err());
+            assert!(desktop_read(sql, false).is_err());
+        }
+    }
+
     #[test]
     fn only_explain_one_read() {
         assert!(desktop_read("EXPLAIN EXTENDED SELECT 1", false).is_ok());
@@ -289,6 +370,64 @@ mod tests {
         ] {
             assert!(desktop_read(sql, false).is_err());
             assert!(desktop_read(sql, true).is_err());
+            assert!(read(sql).is_err());
+        }
+    }
+
+    #[test]
+    fn reports_match_only_the_complete_engine_specific_statement() {
+        for (sqlite, sql) in [
+            (true, "SELECT sqlite_version() AS version"),
+            (true, "PRAGMA database_list"),
+            (true, "PRAGMA compile_options"),
+            (
+                false,
+                "SELECT VERSION() AS version, CURRENT_USER() AS account",
+            ),
+            (false, "SHOW FULL PROCESSLIST"),
+            (false, "SHOW GLOBAL VARIABLES"),
+            (false, "SHOW GLOBAL STATUS"),
+            (false, "SHOW GRANTS"),
+            (false, "SHOW ENGINES"),
+            (false, "SHOW CHARACTER SET"),
+            (false, "SHOW COLLATION"),
+        ] {
+            assert!(desktop_report(sql, sqlite), "{sql}");
+            assert!(!desktop_report(sql, !sqlite), "{sql}");
+            // Preserve both pre-existing scopes. A normal SQLite version
+            // SELECT was already permitted in the standard read policy.
+            let version = sql == "SELECT sqlite_version() AS version";
+            assert_eq!(read(sql).is_ok(), version, "{sql}");
+            assert_eq!(
+                desktop_read(sql, sqlite).is_ok(),
+                version || sql == "SHOW FULL PROCESSLIST",
+                "{sql}"
+            );
+            for suffix in [
+                "; DELETE FROM t",
+                "; SELECT 1",
+                " /* note */",
+                " -- comment",
+                "\0",
+            ] {
+                let extended = format!("{sql}{suffix}");
+                assert!(!desktop_report(&extended, sqlite));
+                assert!(desktop_read(&extended, sqlite).is_err());
+                assert!(read(&extended).is_err());
+            }
+        }
+        for sql in [
+            "SHOW GRANTS FOR CURRENT_USER()",
+            "SHOW GRANTS FOR 'other'@'localhost'",
+            "SHOW GLOBAL VARIABLES LIKE 'secret%'",
+            "PRAGMA database_list = 1",
+            "PRAGMA main.compile_options",
+            "KILL QUERY 55",
+        ] {
+            for sqlite in [false, true] {
+                assert!(!desktop_report(sql, sqlite));
+                assert!(desktop_read(sql, sqlite).is_err());
+            }
             assert!(read(sql).is_err());
         }
     }
@@ -374,6 +513,9 @@ mod tests {
         assert!(read(query).is_err());
         for bad in [
             "PRAGMA table_xinfo('t')",
+            "PRAGMA index_xinfo('ix')",
+            "SELECT * FROM main.pragma_index_xinfo('ix')",
+            "SELECT * FROM pragma_index_xinfo('ix'); DELETE FROM t",
             "SELECT * FROM main.pragma_table_xinfo('t')",
             "SELECT * FROM pragma_table_xinfo('t'); DELETE FROM t",
         ] {

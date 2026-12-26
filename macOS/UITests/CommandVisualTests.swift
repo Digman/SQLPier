@@ -1,0 +1,265 @@
+#if SQLPIER_UI_TESTS
+  import AppKit
+
+  extension App {
+    /// Exercise the real validation and routing closures with inert leaves. No action
+    /// in this pass may open a panel, change a preference or issue a database request.
+    private func commandLeaves(_ menu: NSMenu) -> [CommandItem] {
+      var result = [CommandItem]()
+      for item in menu.items {
+        if let child = item.submenu { result += commandLeaves(child) }
+        else if let command = item as? CommandItem { result.append(command) }
+      }
+      return result
+    }
+
+    @discardableResult
+    private func verifyDispatch(_ commands: [CommandItem]) -> Int {
+      var disabled = 0
+      for item in commands {
+        let saved = item.handler
+        defer { item.handler = saved }
+        var calls = 0
+        item.handler = { calls += 1 }
+        let allowed = item.validateMenuItem(item)
+        if !allowed { disabled += 1 }
+        item.invoke()
+        precondition(calls == (allowed ? 1 : 0), item.identifier?.rawValue ?? "menu")
+      }
+      return disabled
+    }
+
+    func checkTransactionMenu(_ owner: MainWindow, enabled: Bool) {
+      let prior = menuTestWindow
+      menuTestWindow = owner
+      defer { menuTestWindow = prior }
+      let menu = NSApp.mainMenu!.items.first { $0.identifier?.rawValue == "menu.transactions" }!.submenu!
+      let entries = commandLeaves(menu)
+      let keys = Set(entries.compactMap { $0.identifier?.rawValue })
+      precondition(keys.isSuperset(of: [
+        "classic.commit", "menu.spCreate", "SET SESSION autocommit = 1", "READ COMMITTED", "COMMIT AND CHAIN",
+      ]))
+      precondition((owner.transactionTarget != nil) == enabled)
+      precondition(verifyDispatch(entries) == (enabled ? 0 : entries.count))
+    }
+
+    func checkCommandMatrix(_ owner: MainWindow, ws: Workspace, tab: QueryPane) {
+      guard let menu = NSApp.mainMenu, let window = owner.window else { preconditionFailure() }
+      let prior = menuTestWindow
+      menuTestWindow = owner
+      defer { menuTestWindow = prior }
+      let editor = tab.editor
+      precondition(!editor.isRichText && !editor.importsGraphics)
+      precondition(!editor.isAutomaticQuoteSubstitutionEnabled && !editor.isAutomaticDashSubstitutionEnabled)
+      precondition(!editor.isAutomaticTextReplacementEnabled && !editor.isAutomaticSpellingCorrectionEnabled)
+      precondition(!editor.isAutomaticDataDetectionEnabled && !editor.isAutomaticLinkDetectionEnabled)
+      let shortcuts = Shortcuts.shared
+      let all = commandLeaves(menu)
+      let mapped = Dictionary(grouping: all.filter { $0.identifier != nil }) {
+        $0.identifier!.rawValue
+      }
+      let registered = Set(shortcuts.ids)
+      precondition(registered.count > 190 && registered.isSubset(of: Set(mapped.keys)))
+      for key in ["menu.focusObjects", "menu.focusEditor", "menu.focusOutput"] {
+        precondition(mapped[key]?.map { $0.menu?.title } == [L("ui.view")])
+      }
+      for (first, next) in [("ui.save_sql_2", "menu.saveAs"), ("ui.find", "menu.next"),
+        ("menu.next", "menu.replace"), ("ui.format", "menu.formatCurrent")] {
+        guard let item = mapped[first]?.first, let parent = item.menu,
+          let index = parent.items.firstIndex(of: item)
+        else { preconditionFailure(first) }
+        precondition(parent.items.dropFirst(index + 1).first?.identifier?.rawValue == next, next)
+      }
+      for key in ["ui.indexes", "structure.open", "structure.show", "menu.renameTable"] {
+        precondition(mapped[key]?.map { $0.menu?.title } == [L("menu.table")])
+      }
+      for key in ["menu.analyzeTable", "menu.optimizeTable", "menu.emptyTable", "menu.dropTable"] {
+        precondition(mapped[key]?.map { $0.menu?.title } == [L("ctx.manageTable")])
+      }
+      precondition(mapped["ui.query_favorites"]?.count == 1 && mapped["menu.builder"]?.count == 1)
+      precondition(mapped["menu.relationships"]?.count == 2 && mapped["ui.import_csv"]?.count == 2)
+      for item in all where !item.keyEquivalent.isEmpty {
+        precondition(item.toolTip?.contains(Chord(item).label) == true, item.title)
+      }
+      for action in MainWindow.actions where action.key != "ui.database" {
+        guard let item = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init(action.key),
+                willBeInsertedIntoToolbar: true), let button = item.view as? NSButton
+        else { preconditionFailure(action.key) }
+        let id = action.key == "ui.history" ? "ui.query_history" : action.key
+        let expected = shortcuts.help([id], title: item.label)
+        precondition(item.toolTip == expected && button.toolTip == expected
+          && button.accessibilityHelp() == expected, action.key)
+      }
+      let run = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init("ui.run"),
+        willBeInsertedIntoToolbar: true)!
+      let button = run.view as! NSButton
+      let entry = mapped[Shortcuts.run]!.first!
+      let find = tab.previewFind.subviews.compactMap { $0 as? Button }
+      let next = find.first { $0.symbol == "chevron.down" }
+      precondition(find.first { $0.symbol == "chevron.up" }?.toolTip?.hasSuffix("↑ / ⇧↩") == true)
+      precondition(find.first { $0.symbol == "xmark" }?.toolTip?.hasSuffix("⎋") == true)
+      precondition(next?.toolTip?.hasSuffix("⌘G / F3 / ↓ / ↩") == true)
+      precondition(shortcuts.change("menu.next", Shortcuts.clear) == nil)
+      precondition(next?.toolTip == ShortcutHints.text(L("menu.next"), ["↓", "↩"]))
+      precondition(shortcuts.change("menu.next", nil) == nil)
+      precondition(next?.toolTip?.hasSuffix("⌘G / F3 / ↓ / ↩") == true)
+      let longTitle = String(repeating: L("ui.run_selection_or_current") + " ", count: 4)
+      precondition(ShortcutHints.text(longTitle, ["⌘R", "F9", "⌘R"]) == longTitle + "\n⌘R / F9")
+      precondition(ShortcutHints.text("Run", ["⌘R", "⌘R", ""]) == "Run    ⌘R")
+      precondition(ShortcutHints.text("Run\nSelection", ["⌘R"]) == "Run\nSelection\n⌘R")
+      precondition(ShortcutHints.text("", ["⌘R"]) == "⌘R")
+      let originalTip = button.toolTip
+      precondition(originalTip?.contains("⌘R") == true && originalTip?.contains("F9") == true)
+      precondition(originalTip?.contains("⇧⌘R") == false)
+      for value in [Chord.function(15, [.control, .option]), Shortcuts.clear, nil] {
+        precondition(shortcuts.change(Shortcuts.run, value) == nil)
+        let test = NSMenu()
+        test.entry("ui.run") {}
+        let context = test.items[0]
+        let tip = shortcuts.help([Shortcuts.run], title: run.label)
+        precondition(run.toolTip == tip && button.toolTip == tip && button.accessibilityHelp() == tip)
+        precondition(Chord(entry) == Chord(context) && Chord(entry) == (value ?? Chord("r", .command)))
+        if value == Shortcuts.clear {
+          precondition(tip == run.label && entry.toolTip == nil && context.toolTip == nil)
+        } else {
+          precondition(entry.toolTip?.contains(Chord(entry).label) == true && context.toolTip == tip)
+        }
+      }
+      precondition(button.toolTip == originalTip)
+      precondition(ws.addTab.toolTip?.contains(shortcuts.primary("ui.new_query")) == true)
+      let connectionButtons = [Button("1") {}, Button("2") {}]
+      shortcuts.hints.navigation(connectionButtons, connections: true)
+      precondition(connectionButtons[0].toolTip?.contains("⌘1") == true)
+      precondition(connectionButtons[1].toolTip?.hasSuffix("⌘2 / ⌘9") == true)
+      let outputButtons = [Button("1") {}, Button("2") {}]
+      shortcuts.hints.navigation(outputButtons, connections: false)
+      precondition(outputButtons[1].toolTip?.hasSuffix("⌥⌘2 / ⌥⌘9") == true)
+      let cell = NSMenu()
+      let header = cell.addGridCopies(selected: 1, visible: 3, block: false, cell: true, singleCell: true) { _ in }
+      precondition(Chord(cell.items[0]) == Chord("c", .command))
+      precondition(Chord(cell.items[1]) == Chord("c", [.control, .command]))
+      precondition(cell.items[2].identifier?.rawValue == "grid.copyBlockHeader")
+      precondition(Chord(cell.items[2]) == Chord("c", [.command, .shift]))
+      precondition(header.items.allSatisfy { $0.keyEquivalent.isEmpty })
+      let block = NSMenu()
+      let copyBlock = block.addGridCopies(selected: 2, visible: 3, block: true, cell: true) { _ in }
+      precondition(copyBlock.items.allSatisfy { $0.keyEquivalent.isEmpty })
+      precondition(block.items.filter { Chord($0) == Chord("c", [.command, .shift]) }.map { $0.identifier?.rawValue }
+        == ["grid.copyBlockHeader"])
+      let close = NSButton(title: "Close", target: nil, action: nil)
+      close.useLocalKey("\u{1b}")
+      precondition(close.toolTip?.hasSuffix("⎋") == true)
+      close.useLocalKey("\r", .command)
+      precondition(close.toolTip?.hasSuffix("⌘↩") == true && close.toolTip?.contains("⎋") == false)
+      close.useLocalKey("")
+      precondition(close.toolTip == close.title)
+      print("QA: menu and toolbar shortcuts, accessibility hints, rebind, reset, clear and local keys OK")
+      let saved = all.map { $0.handler }
+      var routed = [String]()
+      defer {
+        for (item, handler) in zip(all, saved) { item.handler = handler }
+      }
+      for item in all {
+        let key = item.identifier?.rawValue ?? ""
+        item.handler = { routed.append(key) }
+      }
+      owner.focus(.editor)
+      precondition(owner.editorHasFocus)
+      let idle = verifyDispatch(all)
+      if ws.profile.lite {
+        precondition(shortcuts.isAvailable("classic.begin") && shortcuts.isAvailable("menu.spCreate"))
+        for key in WorkbenchCommand.mysqlTransactions {
+          precondition(mapped[key] != nil && !shortcuts.isAvailable(key), key)
+        }
+      }
+      for id in shortcuts.ids {
+        let allowed = shortcuts.isAvailable(id)
+        let matching = mapped[id]!
+        precondition(matching.contains { $0.validateMenuItem($0) == allowed }, id)
+        routed.removeAll()
+        shortcuts.invoke(id)
+        precondition(routed == (allowed ? [id] : []), id)
+      }
+      precondition(shortcuts.isAvailable(Shortcuts.run) && !shortcuts.isAvailable("ui.stop"))
+      precondition(!shortcuts.isAvailable("menu.formatSelection"))
+      let original = tab.editor.selectedRange()
+      tab.editor.setSelectedRange(NSRange(location: 0, length: 6))
+      precondition(shortcuts.isAvailable("menu.formatSelection"))
+      tab.editor.setSelectedRange(original)
+      for (key, flags, code, expected) in [
+        ("r", NSEvent.ModifierFlags.command, UInt16(15), Shortcuts.run),
+        ("R", [.command, .shift], 15, "ui.run_all_2"),
+        ("P", [.command, .shift], 35, "command.palette"),
+      ] {
+        let event = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: key,
+          charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+        routed.removeAll()
+        precondition(menu.performKeyEquivalent(with: event) && routed == [expected], expected)
+      }
+      let commandR = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+        isARepeat: false, keyCode: 15)!
+      routed.removeAll()
+      precondition(routeViewShortcut(commandR) && routed == [Shortcuts.run])
+      routed.removeAll()
+      owner.focus(.output)
+      precondition(routeViewShortcut(commandR) && routed.isEmpty && !shortcuts.isAvailable(Shortcuts.run))
+      precondition(shortcuts.change(Shortcuts.refreshView, .function(16, .option)) == nil)
+      precondition(routeViewShortcut(commandR) && routed.isEmpty && shortcuts.primary(Shortcuts.refreshView) == "⌥F16")
+      precondition(shortcuts.change(Shortcuts.refreshView, Shortcuts.clear) == nil)
+      precondition(routeViewShortcut(commandR) && routed.isEmpty && shortcuts.primary(Shortcuts.refreshView).isEmpty)
+      precondition(shortcuts.change(Shortcuts.refreshView, nil) == nil)
+      precondition(shortcuts.primary(Shortcuts.refreshView) == "⌘R" && shortcuts.primary(Shortcuts.run) == "⌘R")
+      owner.focus(.editor)
+      let previous = tab.job
+      tab.job = "fixture"
+      tab.running = true
+      let busy = verifyDispatch(all)
+      precondition(!shortcuts.isAvailable(Shortcuts.run) && shortcuts.isAvailable("ui.stop"))
+      precondition(!owner.permits("ui.run") && !owner.permits("ui.run_all"))
+      tab.running = false
+      tab.job = previous
+      precondition(ws.current === tab)
+      print("QA: \(registered.count) commands, \(all.count) menu actions, \(idle)/\(busy) disabled at rest/running, Command-R, Shift-Command-R/P OK")
+    }
+
+    func checkContextDispatch(_ menus: [NSMenu], owner: MainWindow, workspace: Workspace) {
+      let commands = menus.flatMap(commandLeaves)
+      let disabled = verifyDispatch(commands)
+      precondition(commands.count > 50)
+      let prior = menuTestWindow
+      menuTestWindow = owner
+      defer { menuTestWindow = prior }
+      guard let menu = NSApp.mainMenu, let window = owner.window else { preconditionFailure() }
+      let previous = window.firstResponder
+      window.makeFirstResponder(workspace.tree)
+      defer { window.makeFirstResponder(previous) }
+      let leaves = commandLeaves(menu)
+      let handlers = leaves.map { $0.handler }
+      var routed = [String]()
+      defer {
+        for (item, handler) in zip(leaves, handlers) { item.handler = handler }
+      }
+      for item in leaves {
+        let key = item.identifier?.rawValue ?? ""
+        item.handler = { routed.append(key) }
+      }
+      for (n, code, expected) in [(2, UInt16(120), "menu.renameTable"), (6, 97, "menu.alterTable")] {
+        let key = Chord.function(n).key
+        let event = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [.function], timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: key,
+          charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+        routed.removeAll()
+        precondition(Shortcuts.shared.handleAlternate(event, workspace: workspace))
+        let enabled = Shortcuts.shared.isAvailable(expected)
+        precondition(owner.permits(expected) == enabled, expected)
+        if workspace.profile.lite && n == 6 { precondition(!enabled) }
+        precondition(routed == (enabled ? [expected] : []), expected)
+      }
+      print("QA: \(commands.count) context actions, \(disabled) disabled, table F2 and F6 routed OK")
+    }
+  }
+#endif

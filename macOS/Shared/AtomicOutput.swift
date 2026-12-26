@@ -5,7 +5,7 @@ import Foundation
 /// New files use an exclusive rename. Existing files are checked immediately
 /// before replacement, which is not a transactional compare-and-swap.
 final class AtomicOutput {
-  private struct Identity: Equatable {
+  struct Identity: Equatable, Sendable {
     let device: dev_t, inode: ino_t, length: off_t
     let modified: Int, msec: Int, changed: Int, csec: Int
 
@@ -74,13 +74,32 @@ final class AtomicOutput {
 
   /// Stage on the same volume in a private directory. Bind cleanup to the
   /// handles we own, including when a path has changed during an export.
-  func save(progress: Progress, write: (FileHandle) throws -> Void) throws {
+  /// 可选校验只读打开待发布文件。校验抛错时放弃本次发布，保留原文件。
+  func save(progress: Progress, verify: ((FileHandle) throws -> Void)? = nil,
+            write: (FileHandle) throws -> Void) throws {
     if progress.isCancelled { throw CancellationError() }
     try checkTarget()
     let folder = ".sqlpier-" + UUID().uuidString
     guard mkdirat(parent, folder, 0o700) == 0 else { throw Self.ioError() }
+    var created = stat()
+    guard fstatat(parent, folder, &created, AT_SYMLINK_NOFOLLOW) == 0,
+      created.st_mode & S_IFMT == S_IFDIR else { throw PierError(L("file.destinationChanged")) }
     let work = openat(parent, folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard work >= 0 else { throw Self.ioError() }
+    guard work >= 0 else {
+      let error = Self.ioError()
+      // 无法取得句柄时，只尝试移除同一父目录下、身份未变且仍然为空的临时目录。
+      var current = stat()
+      if fstatat(parent, folder, &current, AT_SYMLINK_NOFOLLOW) == 0,
+        current.st_dev == created.st_dev, current.st_ino == created.st_ino {
+        unlinkat(parent, folder, AT_REMOVEDIR)
+      }
+      throw error
+    }
+    var opened = stat()
+    guard fstat(work, &opened) == 0, opened.st_dev == created.st_dev, opened.st_ino == created.st_ino else {
+      close(work)
+      throw PierError(L("file.destinationChanged"))
+    }
     defer {
       if matches(work, in: parent, folder) {
         unlinkat(parent, folder, AT_REMOVEDIR)
@@ -98,6 +117,15 @@ final class AtomicOutput {
     }
     try write(file)
     try file.synchronize()
+    if let verify {
+      let source = openat(work, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard source >= 0 else { throw Self.ioError() }
+      let input = FileHandle(fileDescriptor: source, closeOnDealloc: true)
+      guard matches(fd, in: work, fileName), matches(source, in: work, fileName) else {
+        throw PierError(L("file.destinationChanged"))
+      }
+      try verify(input)
+    }
     guard matches(work, in: parent, folder), matches(fd, in: work, fileName) else {
       throw PierError(L("file.destinationChanged"))
     }

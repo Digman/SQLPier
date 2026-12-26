@@ -72,13 +72,17 @@ def run():
     assert [r["duplicate"] for r in preview["rows"]] == [False, True]
     assert preview["passwordSync"] and all(r["passwordState"] == "ambiguous" for r in preview["rows"])
     assert len(rpc("list")) == 1
+    production = dict(name="Production", user="fixture", environment="Production")
+    access = rpc("previewConnections", document=json.dumps(dict(doc, connections=[
+        production, dict(production, name="Explicit", readonly=False)])))
+    assert [row["readonly"] for row in access["rows"]] == [True, False]
     invalid = [dict(doc, password="fake"), dict(doc, folders=[dict(id="cycle", name="a", parent="cycle")]),
                dict(doc, connections=[dict(name="b", user="u", folder="unknown")]),
                dict(doc, connections=[dict(name="b", user="u", mode="Light")]),
                dict(doc, connections=[dict(name="b", user="u", id="demo")]),
                dict(doc, connections=[dict(name="b", user="u", remember=True)]),
                dict(doc, connections=[dict(name="b", user="u", tls=False, ca="/invalid")]),
-               dict(doc, connections=[dict(name="b", user="u", readonly=False, environment="Production")]),
+               dict(doc, connections=[dict(name="b", user="u", readonly="false", environment="Production")]),
                dict(doc, folders=[dict(id="a", name="A"), dict(id="b", name=" a ")]),
                dict(doc, connections=[dict(name="b", user="u", database="one", databases=["two"])]),
                dict(doc, connections=[dict(name="b", user="u", mcp=True)]),
@@ -114,6 +118,7 @@ def run():
     match = rpc("previewConnections", document=unique)
     row = match["rows"][0]
     assert row["duplicate"] and row["passwordState"] == "missing"
+    assert match["profileUpdates"] and "updateID" not in row
     assert (row["targetID"], row["targetRevision"]) == (net["id"], net["revision"])
     update = dict(token=match["token"], document=unique, indices=[], sync=[dict(index=0, id=net["id"])])
     rpc("importConnections", reject=True, credentials=[], **update)
@@ -139,12 +144,14 @@ def run():
     rpc("permission", id=net["id"], accessRevision=2, enabled=True)
     data = json.loads(file.read_text())
     data["connections"][0]["name"] = "Renamed"
+    data["connections"][0]["environment"] = "Staging"
     atomic = home / "save.tmp"
     atomic.write_text(json.dumps(data))
     os.replace(atomic, file)
     wait_for(lambda: rpc("list")[1]["name"] == "Renamed")
     net = rpc("list")[1]
     assert net["mcp"] and net["viewRevision"] == 1 and not net["locked"]
+    assert net["environment"] == "Staging" and net["revision"] == 0
     data["connections"][0]["host"] = "127.0.0.1"
     file.write_text(json.dumps(data))
     wait_for(lambda: rpc("list")[1]["revision"] == 1)
@@ -182,6 +189,34 @@ def run():
     local = rpc("list")[2]["id"]
     marker, lease = query(local, "original", 0)
     assert marker == "left"
+    # Updating a label and loading preference cannot change a live binding.
+    prior = rpc("list")[2]
+    imported = dict(name="From file", mode="Manual", sqlite=str(home / "left"),
+                    environment="Production", readonly=True)
+    alias_left = home / "left-alias"
+    alias_left.symlink_to(home / "left")
+    duplicates = dict(format="sqlpier.connections/1", connections=[
+        imported, dict(imported, sqlite=str(alias_left))])
+    ambiguous = rpc("previewConnections", document=json.dumps(duplicates))
+    assert all(row["duplicate"] and "updateID" not in row for row in ambiguous["rows"])
+    update_text = json.dumps(dict(format="sqlpier.connections/1", connections=[imported]))
+    preview = rpc("previewConnections", document=update_text)
+    row = preview["rows"][0]
+    assert row["updateID"] == local and row["updateName"] == prior["name"]
+    assert row["updateFields"] == ["name", "mode"]
+    for local_key, preview_key in (("revision", "updateRevision"), ("accessRevision", "updateAccessRevision"),
+                                   ("mcp", "updateMCP"), ("remember", "updateRemember"),
+                                   ("readonly", "updateReadonly")):
+        assert row[preview_key] == prior[local_key]
+    patch = dict(index=0, id=local, viewRevision=row["updateViewRevision"])
+    update = dict(token=preview["token"], document=update_text, indices=[], updates=[patch])
+    result = rpc("importConnections", **update)
+    assert result["updated"] == 1 and result["updatedIDs"] == [local] and result["skipped"] == 0
+    assert rpc("list")[2] == dict(prior, name="From file", mode="Manual",
+                                 viewRevision=prior["viewRevision"] + 1)
+    assert query(local, "original", 0, lease) == ("left", lease)
+    rpc("importConnections", reject=True, **update)
+    assert "updateID" not in rpc("previewConnections", document=update_text)["rows"][0]
     data = json.loads(file.read_text())
     data["connections"][1]["sqlite"] = str(home / "right")
     atomic.write_text(json.dumps(data))
@@ -213,7 +248,7 @@ def run():
     stop()
     assert library()["layout"] == moved and rpc("list")[2]["revision"] == 1
     assert not library()["issue"]
-    print("Connection library OK: preview, duplicate handling, invalid recovery, file events, "
+    print("Connection library OK: preview, duplicate updates, live bindings, invalid recovery, file events, "
           "credentials, grants, leases, folders and restart")
 
 

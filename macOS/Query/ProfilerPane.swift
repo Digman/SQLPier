@@ -17,7 +17,7 @@ extension QueryPane {
       serviceMS: valid ? executionMS : 0, totalMS: valid ? totalMS : 0,
       truncated: valid && resultTruncated,
       requested: valid && askedForAnalysis, analysis: valid ? analysis : nil,
-      sessionLost: sessionLost)
+      sessionLost: disconnect != nil, outcomeUnknown: disconnect == .duringQuery)
   }
   func displayReport() {
     if profilerPane == nil {
@@ -38,7 +38,7 @@ extension QueryPane {
     let visible = mode
     if visible == "classic.profiler" {
       showSection(visible)
-    } else if !previewActive {
+    } else if !previewActive && mode != "classic.info" {
       refreshOutput()
     }
   }
@@ -52,13 +52,14 @@ extension QueryPane {
         self?.showSection("classic.profiler")
       }
     }
-    menu.entry(
-      profileQueries ? "perf.disable" : "perf.enable", "gauge.with.dots.needle.50percent",
-      canToggleProfiling
-    ) {
-      [weak self] in self?.toggleProfiling()
+    menu.entry("menu.autoProfile", "", canToggleProfiling) { [weak self] in self?.toggleProfiling() }
+    menu.items.last?.toolTip = Shortcuts.shared.help(["menu.autoProfile"], title: L("perf.scope"))
+    menu.items.last?.state = profileQueries ? .on : .off
+    if profilerPane?.hasServiceWarning == true {
+      menu.entry("perf.settings", "gearshape") {
+        (NSApp.delegate as? App)?.presentSettings(3)
+      }
     }
-    menu.items.last?.toolTip = L("perf.scope")
     menu.divide()
     menu.entry("perf.copy", "doc.on.doc", completedReport) { [weak self] in self?.copyReport() }
     menu.entry("perf.save", "square.and.arrow.up", completedReport && !savingOutput) {
@@ -96,13 +97,21 @@ final class ProfilerPane: NSView {
   private let narrow = popup(QueryReport.Section.allCases.map(\.title))
   private let automatic = NSButton(checkboxWithTitle: L("perf.automatic"), target: nil, action: nil)
   private let note = label("", 11)
+  private static let minimumNoteHeight: CGFloat = 93
+
+  // 使用未扣除底栏的高度计算，避免缩放时由上一帧的隐藏状态决定布局。
+  func coversSummary(_ text: String, availableHeight: CGFloat) -> Bool {
+    !isHidden && availableHeight >= Self.minimumNoteHeight && note.stringValue == text
+  }
+
   private var availability: ProfileAvailability?
+  var hasServiceWarning: Bool { availability?.warning != nil }
   private var checkNumber = 0
   private lazy var settings = Button(L("perf.settings"), "gearshape") {
     (NSApp.delegate as? App)?.presentSettings(3)
   }
   private let grid = PreviewGrid()
-  private let sql = NSTextView()
+  private let sql = SQLPreview()
   private lazy var box = scrollPane(sql, horizontal: false)
   private lazy var copyAction = Button("", "doc.on.doc", tip: L("perf.copy")) { [weak self] in
     self?.tab?.copyReport()
@@ -146,13 +155,10 @@ final class ProfilerPane: NSView {
     grid.table.usesAlternatingRowBackgroundColors = true
     grid.table.gridStyleMask = [.solidVerticalGridLineMask]
     grid.table.style = .plain
-    sql.isEditable = false
-    sql.isSelectable = true
     sql.usesFindBar = true
     sql.textContainerInset = NSSize(width: 12, height: 10)
     sql.autoresizingMask = [.width, .height]
     sql.backgroundColor = Design.canvas
-    sql.textColor = Design.text
     sql.setAccessibilityLabel("SQL")
     bar.add(control, narrow, automatic, copyAction, saveAction)
     settings.isHidden = true
@@ -167,19 +173,21 @@ final class ProfilerPane: NSView {
     let top = h - barHeight
     bar.box(0, top, w, barHeight)
     let automaticWidth = automatic.intrinsicContentSize.width + 5
-    let saveVisible = w > 220
+    let saveVisible = w > 260
     saveAction.isHidden = !saveVisible
-    copyAction.isHidden = w <= 246
+    copyAction.isHidden = w <= 288
     let right = w - (saveVisible ? 34 : 4) - (copyAction.isHidden ? 0 : 27)
     saveAction.box(w - 32, 2, 27, 26)
     copyAction.box(w - 59, 2, 27, 26)
+    automatic.isHidden = right - automaticWidth < 96
     automatic.box(right - automaticWidth, 4, automaticWidth, 22)
-    let available = right - automaticWidth - 18
+    let available = max(0, right - (automatic.isHidden ? 0 : automaticWidth) - 18)
     control.isHidden = available < control.intrinsicContentSize.width
     narrow.isHidden = !control.isHidden
     control.box(8, 4, min(available, control.intrinsicContentSize.width), 22)
     narrow.box(8, 4, min(160, available), 22)
-    let banner: CGFloat = h < 93 ? 0 : 25
+    let statusInFooter = tab?.statusUnknown == true && tab?.summary.stringValue == note.stringValue
+    let banner: CGFloat = h < Self.minimumNoteHeight || statusInFooter ? 0 : 25
     note.isHidden = banner == 0
     settings.isHidden = availability?.warning == nil || banner == 0 || w < 256
     let serviceWidth: CGFloat =
@@ -191,6 +199,53 @@ final class ProfilerPane: NSView {
     sql.frame.size.width = box.contentView.bounds.width
   }
   #if SQLPIER_UI_TESTS
+    func checkNoteLayout(_ capture: () -> Void) {
+      guard let tab, let report else { preconditionFailure("Expected a visible report") }
+      let initial = tab.bottom.frame, page = section, service = availability
+      defer {
+        tab.bottom.frame = initial
+        section = page
+        availability = service
+        render()
+        tab.layoutRegions()
+      }
+      func resize(_ height: CGFloat) {
+        tab.bottom.setFrameSize(NSSize(width: initial.width, height: height + tab.resultTabs.itemHeight + 1))
+        tab.layoutRegions()
+        layoutSubtreeIfNeeded()
+      }
+      availability = .supported
+      for item in QueryReport.Section.allCases {
+        section = item
+        render()
+        resize(250)
+        precondition(!note.isHidden && !note.stringValue.isEmpty)
+        precondition(tab.summary.isHidden == (note.stringValue == tab.summary.stringValue))
+        precondition(frame.minY == (tab.summary.isHidden ? 0 : 22))
+      }
+      section = .diagnostics
+      render()
+      precondition(report.shouldCheckProfiler && note.stringValue == L("perf.noProfile"))
+      for h: CGFloat in [92, 93, 110, 92, 250] {
+        resize(h)
+        precondition(note.isHidden == (h < 93) && note.isHidden != tab.summary.isHidden)
+        precondition(frame.height == h - (h < 93 ? 22 : 0))
+      }
+      capture()
+      tab.summary.stringValue = L("perf.saved")
+      tab.layoutSubtreeIfNeeded()
+      precondition(!tab.summary.isHidden && frame.minY == 22)
+      availability = .unsupported("test")
+      renderNote(report, original: report.table(section).note)
+      tab.layoutSubtreeIfNeeded()
+      precondition(!note.isHidden && !tab.summary.isHidden && tab.summary.stringValue == L("perf.needRestart"))
+      availability = .unknown
+      renderNote(report, original: report.table(section).note)
+      tab.layoutSubtreeIfNeeded()
+      precondition(!note.isHidden && tab.summary.isHidden && note.stringValue == L("perf.checkFailed"))
+      print("QA profiler: single note, height changes, distinct warnings and save feedback OK")
+    }
+
     func checkSectionTypography() {
       let initial = frame
       defer {
@@ -256,7 +311,7 @@ final class ProfilerPane: NSView {
     availability = nil
     isHidden = true
     report = nil
-    sql.string = ""
+    sql.showSQL("", lite: false)
     grid.table.deselectAll(nil)
     grid.rows = []
     grid.table.reloadData()
@@ -271,7 +326,8 @@ final class ProfilerPane: NSView {
     renderNote(report, original: t.note)
     if section == .sql {
       sql.font = TextRole.sql.font
-      sql.string = report.sqlText
+      sql.showSQL(report.sqlText, lite: tab?.profile.lite == true,
+        version: tab?.workspace?.profile.str("serverVersion") ?? "")
       sql.scrollToBeginningOfDocument(nil)
     } else {
       grid.table.setAccessibilityLabel(section.title)
@@ -281,6 +337,7 @@ final class ProfilerPane: NSView {
       let widths: [CGFloat]
       switch section {
       case .overview: widths = [180, 130, 350]
+      case .diagnostics: widths = [230, 96, 440]
       case .stages: widths = [228, 112, 125, 76, 124]
       case .timeline: widths = [246, 138, 185]
       case .counters: widths = [244, 156, 182]

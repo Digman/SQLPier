@@ -22,6 +22,18 @@ final class StartDeliveryTests: XCTestCase {
     XCTAssertEqual(serviceKeys["后台响应超过大小限制"], "server.replyLarge")
   }
 
+  func testOnlyDefinitiveLeaseRefusalsInvalidateASession() {
+    for error in ["Session expired. Verify prior changes and open a new query tab.",
+                  "Session changed. Open a new query tab."] {
+      XCTAssertTrue(PierError(error, serverReply: true).invalidLease)
+      XCTAssertFalse(PierError(error).invalidLease)
+    }
+    for error in ["结果已过期，请重新执行", "服务未运行", "Request receipt unavailable",
+                  "Database changed. Verify the current database and open a new tab."] {
+      XCTAssertFalse(PierError(error, serverReply: true).invalidLease)
+    }
+  }
+
   func testFailureAfterSendOnlyReadsReceipt() {
     var sent = [Object]()
     var replies = [(Result<Any, Error>) -> Void]()

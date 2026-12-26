@@ -75,14 +75,20 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   var browsing: Bool { tab.mode == "classic.table_data" }
   var table: NSTableView { browsing ? tab.preview.table : tab.grid }
   var rows: Cells { browsing ? tab.preview.rows : tab.display }
-  var column: Int { browsing ? tab.preview.table.fieldColumn : (tab.grid.cellColumns.first ?? 0) }
+  var column: Int {
+    browsing ? tab.preview.table.sourceIndex(tab.preview.table.fieldColumn) : (tab.grid.cellColumns.first ?? 0)
+  }
+  func visualColumn(_ field: Int) -> Int { browsing ? tab.preview.table.visualIndex(field) : field }
+  func displayedFields(_ count: Int) -> [Int] {
+    browsing ? tab.preview.table.visibleFields.filter { $0 >= 0 && $0 < count } : Array(0..<count)
+  }
   var visible: Bool {
     (browsing && !tab.preview.boxView.isHidden)
       || (tab.mode.isEmpty && !tab.textMode && tab.tableResult && !tab.tableName.isEmpty)
   }
   var active: Bool {
     guard let ws = tab.workspace else { return false }
-    return ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
+    return ws.activeTool == nil && ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
   }
   var ready: Bool {
     active && !tab.sampleWriting && tab.sampleReads.isEmpty && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
@@ -111,7 +117,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   {
     [weak self] in self?.discard()
   }
-  lazy var save = Button(L("ui.save"), "checkmark", tip: L("gridEdit.save")) {
+  lazy var save = Button(L("ui.save"), "checkmark", tip: L("gridEdit.save"), shortcut: "ui.save_sql_2") {
     [weak self] in self?.commit()
   }
   lazy var sql = Button("SQL", "chevron.left.forwardslash.chevron.right", tip: L("gridEdit.sql")) {
@@ -127,6 +133,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       b.iconSize = 12
       b.font = InterfaceType.actionFont
     }
+    editCell.showTip(ShortcutHints.text(L("ui.edit_cell"), [Chord("\r", []).label, Chord.function(2).label]))
+    revert.showTip(ShortcutHints.text(L("gridEdit.cancel"), [Chord("\u{1b}", []).label]))
     addRow.toolTip = L("gridEdit.insertHint")
     save.contentTintColor = Design.positive
     status.lineBreakMode = .byTruncatingTail
@@ -186,13 +194,18 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   func update() {
     guard visible else { return }
     if browsing {
+      tab.preview.table.allowsColumnReordering = !pending && !tab.previewLoading && tab.tableSnapshot != nil
+      tab.preview.table.layoutState.updatePin()
       tab.tableBar.setAvailable(!pending && !tab.previewLoading)
       tab.previewFind.search.isEnabled = !pending
     } else {
       tab.filter.isEnabled = !pending && !tab.running && !tab.failed && !tab.cols.isEmpty
       tab.clearCondition.isEnabled = !pending
-      tab.back.isEnabled = !pending && !tab.pageLoading && tab.page > 0 && tab.visiblePages > 0
-      tab.next.isEnabled = !pending && !tab.pageLoading && tab.page + 1 < tab.visiblePages
+      if tab.requestedPage == nil {
+        if tab.sizeChoice.isEnabled != tab.canResizeResult { tab.sizeChoice.isEnabled = tab.canResizeResult }
+        tab.back.isEnabled = !pending && !tab.pageLoading && tab.page > 0 && tab.visiblePages > 0
+        tab.next.isEnabled = !pending && !tab.pageLoading && tab.page + 1 < tab.visiblePages
+      }
     }
     let source = GridSource(tab)
     let idle = ready && source != nil && draft == nil
@@ -219,8 +232,12 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     save.isEnabled = ready && hasEdits && source != nil
     sql.isHidden = !hasEdits
     sql.isEnabled = !saving
-    if browsing && tab.tableBar.activity != nil {
-      status.stringValue = L("browse.refreshing")
+    if browsing, let notice = tab.stopNotice {
+      status.stringValue = notice
+    } else if browsing && tab.tableSnapshot == nil {
+      status.stringValue = ""
+    } else if browsing && tab.tableBar.activity != nil {
+      status.stringValue = L(tab.previewPaging ? "browse.paging" : "browse.refreshing")
     } else if !message.isEmpty {
       status.stringValue = message
     } else if needsManualSave && draft != nil {
@@ -260,7 +277,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       return
     }
     let number = tab.requestNumber
-    ws.readSchema(ws.columnSQL(request.shape.table)) { [weak self] reply in
+    ws.readSchema(request.shape.editFieldsSQL) { [weak self] reply in
       guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.request == request
       else { return }
       self.waitingFields = false
@@ -320,7 +337,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   func refreshFailed(_ error: Error) {
     guard returnTo != nil else { return }
     returnTo = nil
-    tab.summary.stringValue = L("row.noReload") + "  ·  " + error.localizedDescription
+    tab.summary.stringValue = L("row.noReload") + " · " + error.localizedDescription
     tab.summary.toolTip = tab.summary.stringValue
   }
 
@@ -330,12 +347,12 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     table.selectRowIndexes([index], byExtendingSelection: false)
     setColumn(destination.column)
     table.scrollRowToVisible(index)
-    table.scrollColumnToVisible(destination.column)
+    table.scrollColumnToVisible(visualColumn(destination.column))
   }
 
   func setColumn(_ column: Int) {
     if browsing {
-      tab.preview.table.fieldColumn = column
+      tab.preview.table.fieldColumn = visualColumn(column)
     } else {
       tab.grid.cellColumns = IndexSet(integer: column)
     }

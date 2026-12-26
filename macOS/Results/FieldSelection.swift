@@ -108,7 +108,7 @@ struct FieldSelection {
   func matches(_ tab: QueryPane) -> Bool {
     if let previewTarget {
       guard tab.previewActive, tab.requestNumber == request, !tab.closedSession,
-        let ws = tab.workspace, ws.current === tab, ws.owner?.active === ws,
+        let ws = tab.workspace, ws.current === tab, ws.activeTool == nil, ws.owner?.active === ws,
         SQL.sameName(tab.previewTarget, previewTarget),
         let current = FieldSelection(tab: tab, row: row, column: column)
       else { return false }
@@ -116,7 +116,7 @@ struct FieldSelection {
     }
     guard !tab.previewActive, tab.generation == generation, tab.job == job, tab.set == set,
       tab.page == page,
-      tab.requestNumber == request, let ws = tab.workspace, ws.current === tab,
+      tab.requestNumber == request, let ws = tab.workspace, ws.current === tab, ws.activeTool == nil,
       ws.owner?.active === ws,
       SQL.sameName(ws.database, tab.dbName), !tab.closedSession,
       tab.display.indices.contains(row), tab.display[row].indices.contains(column),
@@ -129,7 +129,7 @@ struct FieldSelection {
     else { return false }
     if let edit {
       guard let next = current.edit, SQL.sameName(edit.target, next.target),
-        next.keys.elementsEqual(edit.keys, by: { $0.0 == $1.0 && $0.1 == $1.1 }),
+        next.keys.elementsEqual(edit.keys, by: { SQL.sameName($0.0, $1.0) && $0.1 == $1.1 }),
         edit.nullable == next.nullable
       else { return false }
     }

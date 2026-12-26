@@ -13,7 +13,7 @@ SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch se
 
 ## Install a beta
 
-Download the `macOS-arm64.zip` file and its matching `.zip.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). The beta requires **an Apple silicon Mac running macOS 13 or later**. In the download directory, run `shasum -a 256 -c SQLPier-0.5.0-beta.1-macOS-arm64.zip.sha256`, adjusting the version as needed. If the check reports `OK`, unzip the archive and drag `SQLPier.app` to Applications.
+Download the `macOS-arm64.zip` file and its matching `.zip.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). The beta requires **an Apple silicon Mac running macOS 13 or later**. In the download directory, run `shasum -a 256 -c SQLPier-VERSION-macOS-arm64.zip.sha256`, replacing `VERSION` with the version in the filename, including any prerelease suffix. If the check reports `OK`, unzip the archive and drag `SQLPier.app` to Applications.
 
 The beta uses an ad hoc signature and has not been notarized by Apple. macOS may block the first launch. Verify the source of the download or build the app locally.
 
@@ -45,13 +45,13 @@ ORDER BY revenue DESC;
 
 ## Connect an AI client
 
-Open **Settings → MCP service → Connection access** to grant access to selected connections. Copy the stdio configuration from **Client access**. Use a dedicated read-only account. Clients can read data accessible to that account, even after you close the workbench.
+Open **Settings → MCP service → Connection access** to grant access to selected connections. Copy the stdio configuration from **Client access**. Use a dedicated read-only account. Clients can read data accessible to that account. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
 
 Start by listing shared databases. Search for a table, inspect columns and indexes, then sample only the columns you need. See the [17 MCP tools](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
 
 ## Development and distribution
 
-[Design](docs/DESIGN.md) · [Localization](docs/LOCALIZATION.md) · [Plan](docs/PLAN.md) · [Verification](docs/VERIFICATION.md) · [Packaging](docs/PACKAGING.md)
+[Design](docs/DESIGN.md) · [Localization](docs/LOCALIZATION.md) · [Test coverage](docs/PLAN.md) · [Verification](docs/VERIFICATION.md) · [Packaging](docs/PACKAGING.md)
 
 ## License
 

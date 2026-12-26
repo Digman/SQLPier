@@ -4,7 +4,9 @@ import AppKit
 /// without a host keep AppKit's standard behavior.
 final class PreviewTable: NSTableView {
   weak var output: QueryPane?
+  lazy var layoutState = TableColumns(self)
   weak var profilePane: ProfilerPane?
+  weak var info: InfoPane?
   weak var structure: Structure?
   var fieldColumn = 0 {
     didSet { if oldValue != fieldColumn { output?.gridEditing.update() } }
@@ -15,18 +17,32 @@ final class PreviewTable: NSTableView {
   }
 
   override func mouseDown(with event: NSEvent) {
+    guard isEnabled else { return }
+    info?.tab?.workspace?.owner?.selectFocus(self)
+    if let structure, structure.acceptsInlineInput, event.clickCount == 1,
+      event.modifierFlags.intersection([.control, .command, .shift, .option]).isEmpty {
+      let point = convert(event.locationInWindow, from: nil)
+      let line = row(at: point)
+      if line >= 0, let field = structure.fieldAt(column(at: point)), !field.toggle,
+        field != .charset, field != .collation,
+        structure.inlineColumns?.supports(structure.sourceRow(line), field) == true {
+        structure.beginInline(line, field)
+        return
+      }
+    }
     if let output {
       output.workspace?.owner?.selectFocus(self)
       let index = column(at: convert(event.locationInWindow, from: nil))
       let hit = row(at: convert(event.locationInWindow, from: nil))
-      if output.gridEditing.handleDoubleClick(event, in: self, row: hit, column: index) { return }
-      if !output.gridEditing.move(to: hit, column: index) { return }
+      if output.gridEditing.handleDoubleClick(event, in: self, row: hit, column: sourceIndex(index)) { return }
+      if !output.gridEditing.move(to: hit, column: sourceIndex(index)) { return }
       if tableColumns.indices.contains(index) { fieldColumn = index }
     }
     super.mouseDown(with: event)
   }
 
   override func keyDown(with event: NSEvent) {
+    guard isEnabled else { return }
     if output?.gridEditing.key(event) == true { return }
     if let output, output.previewActive, selectedRow >= 0, Chord(event) == Chord("\r", []) {
       output.inspectPreview(row: selectedRow, column: fieldColumn)
@@ -44,6 +60,11 @@ final class PreviewTable: NSTableView {
 
   override func menu(for event: NSEvent) -> NSMenu? {
     let point = convert(event.locationInWindow, from: nil)
+    if let info {
+      info.tab?.workspace?.owner?.selectFocus(self)
+      window?.makeFirstResponder(self)
+      return info.menu(for: self, row: row(at: point), column: column(at: point))
+    }
     if let structure {
       window?.makeFirstResponder(self)
       return structure.metadataMenu(row: row(at: point), column: column(at: point))
@@ -55,12 +76,18 @@ final class PreviewTable: NSTableView {
     }
     guard let tab = output, tab.previewActive else { return super.menu(for: event) }
     tab.workspace?.owner?.selectFocus(self)
-    if !tab.gridEditing.move(to: row(at: point), column: column(at: point)) { return nil }
+    if !tab.gridEditing.move(to: row(at: point), column: sourceIndex(column(at: point))) { return nil }
     window?.makeFirstResponder(self)
     return tab.previewMenu(row: row(at: point), column: column(at: point))
   }
 
+  @objc(paste:) func pasteCells(_ sender: Any?) {
+    guard let tab = output, tab.previewActive, tab.gridEditing.browsing else { return }
+    tab.gridEditing.pasteBlock(insert: selectedRow < 0)
+  }
+
   @objc(copy:) func copySelectedRows(_ sender: Any?) {
+    if let info { info.copyRows(self); return }
     if let structure {
       structure.grid.copy(.rows(false), column: nil)
       return
@@ -79,6 +106,7 @@ extension PreviewGrid {
     _ operation: GridCopy, row clickedSourceRow: Int? = nil, column: Int?,
     to board: NSPasteboard = .general
   ) {
+    guard table.output?.previewPaging != true else { return }
     let columns = table.tableColumns
     func valueAt(_ row: Int, _ index: Int) -> Any {
       let original = rows[row][index]
@@ -115,7 +143,7 @@ extension PreviewGrid {
       else { return }
       let data = GridTransfer(
         names: titles, rows: indices.map { row in order.map { FieldValue(valueAt(row, $0)) } })
-      do { try data.write(to: board, headers: headers, typed: false) } catch {
+      do { try data.write(to: board, headers: headers, typed: table.output?.mode == "classic.table_data") } catch {
         notice(error.localizedDescription)
       }
     }
@@ -125,16 +153,16 @@ extension PreviewGrid {
 extension QueryPane {
   @objc func inspectPreviewClicked() {
     if gridEditing.visible {
-      gridEditing.begin(preview.table.clickedRow, preview.table.clickedColumn)
+      gridEditing.begin(preview.table.clickedRow, preview.table.sourceIndex(preview.table.clickedColumn))
     } else {
       inspectPreview(row: preview.table.clickedRow, column: preview.table.clickedColumn)
     }
   }
 
   func inspectPreview(row: Int, column: Int) {
-    guard previewActive, preview.rows.indices.contains(row),
+    guard previewActive, !previewPaging, preview.rows.indices.contains(row),
       preview.table.tableColumns.indices.contains(column), let workspace,
-      workspace.current === self, workspace.owner?.active === workspace
+      workspace.current === self, workspace.activeTool == nil, workspace.owner?.active === workspace
     else { return }
     preview.table.fieldColumn = column
     inspect(row: row, column: column)
@@ -142,9 +170,10 @@ extension QueryPane {
 
   func previewMenu(row: Int, column: Int) -> NSMenu {
     let menu = NSMenu()
-    guard previewActive else { return menu }
+    guard previewActive, !previewPaging else { return menu }
     let rows = preview.rows
     let table = preview.table
+    let field = table.sourceIndex(column)
     let validRow = rows.indices.contains(row)
     let cell = validRow && table.tableColumns.indices.contains(column)
     if validRow && !table.selectedRowIndexes.contains(row) {
@@ -161,12 +190,16 @@ extension QueryPane {
       }
       menu.divide()
     }
+    if source == "classic.info", validRow { infoPane?.addColumnCopies(menu, row: row) }
     if source == "classic.table_data" {
-      gridEditing.addMenu(menu, row: row, column: column, header: column < 0)
+      gridEditing.addMenu(menu, row: row, column: field, header: column < 0)
+      menu.divide()
     }
     if validRow {
+      let formatted: ((ResultFormat) -> Void)? = canExportPreview
+        ? { [weak self] kind in self?.copyFormattedPreview(kind) } : nil
       _ = menu.addGridCopies(
-        selected: selected.count, visible: rows.count, block: false, cell: cell
+        selected: selected.count, visible: rows.count, block: false, cell: cell, formatted: formatted
       ) {
         [weak self] action in
         self?.preview.copy(action, row: row, column: column)
@@ -178,22 +211,29 @@ extension QueryPane {
     }
     if source == "classic.table_data" && !gridEditing.pending {
       menu.divide()
-      let value = cell ? FieldValue(rows[row][column]) : nil
-      tableBar.filtering.addCommands(to: menu, column: cell ? column : nil, value: value)
-      if cell, let child = tableSortMenu(for: table.tableColumns[column]) {
+      let value = cell ? FieldValue(rows[row][field]) : nil
+      tableBar.filtering.addCommands(to: menu, column: cell ? field : nil, value: value)
+      if cell, let child = tableSortMenu(for: table.tableColumns[column], onHeader: false) {
         let item = NSMenuItem(title: child.title, action: nil, keyEquivalent: "")
         item.identifier = .init("tableSort.title")
         item.submenu = child
         menu.addItem(item)
       }
     }
-    menu.divide()
-    menu.entry("ui.select_all", "checklist", !rows.isEmpty) { [weak table] in table?.selectAll(nil)
+    if !rows.isEmpty {
+      menu.divide()
+      menu.entry("ui.select_all", "checklist") { [weak table] in table?.selectAll(nil) }
+      menu.entry("ui.find", "magnifyingglass") { [weak self] in self?.findInPreview() }
+      if !previewFind.isHidden && !previewFind.search.stringValue.isEmpty {
+        menu.entry("menu.next") { [weak self] in self?.findInPreview(next: true) }
+      }
     }
-    menu.entry("ui.find", "magnifyingglass", !rows.isEmpty) { [weak self] in self?.findInPreview() }
-    menu.entry("menu.next", "", !rows.isEmpty) { [weak self] in self?.findInPreview(next: true) }
-    menu.divide()
-    addPreviewCommands(menu, source, onHeader: false)
+    if !validRow {
+      menu.divide()
+      addPreviewCommands(menu, source, onHeader: false)
+    } else if let ws = workspace, let shape = ws.browserShape {
+      requirePreviewTarget(menu, ws, shape, source: source)
+    } else { return NSMenu() }
     menu.requireTarget { [weak self] in
       guard let self, self.previewActive, self.mode == source, self.requestNumber == request,
         self.preview.table.selectedRowIndexes == selected,
@@ -242,7 +282,7 @@ extension QueryPane {
     }
     menu.requireTarget { [weak self] in
       guard let self, self.job == currentJob, self.requestNumber == number,
-        let ws = self.workspace, ws.current === self, ws.owner?.active === ws,
+        let ws = self.workspace, ws.current === self, ws.activeTool == nil, ws.owner?.active === ws,
         self.window?.attachedSheet == nil, !self.running, !self.pageLoading, !self.pendingStart
       else { return false }
       return true
@@ -252,11 +292,11 @@ extension QueryPane {
 
   private func addPreviewCommands(_ menu: NSMenu, _ source: String, onHeader: Bool = true) {
     guard let ws = workspace else { return }
-    guard let shape = ws.shape else {
+    guard let shape = ws.browserShape else {
       menu.entry("grid.openBrowser", "sidebar.left") { [weak ws] in ws?.owner?.focus(.objects) }
       menu.requireTarget { [weak self, weak ws] in
         guard let self, let ws else { return false }
-        return ws.current === self && ws.owner?.active === ws && self.window?.attachedSheet == nil
+        return ws.current === self && ws.activeTool == nil && ws.owner?.active === ws && self.window?.attachedSheet == nil
       }
       return
     }
@@ -269,23 +309,23 @@ extension QueryPane {
     }
     menu.entry(
       active ? "grid.refreshPreview" : "grid.showSection",
-      active ? "arrow.clockwise" : "sidebar.right", available && !(active && previewLoading)
-    ) {
-      [weak self] in self?.showSection(source, refresh: active)
+      active ? "arrow.clockwise" : "sidebar.right", available && (!active || canRefreshView)
+    ) { [weak self] in
+      if active { self?.refreshView(source) } else { self?.showSection(source) }
     }
-    if let node = ws.tableNode {
+    if onHeader, let node = ws.browserNode {
       let counting = ws.counts.counting(node)
       menu.entry(
         counting ? "counts.cancel" : "ctx.count", counting ? "stop.circle" : "number", available
       ) { [weak ws, weak node] in
-        guard let ws, let node, ws.tableNode === node, ws.counts.counting(node) == counting else {
+        guard let ws, let node, ws.browserNode === node, ws.counts.counting(node) == counting else {
           return
         }
-        if counting { ws.counts.cancel() } else { ws.counts.exact() }
+        if counting { ws.counts.cancel() } else { ws.counts.exact(browser: true) }
       }
     }
     if onHeader && showing {
-      menu.entry("grid.copyPreview", "doc.on.doc", !preview.rows.isEmpty) { [weak self] in
+      menu.entry("grid.copyPreview", "doc.on.doc", !previewPaging && !preview.rows.isEmpty) { [weak self] in
         self?.preview.copy(.visible, column: nil)
       }
       if source == "classic.table_data" {
@@ -294,19 +334,30 @@ extension QueryPane {
       }
     }
     if onHeader && active && source == "classic.table_data" { addClearTableSort(to: menu) }
-    menu.entry("menu.stickyTab", "plus.square.on.square", available) { [weak ws] in
-      ws?.openTable(shape)
+    if onHeader {
+      menu.entry("menu.stickyTab", "plus.square.on.square", available) { [weak ws] in
+        ws?.openTable(shape)
+      }
+      menu.divide()
+      menu.entry("structure.open", "tablecells", available) { [weak ws] in
+        ws?.presentStructure(shape)
+      }
+      menu.entry("structure.copy", "doc.on.doc", available) { [weak self, weak ws] in
+        if source == "classic.info", active { self?.infoPane?.copyDefinition(.ddl) }
+        else { ws?.copyDefinition(browser: true) }
+      }
     }
-    menu.divide()
-    menu.entry("structure.open", "tablecells", available) { [weak ws] in
-      ws?.presentStructure(shape)
-    }
-    menu.entry("structure.copy", "doc.on.doc", available) { [weak ws] in ws?.copyDefinition() }
+    requirePreviewTarget(menu, ws, shape, source: source)
+  }
+
+  private func requirePreviewTarget(_ menu: NSMenu, _ ws: Workspace, _ shape: TableShape, source: String) {
+    let active = source == mode
     let request = requestNumber
     let generation = ws.refreshID
     menu.requireTarget { [weak self, weak ws] in
-      guard let self, let ws, ws.current === self, ws.owner?.active === ws,
-        SQL.sameName(ws.shape?.target, shape.target), ws.refreshID == generation,
+      guard let self, let ws, ws.current === self, ws.activeTool == nil, ws.owner?.active === ws,
+        SQL.sameName(ws.browserShape?.target, shape.target), ws.browserShape?.view == shape.view,
+        ws.refreshID == generation, source != "classic.info" || !active || self.infoPane?.current == true,
         !self.pendingStart, !self.running, !self.pageLoading, self.requestNumber == request,
         self.window?.attachedSheet == nil
       else { return false }

@@ -33,6 +33,94 @@ def stop():
     raise TimeoutError("The private service did not stop")
 
 
+def check_desktop_service(owner_lost=False):
+    path = home / "pier.sock"
+    child = subprocess.Popen([binary, "desktop-serve"], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert select.select([child.stdout], [], [], 5)[0] and child.stdout.read(1) == b"1"
+        owner = os.getpid()
+        info = rpc("status")
+        assert (info["pid"], info["desktopOwner"]) == (child.pid, owner)
+        assert subprocess.check_output([binary, "desktop-serve"], input=b"", env=env,
+                                       timeout=6) == b"0"
+        assert rpc("status")["pid"] == child.pid
+        slow_sql = ("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x "
+                    "WHERE n<100000000) SELECT SUM(n) FROM x")
+        if owner_lost:
+            with socket.socket(socket.AF_UNIX) as idle, socket.socket(socket.AF_UNIX) as reader:
+                idle.settimeout(5)
+                idle.connect(str(path))
+                idle.sendall(b'{"op":"desktopChannel"}\n')
+                assert json.loads(idle.makefile("rb").readline())["ok"]
+                rpc("start", id="demo", session="orphan", confirmed=True, sql=slow_sql)
+                reader.connect(str(path))
+                # Use a query accepted by the synchronous read-only path.
+                read_sql = "SELECT count(*) FROM orders a CROSS JOIN orders b CROSS JOIN orders c"
+                reader.sendall((json.dumps(dict(op="query", id="demo", sql=read_sql)) + "\n").encode())
+                time.sleep(.1)
+                assert not select.select([reader], [], [], 0)[0]
+                child.stdin.close()
+                assert child.wait(timeout=5) == 0
+                assert not json.loads(reader.makefile("rb").readline())["ok"]
+                assert idle.recv(1) == b""
+        else:
+            def finish(tabs, *, accepted=False, **changes):
+                msg = dict(op="desktopQuit", owner=owner, pid=child.pid, tabs=tabs)
+                msg.update(changes)
+                response = json.loads(cli("desktop-rpc", data=json.dumps(msg)))
+                assert response["ok"] is accepted
+                if accepted:
+                    assert response["data"] is True
+                else:
+                    assert rpc("status")["pid"] == child.pid
+
+            finish([], owner=1)
+            finish([], pid=1)
+            tabs = []
+            for sid in ("first", "second"):
+                current = dict(id="demo", session=sid)
+                query = rpc("start", **current, sql="BEGIN; SELECT 123", confirmed=True)
+                tabs.append(dict(**current, lease=query["lease"]))
+                completed(query)
+            finish(tabs[:1])
+            finish([tabs[0], dict(tabs[1], lease="stale")])
+            finish([*tabs, tabs[0]])
+            for tab in tabs:
+                # No partial rollbacks after a refusal.
+                completed(rpc("start", **tab, sql="ROLLBACK", confirmed=True))
+            slow = rpc("start", **tabs[0], confirmed=True, sql=slow_sql)
+            finish(tabs)
+            rpc("cancel", job=slow["job"])
+            completed(slow, cancelled=True)
+            with socket.socket(socket.AF_UNIX) as partial:
+                partial.connect(str(path))
+                partial.sendall(b'{"op":')
+                finish(tabs, accepted=True)
+                assert child.wait(timeout=5) == 0
+        assert child.wait(timeout=5) == 0
+        assert not path.exists() and rpc("status") == {"running": False}
+    finally:
+        child.stdin.close()
+        child.stdout.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def completed(query, cancelled=False):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        page = rpc("page", job=query["job"], waitMs=200, observed=0)
+        if page["done"]:
+            assert bool(page["error"]) is cancelled
+            rpc("release", job=query["job"])
+            return
+    raise TimeoutError("Test query did not finish")
+
+
 def latency(operation):
     samples = []
     for _ in range(25):
@@ -62,11 +150,27 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
         silent = subprocess.check_output([binary, "status"], env=dict(env, SQLPIER_HOME=str(absent)),
                                          text=True, timeout=10)
         assert json.loads(silent) == {"running":False} and not absent.exists()
+        offline = dict(env, SQLPIER_HOME=str(absent))
+        ping = dict(jsonrpc="2.0", id=10, method="ping")
+        notify = dict(jsonrpc="2.0", method="notifications/initialized")
+        frames = "".join(json.dumps(x) + "\n" for x in (notify, ping))
+        reply = json.loads(subprocess.check_output(
+            [binary, "mcp"], input=frames, text=True, env=offline, timeout=5))
+        assert reply["id"] == 10 and reply["error"]["code"] == -32603 and not absent.exists()
+        probe = subprocess.run([binary, "desktop-rpc"], input='{"op":"list"}', text=True,
+                               capture_output=True, env=offline, timeout=5)
+        assert probe.returncode != 0 and not absent.exists()
+        check_desktop_service()
+        check_desktop_service(owner_lost=True)
+        print("Owner, pipe EOF, busy refusal, atomic lease validation and offline MCP OK")
         assert rpc("status") == {"running":False}
         assert json.loads(cli("status")) == {"running":False}
         assert not (home / "pier.sock").exists()
         start = time.perf_counter()
         first = json.loads(cli("ping"))
+        assert first["desktopOwner"] is None
+        borrowed = dict(op="desktopQuit", owner=os.getpid(), pid=first["pid"], tabs=[])
+        assert not json.loads(cli("desktop-rpc", data=json.dumps(borrowed)))["ok"]
         print("CLI autostart ms", round((time.perf_counter() - start) * 1000, 2))
         assert first["version"] in cli("help")
         checked = json.loads(cli("status"))

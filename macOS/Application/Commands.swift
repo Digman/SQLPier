@@ -3,10 +3,11 @@ import UniformTypeIdentifiers
 
 extension Workspace {
   func shift(_ delta: Int) {
-    guard !tabs.isEmpty else { return }
-    select((index + delta + tabs.count) % tabs.count)
+    guard !workPages.isEmpty else { return }
+    display(workPages[(pageIndex + delta + pageCount) % pageCount])
   }
   func renameTab() {
+    if activeTool != nil { renameWorkPage(); return }
     guard let t = current, let button = t.tabButton else { return }
     button.scrollToVisible(button.bounds)
     InlineName.begin(in: button, value: t.caption, title: L("menu.rename"), font: button.font) {
@@ -91,83 +92,34 @@ extension Workspace {
       self.newTab(sql: sql, title: word + " · " + name, draft: true)
     }
   }
-  func objectDraft(_ verb: String, _ kind: String) {
+  func objectDraft(_ verb: String, _ kind: String, triggerTable: String? = nil) {
     guard let type = StoredObject.Kind(rawValue: kind), let tab = current,
-      ["CREATE", "DROP"].contains(verb), owner?.active === self
-    else { return }
+      ["CREATE", "DROP"].contains(verb), owner?.active === self else { return }
     let command = kind + (verb == "DROP" ? ".menu.drop" : ".menu.create")
     guard owner?.permits(command) == true else { return }
-    let db = database
-    let version = refreshID
-    let title = L("object.target", ["kind": L(type.key)])
-    let selectedName = verb == "DROP" ? selectedObject(type)?.title : nil
-    let name: String
-    var triggerTable: String?
-    if verb == "CREATE" && type == .trigger {
-      let view = Form(430)
-      let trigger = field("", title)
-      let table = NSComboBox(frame: .zero)
-      table.addItems(withObjectValues: (nodes.first?.children ?? []).prefix(500).map(\.title))
-      table.isEditable = true
-      table.stringValue = selected?.kind == "table" ? selected?.title ?? "" : ""
-      table.completes = true
-      view.row(title, trigger)
-      view.row(L("ui.table"), table)
-      let dialog = FormDialog(L("object.addTrigger"), db, confirm: L("object.asDraft"),
-        content: view, symbol: "bolt", defaultAction: true)
-      dialog.requireText([trigger, table])
-      guard dialog.run() else { return }
-      guard StoredObject.valid(table.stringValue) else {
-        notice(L("object.pickTable"))
-        return
-      }
-      name = trigger.stringValue
-      triggerTable = table.stringValue
-    } else if let selectedName {
-      name = selectedName
-    } else {
-      let caption = L(verb == "DROP" ? "object.dropTitle" : "object.newTitle", ["kind": L(type.key)])
-      guard let typed = inputValue(caption, detail: db, placeholder: title,
-        action: L("object.asDraft"), symbol: verb == "DROP" ? "trash" : "doc.badge.plus")
-      else { return }
-      name = typed
-    }
-    guard StoredObject.valid(name) else {
-      notice(L("object.invalidName"))
+    if verb == "CREATE" {
+      let table = triggerTable ?? (selected?.kind == "table" ? selected?.title : nil)
+      ObjectDraftPage(self, kind: type, table: table).present()
       return
     }
-    guard current === tab, SQL.sameName(database, db), refreshID == version, owner?.active === self,
-      owner?.permits(command) == true
-    else { return }
-    let target = SQL.qualified(database, name)
-    if verb == "DROP" {
-      draft("DROP \(kind) \(target);")
-      return
-    }
-    let body: String
-    switch kind {
-    case "VIEW": body = " AS\nSELECT 1 AS value"
-    case "FUNCTION": body = "(x INT) RETURNS INT DETERMINISTIC\nRETURN x"
-    case "PROCEDURE": body = "()\nSELECT 1"
-    case "EVENT": body = " ON SCHEDULE EVERY 1 DAY DISABLE\nDO SELECT 1"
-    default:
-      guard let table = triggerTable else { return }
-      let ref = SQL.qualified(database, table)
-      body =
-        profile.lite
-        ? " AFTER INSERT ON \(SQL.ident(table))\nBEGIN\n    SELECT 1;\nEND"
-        : " AFTER INSERT ON \(ref) FOR EACH ROW\nSET @last_insert_time = NOW()"
-    }
-    draft("CREATE \(kind) \(target)\(body);")
+    let db = database, revision = refreshID
+    guard let choice = selectedObject(type)?.title ?? chooseObject(type, dropping: true),
+      current === tab, SQL.sameName(database, db), refreshID == revision,
+      owner?.active === self, owner?.permits(command) == true else { return }
+    guard StoredObject.valid(choice) else { notice(L("object.invalidName")); return }
+    draft("DROP \(kind) \(SQL.qualified(db, choice));")
   }
 }
 
 extension MainWindow {
   func disconnectAll() {
-    guard canClose(workspaces) else { return }
+    let request = CloseRequest(self, workspaces)
+    guard request.confirm() else { return }
+    request.releaseTools()
     for ws in workspaces {
       ws.stopBrowser()
       ws.tabs.forEach { $0.close() }
+      ws.connectionOwner = nil
       ws.removeFromSuperview()
     }
     workspaces = []
@@ -176,66 +128,146 @@ extension MainWindow {
     tabs()
     updateToolbar()
   }
-  struct SavedTab: Codable { let caption: String, sql: String, database: String }
-  struct SavedWorkspace: Codable { let profile: String, tabs: [SavedTab] }
-  func saveWorkspace() {
-    guard alert(L("menu.saveSession"), L("menu.sessionNote"), confirm: L("ui.save")) else { return }
-    let items = workspaces.map { ws in
-      SavedWorkspace(
-        profile: ws.profile.str("id"),
-        tabs: ws.tabs.map {
-          SavedTab(caption: $0.caption, sql: $0.editor.string, database: $0.dbName)
-        })
+  struct SavedTab: Codable {
+    let caption: String, sql: String, database: String
+    let table: String?, view: Bool?, pinned: Bool?, cursor: Int?, selection: Int?, draft: Bool?, paused: Bool?
+
+    /// A tool can explicitly supply an editable SQL draft. Credentials,
+    /// comparison rows, execution results and write callbacks are never archived.
+    init(_ page: WorkPage) {
+      let tab = page.tab
+      caption = page.title
+      database = page.panel?.sourceDatabase ?? tab.dbName
+      pinned = page.pinned
+      draft = page.panel != nil || tab.changed
+      paused = page.paused != nil
+      if let panel = page.panel {
+        sql = panel.draftSQL?() ?? ""
+        table = nil
+        view = nil
+        cursor = nil
+        selection = nil
+      } else {
+        sql = tab.isTablePage ? "" : tab.editor.string
+        table = tab.isTablePage ? tab.tableName : nil
+        view = tab.isTablePage ? tab.isView : nil
+        cursor = tab.editor.selectedRange().location
+        selection = tab.editor.selectedRange().length
+      }
     }
+
+    var valid: Bool {
+      guard let table else { return true }
+      return !table.isEmpty && !table.utf8.contains(0) && table.utf8.count <= 4096 && sql.isEmpty
+    }
+
+    var range: NSRange {
+      let length = (sql as NSString).length
+      let offset = min(length, max(0, cursor ?? 0))
+      return NSRange(location: offset, length: min(length - offset, max(0, selection ?? 0)))
+    }
+  }
+  struct SavedWorkspace: Codable {
+    let profile: String, tabs: [SavedTab]
+    let selected: Int?, active: Bool?, peer: Bool?
+    let binding: WorkspaceBinding?
+
+    static let maxBytes = 16 << 20
+
+    static func validate(_ items: [SavedWorkspace]) throws {
+      guard items.count <= 32, items.reduce(0, { $0 + $1.tabs.count }) <= 64 else {
+        throw PierError(L("menu.sessionCount"))
+      }
+      guard !items.isEmpty, items.allSatisfy({
+        !$0.profile.isEmpty && !$0.tabs.isEmpty && $0.tabs.allSatisfy(\.valid)
+      }) else { throw PierError(L("menu.invalidSession")) }
+    }
+
+    static func read(_ url: URL) throws -> [SavedWorkspace] {
+      let data = try TransferFile(url).smallData(maxBytes: maxBytes, sizeError: "menu.sessionSize")
+      let items = try JSONDecoder().decode([SavedWorkspace].self, from: data)
+      try validate(items)
+      return items
+    }
+
+    init(_ ws: Workspace) {
+      profile = ws.profile.str("id")
+      binding = WorkspaceBinding(ws.profile)
+      let detached = ws.owner?.toolsOpen.compactMap { panel -> WorkPage? in
+        guard panel.surface == nil, panel.draftSQL != nil, let tab = panel.source,
+          tab.workspace === ws else { return nil }
+        return WorkPage(tab, panel: panel)
+      } ?? []
+      let snapshots = (ws.workPages + detached).compactMap { page -> (WorkPage, SavedTab)? in
+        if let panel = page.panel, panel.draftSQL == nil || panel.submitting || panel.showingReceipt {
+          return nil
+        }
+        let item = SavedTab(page)
+        guard page.panel == nil || !item.sql.isEmpty else { return nil }
+        return (page, item)
+      }
+      let pages = snapshots.map { $0.0 }
+      tabs = snapshots.map { $0.1 }
+      selected = pages.firstIndex { $0 === ws.selectedPage }
+        ?? pages.firstIndex { $0.tab === ws.current && $0.panel == nil }
+      active = ws.owner?.active === ws
+      peer = ws.owner?.peer === ws
+    }
+  }
+  func saveWorkspace() {
+    let included = workspaces.filter { !$0.profile.isQuick }
+    guard !included.isEmpty else { notice(L("quick.omitted")); return }
+    let incomplete = toolsOpen.filter(\.skipsDraftChanges)
+    var warning = incomplete.isEmpty ? "" : "\n" + L(
+      "work.omittedForm", ["count": String(incomplete.count)])
+    if included.count != workspaces.count { warning += "\n" + L("quick.omitted") }
+    guard alert(L("menu.saveSession"), L("menu.sessionNote") + warning,
+      confirm: L(incomplete.isEmpty ? "ui.save" : "work.saveWithoutForms")) else {
+      incomplete.first?.displayTool()
+      return
+    }
+    let items = included.map(SavedWorkspace.init)
+    do { try SavedWorkspace.validate(items) }
+    catch { notice(error.localizedDescription); return }
     let picker = NSSavePanel()
     picker.nameFieldStringValue = "Workspace.sqlpier.json"
     guard picker.runModal() == .OK, let url = picker.url else { return }
     do {
       let data = try JSONEncoder().encode(items)
-      guard data.count <= 16 << 20 else { throw PierError(L("ui.request_too_large")) }
+      guard data.count <= SavedWorkspace.maxBytes else { throw PierError(L("menu.sessionSize")) }
       try data.write(to: url, options: .atomic)
     } catch { notice(L("ui.save_failed"), error.localizedDescription) }
   }
   /// Restored tabs are untrusted drafts. They never restore leases or execute saved SQL.
   func restoreWorkspace() {
+    guard !restoringWorkspace else { return }
     let picker = NSOpenPanel()
     picker.allowedContentTypes = [.json]
     guard picker.runModal() == .OK, let url = picker.url else { return }
     do {
-      guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 << 20 else {
-        throw PierError(L("ui.request_too_large"))
-      }
-      let items = try JSONDecoder().decode([SavedWorkspace].self, from: Data(contentsOf: url))
-      guard !items.isEmpty, items.count <= 32, items.reduce(0, { $0 + $1.tabs.count }) <= 64,
-        items.allSatisfy({ entry in
-          !entry.tabs.isEmpty
-            && profiles.contains { $0.str("id") == entry.profile && !$0.flag("locked") }
-        })
-      else { throw PierError(L("menu.invalidSession")) }
-      for item in items {
-        if let p = profiles.first(where: { $0.str("id") == item.profile }),
-          !item.tabs.allSatisfy({ DatabaseScope.accepts($0.database, for: p) })
-        {
-          throw PierError(L("catalog.restore"))
-        }
-      }
-      let names = items.compactMap { item in
-        profiles.first { $0.str("id") == item.profile }?.str("name")
-      }
-      guard alert(L("menu.openSession"), names.joined(separator: "\n"), confirm: L("ui.open"))
-      else { return }
-      guard embedded?.canSwitch() != false else { return }
-      for entry in items {
-        guard let p = profiles.first(where: { $0.str("id") == entry.profile }) else { continue }
-        let ws = Workspace(p, owner: self, restore: true)
-        workspaces.append(ws)
-        for t in entry.tabs {
-          ws.database = p.lite ? "main" : t.database.isEmpty ? p.str("database") : t.database
-          ws.newTab(sql: t.sql, title: t.caption)
-        }
-        ws.startBrowser()
-        activate(ws)
-      }
+      reviewWorkspace(try SavedWorkspace.read(url))
     } catch { notice(L("ui.open_failed"), error.localizedDescription) }
+  }
+
+  func openReviewedWorkspace(_ items: [SavedWorkspace], profiles: [Object], bindings: [WorkspaceConnection?]) {
+    var focused: Workspace?, secondary: Workspace?, last: Workspace?
+    for (entry, (p, binding)) in zip(items, zip(profiles, bindings)) {
+      let ws = Workspace(binding?.profile ?? p, owner: self, restore: true)
+      ws.connectionOwner = binding
+      workspaces.append(ws)
+      let pages = entry.tabs.map { ws.restorePage($0, trusted: false) }
+      let index = entry.selected.flatMap { pages.indices.contains($0) ? $0 : nil } ?? 0
+      ws.database = pages[index].tab.dbName
+      ws.selectDatabaseItem(ws.database)
+      ws.display(pages[index])
+      ws.startBrowser()
+      if entry.active == true { focused = ws }
+      if entry.peer == true { secondary = ws }
+      last = ws
+    }
+    if let selected = focused ?? last {
+      activate(selected)
+      if let secondary, secondary !== selected { showPair(selected, secondary) }
+    }
   }
 }

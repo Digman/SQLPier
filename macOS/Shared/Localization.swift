@@ -38,8 +38,10 @@ struct LanguagePack: Decodable {
   }
   func text(_ key: String, args: [String: String] = [:], base: LanguagePack?) -> String {
     let template = strings[key].flatMap { $0.isEmpty ? nil : $0 } ?? base?.strings[key] ?? key
+    guard !args.isEmpty else { return template }
     let matches = Language.interpolation.matches(
       in: template, range: NSRange(location: 0, length: (template as NSString).length))
+    guard !matches.isEmpty else { return template }
     let output = NSMutableString(string: template)
     for m in matches.reversed() {
       let parameter = (template as NSString).substring(with: m.range(at: 1))

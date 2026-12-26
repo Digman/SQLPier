@@ -3,7 +3,7 @@
 SQLPier 使用 Swift 和 AppKit 构建 macOS 工作台，Rust 处理数据库会话和本地服务。项目采用 [MIT 许可证](LICENSE)。贡献代码、文档、翻译或设计素材前，请确认你有权按该许可提供这些内容。引入第三方内容时，请说明来源并保留适用的版权和许可声明。
 
 - [设计与边界](docs/DESIGN.md) 说明编辑器、会话、权限和多语言约定。
-- [计划](docs/PLAN.md) 记录任务，行为证据写入 [验收记录](docs/VERIFICATION.md)。菜单出现和完整可用分别验证。
+- 根据[回归指南](docs/REFACTOR.md)选择测试，用[功能索引](docs/PLAN.md)关联实现与[验证记录](docs/VERIFICATION.md)。菜单路径和实际分发分别验证。
 - [本地协议](docs/PROTOCOL.md) 覆盖 CLI、RPC 和 MCP。变更字段时检查服务、GUI、测试、向后兼容性和文档。
 - [语言包指南](docs/LOCALIZATION.md) 说明如何添加语言、保留占位符和测试回退。
 - [安全说明](SECURITY.md) 与 [打包说明](docs/PACKAGING.md) 列出隐私和分发要求。
@@ -26,7 +26,7 @@ python3 scripts/check_source.py
 
 ### 日常静默检查
 
-合并一批本地改动后运行一次 `bash scripts/check_batch.sh`。脚本执行静态检查、Rust 和 Swift 测试、界面测试源码的类型检查、临时服务、SQLite、连接文件往返、MCP 工具、回环传输与中断测试。资源检查不带应用参数。该命令不打开窗口，不读写系统剪贴板，不需要现有数据库、保存的连接或用户密码。编译使用低优先级，最多使用三个构建任务。首次运行需已装好构建工具。
+合并一批本地改动后运行一次 `bash scripts/check_batch.sh`。脚本执行静态检查、Rust 和 Swift 测试、界面测试源码的类型检查、临时服务、SQLite、连接文件往返、MCP 工具与连接池、元数据读取、回环传输与中断测试。资源检查不带应用参数。该命令不打开窗口，不读写系统剪贴板，不需要现有数据库、保存的连接或用户密码。编译使用低优先级，最多使用三个构建任务。首次运行需已装好构建工具。
 
 ### 测试版打包
 
@@ -43,6 +43,8 @@ python3 tests/integration.py --performance
 python3 tests/lifecycle.py --bench
 python3 tests/connection_library.py
 python3 tests/mcp_tools.py
+python3 tests/mcp_pool.py --bench --idle --timeout
+python3 tests/schema_metadata.py --bench --idle
 (cd -P tests/ssh && go test -race -mod=readonly -count=1 -v .)
 ```
 
@@ -57,6 +59,8 @@ python3 tests/mcp_tools.py
 ```sh
 python3 tests/app_lifecycle.py dist/SQLPier.app
 bash scripts/build.sh target/UITests.app --ui-tests
+python3 tests/window_inputs.py --app target/UITests.app
+python3 tests/schema_metadata.py --app target/UITests.app
 SQLPIER_PREVIEW_BACKGROUND=1 bash scripts/visual.sh target/UITests.app target/ui-snapshots
 SQLPIER_PREVIEW_BACKGROUND=1 SQLPIER_LAYOUT_REVIEW=1 bash scripts/visual.sh target/UITests.app target/layout-snapshots
 SQLPIER_PREVIEW_BACKGROUND=1 SQLPIER_GRID_REVIEW=1 bash scripts/visual.sh target/UITests.app target/grid-snapshots
@@ -68,6 +72,16 @@ python3 scripts/menu_coverage.py target/ui-snapshots
 后台测试使用独立目录和隐藏窗口。行内编辑测试会创建临时 SQLite 文件，验证新增、修改、删除、并发冲突、事务回滚和回执恢复。应用退出后，测试以只读方式重新打开该文件核对存储结果和完整性，再清理本轮创建的文件。仅测试构建接受这些入口。后台模式可测试控件和回调，系统键盘焦点、菜单分发与文件选择器交互仍需桌面验收。
 
 带 `--strict` 的计划检查会在有未完成项目时返回 2。容器实连检查会启动数据库并创建临时表，与上述本地检查分开执行。请勿把创建临时表或事务的容器用例指向现有数据库。
+
+### 可选的隔离引擎验收
+
+单独核对 DDL、对象定义、管理报表和双语数据字典。先准备仍在本机运行的 Docker 服务、本地 Unix socket、`mariadb:10.11` 与 `mysql:8.4` 镜像，以及上面生成的专用测试应用。命令使用应用自带的后台程序，需启用 Python 断言。不要传入日常使用的应用或连接配置。
+
+```sh
+python3 tests/engine_tools.py --app target/UITests.app --engines
+```
+
+该命令顺序创建 `sqlpier-tools-maria` 和 `sqlpier-tools-mysql` 两个临时容器。每个容器只映射到本机回环地址，数据放在临时内存卷中。脚本核对镜像、容器身份和服务端身份后，在临时 `sqlpier_ci` 库中建表、写入样例、修改列和索引、创建和修改程序对象，读取报表和定义。随后用这次回读的数据检查两种语言的界面逻辑。它不读取个人连接，也不会在已有库上建表。收尾时会按本次容器标识核对并停止，等待自动移除。若进程被强制终止，请先核对测试日志中的标识和 Docker 状态，勿按名称批量清理。
 
 ## 本机 MySQL 兼容性回归
 

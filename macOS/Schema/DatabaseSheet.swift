@@ -57,6 +57,13 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
   private var submitted = false
   private var checking = false
   private var result: String?
+  var closeState: ToolCloseState {
+    if submitted { return checking ? .review : .busy }
+    let value = encoding.value
+    let changed = action == .create ? !name.stringValue.isEmpty || !value.inherit
+      : catalog.map { $0.database != value } ?? false
+    return changed ? .form([name.stringValue, value.charset, value.collation]) : .clean
+  }
   let name = field()
   let encoding = EncodingControls()
   let note = NSTextField(wrappingLabelWithString: "")
@@ -101,7 +108,7 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
     let destination = [
       profile.str("name"), profile.str("host") + ":" + String(profile.num("port")),
     ]
-    .joined(separator: "  ·  ")
+    .joined(separator: " · ")
     dialog = FormDialog(
       L(creating ? "database.createTitle" : "database.alterTitle"), destination,
       confirm: L(creating ? "database.create" : "object.asDraft"), content: body,
@@ -138,7 +145,7 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
         // The desktop metadata policy accepts SHOW VARIABLES. Keep only the
         // two server defaults, never assume the selected schema uses them.
         self.sender([
-          "op": "query", "id": self.profile.str("id"),
+          "op": "query", "id": self.profile.executionID,
           "revision": self.profile.num("revision"), "sql": "SHOW VARIABLES",
         ]) { [weak self] response in
           guard let self, self.dialog.panel.presented else { return }
@@ -321,17 +328,8 @@ extension SchemaExecution {
         // Object loading can replace the status immediately after creation.
         // Keep the warning in the initiating tab without clearing a pending error.
         if let tab, tab.messages.deliveryFailure == nil { tab.messages.rejected(warning) }
-        if app?.drain != nil {
-          app?.pendingCloseFailure = true
-          notice(warning)
-        }
       }
-      guard let app else { return }
-      app.pendingCloses -= 1
-      if app.pendingCloses == 0 {
-        app.drain?()
-        app.drain = nil
-      }
+      app?.finishedClose(released ? nil : L("database.cleanup"))
     }
   }
 }

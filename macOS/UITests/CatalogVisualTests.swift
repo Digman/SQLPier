@@ -13,6 +13,14 @@
         w.nativeBar.displayMode = mode
         precondition(w.nativeBar.displayMode == mode)
         precondition(w.active?.databases.superview === w.toolbarDB)
+        precondition(w.active?.databases.accessibilityLabel() == L("ui.database"))
+        precondition(w.active?.databases.accessibilityHelp() == w.active?.databases.toolTip)
+        precondition(w.pickerWidth.constant >= ToolbarGeometry.pickerMinimum)
+        for item in w.nativeBar.items {
+          if let button = item.view as? ToolButton {
+            precondition(!item.label.isEmpty && button.accessibilityLabel() == item.label)
+          }
+        }
         precondition(
           w.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.database" }?.view
             === w.toolbarDB)
@@ -208,6 +216,13 @@
       panel.appearance = NSAppearance(named: .aqua)
       broad.catalogSender = { _, _ in preconditionFailure("Search should not query other databases")
       }
+      // Clear a search before any server node or table page has arrived.
+      broad.search.stringValue = "not_ready"
+      broad.updateSearchSummary(L("catalog.incomplete"))
+      precondition(!broad.sourceLabel.isHidden)
+      broad.search.stringValue = ""
+      broad.performFilter()
+      precondition(broad.sourceLabel.isHidden && broad.sourceLabel.stringValue.isEmpty)
       broad.newTab()
       broad.startBrowser()
       func search(_ pane: Workspace, _ term: String, _ scope: CatalogSearchScope = .combined) {
@@ -246,6 +261,9 @@
               ws.server?.children.count == 2 && ws.selectedDB?.children.first?.total == 50137)
             precondition(ws.sourceLabel.isHidden && ws.sourceLabel.stringValue.isEmpty)
             precondition(ws.metadataOptions.frame.midY == ws.search.frame.midY)
+            precondition(ws.search.frame.maxX + DialogActions.iconGap == ws.createTableButton.frame.minX)
+            precondition(ws.createTableButton.frame.maxX + DialogActions.iconGap == ws.metadataOptions.frame.minX)
+            precondition(ws.createTableButton.frame.midY == ws.search.frame.midY && ws.createTableButton.frame.width >= 28)
             precondition(ws.treeBox.frame.maxY == ws.search.frame.minY - 8)
             search(broad, "TENANT_", .databases)
           case 3:
@@ -568,6 +586,11 @@
         row.isEmphasized = true
         let cell = ws.tree.view(atColumn: 0, row: index, makeIfNecessary: true) as! SchemaCell
         precondition(cell.isField && cell.imageView?.image === FieldIcon.integer.browserImage)
+        cell.layoutSubtreeIfNeeded()
+        let detail = cell.convert(cell.detail.frame, to: ws.side)
+        precondition(detail.width >= cell.detail.intrinsicContentSize.width + 4)
+        precondition(detail.maxX <= ws.side.bounds.maxX - 6,
+          "Field type \(detail) outside sidebar \(ws.side.bounds) at \(cell.frame)")
         let ink =
           NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
           ? NSColor.alternateSelectedControlTextColor : Design.accent

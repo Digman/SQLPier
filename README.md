@@ -45,13 +45,13 @@ ORDER BY revenue DESC;
 
 ## 让 AI 读取已授权的连接
 
-在「设置 → MCP 服务 → 连接授权」中选择要共享的连接，再到「客户端接入」复制 stdio 配置。建议使用专用只读账号，授权范围覆盖该账号能访问的数据。关闭工作台后，已启动的服务仍可处理请求。
+在「设置 → MCP 服务 → 连接授权」中选择要共享的连接，再到「客户端接入」复制 stdio 配置。建议使用专用只读账号，授权范围覆盖该账号能访问的数据。开启菜单栏图标后，关闭最后一个窗口仍可使用 MCP。按 ⌘Q 退出会停止本应用启动的服务。MCP 客户端不会自行唤醒它。
 
 先让客户端列出已授权的数据库，再按关键字查表、核对字段和索引，最后只采样需要的列。详见 [17 个 MCP 工具](docs/PROTOCOL.md#mcp-clients) 和[数据与隐私](SECURITY.md)。
 
 ## 开发与发布
 
-[技术设计](docs/DESIGN.md) · [语言包](docs/LOCALIZATION.md) · [开发计划](docs/PLAN.md) · [验证记录](docs/VERIFICATION.md) · [构建和打包](docs/PACKAGING.md)
+[技术设计](docs/DESIGN.md) · [语言包](docs/LOCALIZATION.md) · [功能与验证索引](docs/PLAN.md) · [验证记录](docs/VERIFICATION.md) · [构建和打包](docs/PACKAGING.md)
 
 ## 许可证
 

@@ -1,5 +1,26 @@
 import AppKit
 
+enum SettingLayout {
+  static let inset: CGFloat = 14
+  static let gap: CGFloat = 10
+
+  /// Reserve an independent column for the caption. Center the native cell
+  /// on the same line as its label without stretching the glyphs.
+  static func frames(in row: NSRect, preferred: CGFloat, label: CGFloat, control: CGFloat)
+    -> (name: NSRect, value: NSRect)
+  {
+    let content = row.insetBy(dx: inset, dy: 0)
+    let controlWidth = min(preferred, max(0, content.width - gap))
+    let labelHeight = min(row.height, ceil(label))
+    let controlHeight = min(row.height, control > 0 ? ceil(control) : 28)
+    let name = NSRect(x: content.minX, y: row.midY - labelHeight / 2,
+                      width: max(0, content.width - controlWidth - gap), height: labelHeight)
+    let value = NSRect(x: content.maxX - controlWidth, y: row.midY - controlHeight / 2,
+                       width: controlWidth, height: controlHeight)
+    return (name, value)
+  }
+}
+
 /// A native preference group. Controls keep their AppKit keyboard navigation,
 /// focus and accessibility, even when a row wraps in another language.
 final class SettingGroup: NSView {
@@ -18,23 +39,38 @@ final class SettingGroup: NSView {
     path.lineWidth = 0.7
     path.stroke()
   }
-  func row(_ key: String, _ control: NSControl, width: CGFloat = 218, height: CGFloat = 46) {
+  func row(_ key: String, _ control: NSControl, width: CGFloat = 218, height: CGFloat = 46,
+    detail: String? = nil
+  ) {
     if cursor > 0 {
       let line = NSBox()
       line.boxType = .separator
-      line.box(14, cursor - 0.5, bounds.width - 28, 1)
+      line.box(SettingLayout.inset, cursor - 0.5, bounds.width - 2 * SettingLayout.inset, 1)
       line.autoresizingMask = [.width]
       add(line)
     }
-    let name = label(L(key), 13)
-    name.box(14, cursor + (height - 19) / 2, bounds.width - width - 32, 19)
-    name.autoresizingMask = [.width]
+    let name = label(L(key), InterfaceType.noticeTitle)
+    let frames = SettingLayout.frames(
+      in: NSRect(x: 0, y: cursor, width: bounds.width, height: height),
+      preferred: width, label: name.intrinsicContentSize.height, control: control.intrinsicContentSize.height)
+    name.frame = frames.name
+    let sample = control is NSTextField
+    name.autoresizingMask = sample ? [.maxXMargin] : [.width]
     name.toolTip = name.stringValue
     control.setAccessibilityLabel(name.stringValue)
-    let h: CGFloat = control is NSSwitch ? 24 : 28
-    control.box(bounds.width - width - 13, cursor + (height - h) / 2, width, h)
-    control.autoresizingMask = [.minXMargin]
+    control.frame = frames.value
+    control.autoresizingMask = sample ? [.width] : [.minXMargin]
     add(name, control)
+    if let detail {
+      name.frame.origin.y = cursor + 9
+      let hint = NSTextField(wrappingLabelWithString: detail)
+      hint.font = .systemFont(ofSize: InterfaceType.body)
+      hint.textColor = .secondaryLabelColor
+      hint.box(frames.name.minX, name.frame.maxY + 2, frames.name.width, 32)
+      hint.autoresizingMask = [.width]
+      control.showTip(detail)
+      add(hint)
+    }
     cursor += height
     frame.size.height = cursor
   }

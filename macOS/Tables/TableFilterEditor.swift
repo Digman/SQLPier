@@ -95,9 +95,9 @@ final class TableFilterEditor: NSViewController {
     reset.block = { [weak self] in self?.finish(TableFilter.none) }
     cancel.target = self
     cancel.action = #selector(cancelFilter)
-    cancel.keyEquivalent = "\u{1B}"
+    cancel.useLocalKey("\u{1B}")
     applyButton.style = .primary
-    applyButton.keyEquivalent = "\r"
+    applyButton.useLocalKey("\r")
     applyButton.block = { [weak self] in self?.submit() }
     view.add(heading, join, text, list, add, hint, line, reset, cancel, applyButton)
     for rule in initial.rules { append(rule) }

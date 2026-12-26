@@ -115,14 +115,8 @@ final class RowEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate, NST
     rows.target = self
     rows.doubleAction = #selector(editSelected)
     rows.toolTip = L("row.valueHint")
-    text.isRichText = false
-    text.isAutomaticQuoteSubstitutionEnabled = false
-    text.isAutomaticDashSubstitutionEnabled = false
-    text.isAutomaticSpellingCorrectionEnabled = false
-    text.isContinuousSpellCheckingEnabled = false
-    text.isAutomaticLinkDetectionEnabled = false
-    text.isAutomaticDataDetectionEnabled = false
-    text.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    text.configureLiteralInput()
+    text.font = TextRole.result.font
     text.textContainerInset = NSSize(width: 12, height: 10)
     text.backgroundColor = Design.canvas
     text.insertionPointColor = Design.accent
@@ -133,9 +127,11 @@ final class RowEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate, NST
     text.textContainer?.containerSize = NSSize(width: 720, height: CGFloat.greatestFiniteMagnitude)
     text.allowsUndo = true
     text.delegate = self
-    abort.keyEquivalent = "\u{1b}"
+    abort.useLocalKey("\u{1b}")
     for button in [abort, preview, submit] { button.bezelStyle = .rounded }
-    preview.toolTip = L("row.draft") + "   ⌘↩"
+    abort.refreshLocalHint(Chord("w", .command))
+    preview.localHint(Chord("\r", .command), title: L("row.draft"))
+    search.localHint(Chord("f", .command), title: search.placeholderString)
     root.onResize = { [weak self] in self?.layout() }
     layout()
     reload(prefer: model.columns.firstIndex { !$0.rule.generated && !$0.primary && !$0.automatic })
@@ -280,7 +276,7 @@ final class RowEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate, NST
     let input = model.inputs[i]
     active.stringValue = c.name
     active.toolTip = c.name
-    type.stringValue = c.type + "  ·  " + L(c.rule.nullable ? "row.optional" : "row.required")
+    type.stringValue = c.type + " · " + L(c.rule.nullable ? "row.optional" : "row.required")
     type.toolTip = type.stringValue
     let options = model.modes(at: i)
     mode.addItems(withTitles: options.map { modeName($0, c) })

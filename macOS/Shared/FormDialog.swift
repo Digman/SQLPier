@@ -89,7 +89,7 @@ final class FormDialog: NSObject, NSWindowDelegate {
     root.addSubview(bottom)
     cancel.bezelStyle = .rounded
     cancel.title = L("ui.cancel")
-    cancel.keyEquivalent = "\u{1b}"
+    cancel.useLocalKey("\u{1b}")
     cancel.action = #selector(back)
     cancel.target = self
     apply.bezelStyle = .rounded
@@ -97,7 +97,7 @@ final class FormDialog: NSObject, NSWindowDelegate {
     apply.action = #selector(accept)
     apply.target = self
     // Changes to credentials and access grants still need an explicit click.
-    if confirm == nil || defaultAction { apply.keyEquivalent = "\r" }
+    if confirm == nil || defaultAction { apply.useLocalKey("\r") }
     if defaultAction && confirm != nil { apply.bezelColor = Design.primary }
     bottom.add(apply)
     if confirm != nil { bottom.add(cancel) }
@@ -206,9 +206,7 @@ func presentModal(_ panel: NSPanel) -> NSApplication.ModalResponse {
 /// to cancellation, including keyboard Return, Escape and window close.
 final class CompactAlert: NSObject, NSWindowDelegate {
   private final class NoticePanel: NSPanel {
-    override func cancelOperation(_ sender: Any?) {
-      NSApp.stopModal(withCode: .alertSecondButtonReturn)
-    }
+    override func cancelOperation(_ sender: Any?) { NSApp.stopModal(withCode: .alertSecondButtonReturn) }
   }
   let panel: NSPanel
   let root = Panel(Design.chrome)
@@ -310,12 +308,12 @@ final class CompactAlert: NSObject, NSWindowDelegate {
     if confirm != nil {
       cancel.target = self
       cancel.action = #selector(back)
-      cancel.keyEquivalent = "\r"
+      cancel.useLocalKey("\r")
       root.add(cancel)
       panel.initialFirstResponder = cancel
       panel.defaultButtonCell = cancel.cell as? NSButtonCell
     } else {
-      primary.keyEquivalent = "\r"
+      primary.useLocalKey("\r")
       panel.initialFirstResponder = primary
     }
   }

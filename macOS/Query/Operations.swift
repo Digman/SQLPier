@@ -2,22 +2,22 @@ import AppKit
 import UniformTypeIdentifiers
 
 extension Workspace {
-  static let tableToolKeys = [
-    "ui.columns", "ui.indexes", "ui.relations", "ui.triggers", "ui.definition", "ui.preview",
-    "ui.create_table", "ui.add_column", "ui.create_index", "ui.foreign_key", "ui.filter_rows",
-  ]
+  enum TableTool: String, CaseIterable {
+    case columns = "ui.columns", indexes = "ui.indexes", relations = "ui.relations"
+    case triggers = "ui.triggers", definition = "ui.definition", preview = "ui.preview"
+    case createTable = "ui.create_table", addColumn = "ui.add_column", createIndex = "ui.create_index"
+    case foreignKey = "ui.foreign_key", filter = "ui.filter_rows"
+  }
 
   func tableToolsMenu() -> NSMenu {
     let menu = NSMenu()
     let target = shape?.target
     let db = database
-    for (i, key) in Self.tableToolKeys.enumerated() {
-      if [5, 6, 10].contains(i) { menu.divide() }
-      menu.entry(key, "", owner?.permits(key) == true) { [weak self] in
-        guard let self, self.owner?.permits(key) == true else { return }
-        self.tableTools(i)
-      }
+    for tool in TableTool.allCases {
+      if [.preview, .createTable, .filter].contains(tool) { menu.divide() }
+      menu.entry(tool.rawValue) { [weak self] in self?.tableTools(tool) }
     }
+    menu.applyCommandState(owner)
     menu.requireTarget { [weak self] in
       guard let self, self.owner?.active === self, self.window?.attachedSheet == nil,
         SQL.sameName(self.database, db) else { return false }
@@ -27,41 +27,33 @@ extension Workspace {
     return menu
   }
 
-  func tableTools(_ direct: Int? = nil) {
-    guard let i = direct else {
+  func tableTools(_ tool: TableTool? = nil) {
+    guard let tool else {
       current?.present(tableToolsMenu(), under: strip)
       return
     }
-    let t = shape?.table ?? ""
-    if i != 6 && t.isEmpty {
-      notice(L("ui.select_a_table_first"))
-      return
-    }
-    let target = SQL.qualified(database, t)
-    switch i {
-    case 0...4:
-      showStructure(i)
-      return
-    case 5:
-      readStatement("SELECT * FROM " + target + " LIMIT 100", label: t)
-      return
-    case 6:
-      designTable()
-      return
-    case 10:
-      composeQuery(filter: true)
-      return
-    case 7...9:
+    let adding = [.addColumn, .createIndex, .foreignKey].contains(tool)
+    if adding {
       guard !profile.flag("readonly"), let shape, !shape.view else {
         notice(L("structure.viewOnly"))
         return
       }
-      if i == 9 && shape.lite {
+      if tool == .foreignKey && shape.lite {
         notice(L("ui.sqlite_requires_rebuilding_the_table_to"))
         return
       }
-      showStructure(i - 7, adding: true)
-    default: return
+    }
+    switch tool {
+    case .columns, .addColumn: showStructure(0, adding: adding)
+    case .indexes, .createIndex: showStructure(1, adding: adding)
+    case .relations, .foreignKey: showStructure(2, adding: adding)
+    case .triggers: showStructure(3)
+    case .definition: showStructure(4)
+    case .preview:
+      guard let shape else { return }
+      readStatement("SELECT * FROM " + shape.target + " LIMIT 100", label: shape.table)
+    case .createTable: designTable()
+    case .filter: composeQuery(filter: true)
     }
   }
 }

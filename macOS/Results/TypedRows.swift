@@ -34,9 +34,9 @@ struct TypedRows {
     }
     if let values = Self.decode(page, lite: lite) {
       rows = values
-      reliable = true
+      reliable = !page.flag("nonFinite")
       validWidth = true
-    } else if page["deferredCells"] != nil {
+    } else if page["deferredCells"] != nil || page.flag("nonFinite") {
       // An empty placeholder must never be exposed as an actual empty value.
       rows = []
       reliable = false
@@ -98,9 +98,9 @@ struct TypedRows {
           guard let text = raw as? String, let number = Int64(text) else { return nil }
           values[row][col] = SQLiteNumber.integer(number)
         case "r":
-          guard let text = raw as? String, let number = Double(text), number.isFinite else {
-            return nil
-          }
+          guard let text = raw as? String, let number = Double(text),
+            number.isFinite || (page.flag("nonFinite") && (text == "inf" || text == "-inf"))
+          else { return nil }
           values[row][col] = SQLiteNumber.real(number)
         case "b": guard raw is BinaryCell else { return nil }
         case "t":

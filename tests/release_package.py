@@ -47,6 +47,85 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(self.checksum.read_text(), f"{digest}  {self.archive.name}\n")
         self.assertEqual(set(self.output.iterdir()), {self.archive, self.checksum})
 
+    def test_dmg_tag_and_checksum(self):
+        def fake_dmg(temp, inputs, archive, version):
+            self.assertEqual(version, "0.5.0")
+            self.assertEqual({str(rel) for rel in inputs}, {*release.NOTICES, "SQLPier.app/Contents/Info.plist"})
+            self.assertEqual(archive.parent, temp)
+            archive.write_bytes(b"verified image")
+
+        with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \
+                mock.patch.object(release, "make_dmg", side_effect=fake_dmg):
+            release.package(self.app, self.output, "", "dmg", "v0.5.0-beta.1")
+            image = self.output / (self.name + ".dmg")
+            self.assertEqual(image.read_bytes(), b"verified image")
+            self.assertEqual((self.output / (image.name + ".sha256")).read_text(),
+                             f"{hashlib.sha256(image.read_bytes()).hexdigest()}  {image.name}\n")
+            with self.assertRaises(FileExistsError):
+                release.package(self.app, self.output, "", "dmg", "v0.5.0-beta.1")
+            for tag in ["v0.5.1", "v0.5.00", "v0.5.0-", "v0.5.0-../x", "0.5.0"]:
+                with self.assertRaises(ValueError):
+                    release.package(self.app, self.output, "", "dmg", tag)
+            with self.assertRaises(ValueError):
+                release.package(self.app, self.output, "other", "dmg", "v0.5.0")
+
+    def test_failed_image_mount_and_readback_cleanup(self):
+        for fails_at in ("attach", "verify", "detach", "partly_attached"):
+            with self.subTest(fails_at=fails_at):
+                temp = self.root / fails_at
+                mount = temp / "mount"
+                mount.mkdir(parents=True)
+                calls = []
+
+                def simulate(args, check):
+                    self.assertTrue(check)
+                    calls.append(args[1])
+                    if args[1] == "attach":
+                        self.assertIn("-readonly", args)
+                        self.assertIn("-nobrowse", args)
+                        if fails_at in ("attach", "partly_attached"):
+                            raise OSError("attach")
+                    elif args[1] == "detach":
+                        self.assertEqual(args[-1], mount)
+                        if fails_at == "detach":
+                            raise OSError("detach")
+                    elif args[1] == "verify" and fails_at == "verify":
+                        raise OSError("verify")
+
+                with mock.patch.object(release.subprocess, "run", side_effect=simulate), \
+                        mock.patch.object(release.tempfile, "mkdtemp", return_value=mount), \
+                        mock.patch.object(Path, "is_mount", return_value=fails_at in ("partly_attached", "detach")), \
+                        self.assertRaises(OSError):
+                    release.make_dmg(temp, {Path("LICENSE"): self.root / "LICENSE"}, temp / "test.dmg", "0.5.0")
+                self.assertEqual("detach" in calls, fails_at in ("partly_attached", "detach"))
+                self.assertEqual(mount.exists(), fails_at in ("verify", "detach"))
+
+    def test_bad_volume_contents_trigger_detach(self):
+        mount = self.root / "mount"
+        mount.mkdir()
+        with mock.patch.object(release.subprocess, "run") as call, \
+                mock.patch.object(release.tempfile, "mkdtemp", return_value=mount), \
+                mock.patch.object(Path, "is_mount", return_value=True), self.assertRaises(ValueError):
+            release.make_dmg(self.root, {Path("LICENSE"): self.root / "LICENSE"}, self.root / "test.dmg", "0.5.0")
+        self.assertEqual(call.call_args[0][0][1], "detach")
+        self.assertFalse(mount.exists())
+
+    def test_version_drift_is_rejected(self):
+        (self.root / "SQLPier.app").mkdir()
+        info = self.root / "SQLPier.app" / "Contents" / "Info.plist"
+        info.parent.mkdir()
+        info.write_bytes((self.app / "Contents/Info.plist").read_bytes())
+        files = {Path(name): self.root / name for name in release.NOTICES}
+        files[Path("SQLPier.app/Contents/Info.plist")] = info
+        with self.assertRaisesRegex(ValueError, "version changed"):
+            release.verify_tree(self.root, files, "0.4.0")
+
+    def test_interrupted_image_is_never_published(self):
+        with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \
+                mock.patch.object(release, "make_dmg", side_effect=OSError), self.assertRaises(OSError):
+            release.package(self.app, self.output, "", "dmg", "v0.5.0")
+        self.assertEqual(list(self.output.iterdir()), [])
+
     def test_invalid_names_and_nested_output(self):
         self.assertEqual(release.release_name("0.5.0", ""), "SQLPier-0.5.0-macOS-arm64")
         for version, suffix in [("../0.5.0", ""), ("0.5.0", "../beta"), ("0.5.0", "rc\n1")]:

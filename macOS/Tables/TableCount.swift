@@ -28,7 +28,9 @@ enum TableCount: Equatable {
   }
 
   static func observed(_ page: TablePreview) -> TableCount? {
-    guard page.request.offset >= 0 else { return nil }
+    // A keyset cursor carries a logical display offset. Concurrent deletes
+    // before that boundary invalidate both the lower bound and the last total.
+    guard page.request.offset >= 0, page.request.navigation?.predicate == nil else { return nil }
     let reached = UInt64(page.request.offset) + UInt64(page.rows.count)
     if page.more { return .minimum(reached + 1) }
     // An empty page beyond the first can simply be past the end after a delete.
@@ -93,11 +95,14 @@ final class TableCounter {
     weak var tab: QueryPane?
     let shape: TableShape
     let generation, revision: Int
-    let exact: Bool
+    let exact, browser: Bool
+    let lease: String?
+    let isolated: Bool
     let sql: String
 
-    init?(_ ws: Workspace, exact: Bool) {
-      guard let node = ws.tableNode, let shape = ws.shape, let tab = ws.current,
+    init?(_ ws: Workspace, exact: Bool, browser: Bool) {
+      guard let node = browser ? ws.browserNode : ws.tableNode,
+        let shape = browser ? ws.browserShape : ws.shape, let tab = ws.current,
         !tab.closedSession, let sql = TableCount.query(shape, exact: exact)
       else { return nil }
       self.node = node
@@ -105,15 +110,19 @@ final class TableCounter {
       self.shape = shape
       self.sql = sql
       self.exact = exact
+      self.browser = browser
+      isolated = tab.isolatesCount
+      lease = isolated && !tab.lease.isEmpty ? tab.lease : nil
       generation = ws.refreshID
       revision = ws.profile.num("revision")
     }
 
     func matches(_ ws: Workspace) -> Bool {
       guard let owner = ws.owner, owner.active === ws || owner.peer === ws,
-        let tab, ws.current === tab, !tab.closedSession, ws.tableNode === node,
+        let tab, ws.current === tab, !tab.closedSession, (browser ? ws.browserNode : ws.tableNode) === node,
         revision == ws.profile.num("revision"), generation == ws.refreshID,
-        SQL.sameName(ws.database, shape.database)
+        isolated == tab.isolatesCount, lease == nil || lease == tab.lease,
+        SQL.sameName(browser ? ws.browserShape?.database : ws.database, shape.database)
       else { return false }
       return exact || (tab.mode == "classic.table_data" && ws.loadMode == "Auto")
     }
@@ -126,17 +135,30 @@ final class TableCounter {
   private var failure: String?
   init(_ ws: Workspace) { workspace = ws }
 
+  func measurement(_ node: Node) -> TableMeasurement? {
+    guard let ws = workspace, let tab = ws.current, tab.isolatesCount else { return node.measurement }
+    guard let saved = tab.localMeasurement, saved.node === node, saved.refresh == ws.refreshID,
+      saved.generation == tab.generation else { return nil }
+    return saved.value
+  }
+  private func set(_ count: TableMeasurement?, on node: Node) {
+    guard let ws = workspace, let tab = ws.current, tab.isolatesCount else {
+      node.measurement = count
+      return
+    }
+    tab.localMeasurement = count.map { (node, ws.refreshID, tab.generation, $0) }
+  }
   func counting(_ node: Node) -> Bool { wanted?.node === node && wanted?.exact == true }
   func summary(_ node: Node, besideMatches: Bool = false) -> String {
     if counting(node) { return L("counts.busy") }
     if failedNode === node { return L("counts.failed") }
-    guard let count = node.measurement?.count else { return L("counts.now") }
+    guard let count = measurement(node)?.count else { return L("counts.now") }
     return besideMatches ? L("tableFilter.whole", ["n": count.compact]) : count.title
   }
   func tooltip(_ node: Node) -> String {
     if counting(node) { return L("counts.cancel") }
     if failedNode === node { return failure ?? L("counts.retry") }
-    return [node.measurement?.detail, L("counts.help")].compactMap { $0 }.joined(separator: "\n")
+    return [measurement(node)?.detail, L("counts.help")].compactMap { $0 }.joined(separator: "\n")
   }
 
   func label(_ node: Node, in cell: SchemaCell) {
@@ -145,7 +167,7 @@ final class TableCounter {
     } else if failedNode === node {
       cell.detail.stringValue = L("counts.failed")
     } else {
-      cell.detail.stringValue = node.measurement?.count.compact ?? ""
+      cell.detail.stringValue = measurement(node)?.count.compact ?? ""
     }
     if cell.detail.stringValue.isEmpty {
       cell.toolTip = node.title
@@ -165,7 +187,7 @@ final class TableCounter {
     {
       label(node, in: cell)
     }
-    if ws.tableNode === node, let tab = ws.current {
+    if ws.browserNode === node, let tab = ws.current {
       if tab.mode == "classic.table_data" { tab.tableBar.updateCount() }
       ws.updateRun()
     }
@@ -177,41 +199,42 @@ final class TableCounter {
       failedNode = nil
       failure = nil
     }
-    node.measurement = nil
+    set(nil, on: node)
     refresh(node)
   }
 
   func observe(_ page: TablePreview) {
-    guard page.request.filter.isEmpty, let ws = workspace, let node = ws.tableNode,
-      let shape = ws.shape,
+    guard page.request.filter.isEmpty, let ws = workspace, let node = ws.browserNode,
+      let shape = ws.browserShape,
       page.request.sameObject(shape, revision: ws.profile.num("revision"), refresh: ws.refreshID)
     else { return }
+    if page.request.navigation?.predicate != nil { refresh(node); return }
     if let actual = TableCount.observed(page) {
-      let result = actual.replacing(node.measurement?.count)
-      if result == actual { node.measurement = TableMeasurement(result) }
+      let result = actual.replacing(measurement(node)?.count)
+      if result == actual { set(TableMeasurement(result), on: node) }
     } else if page.request.offset > 0 {
       // An empty later page rules out any older observation beyond its offset.
       if wanted?.node === node && wanted?.exact == false { cancel() }
-      if let old = node.measurement, old.count.value > UInt64(page.request.offset) {
-        node.measurement = nil
+      if let old = measurement(node), old.count.value > UInt64(page.request.offset) {
+        set(nil, on: node)
       }
     }
     refresh(node)
-    guard ws.loadMode == "Auto", !shape.lite, !shape.view, page.more,
+    guard ws.current?.isolatesCount == false, ws.loadMode == "Auto", !shape.lite, !shape.view, page.more,
       !counting(node), case .minimum = node.measurement?.count
     else { return }
     let generation = ws.refreshID
     let sequence = ws.current?.requestNumber
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self, weak ws, weak node] in
-      guard let self, let ws, let node, ws.refreshID == generation, ws.tableNode === node,
-        ws.current?.requestNumber == sequence, ws.loadMode == "Auto", self.wanted == nil,
+      guard let self, let ws, let node, ws.refreshID == generation, ws.browserNode === node,
+        ws.current?.requestNumber == sequence, ws.current?.isolatesCount == false, ws.loadMode == "Auto", self.wanted == nil,
         case .minimum = node.measurement?.count
       else { return }
-      self.start(exact: false)
+      self.start(exact: false, browser: true)
     }
   }
 
-  func exact() { start(exact: true) }
+  func exact(browser: Bool = false) { start(exact: true, browser: browser) }
 
   func cancelIfStale() {
     guard let wanted, let ws = workspace, !wanted.matches(ws) else { return }
@@ -225,8 +248,8 @@ final class TableCounter {
     if let old { refresh(old.node) }
   }
 
-  private func start(exact: Bool) {
-    guard let ws = workspace, let request = Request(ws, exact: exact), request.matches(ws) else {
+  private func start(exact: Bool, browser: Bool) {
+    guard let ws = workspace, let request = Request(ws, exact: exact, browser: browser), request.matches(ws) else {
       return
     }
     if wanted?.node === request.node && wanted?.exact == exact { return }
@@ -248,12 +271,34 @@ final class TableCounter {
       if wanted === request { cancel() }
       return
     }
-    let worker = ws.readerForCatalog(sql: request.sql, database: request.shape.database)
+    let worker: CatalogReader
+    if let lease = request.lease {
+      guard let tab = request.tab, tab.canReadSample, tab.sampleReads.isEmpty,
+        SQL.sameName(tab.dbName, request.shape.database) else {
+        wanted = nil
+        failedNode = request.node
+        failure = L("tableChange.busy")
+        refresh(request.node)
+        return
+      }
+      worker = CatalogReader(profile: tab.profile, database: request.shape.database, sql: request.sql,
+        borrowing: (tab.session, lease))
+      tab.gridEditing.borrowed = worker
+      ws.updateRun()
+    } else {
+      worker = ws.readerForCatalog(sql: request.sql, database: request.shape.database)
+    }
     reader = worker
     let closed = worker.onFinish
     var reported: Int?
     worker.onFinish = { [weak self, weak worker] error in
       defer { closed?(error) }
+      if let tab = request.tab, let worker, tab.gridEditing.borrowed === worker {
+        if worker.lostLease { tab.markDisconnected() }
+        tab.gridEditing.borrowed = nil
+        tab.workspace?.updateRun()
+        DispatchQueue.main.async { [weak tab] in tab?.reconcilePreview() }
+      }
       guard let self, self.reader === worker else { return }
       reported = worker?.finalCount
       self.reader = nil
@@ -271,8 +316,8 @@ final class TableCounter {
         if let error { throw error }
         let result = try TableCount.scalar(values, reported: reported)
         let measured: TableCount = request.exact ? .exact(result) : .estimate(result)
-        let chosen = measured.replacing(request.node.measurement?.count)
-        if chosen == measured { request.node.measurement = TableMeasurement(chosen) }
+        let chosen = measured.replacing(self.measurement(request.node)?.count)
+        if chosen == measured { self.set(TableMeasurement(chosen), on: request.node) }
       } catch {
         if request.exact {
           self.failedNode = request.node

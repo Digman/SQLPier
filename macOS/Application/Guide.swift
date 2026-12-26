@@ -23,7 +23,7 @@ final class Guide: NSWindowController {
     self.init(window: panel)
     panel.contentView = root
     panel.isReleasedWhenClosed = false
-    panel.title = "SQLPier  ·  " + L("ui.user_guide")
+    panel.title = "SQLPier · " + L("ui.user_guide")
     let sidebar = Panel(Design.surface)
     sidebar.edges = .maxXEdge
     sidebar.box(0, 0, 210, 345)

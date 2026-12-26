@@ -4,27 +4,13 @@ import UniformTypeIdentifiers
 /// Bind a query tab to the exact bytes it opened. Another editor's changes
 /// must not be silently discarded by a later Command-S in this tab.
 struct SQLDocument {
-  private static let limit = 8 << 20
+  static let limit = 8 << 20
   let url: URL
   let sql: String
   private let bytes: Data
 
-  static func readBytes(
-    _ url: URL, limit: Int = 8 << 20,
-    sizeError: String = "ui.file_must_be_under_8_mib"
-  ) throws -> Data {
-    guard url.isFileURL else { throw PierError(L("library.invalidFile")) }
-    let props = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-    guard props.isRegularFile == true else { throw PierError(L("library.invalidFile")) }
-    guard (props.fileSize ?? 0) < limit else { throw PierError(L(sizeError)) }
-    let file = try FileHandle(forReadingFrom: url)
-    defer { try? file.close() }
-    var data = Data()
-    while let chunk = try file.read(upToCount: limit - data.count), !chunk.isEmpty {
-      data.append(chunk)
-      if data.count >= limit { throw PierError(L(sizeError)) }
-    }
-    return data
+  private static func readBytes(_ file: TransferFile) throws -> Data {
+    try file.smallData(maxBytes: limit - 1, sizeError: "ui.file_must_be_under_8_mib")
   }
 
   private static func encoding(_ data: Data) -> (String.Encoding, Int) {
@@ -33,12 +19,14 @@ struct SQLDocument {
     return (.utf8, data.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0)
   }
 
-  static func open(_ url: URL) throws -> Self {
-    let data = try readBytes(url)
+  static func open(_ url: URL) throws -> Self { try open(TransferFile(url)) }
+
+  static func open(_ file: TransferFile) throws -> Self {
+    let data = try readBytes(file)
     let (format, prefix) = encoding(data)
-    guard let text = String(data: data.dropFirst(prefix), encoding: format), !text.utf8.contains(0)
+    guard let text = String(exactBytes: data.dropFirst(prefix), encoding: format), !text.utf8.contains(0)
     else { throw PierError(L("library.invalidFile")) }
-    return Self(url: url, sql: text, bytes: data)
+    return Self(url: file.url, sql: text, bytes: data)
   }
 
   /// Passing no original is reserved for a destination explicitly chosen in
@@ -51,7 +39,7 @@ struct SQLDocument {
     let contents = previous.prefix(prefix) + encoded
     guard contents.count < limit else { throw PierError(L("ui.file_must_be_under_8_mib")) }
     if let original {
-      guard original.url == url, (try? readBytes(url)) == previous else {
+      guard original.url == url, (try? readBytes(TransferFile(url))) == previous else {
         throw PierError(L("library.diskChanged"))
       }
     }
@@ -72,7 +60,12 @@ extension MainWindow {
   func openSQL(_ url: URL) {
     guard let active else { return }
     do {
-      let doc = try SQLDocument.open(url)
+      let file = try TransferFile(url)
+      if url.pathExtension.lowercased() == "sql", file.size >= SQLDocument.limit {
+        runScript(url)
+        return
+      }
+      let doc = try SQLDocument.open(file)
       active.newTab(sql: doc.sql, title: url.lastPathComponent)
       active.current?.document = doc
       noteRecent(url)

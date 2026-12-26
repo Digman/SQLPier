@@ -42,7 +42,7 @@
             w.compare()
             wait(1)
           } else if step == 1 {
-            guard let sheet = w.resultsComparison, sheet.panel.host === w, sheet.panel.sheetParent == nil else { exit(174) }
+            guard let sheet = w.resultsComparison, sheet.panel.host === w, sheet.panel.workKind == .comparison, sheet.panel.sheetParent == nil else { exit(174) }
             precondition(
               sheet.delta.a.name.contains("Orders · A") && sheet.delta.b.name.contains("Orders · B")
             )
@@ -55,7 +55,7 @@
             let report = sheet.report()
             precondition(
               report.contains("CAFE") && report.contains("CA00") && report.contains("Shipped"))
-            sheet.panel.appearance = NSAppearance(named: .aqua)
+            sheet.root.appearance = NSAppearance(named: .aqua)
             self.snapshot(sheet.root, "data-compare", folder)
             sheet.filter.selectItem(at: 1)
             sheet.search.stringValue = "shipped"
@@ -65,8 +65,8 @@
             precondition(sheet.visible.count == 1 && sheet.delta.a.name.contains("Orders · B"))
             sheet.search.stringValue = ""
             sheet.apply()
-            sheet.panel.setContentSize(NSSize(width: 774, height: 458))
-            sheet.panel.appearance = NSAppearance(named: .darkAqua)
+            sheet.root.setFrameSize(NSSize(width: 774, height: 458))
+            sheet.root.appearance = NSAppearance(named: .darkAqua)
             sheet.rows.selectRowIndexes([1], byExtendingSelection: false)
             self.snapshot(sheet.root, "data-compare-dark", folder)
             sheet.match.selectItem(at: 2)

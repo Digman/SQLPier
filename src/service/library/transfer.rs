@@ -34,6 +34,15 @@ struct SyncTarget {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateTarget {
+    index: usize,
+    id: String,
+    view_revision: u64,
+}
+
+const UPDATE_CHANGED: &str = "Connection update target changed. Preview again.";
 const SYNC_CHANGED: &str = "Password target changed. Preview again.";
 const KEYCHAIN_FAILED: &str = "Keychain save failed";
 
@@ -116,15 +125,73 @@ impl Profiles {
         )
     }
 
-    /// Imports and password-only updates share one preview. Hold the profile lock
-    /// through revalidation and publication. Password updates may only unlock a
-    /// unique, idle, unshared target with no stored or temporary credentials.
+    /// Use the same name-based folder mapping as publication. A source ID
+    /// never identifies a destination folder or a saved connection.
+    fn preview_updates(
+        &self,
+        source: &Contents,
+        rows: &mut [Value],
+        candidates: &mut HashMap<usize, usize>,
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let selected: Vec<_> = candidates
+            .keys()
+            .map(|&i| source.layout.parent(&source.items[i].id))
+            .collect();
+        let mapped = self
+            .file
+            .layout
+            .clone()
+            .merge_folders(&source.layout, &selected);
+        candidates.retain(|&i, position| {
+            let saved = &self.items[*position];
+            let incoming = &source.items[i];
+            let mut fields = Vec::new();
+            if incoming.name != saved.name {
+                fields.push("name");
+            }
+            if incoming.mode != saved.mode {
+                fields.push("mode");
+            }
+            if mapped[source.layout.parent(&incoming.id)] != self.file.layout.parent(&saved.id) {
+                fields.push("folder");
+            }
+            if fields.is_empty() {
+                return false;
+            }
+            rows[i]["updateID"] = json!(saved.id);
+            rows[i]["updateName"] = json!(saved.name);
+            rows[i]["updateViewRevision"] = json!(saved.view_revision);
+            rows[i]["updateRevision"] = json!(saved.revision);
+            rows[i]["updateAccessRevision"] = json!(saved.access_revision);
+            rows[i]["updateMCP"] = json!(saved.mcp);
+            rows[i]["updateRemember"] = json!(saved.remember);
+            rows[i]["updateReadonly"] = json!(saved.readonly);
+            rows[i]["updateFields"] = json!(fields);
+            true
+        });
+    }
+
+    /// Insertions, password sync and presentation updates share one preview
+    /// and are disjoint. Hold the profile lock through checks and publication.
+    /// Only password sync requires an idle, unshared, locked target. A display
+    /// update cannot change a live binding, grant, credential or endpoint.
     pub(super) fn transfer(&mut self, state: &State, r: &Value, commit: bool) -> Result<Value> {
+        let bound: HashSet<_> = self
+            .live
+            .values()
+            .filter_map(|e| e.source.as_ref().map(|s| s.id.clone()))
+            .collect();
         self.transfer_with(
             &state.root,
             r,
             commit,
-            |id| state.require_idle(id),
+            |id| {
+                ensure!(!bound.contains(id), "请先关闭此连接的所有标签页");
+                state.require_idle(id)
+            },
             &mut Keychain::default(),
         )
     }
@@ -160,15 +227,8 @@ impl Profiles {
                 .and_modify(|v| *v = None)
                 .or_insert(Some(position));
         }
-        let mut seen = HashSet::new();
-        let mut repeated = HashSet::new();
-        for p in source.items.iter().filter(|p| p.sqlite.is_empty()) {
-            if !seen.insert(endpoint(p)) {
-                repeated.insert(endpoint(p));
-            }
-        }
-        seen.clear();
         let mut eligible = HashMap::new();
+        let mut updatable = HashMap::new();
         let mut fingerprint = Sha256::new()
             .chain_update(&self.file.generation)
             .chain_update(text);
@@ -181,15 +241,34 @@ impl Profiles {
                 fingerprint.update((p.sqlite.len() as u64).to_be_bytes());
                 fingerprint.update(p.sqlite.as_bytes());
             }
-            let address = endpoint(p);
-            let target = existing.get(&address);
-            let duplicate = target.is_some() || !seen.insert(address.clone());
+        }
+        // Resolve SQLite aliases before checking for repeated source rows.
+        let addresses: Vec<_> = source.items.iter().map(endpoint).collect();
+        let mut seen = HashSet::new();
+        let mut repeated = HashSet::new();
+        for address in &addresses {
+            if !seen.insert(address) {
+                repeated.insert(address);
+            }
+        }
+        seen.clear();
+        for (i, p) in source.items.iter().enumerate() {
+            let address = &addresses[i];
+            let target = existing.get(address);
+            let duplicate = target.is_some() || !seen.insert(address);
             let mut row = json!({"index":i,"id":p.id,"name":p.name,"host":p.host,"port":p.port,"user":p.user,
                 "database":p.database,"sqlite":p.sqlite,"tls":p.tls,"ca":p.ca,"ssh":p.ssh,"mode":p.mode,
                 "readonly":p.readonly,"environment":p.environment,"databases":p.databases,
                 "duplicate":duplicate});
+            let ambiguous = repeated.contains(address) || target == Some(&None);
+            if !exporting
+                && !ambiguous
+                && let Some(&Some(position)) = target
+            {
+                updatable.insert(i, position);
+            }
             if !exporting && p.sqlite.is_empty() {
-                if repeated.contains(&address) || target == Some(&None) {
+                if ambiguous {
                     row["passwordState"] = json!("ambiguous");
                 } else if let Some(&Some(position)) = target {
                     let saved = &self.items[position];
@@ -209,11 +288,12 @@ impl Profiles {
             }
             rows.push(row);
         }
+        self.preview_updates(&source, &mut rows, &mut updatable);
         let token = format!("{:x}", fingerprint.finalize());
         if !commit {
             return Ok(
                 json!({"token":token,"generation":self.file.generation,"rows":rows,"layout":source.layout,
-                    "folderCount":source.layout.folders.len(),"passwordSync":true}),
+                    "folderCount":source.layout.folders.len(),"passwordSync":true,"profileUpdates":true}),
             );
         }
         ensure!(
@@ -260,25 +340,62 @@ impl Profiles {
                 );
             }
         }
+        // Check credentials before admitting display updates. No password
+        // may be read or stored on behalf of an update-only row.
+        let requested = r
+            .get("updates")
+            .map(|v| serde_json::from_value::<Vec<UpdateTarget>>(v.clone()))
+            .transpose()
+            .map_err(|_| anyhow::anyhow!(UPDATE_CHANGED))?
+            .unwrap_or_default();
+        let mut updates = Vec::with_capacity(requested.len());
+        for target in requested {
+            let &position = updatable.get(&target.index).context(UPDATE_CHANGED)?;
+            let saved = &self.items[position];
+            ensure!(
+                chosen.insert(target.index)
+                    && target.id == saved.id
+                    && target.view_revision == saved.view_revision,
+                UPDATE_CHANGED
+            );
+            updates.push((target.index, position));
+        }
         let mut layout = self.file.layout.clone();
-        let selected: Vec<_> = if r["allFolders"] == true && targets.is_empty() {
-            source
-                .layout
-                .folders
-                .iter()
-                .map(|f| f.id.as_str())
-                .collect()
-        } else {
-            indices
-                .iter()
-                .map(|&i| source.layout.parent(&source.items[i].id))
-                .collect()
-        };
+        let selected: Vec<_> =
+            if r["allFolders"] == true && targets.is_empty() && updates.is_empty() {
+                source
+                    .layout
+                    .folders
+                    .iter()
+                    .map(|f| f.id.as_str())
+                    .collect()
+            } else {
+                indices
+                    .iter()
+                    .chain(updates.iter().map(|(i, _)| i))
+                    .map(|&i| source.layout.parent(&source.items[i].id))
+                    .collect()
+            };
         let mapped = layout.merge_folders(&source.layout, &selected);
         let mut items = self.items.clone();
         let mut ids = vec![];
         let mut staged = vec![];
         let mut synced = vec![];
+        let mut updated = Vec::with_capacity(updates.len());
+        for (index, position) in updates {
+            let saved = &mut items[position];
+            let incoming = &source.items[index];
+            saved.name.clone_from(&incoming.name);
+            saved.mode.clone_from(&incoming.mode);
+            saved.view_revision = saved.view_revision.checked_add(1).context(UPDATE_CHANGED)?;
+            let parent = &mapped[source.layout.parent(&incoming.id)];
+            if parent.is_empty() {
+                layout.parents.remove(&saved.id);
+            } else {
+                layout.parents.insert(saved.id.clone(), parent.clone());
+            }
+            updated.push(saved.id.clone());
+        }
         for (index, position) in targets {
             let pass = credentials
                 .remove(&index)
@@ -305,7 +422,7 @@ impl Profiles {
             items.push(p);
         }
         let new_folders = layout.folders.len() - self.file.layout.folders.len();
-        if !ids.is_empty() || !synced.is_empty() || new_folders > 0 {
+        if !chosen.is_empty() || new_folders > 0 {
             // Validate the complete destination before touching any Keychain item.
             encode(&items, &layout)?;
             ensure!(
@@ -321,7 +438,7 @@ impl Profiles {
                         .map_err(|_| anyhow::anyhow!(KEYCHAIN_FAILED))?;
                     written += 1;
                 }
-                if !synced.is_empty() && ids.is_empty() {
+                if !synced.is_empty() && ids.is_empty() && updated.is_empty() {
                     // A password-only operation never rewrites the user's JSON.
                     self.file.save_access(root, &items, true)
                 } else {
@@ -343,7 +460,8 @@ impl Profiles {
             self.items = items;
         }
         Ok(
-            json!({"imported":ids.len(),"skipped":rows.len()-ids.len()-synced.len(),"ids":ids,
+            json!({"imported":ids.len(),"skipped":rows.len()-chosen.len(),"ids":ids,
+                "updated":updated.len(),"updatedIDs":updated,
                 "folders":new_folders,"remembered":staged.len(),"synced":synced.len(),"syncedIDs":synced}),
         )
     }
@@ -553,6 +671,151 @@ mod tests {
     }
 
     #[test]
+    fn display_updates_keep_grants_credentials_and_unselected_profiles() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut store = saved(root, 3)?;
+        store.items[1].mcp = true;
+        store.items[1].access_revision = 7;
+        store.items[1].revision = 4;
+        store.items[1].remember = true;
+        store.items[1].view_revision = 9;
+        store.items[1].name = "Custom name".into();
+        store.items[1].environment = "Production".into();
+        store
+            .volatile
+            .insert(store.items[2].id.clone(), "only-in-memory".into());
+        let volatile = store.volatile.clone();
+        let mut expected = store.items.clone();
+        let mut doc: Value = serde_json::from_str(&document(3, "Imported"))?;
+        doc["connections"][0]["mode"] = json!("Manual");
+        doc["connections"][0]["host"] = json!("DB.EXAMPLE.INVALID");
+        doc["connections"][1]["folder"] = json!("");
+        let doc = doc.to_string();
+        let mut vault = FakePasswords {
+            fail_after: Some(0),
+            ..Default::default()
+        };
+        let active = |_: &str| -> Result<()> { bail!("active session") };
+        let preview =
+            store.transfer_with(root, &json!({"document":doc}), false, active, &mut vault)?;
+        assert_eq!(preview["profileUpdates"], true);
+        let row = &preview["rows"][0];
+        assert_eq!(row["updateID"], expected[1].id);
+        assert_eq!(row["updateName"], "Custom name");
+        assert_eq!(row["updateViewRevision"], 9);
+        assert_eq!(row["updateRevision"], 4);
+        assert_eq!(row["updateAccessRevision"], 7);
+        assert_eq!(row["updateMCP"], true);
+        assert_eq!(row["updateRemember"], true);
+        assert_eq!(row["updateReadonly"], true);
+        assert_eq!(row["updateFields"], json!(["name", "mode", "folder"]));
+        let updates = json!([
+            {"index":1,"id":expected[2].id,"viewRevision":0},
+            {"index":0,"id":expected[1].id,"viewRevision":9},
+        ]);
+        let req = json!({"document":doc,"indices":[],"token":preview["token"],"updates":updates});
+        let result = store.transfer_with(root, &req, true, active, &mut vault)?;
+        assert_eq!(
+            result["updatedIDs"],
+            json!([expected[2].id, expected[1].id])
+        );
+        assert_eq!(result["updated"], 2);
+        assert_eq!(result["skipped"], 1);
+        assert_eq!(result["remembered"], 0);
+        assert_eq!(result["folders"], 1);
+        expected[1].name = "Imported-0".into();
+        expected[1].mode = "Manual".into();
+        expected[1].view_revision += 1;
+        expected[2].name = "Imported-1".into();
+        expected[2].view_revision += 1;
+        assert!(store.items == expected);
+        assert_eq!(store.volatile, volatile);
+        assert!(vault.accounts.is_empty());
+        assert!(store.file.layout.parent(&expected[2].id).is_empty());
+        assert_ne!(
+            store.file.layout.parent(&expected[1].id),
+            store.file.layout.parent(&expected[3].id)
+        );
+        let snapshot = fs::read_to_string(root.join(STATE))?;
+        assert!(!snapshot.contains("only-in-memory"));
+        assert!(serde_json::from_str::<Snapshot>(&snapshot)?.items == expected);
+        assert!(
+            store
+                .transfer_with(root, &req, true, active, &mut vault)
+                .is_err()
+        );
+        let next = store.transfer_with(root, &req, false, active, &mut vault)?;
+        assert!(next["rows"][0].get("updateID").is_none());
+        assert!(next["rows"][1].get("updateID").is_none());
+        assert_eq!(next["rows"][2]["updateFields"], json!(["name", "folder"]));
+        Ok(())
+    }
+
+    #[test]
+    fn update_selection_is_disjoint_and_bound_to_its_preview() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut store = saved(root, 2)?;
+        let before = store.items.clone();
+        let (preview, batch) = batch(&mut store, root, 3)?;
+        let update = json!({"index":0,"id":before[1].id,"viewRevision":0});
+        let mut req = json!({"document":batch["document"],"token":preview["token"],"indices":[],"updates":[update]});
+        let mut vault = FakePasswords::default();
+        for invalid in [
+            json!({"updates":[update,update]}),
+            json!({"updates":[{"index":0,"id":before[2].id,"viewRevision":0}]}),
+            json!({"updates":[{"index":0,"id":before[1].id,"viewRevision":1}]}),
+            json!({"updates":[{"index":2,"id":before[1].id,"viewRevision":0}]}),
+            json!({"indices":[0],"allowDuplicates":true}),
+            json!({"sync":batch["sync"],"credentials":[batch["credentials"][0],batch["credentials"][1]]}),
+            json!({"credentials":[batch["credentials"][0]]}),
+        ] {
+            let mut bad = req.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(
+                store
+                    .transfer_with(root, &bad, true, |_| Ok(()), &mut vault)
+                    .is_err()
+            );
+            assert!(vault.accounts.is_empty());
+            assert!(store.items == before);
+        }
+        let mut repeated: Value = serde_json::from_str(batch["document"].as_str().unwrap())?;
+        repeated["connections"][1]["database"] = json!("db0");
+        let repeated = json!({"document":repeated.to_string()});
+        let rows = store.transfer_with(root, &repeated, false, |_| Ok(()), &mut vault)?;
+        for i in 0..2 {
+            assert!(rows["rows"][i].get("updateID").is_none());
+        }
+        // Mixing operations on separate rows still publishes a single snapshot.
+        req["sync"] = json!([batch["sync"][1]]);
+        req["credentials"] = json!([batch["credentials"][1], batch["credentials"][2]]);
+        req["indices"] = json!([2]);
+        vault.fail_after = Some(1);
+        assert!(
+            store
+                .transfer_with(root, &req, true, |_| Ok(()), &mut vault)
+                .is_err()
+        );
+        assert!(store.items == before);
+        assert!(vault.accounts.is_empty());
+        vault.fail_after = None;
+        let result = store.transfer_with(root, &req, true, |_| Ok(()), &mut vault)?;
+        assert_eq!(result["updatedIDs"], json!([before[1].id]));
+        assert_eq!(result["syncedIDs"], json!([before[2].id]));
+        assert_eq!(result["imported"], 1);
+        assert_eq!(result["skipped"], 0);
+        assert_eq!(store.items[1].revision, 0);
+        assert_eq!(store.items[1].view_revision, 1);
+        assert_eq!(store.items[2].revision, 1);
+        assert_eq!(store.items[2].view_revision, 0);
+        Ok(())
+    }
+
+    #[test]
     fn no_sync_for_ambiguous_shared_or_temporary_targets() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -565,6 +828,7 @@ mod tests {
         duplicate.id = Uuid::new_v4().to_string();
         store.items.push(duplicate);
         let (preview, mut request) = batch(&mut store, root, 4)?;
+        assert!(preview["rows"][2].get("updateID").is_none());
         for (i, state) in ["shared", "temporary", "ambiguous", "missing"]
             .iter()
             .enumerate()

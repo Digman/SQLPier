@@ -11,7 +11,7 @@ extension QueryPane {
     }
     menu.requireTarget { [weak self] in
       guard let self else { return false }
-      return self.workspace?.current === self && self.mode.isEmpty
+      return self.workspace?.current === self && self.acceptsEditorCommands && self.mode.isEmpty
         && self.window?.attachedSheet == nil
     }
     return menu
@@ -20,6 +20,17 @@ extension QueryPane {
   func outputActions() -> NSMenu {
     guard mode.isEmpty else { return outputMenu(mode) }
     let menu = outputMenu("", index: set)
+    if logicalPages && !cols.isEmpty {
+      let sizes = menu.group("browse.size")
+      for size in LogicalPage.sizes {
+        let item = CommandItem(L("browse.perPage", ["n": String(size)])) { [weak self] in
+          self?.changePageSize(size)
+        }
+        item.state = pageSize == size ? .on : .off
+        item.available = { [weak self] in self?.canResizeResult == true }
+        sizes.addItem(item)
+      }
+    }
     menu.divide()
     let selected = grid.selectedRow >= 0
     menu.entry("ui.copy_selection", "doc.on.doc", canUseGrid && selected) { [weak self] in
@@ -33,7 +44,7 @@ extension QueryPane {
     }
     let version = gridVersion
     menu.requireTarget { [weak self] in
-      guard let self, self.workspace?.current === self else { return false }
+      guard let self, self.workspace?.current === self, self.acceptsEditorCommands else { return false }
       return self.mode.isEmpty && self.gridVersion == version && self.window?.attachedSheet == nil
     }
     return menu
@@ -48,7 +59,8 @@ extension QueryPane {
   /// Probe the saved connection only. A fresh editor has a different session ID
   /// and must not acquire the previous transaction or replay its SQL.
   func recoverSession() {
-    guard sessionLost, !running, !pendingStart, !closedSession, !reconnecting,
+    guard acceptsEditorCommands, sessionLost, !running, !pendingStart, !closedSession, !reconnecting,
+      !pageLoading, !gridEditing.saving, !missingReceipt,
       let ws = workspace, ws.current === self, ws.owner?.active === ws
     else { return }
     reconnecting = true
@@ -56,20 +68,21 @@ extension QueryPane {
     lostMessage.stringValue = L("ui.connecting")
     let currentGeneration = generation
     RPC.send([
-      "op": "query", "id": profile.str("id"), "revision": profile.num("revision"),
+      "op": "query", "id": profile.executionID, "revision": profile.num("revision"),
       "sql": "SELECT 1",
     ]) { [weak self, weak ws] result in
-      guard let self, let ws, self.generation == currentGeneration else { return }
+      guard let self else { return }
       self.reconnecting = false
       self.reconnect.isEnabled = true
       self.lostMessage.stringValue = self.lostCaption
       self.lostMessage.toolTip = self.message
+      guard let ws, self.generation == currentGeneration, !self.closedSession else { return }
       switch result {
       case .failure(let error):
         self.lostMessage.stringValue = connectionError(error)
         self.lostMessage.toolTip = self.lostMessage.stringValue
       case .success:
-        guard ws.current === self, ws.owner?.active === ws, self.sessionLost,
+        guard ws.current === self, self.acceptsEditorCommands, ws.owner?.active === ws, self.sessionLost,
           ws.window?.attachedSheet == nil, SQL.sameName(ws.database, self.dbName)
         else { return }
         let selected = self.editor.selectedRange()
@@ -85,6 +98,10 @@ extension QueryPane {
     L(rows.isEmpty ? "layout.lostDraft" : "layout.lostWithRows")
   }
 
+  var showsShortcutBar: Bool {
+    editor.textStorage?.length == 0 && !sessionLost && !tip.items.isEmpty && Preferences.hints
+  }
+
   func layoutLossNotice() {
     let height: CGFloat = sessionLost ? 34 : 0
     let width = top.bounds.width
@@ -94,8 +111,8 @@ extension QueryPane {
     let buttonWidth = max(92, reconnect.intrinsicContentSize.width)
     reconnect.box(width - buttonWidth - 6, 3, buttonWidth, 28)
     lostMessage.box(36, 7, width - buttonWidth - 48, 19)
-    tip.isHidden = !Preferences.hints || sessionLost || editor.textStorage?.length != 0
-    tip.box(12, 7, top.bounds.width - 24, 18)
+    tip.isHidden = !showsShortcutBar
+    tip.box(12, 7, min(width - 24, tip.intrinsicContentSize.width), 18)
     textBox.box(
       0, tip.isHidden ? 0 : 30, width, top.bounds.height - height - (tip.isHidden ? 0 : 30))
   }

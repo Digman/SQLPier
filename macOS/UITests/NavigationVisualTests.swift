@@ -6,12 +6,23 @@
       precondition(ws.current === tab && w.active === ws && tab.profile.str("id") == "demo")
       ws.newTab(sql: "SELECT 1", draft: true)
       let a = ws.current!
-      RunLoop.main.perform(inModes: [.modalPanel]) {
-        guard NSApp.modalWindow != nil else { exit(225) }
-        ws.newTab(sql: "SELECT 2", draft: true)
-        NSApp.stopModal(withCode: .alertFirstButtonReturn)
+      respondToAlert(false)
+      w.disconnect()
+      precondition(w.active === ws && ws.current === a && a.changed)
+      a.running = true
+      respondToAlert(true)
+      w.strip.closeConnection?(w.workspaces.firstIndex(where: { $0 === ws })!)
+      precondition(w.active === ws && ws.current === a && a.running)
+      a.running = false
+      let disconnect = w.connectionMenu(ws).items.first { $0.identifier?.rawValue == "ui.disconnect" } as! CommandItem
+      precondition(disconnect.validateMenuItem(disconnect))
+      respondToAlert(false)
+      disconnect.invoke()
+      precondition(w.active === ws && ws.current === a && a.changed)
+      print("QA: disconnect cancel, active query and context action OK")
+      checkCloseDrift(whileConfirming: { ws.newTab(sql: "SELECT 2", draft: true) }) {
+        ws.closeCurrent()
       }
-      ws.closeCurrent()
       precondition(ws.current !== a && ws.current?.changed == true && a.changed)
       precondition(ws.tabs.contains(where: { $0 === a }))
       ws.current?.changed = false
@@ -86,6 +97,21 @@
       precondition(w.active === peer && w.peer === ws)
       w.navigate(1, connections: true)
       precondition(w.active === ws && w.peer === peer && w.tab === tab)
+      let prior = menuTestWindow
+      menuTestWindow = w
+      let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+        isARepeat: false, keyCode: 15)!
+      let left = tab.job, right = peer.current?.job
+      let hidden = peer.side.isHidden
+      peer.side.isHidden = false
+      peer.split.adjustSubviews()
+      precondition(window.makeFirstResponder(peer.tree) && routeViewShortcut(key))
+      peer.side.isHidden = hidden
+      peer.split.adjustSubviews()
+      precondition(w.active === peer && !w.editorHasFocus && tab.job == left && peer.current?.job == right)
+      w.selectFocus(ws)
+      menuTestWindow = prior
       ws.focusSearch(.databases)
       precondition(!ws.side.isHidden && ws.searchScope == .databases)
       if window.isKeyWindow && NSApp.isActive {

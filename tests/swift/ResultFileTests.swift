@@ -183,7 +183,8 @@ final class ResultFileTests: XCTestCase {
     func page(_ i: Int) -> Object {
       [
         "columns": headers, "rows": [[String(i), "", "", ""]], "sqliteTypes": ["itbt"],
-        "page": i, "pages": 3, "count": 3, "done": true, "truncated": true, "binaryCells": [],
+        "page": i, "pages": 3, "count": 3, "done": true, "sets": 2, "error": NSNull(),
+        "truncated": true, "binaryCells": [],
         "deferredCells": [
           ["row": 0, "column": 1, "kind": "text", "bytes": 1],
           ["row": 0, "column": 2, "kind": "binary", "bytes": 200_000_000],

@@ -27,6 +27,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
   enum Choice {
     case open(Object)
     case connected(Object)
+    case quick(WorkspaceConnection)
     case forget(Object)
   }
   weak var owner: MainWindow?
@@ -42,9 +43,9 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
   var savingFolders = false
   var refreshPending = false
   lazy var warning = Button("", "exclamationmark.triangle.fill") { [weak self] in self?.explainFileIssue() }
-  lazy var transfer: Button = Button("", "arrow.down.doc", tip:L("transfer.manage")) { [weak self] in
+  lazy var transfer: Button = Button("", "arrow.down.doc", tip: L("transfer.manage")) { [weak self] in
     guard let self else { return }
-    self.owner?.showTransferMenu(at:self.transfer)
+    owner?.showTransferMenu(at: transfer)
   }
   var pendingFolder = "", rebuilding = false
   var roots = [FavoriteNode]()
@@ -78,6 +79,8 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     super.init()
     NotificationCenter.default.addObserver(self, selector: #selector(connectionSheetEnded(_:)),
       name: NSWindow.didEndSheetNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(refreshEditorUsage(_:)),
+      name: NSWindow.didBecomeKeyNotification, object: nil)
     if !embedded {
       panel.delegate = self
       panel.isReleasedWhenClosed = false
@@ -93,19 +96,25 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       L(embedded ? "start.connections" : "ui.saved_connections"),
       embedded ? InterfaceType.pageTitle : InterfaceType.panelTitle, .semibold)
     title.textColor = Design.text
-    title.box(16, 491, 132, 23)
-    warning.box(153, 487, 28, 30)
+    let actions = embedded ? [warning, transfer, folderButton, mysql] : [warning, folderButton, copyButton, manage]
+    let icon: CGFloat = embedded ? 32 : 30
+    let step = icon + DialogActions.iconGap
+    let actionWidth = CGFloat(actions.count) * step - DialogActions.iconGap + 10
+    let headerPadding = DialogActions.inset + DialogActions.gap + actionWidth
+    let fitting = title.frame.size
+    let minimumWidth = max(248, ceil(fitting.width) + headerPadding)
+    func layoutHeader(width: CGFloat, centerY: CGFloat) {
+      title.box(DialogActions.inset, centerY - fitting.height / 2, width - headerPadding, fitting.height)
+      for (index, button) in actions.enumerated() {
+        button.box(width - actionWidth + CGFloat(index) * step, centerY - icon / 2, icon, icon)
+      }
+    }
     warning.contentTintColor = .systemOrange
     showFileIssue()
-    side.addSubview(warning)
-    folderButton.box(187, 487, 32, 30)
-    copyButton.box(223, 487, 32, 30)
     copyButton.isEnabled = false
     folderButton.setAccessibilityLabel(L("folder.new"))
     copyButton.setAccessibilityLabel(L("profiles.copy"))
-    copyButton.keyEquivalent = "d"
-    copyButton.keyEquivalentModifierMask = .command
-    manage.box(260, 487, 31, 30)
+    copyButton.useLocalKey("d", .command)
     manage.setAccessibilityLabel(L("profiles.edit"))
     search.placeholderString = L(embedded ? "start.search" : "ui.search_profiles")
     search.setAccessibilityLabel(search.placeholderString)
@@ -143,11 +152,10 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     let line = NSBox()
     line.boxType = .separator
     line.box(0, 59, 303, 1)
-    DialogActions(width: side.bounds.width, centerY: 30).leading([(mysql, 157), (lite, 106)])
     mysql.contentTintColor = Design.accent
-    updateNewConnectionTip()
+    Shortcuts.shared.hints.watch(mysql, title: L("profiles.add"), ids: ["profiles.add"])
     lite.contentTintColor = Design.accent
-    side.add(title, folderButton, copyButton, manage, search, list, empty, line, mysql, lite)
+    side.add(title, warning, folderButton, search, list, empty, line, mysql, lite)
     if embedded {
       let windowTitle = label("SQLPier", 13, .medium)
       windowTitle.textColor = Design.glyph
@@ -164,27 +172,21 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       demo.contentTintColor = Design.positive
       demo.isEnabled = profiles.contains { $0.str("id") == "demo" }
       for button in [lite, demo] { button.font = .systemFont(ofSize: 13) }
-      side.add(demo,transfer)
+      side.add(demo, transfer)
       transfer.setAccessibilityLabel(L("transfer.manage"))
       manage.symbol = "ellipsis"
       manage.setAccessibilityLabel(L("folder.manage"))
       copyButton.title = L("ui.copy")
       copyButton.symbol = "square.on.square"
-      copyButton.removeFromSuperview()
-      manage.removeFromSuperview()
-      root.onResize = { [weak self, weak list, weak title, weak line, weak windowTitle] in
+      root.onResize = { [weak self, weak list, weak line, weak windowTitle] in
         guard let self else { return }
         let w = self.root.bounds.width
         let h = self.root.bounds.height
-        let width = min(298, max(248, round(w * 0.235)))
+        let width = min(298, max(minimumWidth, round(w * 0.235)))
         windowTitle?.box(floor(w / 2) - 75, h - 27, 150, 20)
         self.side.box(0, 0, width, h)
         self.detail.box(width + floor((w - width - 589) / 2), floor((h - 536) / 2) - 4, 589, 536)
-        title?.box(16, h - 80, width - 144, 28)
-        self.warning.box(width - 146, h - 82, 28, 32)
-        self.transfer.box(width - 118, h - 82, 32, 32)
-        self.folderButton.box(width - 82, h - 82, 32, 32)
-        self.mysql.box(width - 42, h - 82, 32, 32)
+        layoutHeader(width: width, centerY: h - 66)
         self.search.box(12, h - 120, width - 24, 29)
         list?.box(2, 96, width - 5, h - 226)
         self.empty.box(12, floor(h / 2) - 16, width - 24, 32)
@@ -193,17 +195,21 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
         self.demo.box(8, 10, width - 17, 36)
         self.table.sizeLastColumnToFit()
       }
+    } else {
+      side.add(copyButton, manage)
+      layoutHeader(width: side.bounds.width, centerY: 502)
+      DialogActions(width: side.bounds.width, centerY: 30).leading([(mysql, 157), (lite, 106)])
     }
-    open.keyEquivalent = "\r"
+    open.useLocalKey("\r")
     open.bezelStyle = .rounded
     refresh(selectedID)
   }
   var selected: Object? {
     currentNode?.profile
   }
-  func updateNewConnectionTip() {
-    mysql.toolTip = [L("profiles.add"), Shortcuts.shared.primary("profiles.add")]
-      .filter { !$0.isEmpty }.joined(separator: "  ")
+  @objc private func refreshEditorUsage(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow, window === root.window else { return }
+    editor?.refreshUsage()
   }
   func present(_ window: NSWindow, completion: @escaping (Choice?) -> Void) {
     panel.initialFirstResponder = search
@@ -214,7 +220,11 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
         panel.ignoresMouseEvents = true
       }
     #endif
-    window.beginSheet(panel) { [self] _ in completion(selection) }
+    window.beginSheet(panel) { [self] _ in
+      let choice = selection
+      selection = nil
+      completion(choice)
+    }
   }
   func finish(_ choice: Choice?) {
     guard !busy else { return }
@@ -325,7 +335,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
         detail.add(rename, create)
       }
       let back = NSButton(title: L("ui.cancel"), target: self, action: #selector(cancel))
-      back.keyEquivalent = "\u{1b}"
+      back.useLocalKey("\u{1b}")
       DialogActions(width: detail.bounds.width, centerY: 31).trailing([(back, 126)])
       if !embedded { detail.add(back) }
       if embedded && currentNode != nil {
@@ -352,7 +362,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     desc.alignment = .center
     desc.box(97, 174, 395, 89)
     let cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(cancel))
-    cancel.keyEquivalent = "\u{1b}"
+    cancel.useLocalKey("\u{1b}")
     DialogActions(width: detail.bounds.width, centerY: 31).trailing([(cancel, 112), (open, 136)])
     let rule = NSBox()
     rule.boxType = .separator
@@ -412,7 +422,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       m.addItem(.separator())
     }
     if hasRow, let p = selected {
-      m.addItem(CommandItem(L("ui.open")) { [weak self] in self?.activate() })
+      m.addItem(CommandItem(L("ui.open"), { [weak self] in self?.activate() }, key: "\r", flags: []))
       if p.str("id") != "demo" {
         m.addItem(CommandItem(L("ui.test")) { [weak self] in self?.editor?.check() })
         m.addItem(
@@ -421,7 +431,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
             editor.select(0)
             self.hostWindow.makeFirstResponder(editor.name)
           })
-        m.addItem(CommandItem(L("profiles.copy")) { [weak self] in self?.duplicate(p) })
+        m.addItem(CommandItem(L("profiles.copy"), { [weak self] in self?.duplicate(p) }, key: "d"))
         m.addItem(moveOptions(p.str("id")))
         m.addItem(.separator())
         m.entry("ui.forget_profile", "trash") { [weak self] in
@@ -431,11 +441,13 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       m.addItem(.separator())
     }
     m.addItem(CommandItem(L("folder.new")) { [weak self] in self?.changeFolder() })
-    m.addItem(CommandItem("MySQL / MariaDB") { [weak self] in self?.newMySQL() })
+    let add = CommandItem("MySQL / MariaDB") { [weak self] in self?.newMySQL() }
+    Shortcuts.shared.describe(add, as: "profiles.add", contextual: true)
+    m.addItem(add)
     m.addItem(CommandItem("SQLite") { [weak self] in self?.newFile() })
     if let owner {
       m.addItem(.separator())
-      owner.addTransferItems(to:m)
+      owner.addTransferItems(to: hasRow ? m.group("ctx.connections") : m)
     }
     let id = currentNode?.id
     m.requireTarget { [weak self] in
@@ -450,7 +462,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     showEditor(p, path: p.str("sqlite"), copy: true)
     hostWindow.makeFirstResponder(editor?.name)
   }
-  func saved(_ p: Object, connect: Bool, offline: Bool = false) {
+  func saved(_ p: Object, connect: Bool, offline: Bool = false, probe: ConnectionProbe = ConnectionProbe(nil)) {
     var missingFolder = false
     if editor?.original == nil, !pendingFolder.isEmpty {
       let destination = pendingFolder
@@ -470,7 +482,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
       }
     }
     if connect {
-      finish(.connected(p))
+      finish(.connected(probe.workspaceProfile(p)))
       return
     }
     search.stringValue = ""
@@ -489,19 +501,27 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
   func refresh(_ id: String? = nil) {
     let q = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let filtered = !q.isEmpty
-    func matches(_ s: String) -> Bool { !filtered || s.localizedCaseInsensitiveContains(q) }
-    let folders = library.folders.filter { matches(library.path($0.id)) }
-    shown = profiles.filter { p in
-      if embedded && p.str("id") == "demo" { return false }
-      return ["name", "host", "user", "database", "sqlite"].contains { matches(p.str($0)) }
-        || DatabaseScope.names(p).contains(where: matches)
-        || library.ancestors(p.str("id")).contains { matches(library.name($0)) }
+    var folders = library.folders
+    shown = embedded ? profiles.filter { $0.str("id") != "demo" } : profiles
+    if filtered {
+      func matches(_ s: String) -> Bool { s.localizedCaseInsensitiveContains(q) }
+      let names = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.name) })
+      var visible = Set<String>()
+      for folder in folders {
+        let path = library.ancestors(folder.id) + [folder.id]
+        if matches(path.compactMap { names[$0] }.joined(separator: "  /  ")) { visible.formUnion(path) }
+      }
+      shown = shown.filter { profile in
+        let parents = library.ancestors(profile.str("id"))
+        let hit = ["name", "host", "user", "database", "sqlite"].contains { matches(profile.str($0)) }
+          || DatabaseScope.names(profile).contains(where: matches)
+          || parents.contains { matches(names[$0] ?? "") }
+        if hit { visible.formUnion(parents) }
+        return hit
+      }
+      folders.removeAll { !visible.contains($0.id) }
     }
-    var visible = Set(folders.map(\.id))
-    for key in Array(visible) + shown.map({ $0.str("id") }) {
-      visible.formUnion(library.ancestors(key))
-    }
-    let groups = library.folders.filter { visible.contains($0.id) }.map { FavoriteNode($0.id) }
+    let groups = folders.map { FavoriteNode($0.id) }
     let all = groups + shown.map { FavoriteNode($0.str("id"), profile: $0) }
     let nodes = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
     rebuilding = true
@@ -580,9 +600,8 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     icon.image = NSImage(
       systemSymbolName: p.lite ? "doc.text" : "cylinder",
       accessibilityDescription: p.lite ? "SQLite" : "MySQL / MariaDB")
-    icon.contentTintColor =
-      p.str("environment") == "Production"
-      ? .systemOrange : p.lite ? Design.positive : Design.accent
+    let environment = p.str("environment")
+    icon.contentTintColor = Design.environmentColor(environment)
     icon.imageScaling = .scaleProportionallyUpOrDown
     icon.box(4, 15, 17, 18)
     let name = label(p.str("name"), 13, .medium)
@@ -601,9 +620,9 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     cell.add(icon, name, address)
     cell.textField = name
     cell.imageView = icon
-    cell.setAccessibilityLabel(
-      [name.stringValue, loc, profileLabel(p.str("environment"))].joined(separator: " "))
-    cell.toolTip = loc
+    let context = [profileLabel(environment), loc].filter { !$0.isEmpty }.joined(separator: " · ")
+    cell.setAccessibilityLabel(name.stringValue + " " + context)
+    cell.toolTip = context
     return cell
   }
 }

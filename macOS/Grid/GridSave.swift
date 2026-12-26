@@ -47,14 +47,14 @@ final class GridSave {
   }
 
   func start() {
-    guard let editing, let ws = editing.tab.workspace, editing.operation == nil,
+    guard let editing, editing.tab.workspace != nil, editing.operation == nil,
       !editing.tab.sampleWriting, editing.tab.sampleReads.isEmpty else { return }
     editing.operation = self
     editing.tab.running = true
     editing.tab.pendingStart = true
     editing.tab.workspace?.updateRun()
     editing.note(L("row.checkFields"))
-    send(ws.columnSQL(source.shape.table))
+    send(source.shape.editFieldsSQL)
   }
 
   func stop() {
@@ -89,6 +89,7 @@ final class GridSave {
           self.pause()
         case .refused(let error):
           if self.writing { pane.closeRisk = self.priorRisk }
+          if error.invalidLease { pane.markDisconnected() }
           self.finish(error: error.localizedDescription)
         case .accepted(let token, let lease):
           self.delivery = nil
@@ -96,9 +97,11 @@ final class GridSave {
           self.page = 0
           pane.lease = lease
           if self.writing {
+            if pane.profile.str("id") == "demo" { pane.sampleChanged = true }
             pane.closeRisk.accepted(job: token, sql: self.sql, confirmed: true)
-            pane.history.insert(self.sql, at: 0)
-            if pane.history.count > 100 { pane.history.removeLast() }
+            pane.timeline.begin(
+              self.sql, job: token, profile: pane.profile, database: self.source.shape.database,
+              date: Date())
           }
           self.read()
         }
@@ -133,7 +136,8 @@ final class GridSave {
       let pane = editing.tab
       let error = result.str("error")
       let lost = result.flag("sessionLost")
-      if lost { pane.recordGridDisconnect(before: !error.isEmpty) }
+      let unknownOutcome = lost && result.flag("outcomeUnknown")
+      if lost { pane.markDisconnected() }
       if self.writing {
         guard
           !error.isEmpty
@@ -143,17 +147,27 @@ final class GridSave {
           self.pause()
           return
         }
-        pane.closeRisk.completed(
-          job: token, success: error.isEmpty,
-          transactionActive: pane.profile.lite ? result["transactionActive"] as? Bool : nil,
-          manualCommit: result.flag("manualCommit"))
+        let partial = lost || result.num("affected") != self.expected
+        if unknownOutcome {
+          pane.timeline.markUnknown(job: token)
+        } else {
+          pane.timeline.finish(
+            job: token, state: !error.isEmpty ? .failed : (partial ? .partial : .success),
+            milliseconds: result.num("ms"))
+        }
+        pane.closeRisk.completed(job: token, page: result, lite: pane.profile.lite)
       }
       RPC.send(["op": "release", "job": token]) { _ in }
       self.job = ""
       if !error.isEmpty || result.flag("truncated") || self.cancelled {
         let reason =
           self.cancelled ? L("row.cancelled") : error.isEmpty ? L("row.stale") : displayError(error)
-        let text = self.writing ? L("ui.verify_outcome") + reason : reason
+        let text: String
+        if !self.writing {
+          text = lost ? L("row.notSent") : reason
+        } else {
+          text = unknownOutcome ? L("query.lostDuring") : L("ui.verify_outcome") + reason
+        }
         if self.writing {
           pane.messages.record(job: token, text: text, sql: self.sql, failed: true)
         }
@@ -195,6 +209,7 @@ final class GridSave {
     if !writing { recoveringCheck = true }
     unknown = true
     let pane = editing.tab
+    if writing { pane.timeline.markUnknown(job: job) }
     pane.pendingStart = false
     pane.running = false
     pane.checkStatus.isHidden = false

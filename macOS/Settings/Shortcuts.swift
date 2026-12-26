@@ -12,9 +12,14 @@ struct Chord: Codable, Hashable {
   }
   init(_ item: NSMenuItem) { self.init(item.keyEquivalent, item.keyEquivalentModifierMask) }
   init(_ event: NSEvent) {
-    self.init(
-      event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers ?? "",
-      event.modifierFlags)
+    // On some layouts removing .function maps every F-key to the same U+0010.
+    let base = event.charactersIgnoringModifiers ?? ""
+    let physical = Chord(base, event.modifierFlags)
+    if physical.functionNumber != nil {
+      self = physical
+    } else {
+      self.init(event.characters(byApplyingModifiers: []) ?? base, event.modifierFlags)
+    }
   }
   static func function(_ number: Int, _ flags: Flags = []) -> Chord {
     Chord(String(Unicode.Scalar(0xF703 + number)!), flags)
@@ -38,17 +43,27 @@ struct Chord: Codable, Hashable {
     let prefix = [(Flags.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")].filter {
       flags.contains($0.0)
     }.map { $0.1 }.joined()
-    return prefix + (functionNumber.map { "F\($0)" } ?? (key == "\r" ? "↩" : key.uppercased()))
+    switch key {
+    case "\r": return prefix + "↩"
+    case "\u{1b}": return prefix + "⎋"
+    case " ": return prefix + "␣"
+    case "\u{f700}": return prefix + "↑"
+    case "\u{f701}": return prefix + "↓"
+    default: return prefix + (functionNumber.map { "F\($0)" } ?? key.uppercased())
+    }
   }
 }
 
 final class Shortcuts {
   static let shared = Shortcuts()
   static let run = "ui.run_selection_or_current"
+  static let refreshView = "ui.refreshView"
+  static let contextual = Chord("r", .command)
   static let clear = Chord("", [])
   private let legacy: [String: [Chord]] = [
     "ui.run_selection_or_current": [Chord("\r", .command), .function(9)],
     "ui.run_all_2": [Chord("\r", [.command, .shift]), .function(9, .control)],
+    "ui.complete": [Chord(" ", .control)],
     "menu.formatCurrent": [.function(12)], "menu.formatSelection": [.function(12, .control)],
     "menu.formatAll": [.function(12, .shift)], "menu.next": [.function(3)],
     "ui.create_table": [.function(4)], "menu.alterTable": [.function(6)],
@@ -60,6 +75,8 @@ final class Shortcuts {
   private var items = [String: CommandItem](), original = [String: Chord]()
   private var overrides = [String: Chord](), reserved = [Chord: String]()
   private var alternates = [Chord: String]()
+  private weak var mainMenu: NSMenu?
+  let hints = ShortcutHints()
   private(set) var ids = [String]()
   private let storageKey = "keyboardBindings.v1"
   private var preview: Bool { previewFolder != nil }
@@ -71,6 +88,17 @@ final class Shortcuts {
     original[id] = Chord(item)
     ids.append(id)
   }
+  static func decodeBindings(_ data: Data) -> [String: Chord] {
+    guard var saved = try? JSONDecoder().decode([String: Chord].self, from: data) else { return [:] }
+    for (key, prior) in [
+      ("ui.query_favorites", "menu.organize"), ("structure.open", "ui.columns"),
+      ("structure.show", "ui.definition"),
+    ] where saved[key] == nil {
+      saved[key] = saved[prior]
+    }
+    return saved
+  }
+
   func install(_ menu: NSMenu) {
     let editable = Set(items.values.map { ObjectIdentifier($0) })
     func walk(_ m: NSMenu) {
@@ -82,13 +110,14 @@ final class Shortcuts {
         }
       }
     }
+    mainMenu = menu
     walk(menu)
-    if !preview, let data = Preferences.storage.data(forKey: storageKey),
-      let saved = try? JSONDecoder().decode([String: Chord].self, from: data)
-    {
+    if !preview, let data = Preferences.storage.data(forKey: storageKey) {
+      let saved = Self.decodeBindings(data)
       var used = Set(reserved.keys)
       for id in ids {
         guard let value = saved[id] else { continue }
+        if id == Self.refreshView && value == Self.contextual { continue }
         if value == Self.clear || (value.valid && used.insert(value).inserted) {
           overrides[id] = value
         }
@@ -103,7 +132,12 @@ final class Shortcuts {
     var used = Set(reserved.keys).union(overrides.values)
     for id in ids {
       guard let item = items[id], let standard = original[id] else { continue }
-      let chord = overrides[id] ?? (used.insert(standard).inserted ? standard : Self.clear)
+      let chord: Chord
+      if id == Self.refreshView && (overrides[id] ?? standard) == Self.contextual,
+        let run = items[Self.run], Chord(run) == Self.contextual {
+        // 仅这两个互斥焦点共享默认键。其余显式绑定和保留键仍然独占。
+        chord = Self.contextual
+      } else { chord = overrides[id] ?? (used.insert(standard).inserted ? standard : Self.clear) }
       // AppKit compares shifted letters to the uppercase event characters.
       item.keyEquivalent = chord.flags.contains(.shift) ? chord.key.uppercased() : chord.key
       item.keyEquivalentModifierMask = chord.flags
@@ -111,7 +145,55 @@ final class Shortcuts {
     for id in ids where overrides[id] == nil {
       for key in legacy[id] ?? [] where used.insert(key).inserted { alternates[key] = id }
     }
+    if let mainMenu { refreshMenu(mainMenu) }
+    hints.refresh()
   }
+
+  private func refreshMenu(_ menu: NSMenu) {
+    for item in menu.items {
+      if let child = item.submenu {
+        refreshMenu(child)
+      } else if let key = item.identifier?.rawValue, items[WorkbenchCommand.id(key)] != nil {
+        describe(item, as: key)
+      } else if !item.keyEquivalent.isEmpty {
+        item.toolTip = ShortcutHints.text(item.title, [Chord(item).label])
+      }
+    }
+  }
+
+  func help(_ keys: [String], title: String, local: [Chord] = []) -> String {
+    let labels = keys.flatMap { key -> [String] in
+      let id = WorkbenchCommand.id(key)
+      return [primary(id)] + other(id)
+    }
+    return ShortcutHints.text(title, labels + local.map(\.label))
+  }
+
+  /// Context menus are rebuilt for the clicked object. Copy only the primary
+  /// binding to the native shortcut column. Secondary keys remain hints.
+  func describe(_ item: NSMenuItem, as key: String, contextual: Bool = false) {
+    let id = WorkbenchCommand.id(key)
+    if let source = items[id] {
+      if contextual {
+        item.keyEquivalent = source.keyEquivalent
+        item.keyEquivalentModifierMask = source.keyEquivalentModifierMask
+      }
+      let tip = help([id], title: item.title)
+      item.toolTip = tip == item.title ? nil : tip
+    }
+  }
+
+  func matches(_ id: String, _ chord: Chord) -> Bool {
+    guard !chord.key.isEmpty, let item = items[id] else { return false }
+    return alternates[chord] == id || Chord(item) == chord
+  }
+
+  func isAvailable(_ id: String) -> Bool {
+    guard let item = items[id] else { return false }
+    return item.available?() ?? true
+  }
+
+  func invoke(_ id: String) { items[id]?.invoke() }
 
   func category(_ id: String) -> String {
     guard let menu = items[id]?.menu else { return "" }
@@ -139,11 +221,11 @@ final class Shortcuts {
     let keys = ([primary(id)] + other(id)).filter { !$0.isEmpty }
     return keys.isEmpty ? L("keys.none") : keys.joined(separator: "   /   ")
   }
-  var tips: String {
+  var tips: [EditorShortcut] {
     [Self.run, "ui.run_all_2", "ui.refresh", "ui.complete", "ui.format"].compactMap { id in
       let key = primary(id)
-      return key.isEmpty ? nil : command(id) + "  " + key
-    }.joined(separator: "     ·     ")
+      return key.isEmpty ? nil : EditorShortcut(title: id == Self.run ? L("ui.run") : command(id), key: key)
+    }
   }
   var aliases: [String] {
     ids.flatMap { id in other(id).map { $0 + "    " + title(id) } }
@@ -155,7 +237,10 @@ final class Shortcuts {
   func conflict(_ id: String, _ chord: Chord) -> String? {
     guard !chord.key.isEmpty else { return nil }
     if let name = reserved[chord] { return name }
-    if let match = owner(of: chord), match != id { return title(match) }
+    if let match = owner(of: chord), match != id {
+      if chord == Self.contextual && Set([match, id]) == [Self.run, Self.refreshView] { return nil }
+      return title(match)
+    }
     return nil
   }
   func change(_ id: String, _ value: Chord?, all: Bool = false) -> String? {
@@ -167,19 +252,11 @@ final class Shortcuts {
       if let requested = value ?? original[id], let used = conflict(id, requested) {
         return L("keys.used", ["name": used])
       }
-      overrides[id] = value
+      overrides[id] = id == Self.refreshView && value == Self.contextual ? nil : value
     }
     rebuild()
     if !preview, let data = try? JSONEncoder().encode(overrides) {
       Preferences.storage.set(data, forKey: storageKey)
-    }
-    for window in (NSApp.delegate as? App)?.windows ?? [] {
-      window.connectionManager?.updateNewConnectionTip()
-      window.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.run" }?.toolTip = tips
-      for tab in window.workspaces.flatMap(\.tabs) {
-        tab.tip.stringValue = tips
-        tab.tip.toolTip = tips
-      }
     }
     return nil
   }
@@ -193,6 +270,17 @@ final class Shortcuts {
     let value = Chord(event)
     guard var id = alternates[value] ?? (value.functionNumber == nil ? nil : owner(of: value))
     else { return false }
+    if id == "ui.complete", workspace?.current?.editor.canSuggest != true { return false }
+    // An embedded form owns Command-Return. Its SQL editor is not visible.
+    if id == Self.run, value == Chord("\r", .command), workspace?.activeTool != nil { return false }
+    // Edit cells before invoking global rename or another F2 binding.
+    if value == .function(2), let responder = event.window?.firstResponder {
+      if let grid = responder as? PreviewTable,
+        grid.output?.gridEditing.visible == true || grid.structure?.acceptsInlineInput == true {
+        return false
+      }
+      if (responder as? CellGrid)?.pane?.gridEditing.visible == true { return false }
+    }
     if alternates[value] != nil && (id == "menu.alterTable" || id == "menu.renameTable"),
       let ws = workspace,
       let kind = StoredObject.Kind.allCases.first(where: { ws.selectedObject($0) != nil })
@@ -204,25 +292,23 @@ final class Shortcuts {
     if !event.isARepeat { item.invoke() }
     return true
   }
+  private(set) var recentCommands = [String]()
+
+  func rememberCommand(_ id: String) {
+    guard items[id] != nil, id != "command.palette" else { return }
+    recentCommands.removeAll { $0 == id }
+    recentCommands.insert(id, at: 0)
+    if recentCommands.count > 6 { recentCommands.removeLast() }
+  }
+
   func search(_ raw: String, filter: Int) -> [String] {
-    let input = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-    let typed = [
-      ("command", "⌘"), ("cmd", "⌘"), ("shift", "⇧"), ("control", "⌃"), ("ctrl", "⌃"),
-      ("option", "⌥"), ("alt", "⌥"), ("return", "↩"), ("enter", "↩"),
-    ]
-    .reduce(input) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
-    .replacingOccurrences(of: "+", with: "").replacingOccurrences(of: " ", with: "")
-    let modifiers = "⌃⌥⇧⌘"
-    let symbols = modifiers.filter { typed.contains($0) } + typed.filter { !modifiers.contains($0) }
-    return ids.filter { id in
+    let query = CommandSearch(raw)
+    return ids.compactMap { id -> (String, Int)? in
       let assigned = !primary(id).isEmpty || !other(id).isEmpty
       if filter == 1 && !assigned || filter == 2 && assigned || filter == 3 && !custom(id) {
-        return false
+        return nil
       }
-      if input.isEmpty || title(id).localizedCaseInsensitiveContains(input) { return true }
-      if id.lowercased().contains(input) { return true }
-      return !symbols.isEmpty
-        && ([primary(id)] + other(id)).contains { $0.lowercased().contains(symbols) }
-    }
+      return query.rank(id, in: self).map { (id, $0) }
+    }.sorted { $0.1 < $1.1 }.map(\.0)
   }
 }

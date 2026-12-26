@@ -37,9 +37,10 @@ extension Workspace {
       menu.addItem(entry)
     }
     search.searchMenuTemplate = menu
-    search.placeholderString = L(searchScope.caption)
-    search.setAccessibilityLabel(search.placeholderString)
+    search.placeholderString = L(searchScope == .combined ? "browser.search" : searchScope.caption)
+    search.setAccessibilityLabel(L(searchScope.caption))
     search.toolTip = L("browser.tip")
+    search.setAccessibilityHelp(search.toolTip)
     sourceLabel.lineBreakMode = .byTruncatingMiddle
   }
 
@@ -67,9 +68,9 @@ extension Workspace {
     pendingSearchActivation = nil
   }
 
-  func updateSearchSummary(_ summary: String = "") {
-    databases.toolTip =
-      database.isEmpty ? L("ui.select_database") : L("browser.current", ["db": database])
+  func updateSearchSummary(_ text: String = "") {
+    databases.describe(database)
+    let summary = search.stringValue.isEmpty ? "" : text
     sourceLabel.stringValue = summary
     sourceLabel.toolTip = summary.isEmpty ? nil : summary
     guard sourceLabel.isHidden != summary.isEmpty else { return }
@@ -107,6 +108,7 @@ extension Workspace {
       })
     else { return false }
     databases.selectItem(at: position)
+    databases.describe(name)
     return true
   }
 

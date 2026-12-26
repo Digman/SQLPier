@@ -68,16 +68,7 @@ final class CatalogBrowser {
     if let app = NSApp.delegate as? App {
       service.onClosing = { [weak app] in app?.pendingCloses += 1 }
       service.onClose = { [weak app] error in
-        guard let app else { return }
-        app.pendingCloses -= 1
-        if error != nil && app.drain != nil {
-          app.pendingCloseFailure = true
-          notice(L("catalog.unconfirmed"))
-        }
-        if app.pendingCloses == 0 {
-          app.drain?()
-          app.drain = nil
-        }
+        app?.finishedClose(error == nil ? nil : L("catalog.unconfirmed"))
       }
     }
     service.start()

@@ -84,6 +84,20 @@ final class DeferredCellTests: XCTestCase {
     XCTAssertTrue(hex.hasPrefix("00004000"))
   }
 
+  func testTextRetainsLeadingScalarAcrossPreviewPagesAndExport() throws {
+    let marker = "\u{feff}"
+    let text = marker + String(repeating: "x", count: FieldStream.textPage - 3) + marker + "末尾"
+    let bytes = Data(text.utf8)
+    let stream = make(bytes)
+    let first = try stream.preview(page: 0, hex: false) { self.reply(bytes, $0) }
+    let second = try stream.preview(page: 1, hex: false) { self.reply(bytes, $0) }
+    XCTAssertEqual(Data((first + second).utf8), bytes)
+    let full = try stream.value { self.reply(bytes, $0) }
+    XCTAssertEqual(FieldValue(full).data, bytes)
+    XCTAssertEqual(try SQL.export("CSV", ["data"], [[full]], table: "t", lite: true),
+      "\"data\"\r\n\"" + text + "\"")
+  }
+
   func testReadBudgetAndTypeAfterSorting() throws {
     let raw = Data(repeating: 0xff, count: 271_112) + Data([0, 65, 66])
     for kind in [DeferredCell.Kind.encodedText, .binary] {

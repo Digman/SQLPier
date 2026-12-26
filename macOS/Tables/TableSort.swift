@@ -58,7 +58,7 @@ extension QueryPane {
     guard let request = tableBar.interactiveRequest, previewActive, let page = tableSnapshot,
       page.request == request, let index = Int(column.identifier.rawValue),
       page.columns.indices.contains(index), preview.table.tableColumns.indices.contains(index),
-      preview.table.tableColumns[index] === column
+      preview.table.tableColumns.contains(where: { $0 === column })
     else { return nil }
     return (page, index)
   }
@@ -84,7 +84,7 @@ extension QueryPane {
     }
   }
 
-  func tableSortMenu(for column: NSTableColumn) -> NSMenu? {
+  func tableSortMenu(for column: NSTableColumn, onHeader: Bool = true) -> NSMenu? {
     guard let (page, index) = sortSource(column) else { return nil }
     let number = requestNumber
     let sort = page.request.sort
@@ -105,13 +105,14 @@ extension QueryPane {
       if slot == nil {
         entry("tableSort.addAscending", true, extend: true)
         entry("tableSort.addDescending", false, extend: true)
-      } else {
+      } else if sort.terms.count > 1 {
         menu.entry("tableSort.remove", "minus") { [weak self] in
           self?.applyTableSort(sort.removing(name))
         }
       }
       addClearTableSort(to: menu)
     }
+    if onHeader { addColumnLayoutActions(to: menu, field: index) }
     menu.requireTarget { [weak self, weak column] in
       guard let self, let column, self.requestNumber == number else { return false }
       return self.sortSource(column) != nil

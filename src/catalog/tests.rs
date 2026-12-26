@@ -74,7 +74,10 @@ fn cache_isolation_expiry_and_rollback() -> Result<()> {
         ..Profile::default()
     };
     let data = index(&[("A", Kind::Table), ("B", Kind::View)])?;
+    assert!(!cache::has_candidate(dir.path(), &p, "server-v1")?);
     cache::write(dir.path(), &p, "server-v1", &data, || true)?;
+    assert!(cache::has_candidate(dir.path(), &p, "server-v1")?);
+    assert!(!cache::has_candidate(dir.path(), &p, "other-user")?);
     cache::write(dir.path(), &p, "cancelled", &data, || false)?;
     let read = |p: &Profile, key: &str| cache::read(dir.path(), p, key);
     assert!(read(&p, "server-v1")?.unwrap().0.matches(&data));
@@ -108,6 +111,7 @@ fn cache_isolation_expiry_and_rollback() -> Result<()> {
     c.execute("UPDATE snapshots SET saved=unixepoch()-86402", [])?;
     assert!(!read(&p, "server-v1")?.unwrap().1);
     c.execute("UPDATE snapshots SET saved=0", [])?;
+    assert!(!cache::has_candidate(dir.path(), &p, "server-v1")?);
     assert!(read(&p, "server-v1")?.is_none());
     cache::forget(dir.path(), &p.id)?;
     assert_eq!(
@@ -120,6 +124,7 @@ fn cache_isolation_expiry_and_rollback() -> Result<()> {
 #[test]
 fn shared_subscribers_cancel_and_expire_independently() -> Result<()> {
     let load = Arc::new(Load {
+        source: None,
         id: "a".into(),
         revision: 1,
         database: "db".into(),
@@ -238,6 +243,7 @@ fn large_directory() -> Result<()> {
 #[test]
 fn replacing_profile_cancels_only_its_catalog_and_probes() -> Result<()> {
     let load = Arc::new(Load {
+        source: None,
         id: "a".into(),
         revision: 1,
         database: "db".into(),

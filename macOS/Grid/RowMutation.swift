@@ -202,6 +202,12 @@ struct RowMutation {
       guard let bytes = Self.decodeHex(input.text) else { throw Issue("row.badHex", i) }
       candidate = try replacement(.binary(bytes), column: i)
     }
+    return try checkedAssignment(candidate, at: i)
+  }
+
+  func checkedAssignment(_ candidate: FieldValue, at i: Int) throws -> Assignment? {
+    let c = columns[i]
+    guard !c.rule.generated else { throw Issue("row.noWrite", i) }
     guard candidate.byteCount <= FieldCodec.fileLimit else { throw Issue("field.sqlLimit", i) }
     if candidate == .null && !c.rule.nullable { throw Issue("field.nullNo", i) }
     if c.rule.type == .json && candidate != .null && !FieldCodec.validJSON(candidate.data) {

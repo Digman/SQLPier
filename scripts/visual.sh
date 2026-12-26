@@ -65,17 +65,35 @@ for lang in zh-Hans en; do
     fi
     SQLPIER_LANGUAGE=$lang SQLPIER_RENDER="$out" python3 - "$app/Contents/MacOS/SQLPier" <<'PY'
 # MySQL protocol error before authentication. Never collect credentials.
+from concurrent.futures import ThreadPoolExecutor
 import os, socket, subprocess, sys, threading, time
-def refuse(server):
-    with server.accept()[0] as client:
-        payload=b"\xff\x15\x04#28000Access denied by SQLPier test fixture"
-        client.sendall(len(payload).to_bytes(3,"little")+b"\x00"+payload)
-with socket.socket() as reserved:
+
+
+def refuse(server, done):
+    server.settimeout(.1)
+    while not done.is_set():
+        try:
+            client, _ = server.accept()
+        except socket.timeout:
+            continue
+        with client:
+            payload = b"\xff\x15\x04#28000Access denied by SQLPier test fixture"
+            client.sendall(len(payload).to_bytes(3, "little") + b"\x00" + payload)
+        return
+
+
+with socket.socket() as reserved, ThreadPoolExecutor(1) as pool:
     reserved.bind(("127.0.0.1", 0))
-    reserved.listen(4)
-    threading.Thread(target=refuse,args=(reserved,),daemon=True).start()
+    reserved.listen(1)
+    done = threading.Event()
+    peer = pool.submit(refuse, reserved, done)
+    env = dict(os.environ, SQLPIER_TEST_PORT=str(reserved.getsockname()[1]))
     started = time.monotonic()
-    subprocess.run([sys.argv[1]], env=dict(os.environ,SQLPIER_TEST_PORT=str(reserved.getsockname()[1])), check=True,timeout=90)
+    try:
+        subprocess.run([sys.argv[1]], env=env, check=True, timeout=90)
+    finally:
+        done.set()
+    peer.result()
     print(f'AppKit checks completed in {time.monotonic() - started:.2f}s')
 PY
     "$helper" ping | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["pid"]==int(sys.argv[1]);print(data)' "$service_pid"

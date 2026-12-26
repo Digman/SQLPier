@@ -3,30 +3,13 @@ import AppKit
 extension MainWindow {
   func compare() {
     guard let window, window.attachedSheet == nil else { return }
-    if let resultsComparison { resultsComparison.panel.makeKeyAndOrderFront(nil); return }
+    if let resultsComparison { resultsComparison.panel.displayTool(); return }
     let panes = content.arrangedSubviews.compactMap { ($0 as? Workspace)?.current }
-    guard peer != nil, panes.count == 2, panes.allSatisfy(\.canUseGrid) else {
+    guard peer != nil, panes.count == 2, panes.allSatisfy(\.canCompareData) else {
       notice(L("ui.split_the_window_and_load_query"))
       return
     }
-    guard panes.allSatisfy(\.typedPage) else {
-      notice(L("compare.legacy"))
-      return
-    }
-    let inputs = panes.map { pane in
-      let context = [pane.profile.str("name"), pane.dbName, pane.caption].filter { !$0.isEmpty }
-        .joined(separator: " / ")
-      let page = L(
-        "compare.page",
-        [
-          "page": String(pane.page + 1),
-          "rows": String(pane.display.count), "total": String(pane.rows.count),
-        ])
-      return (
-        name: context + "  ·  " + page, columns: pane.cols, rows: pane.display,
-        primary: pane.tableResult ? pane.pk : [], source: pane.resultPage, version: pane.gridVersion
-      )
-    }
+    let inputs = panes.map(ComparisonInput.init)
 
     func capture(_ progress: Progress?) throws -> [ResultSlice] {
       var remaining = 32 << 20
@@ -43,14 +26,18 @@ extension MainWindow {
       guard let self, self.resultsComparison == nil, let window, window.attachedSheet == nil, window.isVisible,
         panes == self.content.arrangedSubviews.compactMap({ ($0 as? Workspace)?.current }),
         zip(panes, inputs).allSatisfy({ pane, input in
-          pane.canUseGrid && input.source == pane.resultPage && input.version == pane.gridVersion
+          pane.canCompareData && input.matches(pane)
         })
       else { return }
       do {
         let values = try result.get()
         let sheet = ResultComparison(values[0], values[1])
+        sheet.targets = zip(panes, inputs).map { ComparisonTarget($0, input: $1) }
+        if values[0].primary == values[1].primary, !values[0].primary.isEmpty {
+          sheet.selectKey(values[0].primary)
+        }
         self.resultsComparison = sheet
-        sheet.panel.present(in: self, retaining: sheet, cancel: { [weak sheet] in sheet?.close() }) {
+        sheet.panel.present(in: self, for: self.tab, retaining: sheet, page: .comparison, cancel: { [weak sheet] in sheet?.close() }) {
           [weak self] _ in self?.resultsComparison = nil
         }
       } catch { notice(L("ui.compare_both_results"), error.localizedDescription) }
@@ -106,6 +93,8 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
   lazy var swap = Button("", "arrow.left.arrow.right", tip: L("diff.swap")) { [weak self] in
     self?.swapSides()
   }
+  lazy var sync = NSButton(title: L("sync.preview"), target: self, action: #selector(previewSync))
+  var targets = [ComparisonTarget]() { didSet { updateSync() } }
   lazy var copy = NSButton(title: L("diff.copyTable"), target: self, action: #selector(copyRows))
   lazy var done = NSButton(title: L("ui.close"), target: self, action: #selector(close))
   private(set) var delta: ResultDifference
@@ -134,7 +123,8 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     headline.add(labels[0], labels[1], side[0], side[1], swap)
     tools.add(matchTitle, match, filter, search, status)
     info.add(detail, hint)
-    bottom.add(meta, copy, done)
+    bottom.add(meta, sync, copy, done)
+    rows.allowsMultipleSelection = true
     for (i, title) in [L("compare.left"), L("compare.right")].enumerated() {
       side[i].stringValue = title
       side[i].textColor = i == 0 ? Design.number : Design.positive
@@ -154,7 +144,9 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     search.delegate = self
     search.sendsSearchStringImmediately = true
     copy.toolTip = L("diff.copyHint")
-    done.keyEquivalent = "\r"
+    done.useLocalKey("\r")
+    done.refreshLocalHint(Chord("w", .command))
+    search.localHint(Chord("f", .command), title: search.placeholderString)
     configure(
       rows,
       [
@@ -214,7 +206,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     hint.box(w - 343, 6, 326, 19)
     details.box(0, 46, w, attr)
     bottom.box(0, 0, w, 46)
-    let edge = DialogActions(width: w, centerY: 22).trailing([(copy, 132), (done, 93)])
+    let edge = DialogActions(width: w, centerY: 22).trailing([(sync, 154), (copy, 132), (done, 93)])
     meta.box(15, 12, edge - 15 - DialogActions.gap, 21)
     let remainder = grid.contentSize.width - 284
     let keyWidth = floor(remainder * 0.47)
@@ -227,7 +219,13 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
   func swapSides() {
     let original = key
     delta = ResultDifference(a: delta.b, b: delta.a)
+    targets.reverse()
     reset(key: original)
+  }
+  func selectKey(_ key: [Int]) {
+    guard let i = options.firstIndex(of: key) else { return }
+    match.selectItem(at: i)
+    matchRows()
   }
   private func reset(key: [Int]) {
     options = delta.keys
@@ -243,7 +241,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
       } else if columns.count > 1 {
         match.addItem(withTitle: L("compare.primary"))
       } else {
-        match.addItem(withTitle: "\(columns[0]+1)  ·  \(names[columns[0]])")
+        match.addItem(withTitle: "\(columns[0]+1) · \(names[columns[0]])")
       }
     }
     match.selectItem(at: options.firstIndex(of: key) ?? 0)
@@ -263,7 +261,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     let row = pair.left.map { delta.a.rows[$0] } ?? pair.right.map { delta.b.rows[$0] } ?? []
     let index = key.isEmpty ? Array(row.indices.prefix(4)) : key
     let suffix = key.isEmpty && row.count > index.count ? "  …" : ""
-    return index.map { row[$0].render(limit: 72) }.joined(separator: "  ·  ") + suffix
+    return index.map { row[$0].render(limit: 72) }.joined(separator: " · ") + suffix
   }
   private func differences(_ pair: Pair) -> String {
     if pair.changed.isEmpty { return pair.status == .same ? "—" : pair.status.title }
@@ -313,7 +311,43 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
   func tableViewSelectionDidChange(_ notification: Notification) {
     if notification.object as? NSTableView === rows { inspect() }
   }
+  private var selectedPairs: [Pair] {
+    rows.selectedRowIndexes.compactMap { visible.indices.contains($0) ? visible[$0] : nil }
+  }
+  private var destination: DataSync? {
+    guard targets.count == 2, targets[0].lite == targets[1].lite,
+      let source = targets[1].source else { return nil }
+    return DataSync(target: source.shape.target, fields: source.fields,
+      primary: source.keys, lite: source.shape.lite)
+  }
+
+  private func updateSync() {
+    let selected = selectedPairs
+    let deleting = !selected.isEmpty && selected.allSatisfy { $0.status == .right }
+    let canWrite = destination?.canMatch(delta, key: key) == true
+    let validRows = deleting || selected.allSatisfy { $0.status == .left || $0.status == .changed }
+    sync.title = L(deleting ? "sync.previewDelete" : "sync.preview")
+    sync.isEnabled = canWrite && (1...100).contains(selected.count) && validRows
+    sync.toolTip = L(!canWrite ? "sync.keys" : deleting ? "sync.right" : "sync.choose")
+  }
+
+  @objc private func previewSync() {
+    guard let destination, sync.isEnabled else { return }
+    let target = targets[1]
+    guard let ws = target.workspace, target.valid(in: panel.host) else {
+      notice(L("structure.changed"))
+      return
+    }
+    let selection = selectedPairs
+    do {
+      let plan = try destination.plan(delta, key: key, selected: selection,
+        deleting: selection.first?.status == .right)
+      plan.review(in: ws, target: delta.b.name) { target.valid(in: panel.host) }
+    } catch { notice(L("sync.title"), error.localizedDescription) }
+  }
+
   private func inspect() {
+    updateSync()
     fields.reloadData()
     let selection = current
     detail.stringValue = selection.map { caption($0) } ?? L("compare.select")

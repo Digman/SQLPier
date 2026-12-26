@@ -119,7 +119,8 @@ final class PierTests: XCTestCase {
     XCTAssertEqual(
       try lite.definition(["rows": [["CREATE TABLE items(x);"]]]), "CREATE TABLE items(x);")
     XCTAssertEqual(
-      lite.createIndex("idx", columns: ["code", "id"], unique: true),
+      try IndexDraft(shape: lite, columns: [IndexColumn(name: "code", type: "TEXT"),
+        IndexColumn(name: "id", type: "INTEGER")], name: "idx", kind: .unique).sql(),
       "CREATE UNIQUE INDEX `main`.`idx` ON `items` (`code`, `id`);")
     XCTAssertEqual(lite.dropIndex("idx"), "DROP INDEX `main`.`idx`;")
   }
@@ -152,6 +153,9 @@ final class PierTests: XCTestCase {
     let jp = try XCTUnwrap(LanguagePack.choose(["ja-JP"], from: all))
     XCTAssertEqual(jp.nativeName, "日本語")
     XCTAssertEqual(jp.text("a", base: base), "例")
+    XCTAssertEqual(jp.text("a", args: ["unused": "1"], base: base), "例")
+    XCTAssertEqual(jp.text("b", base: base), "{n} rows")
+    XCTAssertEqual(jp.text("missing", base: base), "missing")
     XCTAssertEqual(jp.text("b", args: ["n": "25"], base: base), "25 rows")
     XCTAssertEqual(LanguagePack.choose(["zh-CN"], from: all)?.locale, "zh-Hans")
     XCTAssertEqual(LanguagePack.choose(["xx"], from: all)?.locale, "en")

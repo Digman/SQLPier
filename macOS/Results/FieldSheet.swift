@@ -31,6 +31,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
   private var nonNull: FieldValue
   private var format = Format.text
   private var converted: String?
+  private var unicodePreview: Bool { converted == "ui.unicode_decode" }
   private var compact = false
   private var hexPage = 0
   private(set) var loading = false
@@ -140,16 +141,8 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     modes.setAccessibilityLabel(L("ui.inspect_field"))
     nullButton.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
     text.delegate = self
-    text.isRichText = false
-    text.importsGraphics = false
+    text.configureLiteralInput()
     text.allowsUndo = true
-    text.isAutomaticTextReplacementEnabled = false
-    text.isAutomaticQuoteSubstitutionEnabled = false
-    text.isAutomaticDashSubstitutionEnabled = false
-    text.isAutomaticSpellingCorrectionEnabled = false
-    text.isContinuousSpellCheckingEnabled = false
-    text.isAutomaticLinkDetectionEnabled = false
-    text.isAutomaticDataDetectionEnabled = false
     text.backgroundColor = Design.canvas
     text.textColor = Design.text
     text.insertionPointColor = Design.accent
@@ -166,9 +159,12 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     image.imageScaling = .scaleProportionallyUpOrDown
     image.imageAlignment = .alignCenter
     for b in [open, save, copy, close, apply] { b.bezelStyle = .rounded }
-    apply.keyEquivalent = "\r"
-    apply.keyEquivalentModifierMask = [.command]
-    close.keyEquivalent = "\u{1b}"
+    apply.useLocalKey("\r", .command)
+    close.useLocalKey("\u{1b}")
+    open.localHint(Chord("o", .command), title: open.title)
+    save.localHint(Chord("s", .command), title: save.title)
+    up.localHint(Chord("g", [.shift, .command]))
+    down.localHint(Chord("g", .command))
     copy.toolTip = L("field.copyShown")
     save.toolTip = L("field.rawTip")
     header.add(icon, title, subtitle, search, up, down, mark)
@@ -197,10 +193,10 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     icon.box(16, 19, 19, 19)
     title.box(43, 27, w - 408, 21)
     subtitle.box(43, 9, w - 408, 17)
-    mark.box(w - 359, 18, 102, 20)
     down.box(w - DialogActions.inset - 27, 14, 27, 27)
     up.box(down.frame.minX - DialogActions.iconGap - 27, 14, 27, 27)
     search.box(up.frame.minX - DialogActions.iconGap - 168, 14, 168, 27)
+    centerLabel(mark, x: search.frame.minX - DialogActions.gap - 102, width: 102, on: search)
     editor.box(0, 78, w, h - 134)
     picture.frame = editor.frame
     placeholder.box(20, editor.frame.midY - 14, w - 40, 30)
@@ -209,6 +205,11 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     text.minSize = NSSize(width: 0, height: editor.contentView.bounds.height)
     layoutFooter(w)
     resizeImage()
+  }
+
+  private func centerLabel(_ label: NSTextField, x: CGFloat, width: CGFloat, on control: NSView) {
+    let height = ceil(label.intrinsicContentSize.height)
+    label.box(x, control.frame.midY - height / 2, width, height)
   }
 
   private func layoutFooter(_ w: CGFloat) {
@@ -221,16 +222,16 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     let streamed = selection.stream != nil
     let editable = selection.edit != nil
     let summaryWidth: CGFloat = streamed ? 171 : 207
-    summary.box(w - inset - summaryWidth, 51, summaryWidth, 19)
+    centerLabel(summary, x: w - inset - summaryWidth, width: summaryWidth, on: previous)
     nextBlock.box(summary.frame.minX - gap - 24, 48, 24, 25)
-    pageNumber.box(nextBlock.frame.minX - iconGap - 58, 51, 58, 18)
+    centerLabel(pageNumber, x: nextBlock.frame.minX - iconGap - 58, width: 58, on: nextBlock)
     jumpToPage.box(pageNumber.frame.minX - iconGap - 53, 50, 53, 21)
     let blockX = streamed ? jumpToPage.frame.minX : pageNumber.frame.minX
     prevBlock.box(blockX - iconGap - 24, 48, 24, 25)
     plus.box(summary.frame.minX - gap - 28, 48, 28, 25)
     fit.box(plus.frame.minX - iconGap - 28, 48, 28, 25)
     minus.box(fit.frame.minX - iconGap - 28, 48, 28, 25)
-    status.box(statusX, 51, min(prevBlock.frame.minX, minus.frame.minX) - gap - statusX, 19)
+    centerLabel(status, x: statusX, width: min(prevBlock.frame.minX, minus.frame.minX) - gap - statusX, on: next)
 
     let row = DialogActions(width: w, centerY: 26)
     let left = row.leading(streamed ? [(save, 118)] : [(open, 72), (save, 88)])
@@ -280,14 +281,13 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     copy.title = L(pending ? "large.blockCopy" : "ui.copy")
     search.placeholderString = L(pending ? "large.find" : "field.search")
     search.setAccessibilityLabel(search.placeholderString)
+    search.localHint(Chord("f", .command), title: search.placeholderString)
     for i in 0..<modes.segmentCount {
       modes.setEnabled(!pending || i == 0 || i == 2, forSegment: i)
     }
     let canEdit = selection.edit != nil
-    mark.stringValue = L(canEdit ? "field.writable" : "field.read")
-    mark.toolTip = L(canEdit ? "field.edit" : "field.read")
-    mark.textColor = canEdit ? Design.accent : Design.muted
     close.title = L(canEdit ? "ui.cancel" : "ui.close")
+    close.refreshLocalHint(Chord("w", .command))
     open.isEnabled = canEdit
     apply.isHidden = !canEdit
     nullButton.isHidden = !canEdit
@@ -393,7 +393,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     text.setSelectedRange(.init(location: 0, length: 0))
     undo.removeAllActions()
     text.scrollToBeginningOfDocument(nil)
-    if format == .json && problem == nil && converted == nil { tintJSON() }
+    if format == .json && problem == nil && (converted == nil || unicodePreview) { tintJSON() }
     if imageMode { resizeImage() }
     refresh(problem)
   }
@@ -405,19 +405,23 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     }
     let bytes = value.byteCount
     let null = value == .null
+    let canEdit = selection.edit != nil && !unicodePreview
+    mark.stringValue = L(canEdit ? "field.writable" : "field.read")
+    mark.toolTip = L(canEdit ? "field.edit" : "field.read")
+    mark.textColor = canEdit ? Design.accent : Design.muted
     nullButton.state = null ? .on : .off
     modes.isEnabled = !null && !loading
     options.isEnabled = !loading
     close.isEnabled = !loading
-    nullButton.isEnabled = !loading && selection.edit?.nullable == true
+    nullButton.isEnabled = canEdit && !loading && selection.edit?.nullable == true
     text.isEditable =
-      !loading && !null && !value.binary && selection.edit != nil && converted == nil
+      !loading && !null && !value.binary && canEdit && converted == nil
       && (format == .text || format == .json)
-    open.isEnabled = selection.edit != nil && !loading
+    open.isEnabled = canEdit && !loading
     save.isEnabled = !null && !loading
     copy.isEnabled = !null && !(editor.isHidden && picture.isHidden && !value.data.isEmpty)
     let tooLarge = dirty && selection.edit?.fits(value) == false
-    apply.isEnabled = selection.edit != nil && dirty && !loading && !tooLarge
+    apply.isEnabled = canEdit && dirty && !loading && !tooLarge
     previous.isEnabled = stage == nil && selection.column > 0 && !loading
     next.isEnabled = stage == nil && selection.column + 1 < selection.columnCount && !loading
     let paging = format == .hex && converted == nil && bytes > FieldCodec.hexPage
@@ -439,7 +443,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     } else if null {
       messages.append("NULL")
     } else if let converted {
-      messages.append(converted + "  ·  " + L("field.conversion"))
+      messages.append(L(converted) + " · " + L("field.conversion"))
     } else if value.binary {
       messages.append(L("field.binary"))
     } else {
@@ -448,14 +452,14 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     if bytes == 0 && !null && problem == nil {
       messages.append(L(value.binary ? "field.emptyBinary" : "field.empty"))
     }
-    status.stringValue = messages.joined(separator: "  ·  ")
+    status.stringValue = messages.joined(separator: " · ")
     status.textColor =
       problem == nil && !tooLarge ? (dirty ? Design.accent : Design.muted) : .systemRed
     status.toolTip = status.stringValue
     let count = L("field.count", ["bytes": bytes.formatted()])
     let chars =
       !null && !value.binary
-      ? L("field.chars", ["count": value.raw.count.formatted()]) + "  ·  " : ""
+      ? L("field.chars", ["count": value.raw.count.formatted()]) + " · " : ""
     summary.stringValue = null ? "" : chars + count
     summary.textColor = Design.muted
     summary.toolTip = summary.stringValue
@@ -516,7 +520,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
   }
 
   @objc func toggleNull() {
-    guard selection.edit?.nullable == true, !loading else {
+    guard selection.edit?.nullable == true, !loading, !unicodePreview else {
       refresh()
       return
     }
@@ -622,7 +626,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     refresh(L("field.noMatch"))
   }
 
-  static func imagePreview(_ data: Data) -> NSImage? {
+  static func imagePreview(_ data: Data, maxPixels: Int = 2048) -> NSImage? {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
       let type = CGImageSourceGetType(source), let kind = UTType(type as String),
       kind.conforms(to: .image), !kind.conforms(to: .svg),
@@ -631,7 +635,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
         [
           kCGImageSourceCreateThumbnailFromImageAlways: true,
           kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: 2048,
+          kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ] as CFDictionary)
     else { return nil }
     return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -698,6 +702,9 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
       self?.show(.json)
     }
     menu.addItem(.separator())
+    command("ui.unicode_decode", enabled: !value.binary && value != .null && !unicodePreview) { [weak self] in
+      self?.convert("ui.unicode_decode")
+    }
     for key in [
       "ui.unix_date", "ui.base64_encode", "ui.base64_decode", "ui.url_encode", "ui.url_decode",
     ] {
@@ -711,11 +718,17 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     let output: String?
     let message: String
     switch key {
+    case "ui.unicode_decode":
+      guard !loading, !unicodePreview, !value.binary, let raw, selection.stream == nil else { return }
+      // 直接使用当前 JSON 视图，保留格式化、压缩和正在编辑的内容，不重新序列化。
+      let input = format == .json && converted == nil ? text.string : raw
+      output = FieldCodec.decodeUnicode(input)
+      message = L("field.utf8")
     case "ui.base64_encode":
       output = value.data.base64EncodedString()
       message = L("ui.invalid_base64")
     case "ui.base64_decode":
-      output = raw.flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+      output = raw.flatMap { Data(base64Encoded: $0) }.flatMap { String(exactBytes: $0) }
       message = L("ui.invalid_base64")
     case "ui.url_encode":
       output = raw?.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
@@ -732,12 +745,12 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
       return
     }
     modes.selectedSegment = -1
-    converted = L(key)
+    converted = key
     render(output, editable: false, problem: nil)
   }
 
   @objc func openFile() {
-    guard selection.edit != nil, !loading, panel.attachedSheet == nil, canDiscard() else { return }
+    guard selection.edit != nil, !unicodePreview, !loading, panel.attachedSheet == nil, canDiscard() else { return }
     let dialog = NSOpenPanel()
     dialog.canChooseDirectories = false
     dialog.canChooseFiles = true
@@ -813,7 +826,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     panel.finishTool()
   }
   @objc func preview() {
-    guard !loading, dirty, let change = selection.edit, let tab = source,
+    guard !loading, !unicodePreview, dirty, let change = selection.edit, let tab = source,
       panel.presented, panel.attachedSheet == nil
     else { return }
     guard tab.workspace?.current === tab, tab.workspace?.owner?.active === tab.workspace else {
@@ -908,6 +921,7 @@ extension FieldSheet {
     modes.isEnabled = !loading && paged
     close.isEnabled = true
     close.title = L(saving ? "large.stop" : "ui.close")
+    close.refreshLocalHint(Chord("w", .command))
     copy.isEnabled = !loading && !editor.isHidden
     save.isEnabled = !loading
     summary.stringValue = L("field.count", ["bytes": bytes.formatted()])

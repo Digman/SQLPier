@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from typing import Optional
 
 
 if not __debug__:
@@ -70,9 +71,11 @@ def send(stream, n, payload):
     stream.sendall(len(payload).to_bytes(3, "little") + bytes([n]) + payload)
 
 
-def result(stream, values, interrupt=False, *, extra=(), warnings=0):
+def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2):
     def short(s):
         size = len(s)
+        if size > 65535:
+            return b"\xfd" + size.to_bytes(3, "little") + s
         return (bytes([size]) if size < 251 else b"\xfc" + size.to_bytes(2, "little")) + s
 
     end = b"\xfe\0\0\x02\0"
@@ -90,7 +93,7 @@ def result(stream, values, interrupt=False, *, extra=(), warnings=0):
         seq += 1
         send(stream, seq, row)
     if not interrupt:
-        send(stream, seq + 1, b"\xfe" + struct.pack("<HH", warnings, 2))
+        send(stream, seq + 1, b"\xfe" + struct.pack("<HH", warnings, status))
 
 
 class Peer:
@@ -99,6 +102,7 @@ class Peer:
     SELECT = b"SELECT 42"
     FETCH = b"SELECT 315"
     CHANGE = b"UPDATE fixture SET note=1 WHERE id=1"
+    WIDE_BATCH = b"SELECT REPEAT('x',4194305); UPDATE t SET n=3"
 
     def __init__(self, home, cert):
         self.tls = None
@@ -111,7 +115,9 @@ class Peer:
         self.changes = 0
         self.mode_changes = []
         self.commands = []
-        self.current_database = None
+        self.checking_database = threading.Event()
+        self.resume_check = threading.Event()
+        self.current_database: Optional[bytes] = None
         self.mode = "normal"
         self.executions = self.estimates = 0
         self.before = self.after = None
@@ -178,23 +184,45 @@ class Peer:
                 login, has_database = (lambda p: (p[0], b"mcp_example\0" in p[1]))(receive(stream))
             else:
                 login = receive(stream)[0]
+                has_database = False
             assert login == 2
             self.logins += 1
             send(stream, login + 1, self.OK)
             readonly = False
             autocommit = b"1"
+            active = False
+            last_sql = None
+            def status():
+                return int(active) | (2 if autocommit == b"1" else 0)
+
+            def ok():
+                send(stream, 1, b"\0\0\0" + struct.pack("<HH", status(), 0))
+
             while True:
                 seq, request = receive(stream)
                 if request == b"\x01":
                     return
                 assert seq == 0 and request[:1] == b"\x03"
                 sql = request[1:].strip().rstrip(b";")
-                if sql == b"SELECT @@max_allowed_packet":
+                previous_sql, last_sql = last_sql, sql
+                if sql.upper() in (b"SELECT ROW_COUNT()", b"SELECT FOUND_ROWS()", b"SHOW WARNINGS"):
+                    # These depend on the preceding command, including any driver probes.
+                    if sql.upper() == b"SHOW WARNINGS":
+                        result(stream, [b"Warning", b"1", previous_sql], status=status())
+                    else:
+                        result(stream, [previous_sql], status=status())
+                elif sql == b"SELECT @@max_allowed_packet":
                     result(stream, [b"16777216"])
                 elif sql == b"SELECT @@hostname, @@port, @@server_id":
                     result(stream, [b"local", str(self.port).encode(), b"1"])
                 elif sql == b"SELECT DATABASE(), @@SESSION.autocommit":
-                    result(stream, [self.current_database, autocommit])
+                    if self.mode == "holdCheck":
+                        assert previous_sql == b"SHOW WARNINGS"
+                        self.checking_database.set()
+                        assert self.resume_check.wait(10)
+                    result(stream, [self.current_database, autocommit], interrupt=self.mode == "lostCheck")
+                    if self.mode == "lostCheck":
+                        return
                 elif sql == b"SHOW SESSION VARIABLES WHERE Variable_name IN ('transaction_read_only','tx_read_only')":
                     result(stream, [b"tx_read_only", b"ON" if readonly else b"OFF"])
                 elif sql == b"SET NAMES utf8mb4":
@@ -205,22 +233,41 @@ class Peer:
                     send(stream, 1, self.OK)
                 elif sql in (b"SET autocommit=0", b"SET autocommit=1"):
                     autocommit = sql[-1:]
-                    send(stream, 1, self.OK)
+                    if autocommit == b"1":
+                        active = False
+                    ok()
+                elif sql in (b"START TRANSACTION", b"COMMIT AND CHAIN", b"COMMIT", b"ALTER TABLE t ADD n INT"):
+                    active = sql in (b"START TRANSACTION", b"COMMIT AND CHAIN")
+                    ok()
+                elif sql == b"UPDATE t SET n=3":
+                    active = active or autocommit == b"0"
+                    ok()
+                elif sql == b"COMMIT; START TRANSACTION":
+                    send(stream, 1, b"\0\0\0\x0a\0\0\0")
+                    active = True
+                    send(stream, 2, b"\0\0\0\x03\0\0\0")
+                elif sql == b"UPDATE t SET n=3; UPDATE t SET broken=0":
+                    send(stream, 1, b"\0\0\0\x0a\0\0\0")
+                    send(stream, 2, b"\xff\x1e\x04#42S22Unknown fixture column")
+                elif sql == b"UPDATE t SET broken=0":
+                    send(stream, 1, b"\xff\x1e\x04#42S22Unknown fixture column")
                 elif sql in (b"SET @fixture=1", b"SELECT @fixture", b"SHOW VARIABLES", b"ROLLBACK"):
                     self.commands.append(sql)
                     if sql.startswith(b"SET ") or sql == b"ROLLBACK":
-                        send(stream, 1, self.OK)
+                        if sql == b"ROLLBACK":
+                            active = False
+                        ok()
                     elif sql == b"SHOW VARIABLES":
                         result(stream, [b"tx_read_only", b"ON" if readonly else b"OFF"])
                     else:
-                        result(stream, [b"1"])
+                        result(stream, [b"1"], status=status())
                 elif sql == b"SHOW STATUS":
                     result(stream, [b"Threads_connected", b"2"])
                 elif sql.upper() in (b"SHOW PROCESSLIST", b"SHOW FULL PROCESSLIST"):
                     result(stream, [b"123", b"fixture"])
                 elif sql == self.SELECT:
                     self.executions += 1
-                    result(stream, [b"42"])
+                    result(stream, [b"42"], status=status())
                 elif sql.startswith(b"SHOW SESSION STATUS WHERE Variable_name IN "):
                     final = b"sqlpier_end" in sql
                     if final:
@@ -232,18 +279,25 @@ class Peer:
                     if self.mode == "denied":
                         send(stream, 1, b"\xff\x76\x04#42000Fixture access denied")
                     else:
-                        result(stream, [b"Handler_read_key", b"17" if final else b"10"])
+                        assert len(sql) <= 300 and b"Created_tmp_disk_tables" in sql
+                        result(stream, [b"Handler_read_key", b"17" if final else b"10"],
+                               extra=[[b"Created_tmp_disk_tables", b"5" if final else b"3"],
+                                      [b"Handler_read_unlisted", b"5" if final else b"1"]])
                 elif b"FROM performance_schema.events_statements_history " in sql:
                     assert b"PROCESSLIST_ID=CONNECTION_ID()" in sql
+                    if self.mode == "historyDenied":
+                        send(stream, 1, b"\xff\x76\x04#42000Private server error")
+                        continue
                     cols = sql.split(b" FROM ",1)[0].split(b",")
                     def event(index, text):
                         return [b"72", index, text, b"1500000", b"0", b"1"] + [b"0"] * (len(cols)-6)
                     marker = self.previous if self.mode == "stale" else self.before
-                    result(stream, event(b"15", self.after),
-                           extra=[event(b"14", self.SELECT), event(b"13", marker)])
+                    middle = b"SELECT 4" if self.mode == "textMismatch" else self.SELECT
+                    result(stream, event(b"15", self.after), extra=[] if self.mode == "historyShort"
+                           else [event(b"14", middle), event(b"13", marker)])
                 elif b"FROM performance_schema.events_stages_history " in sql:
                     assert b"THREAD_ID=72 AND NESTING_EVENT_ID=14" in sql
-                    if self.mode == "legacy":
+                    if self.mode in ("legacy", "stagesDenied"):
                         send(stream, 1, b"\xff\x76\x04#42000No stages")
                     else:
                         result(stream, [b"stage/sql/Opening tables", b"1250000"],
@@ -282,6 +336,12 @@ class Peer:
                     self.fetches += 1
                     result(stream, [b"315"], interrupt=True)
                     return
+                elif sql == self.WIDE_BATCH:
+                    self.changes += 1
+                    result(stream, [b"x" * ((4 << 20) + 1)], status=0x0a)
+                    if self.mode == "lostTail":
+                        return
+                    send(stream, 6, self.OK)
                 elif sql == self.CHANGE:
                     self.changes += 1
                     return
@@ -357,10 +417,55 @@ def check(home, service):
         for _ in range(300):
             page = call("page", job=job["job"], typed=True, includeAnalysis=True)
             if page["done"]:
+                if page.get("sessionLost") and job.get("resultPage") == 1:
+                    logical = call("resultPage", job=job["job"], set=0, page=0, pageSize=250)
+                    for key in ("done", "error", "sessionLost", "outcomeUnknown"):
+                        assert logical.get(key) == page.get(key), key
+                if page.get("sessionLost") and not page["error"]:
+                    batch = call("pageBatch", batch={"job": job["job"], "set": 0, "pages": [0]})
+                    assert batch == [{k: v for k, v in page.items() if k != "analysis"}]
                 call("release", job=job["job"])
                 return page
             time.sleep(.01)
         raise TimeoutError("Probe did not finish")
+
+    with Peer(home, "valid") as peer:
+        profile = dict(name="Transaction flags", host="127.0.0.1", user="fixture",
+                       port=peer.port, tls=True, ca=trusted, remember=False)
+        saved = call("save", profile=profile, password="")
+        scope = dict(id=saved["id"], revision=0, session="flags")
+
+        def check(sql, active, auto, *, measure=False):
+            reply = run(scope, sql, confirmed=True, editor=True, measure=measure)
+            assert reply["error"] is None, reply["error"]
+            assert reply.get("transactionActive") is active and reply.get("autoCommit") is auto, sql
+
+        check(b"UPDATE t SET n=3", False, True)
+        check(b"START TRANSACTION", True, True)
+        # The profiling commands deliberately end in 0x02, unlike the SELECT.
+        check(Peer.SELECT, True, True, measure=True)
+        check(b"COMMIT AND CHAIN", True, True)
+        check(b"COMMIT; START TRANSACTION", True, True)
+        change = dict(id=saved["id"], revision=0, viewRevision=0, accessRevision=0,
+                      profile=dict(readonly=True), expectedMCP=False, reuse=True,
+                      tabs=[{k: scope[k] for k in ("id", "session", "lease")}])
+        call("reconnect", ok=False, **change)
+        check(b"ALTER TABLE t ADD n INT", False, True)
+        check(b"SET autocommit=0", False, False)
+        check(b"SELECT @fixture", False, False)
+        check(b"UPDATE t SET n=3", True, False)
+        error = run(scope, b"UPDATE t SET broken=0", confirmed=True, editor=True)
+        assert error["error"] and "transactionActive" not in error and "autoCommit" not in error
+        call("reconnect", ok=False, **change)
+        check(b"ROLLBACK", False, False)
+        check(b"SET autocommit=1", False, True)
+        partial = run(scope, b"UPDATE t SET n=3; UPDATE t SET broken=0", confirmed=True, editor=True)
+        assert partial["error"] and "transactionActive" not in partial and "autoCommit" not in partial
+        call("reconnect", ok=False, **change)
+        check(b"UPDATE t SET n=3", False, True)
+        assert call("reconnect", **change)["revision"] == 1
+        assert peer.connections == 1
+        print("MySQL terminal status: automatic, manual, active, implicit commit, profiles and leases OK")
 
     with Peer(home, "valid") as peer:
         profile = dict(name="Test only", host="127.0.0.1", user="fixture", port=peer.port,
@@ -375,6 +480,8 @@ def check(home, service):
                 assert peer.changes == 0
             page = run(source, statement, confirmed=statement == Peer.CHANGE, editor=statement == Peer.CHANGE)
             assert page["error"], "Interrupted statement looked successful"
+            assert page.get("sessionLost") is True, "Lost connection must invalidate the lease"
+            assert page.get("outcomeUnknown") is True, "Dispatch may have succeeded"
             assert run(source, Peer.SELECT)["error"], "Lost connection silently reopened"
             assert peer.connections == n
             call("close", **source)
@@ -416,19 +523,61 @@ def check(home, service):
         assert run(fresh,b"SHOW VARIABLES")["rows"] == [["tx_read_only","ON"]]
         assert direct(b"SHOW FULL PROCESSLIST;")["rows"] == [["123","fixture"]]
         print("Direct execution, manual commit, transaction mode preservation and single rollback OK")
-        for index, mode in enumerate(("normal", "stale", "legacy", "denied", "largePlan"), 1):
+
+        # Dedicated statements must be adjacent on the wire. A target mismatch must
+        # never publish a diagnostic result, even when the server returned a row.
+        for original, diagnostic in ((b"UPDATE t SET n=3", b"select row_count();"),
+                                     (Peer.SELECT, b"SELECT FOUND_ROWS()"),
+                                     (b"UPDATE t SET broken=0", b"SHOW WARNINGS")):
+            assert bool(run(fresh, original, confirmed=True, editor=True)["error"]) == (b"broken" in original)
+            page = direct(diagnostic)
+            assert not page["error"] and page["rows"][0][-1] == original.decode(), page
+        unavailable = "Previous statement diagnostics unavailable"
+        assert direct(b"SHOW WARNINGS")["error"] == unavailable
+        assert not direct(b"SET SESSION TRANSACTION READ ONLY")["error"]
+        assert run(fresh, Peer.SELECT)["rows"] == [["42"]]
+        assert direct(b"SELECT FOUND_ROWS()")["error"] == unavailable
+        assert not direct(b"SET SESSION TRANSACTION READ WRITE")["error"]
+        assert not run(fresh, b"UPDATE t SET n=3", confirmed=True)["error"]
+        assert direct(b"SELECT ROW_COUNT()")["error"] == unavailable
+        call("start", ok=False, **fresh, sql="SHOW WARNINGS", editorRun=True)
+        assert not direct(b"UPDATE t SET n=3")["error"]
+        peer.current_database = b"elsewhere"
+        peer.mode = "holdCheck"
+        job = call("start", **fresh, sql="SHOW WARNINGS", confirmed=True, editorRun=True)["job"]
+        try:
+            assert peer.checking_database.wait(5)
+            staged = call("page", job=job, typed=True)
+            assert not staged["done"] and staged["sets"] == 0 and not staged.get("rows")
+        finally:
+            peer.resume_check.set()
+        wrong = call("page", job=job, typed=True, waitMs=1000, observed=0)
+        assert wrong["done"] and wrong["error"] == "Database changed. Verify the current database and open a new tab.", wrong
+        assert not wrong.get("rows") and wrong["sets"] == 0 and not wrong.get("sessionLost")
+        call("release", job=job)
+        peer.current_database = None
+        peer.mode = "normal"
+        print("Previous-statement diagnostics, profiler isolation and wrong-target suppression OK")
+        modes = ("normal", "stale", "legacy", "denied", "largePlan", "historyDenied",
+                 "historyShort", "textMismatch", "stagesDenied")
+        for index, mode in enumerate(modes, 1):
             peer.mode = mode
             executions = peer.executions
-            response = direct(Peer.SELECT) if index == 1 else run(fresh, Peer.SELECT, measure=True)
+            response = (direct(Peer.SELECT + b";") if mode in ("normal", "legacy")
+                        else run(fresh, Peer.SELECT, measure=True))
             assert peer.executions == executions + 1 and peer.estimates == index
+            if mode == "normal":
+                assert direct(b"SELECT FOUND_ROWS()")["error"] == unavailable
             assert response["rows"] == [["42"]] and not response["error"]
             stats = response["analysis"]
             assert stats["engine"] == "mysql" and stats["firstMicros"] <= stats["readMicros"]
             assert "unrelated" not in str(stats) and "sqlpier_" not in str(stats)
+            assert "Private server error" not in str(stats)
             if mode == "denied":
                 assert stats["counters"] is None and stats["plan"] is None
+                assert stats["statementIssue"] == "statusDenied"
                 continue
-            assert stats["counters"] == {"Handler_read_key": 7}
+            assert stats["counters"] == {"Handler_read_key": 7, "Created_tmp_disk_tables": 2}
             assert stats["plan"]["rows"] == [["1", "SIMPLE"]]
             if mode == "largePlan":
                 assert stats["plan"]["clipped"] and not response.get("sessionLost")
@@ -436,8 +585,11 @@ def check(home, service):
                 continue
             assert not stats["plan"]["clipped"]
             assert stats["rewritten"] == "select 42 AS answer"
-            if mode == "stale":
+            if mode in ("stale", "historyDenied", "historyShort", "textMismatch"):
                 assert stats["stages"] == [] and stats["statement"] is None
+                assert stats["statementIssue"] == ("historyMismatch" if mode == "stale" else mode)
+            elif mode == "stagesDenied":
+                assert stats["stagesDenied"] and not stats["stages"] and stats["statement"]
             elif mode == "legacy":
                 assert stats["stageSource"] == "show_profile"
                 assert stats["stages"][0]["micros"] == 3000
@@ -446,15 +598,15 @@ def check(home, service):
                 assert stats["statement"]["ROWS_EXAMINED"] == 1
                 assert stats["stages"][0]["micros"] == 1.25
         assert "analysis" not in run(fresh, Peer.SELECT)
-        assert peer.estimates == 5
+        assert peer.estimates == len(modes)
         print("Profiler: loopback wire data, repeated SQL, denied probes, both stage sources, rewrite and clipped plans OK")
-        for mode in ("lostAfter", "lostBefore", "lostPlanTail"):
+        for mode in ("lostAfter", "lostBefore", "lostPlanTail", "lostCheck"):
             peer.mode = mode
             attempts = peer.executions
             estimates = peer.estimates
             data = run(fresh, Peer.SELECT, measure=True)
-            assert data["sessionLost"]
-            if mode != "lostBefore":
+            assert data["sessionLost"] and "outcomeUnknown" not in data
+            if mode not in ("lostBefore", "lostCheck"):
                 assert not data["error"] and data["rows"] == [["42"]]
                 assert data["analysis"]["interrupted"] and peer.executions == attempts + 1
             else:
@@ -466,7 +618,17 @@ def check(home, service):
             call("close", **fresh)
             fresh.pop("lease")
         print("Disconnect before SELECT, after it or in a clipped EXPLAIN cannot reopen or replay the lease")
-    assert peer.connections == 5 and peer.changes == peer.fetches == 1
+        peer.mode = "normal"
+        complete = run(fresh, Peer.WIDE_BATCH, confirmed=True, editor=True)
+        assert "4 MiB" in complete["error"] and not complete.get("sessionLost"), complete
+        assert not complete.get("outcomeUnknown") and run(fresh, Peer.SELECT)["rows"] == [["42"]]
+        peer.mode = "lostTail"
+        lost = run(fresh, Peer.WIDE_BATCH, confirmed=True, editor=True)
+        assert "4 MiB" in lost["error"] and lost.get("sessionLost") and lost.get("outcomeUnknown"), lost
+        assert run(fresh, Peer.SELECT)["error"] and peer.changes == 3
+        call("close", **fresh)
+        print("Local row rejection preserves the original error and detects lost batch acknowledgements OK")
+    assert peer.connections == 7 and peer.changes == 3 and peer.fetches == 1
     with Peer(home, "valid") as peer:
         peer.mode = "mcp"
         profile = dict(name="Test MCP", host="127.0.0.1", user="fixture", port=peer.port,
@@ -475,10 +637,10 @@ def check(home, service):
         pid = saved["id"]
         call("permission", id=pid, revision=0, enabled=True)
 
-        def tool(name, **args):
+        def tool(name, *, bridge=None, **args):
             request = dict(jsonrpc="2.0", id=1, method="tools/call",
                            params=dict(name=name, arguments=dict(connection=pid, **args)))
-            return call("mcp", request=request)["result"]["structuredContent"]
+            return call("mcp", request=request, bridge=bridge)["result"]["structuredContent"]
 
         assert tool("list_tables")["code"] == "database_required" and peer.connections == 0
         assert tool("run_query", database="mcp_example", sql="SELECT DATABASE()")["rows"] == [["mcp_example"]]
@@ -486,6 +648,11 @@ def check(home, service):
         assert page["rows"] == [["four", "BASE TABLE"]] and page["nextOffset"] == 4
         assert tool("run_query", sql="SELECT DATABASE()")["rows"] == [[None]]
         assert peer.connections == 3 and all(peer.mode_changes)
+        for _ in range(2):
+            again = tool("list_tables", bridge="18332d13-f198-4dfc-9c4a-bab167c200a1",
+                         database="mcp_example", offset=3, limit=1)
+            assert again["rows"] == page["rows"] and again["nextOffset"] == 4
+        assert peer.connections == peer.logins == 4 and peer.mode_changes == [True] * 4
         assert next(item for item in call("list") if item["id"] == pid)["database"] == ""
         call("permission", id=pid, enabled=False)
         print("MCP loopback MySQL: isolated database choice, metadata paging and read-only sessions OK")

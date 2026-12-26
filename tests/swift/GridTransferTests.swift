@@ -19,6 +19,19 @@ final class GridTransferTests: XCTestCase {
     XCTAssertThrowsError(try SQL.csv("a\nb", rowLimit: 1))
     XCTAssertThrowsError(try SQL.csv("\"abc\"def\tghi", delimiter: 9))
   }
+  func testWideTypedPasteKeepsOriginalBytesAndColumnOrder() throws {
+    let columns = ["é", "e\u{301}"] + (0..<1024).map { "v\($0)" }
+    let names = Array(columns.reversed())
+    let values = names.map { FieldValue.text($0) }
+    let copy = GridTransfer(names: names, rows: [values])
+    let start = DispatchTime.now().uptimeNanoseconds
+    let sql = try copy.insert("t", columns: columns, selected: [], generated: [0], lite: true)
+    print("1026 列倒序映射及 INSERT 生成耗时（微秒）", (DispatchTime.now().uptimeNanoseconds - start) / 1000)
+    let expected = "INSERT INTO t (" + names.dropLast().map(SQL.ident).joined(separator: ", ") + ") VALUES\n("
+      + values.dropLast().map { $0.literal(lite: true) }.joined(separator: ", ") + ");"
+    XCTAssertTrue(sql.utf8.elementsEqual(expected.utf8))
+  }
+
   func testTypedPasting() throws {
     let values: [FieldValue] = [
       .number(.integer(Int64.max)), .text("base64:AP8="), .binary(Data([0, 255])), .null,

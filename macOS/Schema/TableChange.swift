@@ -11,6 +11,7 @@ struct TableChange {
   let sql: String
   let statements: Int
   let destination: String
+  let destinationDatabase: String
   let removes: String?
   let sqliteIndex: String?
 
@@ -24,7 +25,7 @@ struct TableChange {
 
   private init(
     _ shape: TableShape, _ action: Action, sql: String, statements: Int = 1,
-    destination: String? = nil, removes: String? = nil, sqliteIndex: String? = nil
+    destination: String? = nil, destinationDatabase: String? = nil, removes: String? = nil, sqliteIndex: String? = nil
   ) throws {
     guard !shape.view, !shape.database.isEmpty, !shape.table.isEmpty, !sql.utf8.contains(0),
       !shape.lite || SQL.sameName(shape.database, "main"), (1...128).contains(statements)
@@ -48,6 +49,7 @@ struct TableChange {
     self.sql = sql
     self.statements = statements
     self.destination = destination ?? shape.table
+    self.destinationDatabase = destinationDatabase ?? shape.database
     self.removes = removes
     self.sqliteIndex = sqliteIndex
   }
@@ -59,9 +61,23 @@ struct TableChange {
     return try Self(shape, .create, sql: sql)
   }
 
-  static func copy(_ source: TableShape, to name: String, data: Bool, fields: Cells) throws -> Self
+  static func create(
+    _ shape: TableShape, columns: [ColumnDraft], options: TableOptions, server: MySQLCatalog?,
+    keys: TableKeys
+  ) throws -> Self {
+    let create = try ColumnDraft.create(database: shape.database, name: shape.table,
+      columns: columns, lite: shape.lite, options: options, server: server, keys: keys)
+    guard shape.lite, !keys.indexes.isEmpty else { return try Self.create(shape, sql: create) }
+    // SQLite indexes are separate statements. Use the same private transaction
+    // as a table copy so a failing index cannot leave half a new table.
+    let indexes = try keys.resolvedIndexes(shape, columns: columns).map { try $0.sql() }
+    let script = (["BEGIN IMMEDIATE;", create] + indexes + ["COMMIT;"]).joined(separator: "\n")
+    return try Self(shape, .create, sql: script, statements: 3 + indexes.count)
+  }
+
+  static func copy(_ source: TableShape, to name: String, data: Bool, fields: Cells, in database: String? = nil) throws -> Self
   {
-    var sql = try source.copyStatement(to: name, data: data, fields: fields)
+    var sql = try source.copyStatement(to: name, data: data, fields: fields, in: database)
     if data {
       // SQLite can roll back both statements on a private connection. MySQL
       // auto-commits CREATE, so INSERT failure must not replay CREATE.
@@ -69,7 +85,7 @@ struct TableChange {
     }
     return try Self(
       source, .copy, sql: sql, statements: data ? (source.lite ? 4 : 3) : 1,
-      destination: name)
+      destination: name, destinationDatabase: database)
   }
 
   static func rename(_ shape: TableShape, to name: String) throws -> Self {

@@ -38,12 +38,12 @@ enum ComparedValue: Hashable {
       let more = length < bytes.count ? "…" : ""
       if case .text = self {
         // A shortened preview may stop inside a UTF-8 sequence.
-        if let value = String(data: bytes.prefix(length), encoding: .utf8) {
+        if let value = String(exactBytes: bytes.prefix(length)) {
           return String(reflecting: value) + more
         }
         if length > 0 && length < bytes.count {
           for offset in 1...min(length, 3) {
-            if let value = String(data: bytes.prefix(length - offset), encoding: .utf8) {
+            if let value = String(exactBytes: bytes.prefix(length - offset)) {
               return String(reflecting: value) + more
             }
           }

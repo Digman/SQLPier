@@ -129,6 +129,7 @@ def schema_document(pid="demo"):
     finally:
         rpc("release", job=token)
     print("Schema directory / fixed read, metadata only, count and release OK")
+    return data["rows"]
 
 
 def query_profiler():
@@ -266,6 +267,8 @@ def synchronous_shutdown():
             pending = pool.submit(rejected, operation, id=saved["id"], revision=0, **options)
             client, _ = listener.accept()
             with client:
+                rejected("reconnect", id=saved["id"], revision=0, viewRevision=0,
+                         accessRevision=0, expectedMCP=False, profile={}, reuse=True, tabs=[])
                 reply = json.loads(run(BIN, "rpc", data=json.dumps(dict(op="stop"))))
                 assert not reply["ok"] and "后台仍在处理请求" in reply["error"]
                 assert rpc("ping")["pid"] == current
@@ -311,7 +314,8 @@ def extended(tools):
                 if denied["isError"]:break
                 assert not data(denied)["done"]
                 time.sleep(.02)
-            assert denied["isError"]
+            else:
+                raise AssertionError("Expected the denied task to fail")
     slow="SELECT count(*) FROM orders a CROSS JOIN orders b CROSS JOIN orders c"
     task=data(own(a,"start_query",sql=slow))["task"]
     assert data(own(a,"cancel_query",task=task))["stopRequested"]
@@ -435,10 +439,12 @@ def presentation():
     execute(pid,"BEGIN",confirmed=True)
     assert execute(pid,"SELECT 1")["rows"] == [["1"]]
     lease = LEASES[pid,"main"]
-    change = dict(id=pid,name="renamed",revision=0,viewRevision=0,mode="Manual")
+    change = dict(id=pid,name="renamed",revision=0,viewRevision=0,mode="Manual",
+                  environment="Production")
     for invalid in [dict(host="elsewhere"),dict(profile=source),dict(readonly=True),
                     dict(mcp=False),dict(password=""),dict(name="  "),dict(mode="Invalid"),
-                    dict(id="demo"),dict(revision=42),dict(viewRevision=-1)]:
+                    dict(id="demo"),dict(revision=42),dict(viewRevision=-1),
+                    dict(environment="Production", readonly=False), dict(environment="invalid")]:
         rejected("presentation",**{**change,**invalid})
     def compete():
         return json.loads(run(BIN,"rpc",data=json.dumps(dict(op="presentation",**change))))
@@ -448,6 +454,7 @@ def presentation():
     shown = winners[0]
     assert (shown["revision"],shown["viewRevision"],shown["mode"],shown["name"])==(0,1,"Manual","renamed")
     assert shown["mcp"] and not shown["locked"] and not shown["readonly"]
+    assert shown["environment"] == "Production"
     assert any(p["id"]==pid and p["name"]=="renamed" for p in mcp("list_connections")["structuredContent"]["connections"])
     assert execute(pid,"SELECT 2")["rows"] == [["2"]] and LEASES[pid,"main"] == lease
     rejected("update",id=pid,revision=0,viewRevision=1,expectedMCP=True,profile=source)
@@ -464,9 +471,75 @@ def presentation():
     print("Presentation-only edit preserves open transaction, lease and MCP. Stale and concurrent forms rejected OK")
 
 
+def live_connections():
+    home = pathlib.Path(ENV["SQLPIER_HOME"])
+    first, second = home / "active.sqlite", home / "other.sqlite"
+    for f in (first, second):
+        f.touch(exist_ok=False)
+    profile = dict(name="live", sqlite=str(first), environment="Local", readonly=False)
+    pid = rpc("save", profile=profile)["id"]
+    rpc("permission", id=pid, revision=0, enabled=True)
+    other = rpc("start", id="demo", session="unrelated", sql="SELECT 6")
+    assert page(other["job"])["rows"] == [["6"]]
+    for name in ("one", "two"):
+        execute(pid, "SELECT 2", name)
+    tabs = [dict(id=pid, session=n, lease=LEASES[pid, n]) for n in ("one", "two")]
+    production = {**profile, "environment": "Production", "readonly": True}
+    change = dict(id=pid, revision=0, viewRevision=0, expectedMCP=True, accessRevision=1,
+                  profile=production, tabs=tabs)
+    rpc("test", id=pid, revision=0, viewRevision=0, profile=production)
+    execute(pid, "BEGIN", "two", True)
+    rejected("reconnect", **change)
+    assert execute(pid, "SELECT 4", "one")["rows"] == [["4"]]
+    execute(pid, "ROLLBACK", "two", True)
+    for bad in (dict(tabs=tabs[:1]), dict(tabs=tabs + [tabs[0]]),
+                dict(tabs=[tabs[0], dict(tabs[1], lease="stale")]),
+                dict(expectedMCP=False), dict(accessRevision=0), dict(viewRevision=1),
+                dict(profile=dict(production, readonly="false")),
+                dict(profile=dict(production, sqlite=str(home / "missing.sqlite")))):
+        rejected("reconnect", **{**change, **bad})
+    current = next(row for row in rpc("list") if row["id"] == pid)
+    assert current["revision"] == 0 and current["mcp"]
+    for tab in tabs:
+        assert execute(pid, "SELECT 3", tab["session"])["rows"] == [["3"]]
+    pending = rpc("start", **tabs[0], sql="WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+                  "SELECT n+1 FROM x WHERE n<100000000) SELECT SUM(n) FROM x", confirmed=True)
+    rejected("reconnect", **change)
+    rpc("cancel", job=pending["job"])
+    assert page(pending["job"])["error"]
+    updated = rpc("reconnect", **change)
+    assert updated["revision"] == 1 and updated["readonly"] and not updated["mcp"]
+    assert updated["id"] == pid and updated["environment"] == "Production"
+    rejected("reconnect", **change)
+    rejected("page", job=pending["job"])
+    for tab in tabs:
+        LEASES.pop((pid, tab["session"]))
+        rejected("start", **tab, revision=1, sql="SELECT 1")
+    rejected("start", id=pid, session="fresh", revision=1, confirmed=True, sql="BEGIN")
+    live = rpc("start", id=pid, session="fresh", revision=1, sql="SELECT 7")
+    assert page(live["job"])["rows"] == [["7"]]
+    visible = rpc("presentation", id=pid, revision=1, viewRevision=0, name="label",
+                  mode="Manual", environment="Development")
+    assert visible["readonly"] and visible["viewRevision"] == 1
+    visible = rpc("presentation", id=pid, revision=1, viewRevision=1, name="label",
+                  mode="Manual", environment="Production")
+    assert visible["readonly"] and visible["environment"] == "Production"
+    move = dict(change, tabs=[dict(id=pid, session="fresh", lease=live["lease"])],
+                revision=1, viewRevision=2, expectedMCP=False, accessRevision=updated["accessRevision"],
+                profile=dict(profile, sqlite=str(second)))
+    reply = rpc("reconnect", **move)
+    assert reply["id"] == pid and reply["revision"] == 2 and not reply["readonly"]
+    assert pathlib.Path(reply["sqlite"]).samefile(second)
+    assert page(other["job"])["rows"] == [["6"]]
+    rpc("close", id="demo", session="unrelated", lease=other["lease"])
+    rpc("remove", id=pid, revision=2, viewRevision=2)
+    print("Live profile reconnect: transaction, running query, stale edit, MCP and target isolation OK")
+
+
 def local_file():
     catalog_pages()
     presentation()
+    live_connections()
     f=pathlib.Path(ENV["SQLPIER_HOME"])/"empty.sqlite"
     f.touch(exist_ok=False)
     p=dict(name="temporary",sqlite=str(f),readonly=True,environment="Local")
@@ -480,6 +553,8 @@ def local_file():
         progress=rpc("page",job=token,page=0,take=3)
         if progress.get("rows"):break
         time.sleep(.02)
+    else:
+        raise AssertionError("The first page did not arrive")
     assert not progress["done"] and progress["rows"][0]==["1"]
     for _ in range(100):
         following=rpc("page",job=token,page=progress["nextPage"],take=2)
@@ -487,6 +562,8 @@ def local_file():
         if following.get("rows"):break
         assert following["nextPage"]==progress["nextPage"] and not following["done"]
         time.sleep(.02)
+    else:
+        raise AssertionError("The next page did not arrive")
     assert following["rows"] and int(following["rows"][0][0])==len(progress["rows"])+1
     rejected("update",id=pid,revision=0,profile=p)
     rejected("remove",id=pid,revision=0)
@@ -546,11 +623,19 @@ def local_file():
     rejected("test",profile={"user":"test","name":"test","ssh":"-ignored","tls":False})
     rejected("test",profile={"user":"test","name":"test","ssh":"test","tls":True})
     rejected("test",profile={"user":"test","name":"test","ca":"unused","tls":False})
-    rejected("test",profile={**p,"environment":"Production","readonly":False})
+    production = {**p, "environment": "Production"}
+    del production["readonly"]
+    ro = rpc("save", profile=production)
+    assert ro["readonly"] and not ro["mcp"]
+    writable = dict(production, readonly=False)
+    rpc("test", profile=writable)
+    rw = rpc("update", id=ro["id"], revision=0, profile=writable)
+    assert not rw["readonly"] and rw["environment"] == "Production" and not rw["mcp"]
+    rpc("remove", id=ro["id"], revision=rw["revision"])
     print("Local SQLite file / no writes, delete while open, stale lease, BLOB round trip, invalid access and TLS/SSH combinations OK")
 
 
-def http_check():
+def http_check(offline=False):
     secret=secrets.token_urlsafe(36)
     with socket.socket() as tmp:
         tmp.bind(("127.0.0.1",0))
@@ -572,9 +657,17 @@ def http_check():
                     response=c.getresponse()
                     assert response.status==expected,(response.status,expected)
                     raw=response.read()
+                    if offline:
+                        assert not response.getheader("Mcp-Session-Id")
+                        assert json.loads(raw)["error"]["code"] == -32603
+                        return None, {}
                     return response.getheader("Mcp-Session-Id"),json.loads(raw)["result"] if raw else {}
                 finally:c.close()
             initialize=frame("initialize",protocolVersion="2025-11-25")
+            if offline:
+                post(initialize)
+                assert json.loads(run(BIN,"status")) == {"running":False}
+                return
             post(initialize,401,auth=False)
             post(initialize,403,origin=True)
             post(frame("tools/list"),400)
@@ -596,47 +689,144 @@ def http_check():
             server.wait(6)
 
 
+def local_docker():
+    # Pin all calls, including cleanup, to the same local socket. A remote
+    # daemon's loopback port would address an unrelated service on this Mac.
+    endpoint = ENV.get("DOCKER_HOST")
+    if not endpoint or ENV.get("DOCKER_CONTEXT"):
+        endpoint = run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith("unix:///") or not pathlib.Path(endpoint[7:]).is_socket():
+        raise ValueError("The isolated engine tests require a local Docker socket")
+    env = {k:v for k,v in ENV.items() if k not in (
+        "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")}
+
+    def docker(*args, secrets_env=None):
+        return run("docker", "--host", endpoint, *args, env=dict(env, **(secrets_env or {})))
+    return docker
+
+
 @contextlib.contextmanager
-def isolated_server(name,image):
-    # Fixed ID, fresh tmpfs, generated credentials. Never reuse or look up an existing deployment.
-    token=secrets.token_hex(16)
-    secret=secrets.token_urlsafe(32)
-    env=dict(ENV,MYSQL_ROOT_PASSWORD=secrets.token_urlsafe(36),MYSQL_PASSWORD=secret)
-    image_id=run("docker","image","inspect",image,"--format","{{.Id}}")
-    cid=run("docker","run","--rm","-d","--name",name,"--hostname",name,"--label","sqlpier.run="+token,
-            "--tmpfs","/var/lib/mysql:rw,size=1024m","-p","127.0.0.1::3306",
-            "-e","MYSQL_ROOT_PASSWORD","-e","MYSQL_DATABASE=sqlpier_ci","-e","MYSQL_USER=pier","-e","MYSQL_PASSWORD",image_id,env=env)
-    assert len(cid)==64
-    def verify():
-        assert run("docker","inspect","--format",'{{.Id}} {{.Image}} {{index .Config.Labels "sqlpier.run"}}',cid)==f"{cid} {image_id} {token}"
-    try:
-        verify()
-        mapping=run("docker","port",cid,"3306/tcp")
-        assert mapping.startswith("127.0.0.1:")
-        port=int(mapping.split(":")[1])
-        profile=dict(name=name,host="127.0.0.1",port=port,database="sqlpier_ci",user="pier",tls=False,readonly=False,remember=False)
-        for _ in range(90):
-            try:
-                rpc("test",profile=profile,password=secret)
-                break
-            except AssertionError:time.sleep(1)
-        else:raise RuntimeError(name+" did not become available")
-        pid=rpc("save",profile=profile,password=secret)["id"]
-        assert secret not in (pathlib.Path(ENV["SQLPIER_HOME"])/"connections.json").read_text()
-        ident=execute(pid,"SELECT @@hostname,@@port,DATABASE(),CURRENT_USER(),VERSION()",confirmed=True)["rows"][0]
-        assert ident[:3]==[name,"3306","sqlpier_ci"] and ident[3].split("@")[0]=="pier",ident
-        print(name,cid[:12],"127.0.0.1",port,"->",ident,flush=True)
-        verify()
-        yield pid
-    finally:
-        verify()
-        run("docker","stop","--time","15",cid)
-        assert cid not in run("docker","ps","-aq","--no-trunc","--filter","id="+cid).splitlines()
-        print(name,cid[:12],"reclaimed",flush=True)
+def isolated_server(name, image, *, object_fixtures=False):
+    if not __debug__:
+        raise ValueError("Engine checks require assertions")
+    docker = local_docker()
+    versions = {"mariadb:10.11": "10.11.", "mysql:8.4": "8.4."}
+    version = versions[image]
+    token = secrets.token_hex(16)
+    secret = secrets.token_urlsafe(32)
+    label = "sqlpier.run=" + token
+    image_id = docker("image", "inspect", image, "--format", "{{.Id}}")
+    assert image_id.startswith("sha256:") and len(image_id) == 71
+    def verify(cid):
+        assert len(cid) == 64 and all(c in "0123456789abcdef" for c in cid)
+        seen = docker("inspect", "--type", "container", "--format",
+                      '{{.Id}} {{.Image}} {{.Name}} {{index .Config.Labels "sqlpier.run"}}', cid)
+        assert seen == f"{cid} {image_id} /{name} {token}"
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-container-") as temp:
+        cidfile = pathlib.Path(temp, "instance")
+        try:
+            cid = docker("run", "--rm", "-d", "--cidfile", str(cidfile), "--name", name,
+                         "--hostname", name, "--label", label, "--tmpfs", "/var/lib/mysql:rw,size=1024m",
+                         "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_DATABASE=sqlpier_ci",
+                         "-e", "MYSQL_USER=pier", "-e", "MYSQL_PASSWORD", image_id,
+                         *(["--skip-log-bin"] if object_fixtures else []),
+                         secrets_env=dict(MYSQL_ROOT_PASSWORD=secrets.token_urlsafe(36), MYSQL_PASSWORD=secret))
+            assert cid == cidfile.read_text().strip()
+            verify(cid)
+            mapping = docker("port", cid, "3306/tcp")
+            assert mapping.startswith("127.0.0.1:") and mapping.count(":") == 1
+            port = int(mapping.split(":")[1])
+            profile = dict(name=name, host="127.0.0.1", port=port, database="sqlpier_ci", user="pier",
+                           tls=False, readonly=False, remember=False)
+            for _ in range(90):
+                try:
+                    rpc("test", profile=profile, password=secret)
+                    break
+                except AssertionError:
+                    time.sleep(1)
+            else:
+                raise RuntimeError(name+" did not become available")
+            verify(cid)
+            pid = rpc("save", profile=profile, password=secret)["id"]
+            assert secret not in (pathlib.Path(ENV["SQLPIER_HOME"])/"connections.json").read_text()
+            ident = execute(pid, "SELECT @@hostname,@@port,DATABASE(),CURRENT_USER(),VERSION()", confirmed=True)["rows"][0]
+            assert ident[:3] == [name, "3306", "sqlpier_ci"] and ident[3].split("@")[0] == "pier"
+            assert ident[4].startswith(version) and ("mariadb" in ident[4].lower()) == image.startswith("mariadb:")
+            print(name, cid[:12], image_id, "127.0.0.1", port, "->", ident, flush=True)
+            verify(cid)
+            yield pid
+        finally:
+            # A timeout during "run" can still leave a container behind. Only
+            # stop this run's exact ID after rechecking the image, name and nonce.
+            def remaining():
+                return docker("ps", "-aq", "--no-trunc", "--filter", "label="+label).splitlines()
+            found = remaining()
+            if found:
+                assert len(found) == 1
+                current = found[0]
+                if cidfile.exists():
+                    assert cidfile.read_text().strip() in ("", current)
+                verify(current)
+                state = docker("inspect", "--type", "container", "--format", "{{.State.Status}}", current)
+                if state == "created":
+                    # Interrupted between create and start. Such a container
+                    # never exits and --rm cannot be triggered by docker stop.
+                    verify(current)
+                    docker("rm", current)
+                elif state not in {"removing", "exited"}:
+                    docker("stop", "--time", "15", current)
+                for _ in range(50):
+                    if not remaining():
+                        break
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError("Container cleanup incomplete: " + current)
+                print(name, current[:12], "reclaimed", flush=True)
+
+
+def exercise_schema(pid):
+    """Only called with an identity-checked disposable --engines connection."""
+    def change(statement):
+        return execute(pid, statement, confirmed=True)
+
+    schema = "sqlpier_ci"
+    change("""CREATE TABLE pier_region (
+                id INT NOT NULL PRIMARY KEY, name VARCHAR(32) NOT NULL
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""")
+    change("""CREATE TABLE pier_order (
+                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                region_id INT NOT NULL, note VARCHAR(40) NULL,
+                CONSTRAINT fk_region FOREIGN KEY (region_id) REFERENCES pier_region(id)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""")
+    change("""ALTER TABLE pier_order MODIFY COLUMN note VARCHAR(96) NOT NULL
+              DEFAULT '' COMMENT 'note' AFTER id""")
+    change("CREATE UNIQUE INDEX uq_note ON pier_order (region_id, note(24))")
+    change("INSERT INTO pier_region VALUES (1,'East')")
+    change("INSERT INTO pier_order (region_id,note) VALUES (1,'汉字'),(1,'second')")
+    change("CREATE VIEW pier_items AS SELECT id,note FROM pier_order")
+    change("CREATE TABLE pier_copy LIKE pier_order")
+    change("INSERT INTO pier_copy SELECT * FROM pier_order")
+    columns = change("SHOW FULL COLUMNS FROM pier_order")["rows"]
+    assert [r[0] for r in columns] == ["id", "note", "region_id"]
+    assert columns[1][1:4] == ["varchar(96)", "utf8mb4_unicode_ci", "NO"]
+    assert columns[1][5] == "" and columns[1][8] == "note"
+    indexes = [row for row in change("SHOW INDEX FROM pier_order")["rows"] if row[2] == "uq_note"]
+    assert [(r[1], r[3], r[4], r[7]) for r in indexes] == [
+        ("0", "1", "region_id", None), ("0", "2", "note", "24")]
+    ddl = change("SHOW CREATE TABLE pier_order")["rows"][0][1]
+    assert "FOREIGN KEY" in ddl and "pier_region" in ddl and "utf8mb4" in ddl
+    assert change("SELECT * FROM pier_items ORDER BY id")["rows"] == [
+        ["1", "汉字"], ["2", "second"]]
+    assert change("SELECT COUNT(*) FROM pier_copy")["rows"] == [["2"]]
+    assert change("SELECT DATABASE()")["rows"] == [[schema]]
+    schema_document(pid)
+    print("Table creation, charset, column order, default, comment, index, foreign key, view and copy OK",
+          flush=True)
 
 
 def exercise(pid):
-    schema_document(pid)
+    exercise_schema(pid)
     def send(q):return execute(pid,q,confirmed=True)
     send("CREATE TEMPORARY TABLE pier_check (id INT PRIMARY KEY, title VARCHAR(80));")
     test_sql="SELECT CAST('A' AS BINARY), b'01000001', 'base64:QQ==', 123, X'00ff', NULL"
@@ -675,6 +865,7 @@ def cached_page_batches():
                            text=True, env=env or ENV, timeout=20)
         if reject:
             assert p.returncode != 0 and not p.stdout, p.returncode
+            return {}
         else:
             assert p.returncode == 0, p.stderr
             return json.loads(p.stdout)
@@ -752,6 +943,7 @@ if __name__=="__main__":
         raise RuntimeError("Integration checks require assertions")
     with tempfile.TemporaryDirectory(dir="/tmp",prefix="pier-") as temp:
         ENV["SQLPIER_HOME"]=temp
+        http_check(offline=True)
         server=subprocess.Popen([BIN, "serve"],env=dict(ENV,RUST_BACKTRACE="1"))
         for _ in range(100):
             if pathlib.Path(temp,"pier.sock").exists():break

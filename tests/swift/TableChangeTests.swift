@@ -27,8 +27,9 @@ final class TableChangeTests: XCTestCase {
       XCTAssertNil(rename.confirmation)
       let column = try TableChange.alter(shape, sql: shape.rename("item", to: "label"))
       XCTAssertNil(column.confirmation)
-      let index = try TableChange.alter(
-        shape, sql: shape.createIndex("idx", columns: ["item"], unique: true))
+      let draft = IndexDraft(shape: shape, columns: [IndexColumn(name: "item", type: "VARCHAR(64)")],
+        name: "idx", kind: .unique)
+      let index = try TableChange.alter(shape, sql: draft.sql())
       XCTAssertEqual(index.statements, 1)
       let drop = try TableChange.removeTable(shape, empty: false)
       XCTAssertNotNil(drop.confirmation)

@@ -16,7 +16,7 @@ struct DeferredCell: Decodable, Equatable, CustomStringConvertible {
 
   var description: String {
     let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    return (kind == .binary ? "BLOB" : "TEXT") + "  ·  " + size
+    return (kind == .binary ? "BLOB" : "TEXT") + " · " + size
   }
 
   var inlineBytes: Int { kind == .text ? bytes : 7 + (bytes + 2) / 3 * 4 }
@@ -107,7 +107,7 @@ struct FieldStream {
     let raw = try data(0..<ref.bytes, progress: progress, fetch: fetch)
     switch ref.kind {
     case .text:
-      guard let text = String(data: raw, encoding: .utf8), !raw.contains(0) else {
+      guard let text = String(exactBytes: raw), !raw.contains(0) else {
         throw PierError(L("field.utf8"))
       }
       return text
@@ -137,7 +137,7 @@ struct FieldStream {
       while a < min(3, b), raw[a] & 0xC0 == 0x80 { a += 1 }
     }
     while b < raw.count, raw[b] & 0xC0 == 0x80 { b += 1 }
-    guard let text = String(data: raw[a..<b], encoding: .utf8) else {
+    guard let text = String(exactBytes: raw[a..<b]) else {
       throw PierError(L("field.utf8"))
     }
     return text

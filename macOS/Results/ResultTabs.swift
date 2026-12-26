@@ -2,8 +2,11 @@ import AppKit
 
 extension QueryPane {
   func refreshOutput() {
+    cellHover.dismiss()
     tableBar.filtering.dismiss()
+    if infoPane?.isHidden == false { infoPane?.hide() }
     previewTarget = nil
+    stoppedPreview = nil
     tableBar.isHidden = true
     if workspace?.current === self { workspace?.counts.cancelIfStale() }
     if profilerPane?.isHidden == false { profilerPane?.reset() }
@@ -24,7 +27,13 @@ extension QueryPane {
       for (idx, item) in sections.enumerated() {
         let (key, icon) = item
         if mode == key { active = views.count }
-        let b = Button("\(count+idx+1)  " + L(key), icon) { [weak self] in self?.showSection(key) }
+        let b = Button("\(count+idx+1)  " + L(key), icon) { [weak self] in
+          guard let self else { return }
+          showSection(key)
+          if mode == key && (key == "classic.info" || key == "classic.table_data") && !gridEditing.pending {
+            workspace?.owner?.focus(.output)
+          }
+        }
         b.makeContext = { [weak self] in self?.outputMenu(key) }
         if key == "classic.table_data" { b.toolTip = L("browse.help") }
         if key == "classic.profiler" && profileQueries {
@@ -34,10 +43,10 @@ extension QueryPane {
         b.contentTintColor = idx == 2 ? Design.positive : idx == 0 ? Design.number : Design.accent
         views.append(b)
       }
+      Shortcuts.shared.hints.navigation(views, connections: false)
       resultTabs.populate(views, selected: active)
     }
     previewFind.isHidden = true
-    for b in [pager, back, next] { b.isHidden = !mode.isEmpty }
     viewChoice.title = L(textMode ? "layout.text" : "layout.grid")
     viewChoice.symbol = textMode ? "text.alignleft" : "tablecells"
     viewChoice.toolTip = L(textMode ? "classic.text" : "classic.grid")
@@ -52,21 +61,24 @@ extension QueryPane {
     if workspace?.current === self { workspace?.updateRun() }
   }
   func showResult(_ index: Int) {
-    guard !pendingStart, gridEditing.canLeave() else { return }
+    guard !isTablePage, !pendingStart, gridEditing.canLeave() else { return }
     cancelSelectionRead()
     requestNumber += 1
     mode = ""
     if index != set, index < resultCount {
       invalidateFilter()
       pages = 0
+      resultRows = 0
+      pageLimit = 1000
       filter.isEnabled = false
       set = index
       page = 0
       sortIndex = nil
+      cacheOrder = nil
       columnFilter = nil
       filter.stringValue = ""
       rows = []
-      renderGrid()
+      reloadGridRows()
       reloadPage()
     }
     summary.stringValue = failed || sessionLost || resultTruncated || cols.isEmpty ? message : ""
@@ -74,7 +86,7 @@ extension QueryPane {
     refreshOutput()
   }
   func changeView(_ text: Bool) {
-    guard gridEditing.canLeave() else { return }
+    guard !isTablePage, gridEditing.canLeave() else { return }
     cancelSelectionRead()
     textMode = text
     refreshOutput()
@@ -87,18 +99,26 @@ extension QueryPane {
   /// A workspace shares one object tree between all query tabs. Rebind the
   /// visible preview after returning to the tab or changing the tree selection.
   func reconcilePreview() {
-    guard let ws = workspace, ws.current === self,
+    guard let ws = workspace, ws.current === self, ws.activeTool == nil,
       ["classic.table_data", "classic.info"].contains(mode)
     else { return }
     if gridEditing.pending {
       gridEditing.update()
       return
     }
-    if let target = ws.shape?.target {
+    if let target = browserShape?.target {
       if SQL.sameName(previewTarget, target) {
-        if mode == "classic.info" { return }
-        if let request = tableBar.request, tableBar.isCurrent(request),
-          tableSnapshot?.request == request || previewLoading
+        if mode == "classic.info" {
+          if previewLoading && infoPane?.isHidden != false { return }
+          if infoPane?.current == true {
+            if (!SchemaStore.shared.canReuse(in: ws, tab: self) || infoPane?.expired == true) && !previewLoading {
+              showSection(mode, refresh: true)
+            }
+            return
+          }
+        }
+        if mode == "classic.table_data", let request = tableBar.request, tableBar.isCurrent(request),
+          tableSnapshot?.request == request || previewLoading || stoppedPreview == request
         {
           tableBar.updateCount()
           return
@@ -113,10 +133,15 @@ extension QueryPane {
     _ key: String, refresh: Bool = false, offset: Int? = nil,
     tableFilter: TableFilter? = nil, tableSort: TableSort? = nil
   ) {
-    guard !pendingStart, !running, !pageLoading, gridEditing.canLeave() else { return }
-    if key == "classic.info", mode == key, !refresh, let target = workspace?.shape?.target,
-      SQL.sameName(previewTarget, target), previewActive || previewLoading
-    {
+    guard workspace?.selectedPage?.paused == nil, workspace?.activeTool == nil,
+      (!isTablePage || key == "classic.table_data"), !pendingStart, !running,
+      !pageLoading, gridEditing.canLeave() else { return }
+    let switchingInfo = key == "classic.info" && mode == key
+    if switchingInfo, let ws = workspace, let pane = infoPane, pane.target == infoTarget,
+      !pane.isHidden, pane.current || refresh {
+      guard refresh || pane.expired || !SchemaStore.shared.canReuse(in: ws, tab: self) else { return }
+      requestNumber += 1
+      showInfo(refresh: true, switching: false)
       return
     }
     if key == "classic.table_data", mode == key, let ws = workspace,
@@ -146,53 +171,24 @@ extension QueryPane {
     summary.toolTip = nil
     switch key {
     case "ui.messages":
-      detail.string = messages.text(
-        transientFailure: statusUnknown || missingReceipt ? message : nil)
+      detail.showMessages(messages.output(transientFailure: statusUnknown || missingReceipt ? message : nil))
     case "ui.history":
-      detail.string = QueryMessages.historyText(history)
+      detail.showHistory(timeline.entries)
     case "classic.profiler": displayReport()
     case "classic.table_data":
-      guard let ws = workspace, let shape = ws.shape else {
+      guard let ws = workspace, let shape = browserShape else {
         detail.string = L("ui.select_a_table_or_view")
         return
       }
       loadTablePreview(
         shape, in: ws, refresh: refresh, offset: offset, filter: tableFilter, sort: tableSort)
     case "classic.info":
-      guard let ws = workspace, let shape = ws.shape
-      else {
-        detail.string = L("ui.select_a_table_or_view")
-        return
+      if statusUnknown {
+        summary.stringValue = message
+        summary.toolTip = message
+        summary.textColor = .systemOrange
       }
-      let target = shape.target
-      previewTarget = target
-      let sql = ws.columnSQL(shape.table)
-      detail.string = L("ui.loading_2")
-      summary.stringValue = sql
-      readPreview(sql, in: ws, refresh: refresh) { [weak self] response in
-        guard let self else { return }
-        do {
-          guard let data = try response.get() as? Object else {
-            throw PierError(L("ui.invalid_result"))
-          }
-          let focused = self.window?.firstResponder === self.detail
-          guard data.rows.allSatisfy({ $0.count == data.columns.count }) else {
-            throw PierError(L("ui.invalid_result"))
-          }
-          self.previewTarget = target
-          self.preview.table.deselectAll(nil)
-          self.preview.table.setAccessibilityLabel(L(key))
-          self.preview.set(data)
-          self.detailBox.isHidden = true
-          self.preview.boxView.isHidden = false
-          self.summary.stringValue = L(
-            "grid.infoCount",
-            ["table": target, "n": String(self.preview.rows.count)])
-          self.summary.toolTip = sql
-          if focused { self.window?.makeFirstResponder(self.preview.table) }
-          if data.flag("truncated") { self.summary.stringValue += "  ·  " + L("ui.truncated") }
-        } catch { self.detail.string = error.localizedDescription }
-      }
+      showInfo(refresh: refresh, switching: switchingInfo)
     default: break
     }
   }
@@ -207,6 +203,33 @@ extension QueryPane {
 final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   let table = PreviewTable()
   lazy var boxView = scrollPane(table)
+
+  struct Position {
+    let row: Int, name: Data?, point: NSPoint, widths: [CGFloat]
+  }
+  var position: Position { capture(key: 0) }
+  func capture(key: Int) -> Position {
+    let row = table.selectedRow
+    let name = rows.indices.contains(row) && rows[row].indices.contains(key) ? rows[row][key] as? String : nil
+    return Position(row: row, name: name.map { Data($0.utf8) }, point: boxView.contentView.bounds.origin,
+      widths: table.tableColumns.map(\.width))
+  }
+  func restore(_ state: Position, key: Int = 0) {
+    if state.widths.count == table.numberOfColumns {
+      for (column, width) in zip(table.tableColumns, state.widths) where column.width != width { column.width = width }
+    }
+    if let name = state.name {
+      func matches(_ row: Int) -> Bool {
+        guard rows.indices.contains(row), rows[row].indices.contains(key), let value = rows[row][key] as? String else { return false }
+        return name.elementsEqual(value.utf8)
+      }
+      if let index = matches(state.row) ? state.row : rows.indices.first(where: matches) {
+        table.selectRowIndexes([index], byExtendingSelection: false)
+      } else { table.deselectAll(nil) }
+    } else { table.deselectAll(nil) }
+    boxView.contentView.scroll(to: state.point)
+    boxView.reflectScrolledClipView(boxView.contentView)
+  }
   var rows = Cells()
   private(set) var fieldTypes = [String]()
   private var numericColumns = IndexSet()
@@ -218,6 +241,8 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   }
   func tableViewSelectionDidChange(_ notification: Notification) {
     table.structure?.selectionChanged()
+    if let tab = table.output, tab.mode == "classic.info" { tab.infoPane?.selectionChanged() }
+    if table.output?.mode == "classic.table_data" { table.output?.cancelSelectionRead() }
     table.output?.marks.needsDisplay = true
     table.output?.gridEditing.update()
   }
@@ -240,6 +265,26 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     table.columnAutoresizingStyle = .noColumnAutoresizing
     table.setAccessibilityLabel(L("classic.table_data"))
   }
+  func releaseRows() {
+    rows = []
+    table.reloadData()
+  }
+
+  /// Only lay out the visible part of the empty grid. These temporary headers
+  /// never form a TablePreview and cannot be used for row or schema actions.
+  func prepareTable(_ names: [String]) {
+    let count = max(1, Int(ceil(boxView.bounds.width / 128)) + 1)
+    let titles = names.isEmpty ? Array(repeating: "", count: count) : Array(names.prefix(count))
+    if table.isEnabled || !table.tableColumns.map(\.title).elementsEqual(titles, by: SQL.sameName) {
+      table.deselectAll(nil)
+      let widths = titles.map { CGFloat(min(280, max(128, $0.prefix(32).count * 8 + 24))) }
+      set(["columns": titles, "rows": Cells()], widths: widths)
+    }
+    table.isEnabled = false
+    table.allowsColumnResizing = false
+    table.allowsColumnReordering = false
+  }
+
   // Keep raw values and source positions intact for selection and SQL generation.
   private var displayedTarget: String?
   private var formatCell: (([Any], Int) -> String)?
@@ -247,10 +292,22 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     _ data: Object, order: [Int] = [], widths: [CGFloat] = [], types: [String] = [],
     target: String? = nil, format: (([Any], Int) -> String)? = nil
   ) {
+    table.output?.cellHover.dismiss()
+    if !table.isEnabled, table.output != nil {
+      table.isEnabled = true
+      table.allowsColumnResizing = true
+    }
     formatCell = format
+    let names = data.columns
     let preserve =
-      target.map { SQL.sameName(displayedTarget, $0) } == true
-      && table.tableColumns.map(\.title).elementsEqual(data.columns, by: SQL.sameName)
+      (target.map { SQL.sameName(displayedTarget, $0) } == true
+        || (target == nil && displayedTarget == nil && (table.structure != nil || table.info != nil
+          || table.output?.mode == "classic.info")))
+      && table.numberOfColumns == names.count
+      && table.tableColumns.allSatisfy { column in
+        guard let i = Int(column.identifier.rawValue), names.indices.contains(i) else { return false }
+        return SQL.sameName(column.title, names[i])
+      }
     let horizontal = preserve ? boxView.contentView.bounds.minX : 0
     displayedTarget = target
     rows = data.rows
@@ -263,6 +320,7 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         })
     }
     if !preserve {
+      if table.output != nil { table.layoutState.begin() }
       for c in table.tableColumns { table.removeTableColumn(c) }
       table.fieldColumn = 0
       let titles = data.columns
@@ -283,18 +341,22 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
           )
         table.addTableColumn(column)
       }
+      if let tab = table.output, tab.mode == "classic.table_data", let page = tab.tableSnapshot,
+        target != nil { table.layoutState.restore(page) }
     }
     table.reloadData()
+    if table.output != nil { table.layoutState.updatePin() }
     if !table.tableColumns.isEmpty {
       let clip = boxView.contentView
       if clip.bounds.minX != horizontal {
         table.scroll(NSPoint(x: horizontal, y: clip.bounds.minY))
       }
       // AppKit accounts for the pinned header when revealing the first row.
-      if !rows.isEmpty { table.scrollRowToVisible(0) }
+      if !rows.isEmpty && (!preserve || table.output?.mode == "classic.table_data") { table.scrollRowToVisible(0) }
       if preserve {
         let visible = table.columnIndexes(in: clip.documentVisibleRect)
-        if let first = visible.first, !visible.contains(table.fieldColumn) {
+        if let first = visible.first(where: { !table.tableColumns[$0].isHidden }),
+          !visible.contains(table.fieldColumn) || table.tableColumns[table.fieldColumn].isHidden {
           table.fieldColumn = first
         }
       }
@@ -311,6 +373,14 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     else { return nil }
     if let view = table.structure?.inlineCell(row: row, index: i, title: column.title) {
       return view
+    }
+    if i == 1, let info = table.info, info.isIndexTable(table), info.data.indexes.indices.contains(row) {
+      let id = NSUserInterfaceItemIdentifier("InfoIndexKind")
+      let cell = table.makeView(withIdentifier: id, owner: self) as? ComparisonCell ?? ComparisonCell(id)
+      let index = info.data.indexes[row]
+      cell.set(index.kind, color: info.related.contains(row) ? Design.accent : Design.text,
+        icon: index.symbol, emphasis: info.related.contains(row))
+      return cell
     }
     if i == 2, shares.indices.contains(row) {
       let id = NSUserInterfaceItemIdentifier("SQLPierProfileShare")
@@ -336,10 +406,12 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
       return cell
     }
     cell.font = TextRole.result.font
-    cell.textColor = Design.text
+    let related = table.info?.indexes.table === table && table.info?.related.contains(row) == true
+    cell.textColor = related ? Design.accent : Design.text
+    if related { cell.font = NSFontManager.shared.convert(TextRole.result.font, toHaveTrait: .boldFontMask) }
     let value = formatCell?(rows[row], i) ?? cellText(rows[row][i])
     cell.stringValue = String(value.prefix(512))
-    cell.toolTip = formatCell == nil ? nil : cell.stringValue
+    cell.toolTip = formatCell == nil && table.info == nil ? nil : cell.stringValue
     return cell
   }
 }

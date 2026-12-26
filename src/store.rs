@@ -1,11 +1,10 @@
+mod cache;
+pub(crate) mod logical;
+pub(crate) mod projection;
+
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-    time::Instant,
-};
+use std::{borrow::Cow, collections::HashMap, time::Instant};
 pub type Row = Vec<Option<String>>;
 /// Block-local row, column and whether the stored value still needs encoding.
 pub type BinaryMark = (usize, usize, bool);
@@ -38,32 +37,44 @@ struct DeferredCell {
     position: u64,
 }
 
+struct Chunk {
+    position: u64,
+    len: usize,
+    first: usize,
+}
+
 struct Set {
     deferred: HashMap<usize, Vec<DeferredCell>>,
     names: Vec<String>,
-    chunks: Vec<(u64, usize, usize)>,
+    chunks: Vec<Chunk>,
     affected: u64,
     count: usize,
+    widest: usize,
+    non_finite: bool,
 }
-/// Each batch lives in an unlinked temporary file. Readers see only fully
-/// published batches. Offsets are O(pages), independent of column count.
+/// 只发布完整数据块。普通结果按每块首行定位，不建立逐行索引。
 pub struct Store {
-    disk: File,
+    cache: cache::Cache,
     typed_pages: bool,
     defer_cells: bool,
     pending_cells: Vec<DeferredCell>,
     sets: Vec<Set>,
+    projection: Option<projection::Index>,
     bytes: u64,
     pub started: Instant,
     pub touched: Instant,
     pub finished: bool,
-    /// SQLite engine state sampled on this job's connection after success.
+    /// Sampled on this job's connection after the last result, before profiling.
     pub(crate) transaction_active: Option<bool>,
-    /// MySQL's pre-execution autocommit setting for writable commands.
+    /// MySQL's post-execution mode. Independent of transaction_active.
+    pub(crate) auto_commit: Option<bool>,
+    /// Legacy hint for writable MySQL commands, sampled before dispatch.
     pub(crate) manual_commit: bool,
     /// Bound to this job and exposed only by an explicit, successful typed read.
     pub(crate) analysis: Option<crate::profiler::Report>,
     pub(crate) session_lost: bool,
+    /// 发送已开始但没有收到完整的数据库回执，不能推断语句未执行。
+    pub(crate) outcome_unknown: bool,
     pub error: Option<String>,
     pub elapsed: u128,
     pub clipped: bool,
@@ -73,19 +84,22 @@ pub struct Store {
 impl Store {
     pub fn new(limit: usize) -> Result<Self> {
         Ok(Self {
-            disk: tempfile::tempfile()?,
+            cache: cache::Cache::default(),
             typed_pages: true,
             defer_cells: false,
             pending_cells: Vec::new(),
             sets: vec![],
+            projection: None,
             bytes: 0,
             started: Instant::now(),
             touched: Instant::now(),
             finished: false,
             transaction_active: None,
+            auto_commit: None,
             manual_commit: false,
             analysis: None,
             session_lost: false,
+            outcome_unknown: false,
             error: None,
             elapsed: 0,
             clipped: false,
@@ -93,8 +107,18 @@ impl Store {
             total: 0,
         })
     }
+    pub(crate) fn set_mysql_status(&mut self, flags: mysql::consts::StatusFlags) -> bool {
+        use mysql::consts::StatusFlags;
+        let active = flags.intersects(
+            StatusFlags::SERVER_STATUS_IN_TRANS | StatusFlags::SERVER_STATUS_IN_TRANS_READONLY,
+        );
+        self.transaction_active = Some(active);
+        self.auto_commit = Some(flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT));
+        active
+    }
+
     /// Synchronous CLI/MCP reads never serve typed pages. Keep their original
-    /// on-disk representation so type metadata does not consume the 4 MiB quota.
+    /// encoded representation so type metadata does not consume the 4 MiB quota.
     pub fn rows_only(&mut self) -> Result<()> {
         ensure!(
             self.sets.is_empty() && !self.defer_cells,
@@ -121,7 +145,7 @@ impl Store {
         ((2 << 20) / width.max(1)).clamp(1, 128 << 10)
     }
 
-    fn append(&mut self, data: &[u8]) -> Result<u64> {
+    fn append(&mut self, data: Cow<'_, [u8]>) -> Result<u64> {
         let budget: u64 = if self.limit <= 50_000 {
             4 << 20
         } else {
@@ -132,9 +156,9 @@ impl Store {
             data.len() as u64 <= budget - position,
             "结果超出缓存上限，请缩小查询范围"
         );
-        self.disk.seek(SeekFrom::Start(position))?;
-        self.disk.write_all(data)?;
-        self.bytes += data.len() as u64;
+        let len = data.len();
+        self.cache.append(position, data)?;
+        self.bytes += len as u64;
         Ok(position)
     }
 
@@ -154,7 +178,7 @@ impl Store {
         if row >= self.limit.saturating_sub(self.total) {
             return Ok(());
         }
-        let position = self.append(data)?;
+        let position = self.append(Cow::Borrowed(data))?;
         self.pending_cells.push(DeferredCell {
             row,
             column,
@@ -174,8 +198,8 @@ impl Store {
             .iter()
             .rev()
             .find_map(|set| set.chunks.last())
-            .map_or(0, |(pos, len, _)| pos + *len as u64);
-        self.disk.set_len(end)?;
+            .map_or(0, |chunk| chunk.position + chunk.len as u64);
+        self.cache.truncate(end)?;
         self.bytes = end;
         Ok(())
     }
@@ -199,10 +223,10 @@ impl Store {
             })
             .context("Cell unavailable")?;
         ensure!(request.offset < cell.bytes, "Invalid cell offset");
-        let mut chunk = vec![0; request.length.min(cell.bytes - request.offset)];
-        self.disk
-            .seek(SeekFrom::Start(cell.position + request.offset as u64))?;
-        self.disk.read_exact(&mut chunk)?;
+        let chunk = self.cache.read(
+            cell.position + request.offset as u64,
+            request.length.min(cell.bytes - request.offset),
+        )?;
         self.touched = Instant::now();
         Ok(json!({"offset":request.offset,"bytes":cell.bytes,
             "data":base64::engine::general_purpose::STANDARD.encode(chunk)}))
@@ -217,9 +241,26 @@ impl Store {
             deferred: HashMap::new(),
             affected,
             count: 0,
+            widest: 0,
+            non_finite: false,
         });
         Ok(())
     }
+    /// SQLite 无穷值可以查看，但不能作为普通数值拼接 SQL 或用作编辑键。
+    pub(crate) fn mark_non_finite(&mut self) -> Result<()> {
+        self.sets
+            .last_mut()
+            .context("Missing result set")?
+            .non_finite = true;
+        Ok(())
+    }
+
+    /// SQLite 的 RETURNING 只有在结果读完后才有最终影响行数。
+    pub(crate) fn finish_returning(&mut self, affected: u64) -> Result<()> {
+        self.sets.last_mut().context("Missing result set")?.affected = affected;
+        Ok(())
+    }
+
     #[cfg(test)]
     fn push(&mut self, rows: Vec<Row>) -> Result<()> {
         self.push_marked(rows, Vec::new(), Vec::new())
@@ -250,13 +291,24 @@ impl Store {
         } else {
             serde_json::to_vec(&rows)?
         };
-        let position = self.append(&block)?;
+        let len = block.len();
+        let position = self.append(Cow::Owned(block))?;
         let s = self.sets.last_mut().context("Missing result set")?;
         pending.retain(|cell| cell.row < rows.len());
         if !pending.is_empty() {
             s.deferred.insert(s.chunks.len(), pending);
         }
-        s.chunks.push((position, block.len(), rows.len()));
+        // 小块即使只含一行也不会触及宽页保护，避免窄表重复遍历所有字段。
+        if len > 4096 && len > s.widest {
+            for row in &rows {
+                s.widest = s.widest.max(row.iter().flatten().map(String::len).sum());
+            }
+        }
+        s.chunks.push(Chunk {
+            position,
+            len,
+            first: s.count,
+        });
         s.count += rows.len();
         self.total += rows.len();
         Ok(())
@@ -273,24 +325,41 @@ impl Store {
         include_analysis: bool,
     ) -> Result<Value> {
         let mut result = self.read_page(idx, p, typed)?;
+        self.desktop_status(
+            &mut result,
+            typed,
+            include_analysis
+                && idx == 0
+                && self.sets.first().is_some_and(|s| p < s.chunks.len().max(1)),
+        )?;
+        Ok(result)
+    }
+
+    fn desktop_status(
+        &self,
+        result: &mut Value,
+        typed: bool,
+        include_analysis: bool,
+    ) -> Result<()> {
         if typed && self.finished && self.session_lost {
             result["sessionLost"] = json!(true);
+            if self.outcome_unknown {
+                result["outcomeUnknown"] = json!(true);
+            }
         }
         if include_analysis
             && typed
             && self.finished
             && self.error.is_none()
-            && idx == 0
             && self.sets.len() == 1
-            && p < self.sets[0].chunks.len().max(1)
             && let Some(analysis) = &self.analysis
         {
             result["analysis"] = serde_json::to_value(analysis)?;
         }
-        Ok(result)
+        Ok(())
     }
 
-    pub fn read_page(&mut self, idx: usize, p: usize, typed: bool) -> Result<Value> {
+    fn header(&mut self, idx: usize, p: usize, typed: bool) -> Result<Value> {
         ensure!(!typed || self.typed_pages, "No cell types for this result");
         self.touched = Instant::now();
         let mut result = json!({"done":self.finished,"error":self.error,"sets":self.sets.len(),"total":self.total,"truncated":self.clipped,"ms":if self.finished{self.elapsed}else{self.started.elapsed().as_millis()}});
@@ -300,9 +369,13 @@ impl Store {
         if typed
             && self.finished
             && self.error.is_none()
+            && !self.session_lost
             && let Some(active) = self.transaction_active
         {
             result["transactionActive"] = json!(active);
+            if let Some(autocommit) = self.auto_commit {
+                result["autoCommit"] = json!(autocommit);
+            }
         }
         if let Some(s) = self.sets.get(idx) {
             result["columns"] = json!(s.names);
@@ -312,19 +385,27 @@ impl Store {
             result["page"] = json!(p);
             result["rows"] = json!([]);
             if typed {
+                if s.non_finite {
+                    result["nonFinite"] = json!(true);
+                }
                 result["binaryCells"] = json!([]);
                 if self.defer_cells {
                     result["inlineLimit"] = json!(self.inline_limit(s.names.len()));
                 }
             }
+        }
+        Ok(result)
+    }
+
+    pub fn read_page(&mut self, idx: usize, p: usize, typed: bool) -> Result<Value> {
+        let mut result = self.header(idx, p, typed)?;
+        if let Some(s) = self.sets.get(idx) {
             if let Some(cells) = s.deferred.get(&p) {
                 ensure!(typed, "Use a typed page to read deferred cells");
                 result["deferredCells"] = json!(cells);
             }
-            if let Some(&(offset, len, _)) = s.chunks.get(p) {
-                let mut data = vec![0; len];
-                self.disk.seek(SeekFrom::Start(offset))?;
-                self.disk.read_exact(&mut data)?;
+            if let Some(chunk) = s.chunks.get(p) {
+                let data = self.cache.read(chunk.position, chunk.len)?;
                 if !self.typed_pages {
                     result["rows"] = serde_json::from_slice(&data)?;
                     return Ok(result);
@@ -360,7 +441,8 @@ impl Store {
         let mut cursor = start;
         let mut bytes = 0;
         for _ in 0..take {
-            let Some(&(_, len, _)) = self.sets.get(set).and_then(|s| s.chunks.get(cursor)) else {
+            let Some(&Chunk { len, .. }) = self.sets.get(set).and_then(|s| s.chunks.get(cursor))
+            else {
                 break;
             };
             if cursor != start {
@@ -394,14 +476,43 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn unknown_outcome_requires_lost_typed_desktop_completion() -> Result<()> {
+        let mut s = Store::new(1)?;
+        s.session_lost = true;
+        s.outcome_unknown = true;
+        let pending = s.desktop_page(0, 0, true, false)?;
+        assert!(pending.get("sessionLost").is_none() && pending.get("outcomeUnknown").is_none());
+        s.finished = true;
+        s.error = Some("offline".into());
+        let lost = s.desktop_page(0, 0, true, false)?;
+        assert_eq!(lost["sessionLost"], true);
+        assert_eq!(lost["outcomeUnknown"], true);
+        let plain = s.desktop_page(0, 0, false, false)?;
+        assert!(plain.get("outcomeUnknown").is_none());
+        assert!(s.page(0, 0)?.get("outcomeUnknown").is_none());
+        s.session_lost = false;
+        let connected = s.desktop_page(0, 0, true, false)?;
+        assert!(connected.get("outcomeUnknown").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn transaction_state_requires_successful_typed_completion() -> Result<()> {
         let mut s = Store::new(1)?;
         s.transaction_active = Some(true);
+        s.auto_commit = Some(false);
+        assert!(s.read_page(0, 0, true)?.get("autoCommit").is_none());
         assert!(s.read_page(0, 0, true)?.get("transactionActive").is_none());
         s.finished = true;
         s.error = Some("stopped".into());
         assert!(s.read_page(0, 0, true)?.get("transactionActive").is_none());
         s.error = None;
+        s.session_lost = true;
+        let lost = s.desktop_page(0, 0, true, false)?;
+        assert!(lost.get("transactionActive").is_none() && lost.get("autoCommit").is_none());
+        s.session_lost = false;
+        assert!(s.page(0, 0)?.get("autoCommit").is_none());
+        assert_eq!(s.read_page(0, 0, true)?["autoCommit"], false);
         assert!(s.page(0, 0)?.get("transactionActive").is_none());
         assert_eq!(s.read_page(0, 0, true)?["transactionActive"], true);
         Ok(())
@@ -535,12 +646,12 @@ mod tests {
         assert!(s.read_page(0, 1, true)?.get("deferredCells").is_none());
         s.discard_unpublished()?;
         assert_eq!(s.bytes, end);
-        assert_eq!(s.disk.metadata()?.len(), end);
+        assert_eq!(s.cache.len()?, end);
         s.begin(vec!["another".into()], 0)?;
         s.stage_cell(0, 0, b"unpublished", CellFormat::Text)?;
         s.discard_unpublished()?;
         assert!(s.pending_cells.is_empty());
-        assert_eq!(s.disk.metadata()?.len(), end);
+        assert_eq!(s.cache.len()?, end);
         assert_eq!(s.page(0, 0)?["rows"], json!([["ok"]]));
         Ok(())
     }

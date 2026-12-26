@@ -1,8 +1,25 @@
 import AppKit
 
 extension QueryPane {
+  var canExportPreview: Bool {
+    previewActive && mode == "classic.table_data" && tableSnapshot != nil
+      && !previewLoading && !gridEditing.pending && !preview.rows.containsDeferred
+  }
+
+  func exportPreview(as selected: ResultFormat?) {
+    guard let parent = window, parent.attachedSheet == nil, canExportPreview,
+      let snapshot = tableSnapshot else { return }
+    let sheet = ExportSheet(self, selected: selected ?? .csv, previewPage: snapshot)
+    exportSheet = sheet
+    parent.beginSheet(sheet.panel) { [weak self] _ in self?.exportSheet = nil }
+  }
+
   func exportRows(as selected: ResultFormat = .csv) {
     guard let parent = window, parent.attachedSheet == nil else { return }
+    if previewActive && mode == "classic.table_data" {
+      exportPreview(as: selected)
+      return
+    }
     guard canUseGrid else {
       notice(L("ui.query_results"), L("classic.no_result"))
       return
@@ -57,28 +74,50 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     title: L("ui.choose_file"), target: self, action: #selector(choose))
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(close))
 
-  init(_ tab: QueryPane, selected initialFormat: ResultFormat = .csv) {
-    source = tab.resultPage
-    names = tab.cols
-    typed = tab.typedPage
+  init(_ tab: QueryPane, selected initialFormat: ResultFormat = .csv, previewPage: TablePreview? = nil) {
     lite = tab.profile.lite
-    truncated = tab.resultTruncated
-    pages = tab.pages
-    total = tab.resultRows
-    missingSchema = tab.tableResult && !tab.isView && !tab.baseTableMetadata
-    generated = tab.baseTableMetadata ? tab.generatedColumns : []
-    selected = tab.selectedRows
-    filtered = tab.display
-    originalPage = tab.rows
-    included =
-      !tab.grid.cellColumns.isEmpty && !selected.isEmpty
-      ? tab.grid.cellColumns : IndexSet(tab.cols.indices)
-    target = field(tab.tableName)
-    scope = popup([
-      "\(L("ui.filtered_page"))   ·   \(filtered.count.formatted())",
-      "\(L("ui.selected_rows"))   ·   \(selected.count.formatted())",
-      "\(L("ui.all_cached_pages"))   ·   \(total.formatted())",
-    ])
+    if let page = previewPage {
+      source = ResultPage(job: "", set: 0, page: page.request.offset / page.request.limit)
+      names = page.columns
+      typed = page.typed
+      truncated = false
+      pages = 1
+      total = page.rows.count
+      missingSchema = page.request.shape.view || page.fields.count != page.columns.count
+      generated = IndexSet(page.fields.indices.filter {
+        FieldRule(page.fields[$0], primary: false, lite: page.request.shape.lite)?.generated == true
+      })
+      selected = tab.preview.table.selectedRowIndexes.compactMap {
+        page.rows.indices.contains($0) ? page.rows[$0] : nil
+      }
+      filtered = page.rows
+      originalPage = page.rows
+      included = IndexSet(tab.preview.table.tableColumns.compactMap {
+        $0.isHidden ? nil : Int($0.identifier.rawValue)
+      })
+      target = field(page.request.shape.table)
+    } else {
+      source = tab.resultPage
+      names = tab.cols
+      typed = tab.typedPage
+      truncated = tab.resultTruncated
+      pages = tab.pages
+      total = tab.resultRows
+      missingSchema = tab.tableResult && !tab.isView && !tab.baseTableMetadata
+      generated = tab.baseTableMetadata ? tab.generatedColumns : []
+      selected = tab.selectedRows
+      filtered = tab.display
+      originalPage = tab.rows
+      included = !tab.grid.cellColumns.isEmpty && !selected.isEmpty
+        ? tab.grid.cellColumns : IndexSet(tab.cols.indices)
+      target = field(tab.tableName)
+    }
+    var choices = [
+      "\(L("ui.filtered_page")) · \(filtered.count.formatted())",
+      "\(L("ui.selected_rows")) · \(selected.count.formatted())",
+    ]
+    if previewPage == nil { choices.append("\(L("ui.all_cached_pages")) · \(total.formatted())") }
+    scope = popup(choices)
     super.init()
     title.stringValue = L("ui.export_results").trimmingCharacters(
       in: CharacterSet(charactersIn: "…"))
@@ -140,8 +179,8 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     progress.isHidden = true
     chooseFile.bezelStyle = .rounded
     cancel.bezelStyle = .rounded
-    chooseFile.keyEquivalent = "\r"
-    cancel.keyEquivalent = "\u{1b}"
+    chooseFile.useLocalKey("\r")
+    cancel.useLocalKey("\u{1b}")
     header.add(title, detail, format)
     footer.add(message, progress, chooseFile, cancel)
     sidebar.add(all, columnScroll)
@@ -277,7 +316,7 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     let first = Array(active.prefix(40))
     previewTitle.stringValue = L(
       "file.samplePage", ["page": String(source.page + 1), "n": String(min(20, sample.count))])
-    if active.count > first.count { previewTitle.stringValue += "  ·  " + L("file.firstColumns") }
+    if active.count > first.count { previewTitle.stringValue += " · " + L("file.firstColumns") }
     preview.set([
       "columns": first.map { names[$0] },
       "rows": sample.prefix(20).map { row in first.map { row[$0] } },
@@ -285,8 +324,8 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     let infoText = L("file.exportStats", ["rows": count.formatted(), "cols": String(active.count)])
     message.stringValue =
       truncated
-      ? L("file.clipped") + "  ·  " + infoText
-      : infoText + "  ·  " + L("file.sensitive")
+      ? L("file.clipped") + " · " + infoText
+      : infoText + " · " + L("file.sensitive")
     message.textColor = truncated ? .systemOrange : Design.muted
     chooseFile.isEnabled = true
     do {
@@ -356,6 +395,7 @@ extension ExportSheet {
             "file.saved", ["name": url.lastPathComponent, "n": rows.formatted()])
           self.message.textColor = Design.positive
           self.cancel.title = L("ui.close")
+          self.cancel.refreshLocalHint()
         case .failure(is CancellationError):
           self.message.stringValue = L("large.cancelled")
           self.message.textColor = Design.muted
@@ -384,6 +424,7 @@ extension ExportSheet {
       control.isEnabled = !active
     }
     cancel.title = L("ui.cancel")
+    cancel.refreshLocalHint()
     progress.isHidden = !active
     columns.reloadData()
     message.textColor = Design.muted

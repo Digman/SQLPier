@@ -1,6 +1,20 @@
 import AppKit
 
-/// The GUI owns the status item, never the background process or its connections.
+extension NSWindow {
+  /// Keep the existing responder (including an in-progress field editor)
+  /// when a hidden window owns one or more nested sheets.
+  func presentWithSheets() {
+    if isMiniaturized { deminiaturize(nil) }
+    var front: NSWindow = self
+    while let sheet = front.attachedSheet {
+      front.orderFront(nil)
+      front = sheet
+    }
+    front.makeKeyAndOrderFront(nil)
+  }
+}
+
+/// The menu item keeps the desktop application reachable without a workspace.
 final class StatusMenu: NSObject, NSMenuDelegate {
   weak var app: App?
   private(set) var item: NSStatusItem?
@@ -20,6 +34,10 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     menu.addItem(.separator())
     entry("status.restore", "macwindow") { _ = $0.restoreMainWindow() }
     entry("status.collapse", "menubar.arrow.up.rectangle") { $0.hideToMenuBar() }
+    entry("ui.new_window", "plus.rectangle") { app in
+      app.activateInterface()
+      app.makeWindow()
+    }
     entry("status.connections", "server.rack") { app in
       guard let controller = app.restoreMainWindow(), controller.window?.attachedSheet == nil else {
         return
@@ -33,7 +51,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     entry("settings.title", "gearshape") { app in app.presentSettings(0) }
     menu.addItem(.separator())
     entry("status.exit", "power") { _ in NSApp.terminate(nil) }
-    menu.items.last?.toolTip = L("status.exitHelp")
+    menu.items.last?.useHint("q", .command, title: L("status.exitHelp"))
   }
 
   private func entry(_ key: String, _ symbol: String, action: @escaping (App) -> Void) {
@@ -46,36 +64,40 @@ final class StatusMenu: NSObject, NSMenuDelegate {
       action(app)
     }
     command.identifier = .init(key)
+    if key == "settings.title" { command.useHint(",", .command) }
     command.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-    if key == "status.collapse" {
-      command.available = { [weak self] in
-        self?.app?.windows.isEmpty == false && !NSApp.isHidden
-      }
-    }
     menu.addItem(command)
   }
 
   func install(_ show: Bool) {
     guard show != enabled else { return }
     if !show {
+      if let app, !app.terminating, menuBarOnly || app.windows.isEmpty || NSApp.isHidden {
+        app.restoreMainWindow()
+      }
       setMenuBarOnly(false)
       if !menuBarOnly { removeItem() }
       return
     }
-    enabled = true
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    guard let button = status.button else {
+      NSStatusBar.system.removeStatusItem(status)
+      return
+    }
     let mark =
       Bundle.main.url(forResource: "StatusMark", withExtension: "svg").flatMap(
         NSImage.init(contentsOf:))
       ?? NSImage(systemSymbolName: "cylinder.split.1x2", accessibilityDescription: "SQLPier")
     mark?.isTemplate = true
     mark?.size = NSSize(width: 18, height: 18)
-    status.button?.image = mark
-    status.button?.imageScaling = .scaleProportionallyDown
-    status.button?.toolTip = "SQLPier"
-    status.button?.setAccessibilityLabel(L("status.label"))
+    button.image = mark
+    if mark == nil { button.title = "SQLPier"; status.length = NSStatusItem.variableLength }
+    button.imageScaling = .scaleProportionallyDown
+    button.toolTip = "SQLPier"
+    button.setAccessibilityLabel(L("status.label"))
     status.menu = menu
     item = status
+    enabled = true
   }
 
   fileprivate func removeItem() {
@@ -94,16 +116,31 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     menuBarOnly = value
   }
 
-  func menuWillOpen(_ menu: NSMenu) { refresh() }
+  func menuWillOpen(_ menu: NSMenu) {
+    let canHide = app?.preferredWorkspace?.window?.isVisible == true
+      && (NSApp.isActive || previewFolder != nil) && !NSApp.isHidden && !menuBarOnly
+    for item in menu.items {
+      switch item.identifier?.rawValue {
+      case "status.connections": Shortcuts.shared.describe(item, as: "ui.connect", contextual: true)
+      case "ui.new_window": Shortcuts.shared.describe(item, as: "ui.new_window", contextual: true)
+      case "status.collapse": item.isHidden = !canHide
+      case "status.restore": item.isHidden = canHide
+      default: break
+      }
+    }
+    refresh()
+  }
 
   static func serviceTitle(_ response: Object?) -> String {
     guard let response, let running = response["running"] as? Bool else {
       return L("status.unavailable")
     }
     if !running { return L("status.off") }
-    let base = L("ui.mcp_service_running") + "  ·  " + response.str("version")
+    let external = response.num("desktopOwner") != Int(getpid())
+    let base = L("ui.mcp_service_running") + " · " + response.str("version")
+      + (external ? " · " + L("status.external") : "")
     guard response.flag("batchPermissions") else { return base }
-    return base + "  ·  "
+    return base + " · "
       + L(
         "access.summary",
         [
@@ -131,7 +168,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 }
 
 extension App {
-  private func activateInterface() {
+  fileprivate func activateInterface() {
     statusMenu.setMenuBarOnly(false)
     #if SQLPIER_UI_TESTS
       if previewFolder != nil && backgroundTests {
@@ -155,30 +192,35 @@ extension App {
 
   @discardableResult
   func restoreMainWindow() -> MainWindow? {
+    let preferred = preferredWorkspace
     activateInterface()
-    guard let target = preferredWorkspace ?? makeWindow(), let w = target.window else { return nil }
-    if w.isMiniaturized { w.deminiaturize(nil) }
-    w.makeKeyAndOrderFront(nil)
-    w.attachedSheet?.makeKeyAndOrderFront(nil)
+    guard let target = preferred ?? preferredWorkspace ?? makeWindow(), let w = target.window else {
+      return nil
+    }
+    w.presentWithSheets()
     return target
   }
 
   func presentSettings(_ page: Int) {
     activateInterface()
-    if let sheet = (current ?? lastWorkspace)?.window?.attachedSheet {
-      sheet.makeKeyAndOrderFront(nil)
+    if let owner = (current ?? lastWorkspace)?.window, owner.attachedSheet != nil {
+      owner.presentWithSheets()
       return
     }
     settings.present(page)
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-    if windows.isEmpty { statusMenu.setMenuBarOnly(true) }
+    guard !terminating, windows.isEmpty else { return false }
+    guard statusMenu.enabled else { return true }
+    statusMenu.setMenuBarOnly(true)
     return false
   }
 
   func applicationWillTerminate(_ notification: Notification) {
     if let target = preferredWorkspace { rememberWindow(target) }
+    // 只有后台确认退出后才能释放草稿；失败时主窗口和分离工具仍可继续使用。
+    for window in windows { window.toolsOpen.forEach { $0.closeReviewed() } }
     statusMenu.removeItem()
     if let monitor { NSEvent.removeMonitor(monitor) }
   }

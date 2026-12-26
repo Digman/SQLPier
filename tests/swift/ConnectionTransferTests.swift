@@ -193,6 +193,60 @@ extension ConnectionTransferTests {
     XCTAssertEqual(selection.selectableVisible, [6])
   }
 
+  func testUpdatingDuplicateIsExplicitAndNeverReadsCredentials() throws {
+    let imported = try source([entry], local: false)
+    let matches = imported.matchedCredentials(from: try source([entry], local: true))
+    XCTAssertNotNil(matches[0])
+    let rows: [Object] = [
+      ["id": "a", "duplicate": true, "name": "New", "updateID": "saved", "updateName": "Old",
+        "updateViewRevision": 4, "updateFields": ["name"], "passwordState": "missing",
+        "updateRevision": 3, "updateAccessRevision": 2, "updateMCP": true,
+        "updateReadonly": false, "updateRemember": false,
+        "targetID": "saved", "targetRevision": 0],
+      ["id": "b", "duplicate": true, "name": "Ambiguous"],
+      ["id": "c", "duplicate": false, "name": "New connection"],
+    ]
+    var choice = TransferSelection(rows, layout: FavoriteFolders(), exporting: false, ace: true,
+      allowUpdates: true)
+    XCTAssertEqual(choice.editable, [0])
+    var local: Object = ["revision": 3, "accessRevision": 2, "readonly": false, "mcp": true, "remember": false]
+    XCTAssertTrue(TransferSelection.preserved(local, against: rows[0]))
+    local["revision"] = 4
+    XCTAssertFalse(TransferSelection.preserved(local, against: rows[0]))
+    local["revision"] = 3
+    local["mcp"] = false
+    XCTAssertFalse(TransferSelection.preserved(local, against: rows[0]))
+    choice.setMatches(matches)
+    XCTAssertEqual(choice.chosen, [0,2])
+    choice.setUpdateMode(true)
+    XCTAssertEqual(choice.chosen, [2])
+    XCTAssertEqual(choice.syncCount, 0)
+    choice.filter("Old", under: [])
+    XCTAssertEqual(choice.visible, [0])
+    choice.selectVisible(true)
+    XCTAssertEqual(choice.updateCount, 1)
+    let request = try TransferBatch(selection: choice, source: imported, matches: matches, original: nil,
+      reload: { _ in XCTFail("Unexpected reload"); return imported },
+      read: { _ in XCTFail("Unexpected password lookup"); return nil })
+    XCTAssertEqual(request.indices, [2])
+    XCTAssertEqual(request.updates.count, 1)
+    XCTAssertEqual(request.updates.first?.num("viewRevision"), 4)
+    XCTAssertEqual(request.updates.first?.str("id"), "saved")
+    XCTAssertTrue(request.sync.isEmpty && request.credentials.isEmpty)
+    choice.setUpdateMode(false)
+    XCTAssertEqual(choice.chosen, [2])
+    XCTAssertFalse(choice.canSelect(1))
+    var file = TransferSelection(rows, layout: FavoriteFolders(), exporting: false, allowUpdates: true)
+    file.selectVisible(true)
+    file.setUpdateMode(true)
+    XCTAssertEqual(file.chosen, [2])
+    XCTAssertEqual(file.selectableVisible, [0,2])
+    file.toggle(0)
+    file.setUpdateMode(false)
+    XCTAssertEqual(file.chosen, [2])
+    XCTAssertTrue(TransferSelection(rows, layout: FavoriteFolders(), exporting: false).editable.isEmpty)
+  }
+
   func testMixedImportSkipsMissingPasswordsAndRevalidatesBeforeReading() throws {
     let rows: [Object] = (0..<4).map { i in
       entry.merging(["id": i + 10, "database": "db\(i)"]) { _, new in new }

@@ -16,7 +16,7 @@ final class SQLReview: NSObject, NSWindowDelegate {
   private lazy var copySQL = Button(L("ctx.copySQL"), "doc.on.doc") { [weak self] in
     if let text = self?.sqlText.string { clipboard(text) }
   }
-  private lazy var findSQL = Button("", "magnifyingglass", tip: L("ui.find") + "  ⌘F") {
+  private lazy var findSQL = Button("", "magnifyingglass", tip: L("ui.find")) {
     [weak self] in
     self?.showFind()
   }
@@ -102,14 +102,13 @@ final class SQLReview: NSObject, NSWindowDelegate {
     sqlText.highlight()
     copySQL.iconSize = 13
     findSQL.iconSize = 13
-    findSQL.keyEquivalent = "f"
-    findSQL.keyEquivalentModifierMask = [.command]
+    findSQL.useLocalKey("f", .command)
     for button in [cancel, apply] {
       button.bezelStyle = .rounded
       button.target = self
     }
     cancel.title = L("ui.cancel")
-    cancel.keyEquivalent = "\u{1b}"
+    cancel.useLocalKey("\u{1b}")
     cancel.action = #selector(back)
     apply.title = action
     apply.action = #selector(accept)

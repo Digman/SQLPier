@@ -8,6 +8,10 @@ extension QueryPane {
         || responder === tableBar.filtering.search.currentEditor()
     {
       findInPreview(next: next)
+    } else if let infoPane, infoPane.current, let sql = infoPane.visibleSQL, responder === sql {
+      let action = NSMenuItem()
+      action.tag = (next ? NSTextFinder.Action.nextMatch : .showFindInterface).rawValue
+      sql.performTextFinderAction(action)
     } else if let profilerPane, !profilerPane.isHidden, responder === profilerPane.responder,
       responder is NSTextView
     {
@@ -64,6 +68,10 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     search.setAccessibilityLabel(L("grid.findPreview"))
     count.textColor = Design.muted
     count.alignment = .center
+    back.localHint(Chord("\u{f700}", []), Chord("\r", .shift), title: L("grid.previousMatch"))
+    Shortcuts.shared.hints.watch(next, title: L("menu.next"), ids: ["menu.next"],
+      local: [Chord("\u{f701}", []), Chord("\r", [])])
+    done.localHint(Chord("\u{1b}", []), title: L("ui.close"))
     add(search, count, back, next, done)
   }
   required init?(coder: NSCoder) { fatalError() }
@@ -109,11 +117,15 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     let table = tab.preview.table
     table.selectRowIndexes([row], byExtendingSelection: false)
     table.scrollRowToVisible(row)
+    if tab.mode == "classic.info" { tab.infoPane?.reveal(.fields) }
     if let column = tab.preview.rows[row].firstIndex(where: {
       cellText($0).localizedCaseInsensitiveContains(search.stringValue)
     }) {
-      table.fieldColumn = column
-      table.scrollColumnToVisible(column)
+      let visual = table.visualIndex(column)
+      guard table.tableColumns.indices.contains(visual) else { return }
+      if table.tableColumns[visual].isHidden { table.layoutState.hide(column, false) }
+      table.fieldColumn = visual
+      table.scrollColumnToVisible(visual)
     }
   }
   func controlTextDidChange(_ obj: Notification) { update() }

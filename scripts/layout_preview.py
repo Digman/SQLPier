@@ -5,6 +5,7 @@ import plistlib
 import struct
 from html import escape
 from pathlib import Path
+from typing import Optional
 
 LANGUAGES = ("zh-Hans", "en")
 VIEWS = {
@@ -38,23 +39,33 @@ PANELS = {
     "field-edit": (("编辑字段", "Edit field"), 880, 616,
                    {"light": "field-json-light", "dark": "field-json-dark"}),
     "field-large": (("大字段", "Large field"), 862, 492, {"light": "large-field"}),
-    "structure": (("表结构", "Structure"), 896, 552, {"light": "structure"}),
+    "suggestions": (("自动补全", "Completion"), 680, 224, {"light": "suggestions"}),
+    "function-hint": (("参数提示", "Signature help"), 680, 224, {"light": "function-hint"}),
+    "folded-sql": (("代码折叠", "Folded SQL"), 680, 224, {"light": "folded-sql"}),
+    "create-table": (("建表", "Create table"), 940, 525,
+                     {"light": "table-direct-light", "dark": "table-direct-dark"}),
+    "table-page": (("独立表标签", "Table tab"), 1164, None, {"light": "table-browser-page"}),
+    "structure": (("表结构", "Structure"), 1164, None, {"light": "structure"}),
     "default": (("字段默认值", "Column default"), 960, 616,
                 {"light": "default-light", "dark": "default-dark"}),
-    "column-edit": (("行内改列", "Edit column"), 896, 552, {"light": "inline-column"}),
+    "column-edit": (("行内改列", "Edit column"), 1164, None, {"light": "inline-column"}),
+    "relationships": (("关系图", "Relationships"), 1094, None, {"dark": "relationships"}),
+    "builder-preview": (("查询构建器", "Query builder"), 825, 558, {"dark": "query-builder-preview"}),
+    "compare": (("结构差异", "Compare structure"), 1164, None,
+                {"light": "compare-light", "dark": "compare-dark"}),
     "shortcuts": (("快捷键", "Shortcuts"), 886, 544, {"light": "settings-keys"}),
     "record": (("录制快捷键", "Record shortcut"), 840, 504, {"dark": "keys-dark"}),
 }
 
 
-def collect(source, panels=None, grid=None):
+def collect(source: Path, panels: Optional[Path] = None, grid: Optional[Path] = None):
     files, items = {}, []
-    views = dict(VIEWS)
+    views = {key: (labels, source) for key, labels in VIEWS.items()}
     if grid is not None:
-        views = {"edit": ("行内编辑", "Inline editing"), **views}
+        views = {"edit": (("行内编辑", "Inline editing"), grid), **views}
     if panels is not None:
-        views.update({key: spec[0] for key, spec in PANELS.items()})
-    for key, labels in views.items():
+        views.update({key: (spec[0], panels) for key, spec in PANELS.items()})
+    for key, (labels, folder) in views.items():
         widths = [1024, 1440] if key in DUAL else [1120]
         modes = ["light", "dark"] if key in DUAL or key == "edit" else ["dark" if key in NIGHT else "light"]
         panel = PANELS.get(key)
@@ -67,9 +78,7 @@ def collect(source, panels=None, grid=None):
             for mode in modes:
                 for lang in LANGUAGES:
                     name = f"{lang}-layout-{key}-{width}-{mode}.png"
-                    path = panels / f"{lang}-{panel[3][mode]}.png" if panel else source / name
-                    if key == "edit":
-                        path = grid / name
+                    path = folder / (f"{lang}-{panel[3][mode]}.png" if panel else name)
                     if path.is_symlink() or not path.is_file():
                         raise ValueError(f"Missing or invalid screenshot {name}")
                     data = path.read_bytes()
@@ -83,6 +92,12 @@ def collect(source, panels=None, grid=None):
                     elif key == "table-conditions":
                         if size[0] < 500 or size[1] < 220:
                             raise ValueError(f"Invalid filter panel size {size}")
+                    elif height is None:
+                        # Embedded pages follow the window split. The divider
+                        # can land halfway across a point on Retina displays.
+                        if not any(920 * scale <= size[0] <= 1440 * scale
+                                   and 580 * scale <= size[1] <= 900 * scale for scale in (1, 2)):
+                            raise ValueError(f"Unexpected workspace pane size {size} for {name}")
                     elif size not in [(width, height), (2 * width, 2 * height)]:
                         raise ValueError(f"Unexpected window size {size} for {name}")
                     if mode == "dark" and len(modes) == 2:
@@ -138,7 +153,7 @@ border-radius:15px;box-shadow:0 0 0 1px #72839740,0 14px 42px -13px #071a3a33}
 footer{justify-content:space-between;margin-top:18px}footer a{color:var(--tint)}select:disabled{opacity:.68;cursor:default}
 @media(max-width:800px){body{padding-top:14px}nav{flex-wrap:nowrap;overflow:auto}button{white-space:nowrap}img{border-radius:8px}}
 </style>
-<header><div><strong>SQLPier</strong><small>@VERSION@ &nbsp;·&nbsp; macOS 27</small></div>
+<header><div><strong>SQLPier</strong><small>@VERSION@ · macOS 27</small></div>
 <main><select id="lang" aria-label="语言 / Language"><option>简体中文</option><option>English</option></select>
 <select id="mode"></select><select id="size"></select></main></header>
 <nav id="tabs"></nav>
@@ -168,7 +183,7 @@ function show(){
   const url='Screenshots/'+language+'-layout-'+key+'-'+size.value+'-'+mode.value+'.png';
   node('open').href=node('full').href=screenImage.src=url;
   screenImage.alt=title;screenImage.style.width=(panelWidth||size.value)+'px';
-  node('description').textContent=title+'   ·   '+words('本地示例数据','Local sample data');
+  node('description').textContent=title+' · '+words('本地示例数据','Local sample data');
   node('full').textContent=words('查看原图 ↗','Open full image ↗');
 }
 views.forEach(([key],i)=>{

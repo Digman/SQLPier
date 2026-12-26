@@ -155,6 +155,7 @@ extension MainWindow {
   func updateConnectionViews(select: String? = nil) {
     for profile in profiles
     where workspaces.contains(where: { $0.profile.str("id") == profile.str("id") }) {
+      favoriteUpdated(profile)
       applyPresentation(profile)
     }
     guard let manager = connectionManager else {
@@ -166,7 +167,7 @@ extension MainWindow {
       return
     }
     manager.showFileIssue()
-    guard !manager.busy, manager.editor?.testing != true, manager.hostWindow.attachedSheet == nil,
+    guard !reopening, !manager.busy, manager.editor?.testing != true, manager.hostWindow.attachedSheet == nil,
       manager.editor?.dirty != true,
       select != nil || manager.editor == nil || manager.editor?.original != nil
     else {

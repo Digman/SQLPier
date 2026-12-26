@@ -90,6 +90,37 @@ final class QueryReportTests: XCTestCase {
     XCTAssertTrue(fallback.plain.contains("SELECT 1"))
   }
 
+  func testStatementEvidenceAndCompatibility() throws {
+    func report(_ value: Object) throws -> QueryReport {
+      QueryReport(sql: "SELECT 1;", rows: 1, sets: 1, serviceMS: 2, totalMS: 3,
+        truncated: false, requested: true, analysis: try XCTUnwrap(QueryAnalysis.decode(page(value), lite: false)))
+    }
+    var sample = raw
+    sample.removeValue(forKey: "statement")
+    sample["stages"] = []
+    XCTAssertEqual(try report(sample).summary, L("perf.noStatement"))
+    for code in ["statusDenied", "statusMissing", "historyDenied", "historyMissing", "historyShort",
+      "historyMismatch", "historyUnavailable", "textMismatch"] {
+      sample["statementIssue"] = code
+      let result = try report(sample)
+      XCTAssertEqual(result.summary, L("perf." + code))
+      XCTAssertEqual(result.table(.diagnostics).note, result.summary)
+      XCTAssertTrue(result.table(.diagnostics).rows.isEmpty)
+      XCTAssertEqual(result.table(.stages).note, result.summary)
+      XCTAssertTrue(result.table(.counters).rows.contains { $0.first == "Handler_read_first" })
+    }
+    sample["statementIssue"] = "unexpected-server-text"
+    XCTAssertEqual(try report(sample).summary, L("perf.noStatement"))
+    XCTAssertFalse(try report(sample).html.contains("unexpected-server-text"))
+    sample["statement"] = ["ROWS_SENT": 1]
+    sample["stagesDenied"] = true
+    XCTAssertEqual(try report(sample).summary, L("perf.serverHint"))
+    XCTAssertEqual(try report(sample).table(.timeline).note, L("perf.stagesDenied"))
+    sample["stages"] = raw["stages"]
+    sample["stageSource"] = "show_profile"
+    XCTAssertEqual(try report(sample).table(.timeline).rows.count, 2)
+  }
+
   func testLostConnectionBeforeQueryNeverSuggestsRunningAgainOnLockedTab() {
     let report = QueryReport(
       sql: "", rows: 0, sets: 0, serviceMS: 0, totalMS: 0,
@@ -98,6 +129,14 @@ final class QueryReportTests: XCTestCase {
     XCTAssertEqual(report.table(.overview).note, report.summary)
     XCTAssertEqual(report.table(.plan).note, report.summary)
     XCTAssertTrue(report.table(.overview).rows.isEmpty)
+  }
+
+  func testLostAcknowledgementDoesNotClaimTheQueryWasNeverSent() {
+    let report = QueryReport(sql: "", rows: 0, sets: 0, serviceMS: 1, totalMS: 2,
+      truncated: false, requested: false, analysis: nil, sessionLost: true, outcomeUnknown: true)
+    XCTAssertEqual(report.summary, L("query.lostDuring"))
+    XCTAssertFalse(report.shouldCheckProfiler)
+    XCTAssertFalse(report.table(.overview).note.contains(L("perf.lostBefore")))
   }
 
   func testTruncationAndDisconnectBothReachPlainTextAndHTML() throws {

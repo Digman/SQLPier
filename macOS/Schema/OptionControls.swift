@@ -11,15 +11,8 @@ final class OptionReader {
     let ticket = request
     let db = ws.database
     let profile = ws.profile
-    func fetch(_ sql: String, _ receive: @escaping (Cells) throws -> Void) {
-      #if SQLPIER_UI_TESTS
-        let send = ws.catalogSender ?? RPC.send
-      #else
-        let send = RPC.send
-      #endif
-      send([
-        "op": "query", "id": profile.str("id"), "revision": profile.num("revision"), "sql": sql,
-      ]) { [weak self, weak ws] response in
+    func fetch(_ part: SchemaPart, _ sql: String, _ receive: @escaping (Cells) throws -> Void) {
+      let completeRead: SchemaStore.Reply = { [weak self, weak ws] response in
         guard let self, self.request == ticket else { return }
         guard let ws, SQL.sameName(ws.database, db), ws.profile.str("id") == profile.str("id"),
           ws.profile.num("revision") == profile.num("revision")
@@ -35,14 +28,26 @@ final class OptionReader {
           try receive(result.rows)
         } catch { complete(.failure(error)) }
       }
+      if let table, profile.num("schemaRead") == 1 {
+        // AUTO_INCREMENT 和编码目录不能复用历史值，只复用无事务的连接。
+        ws.readPart(part, shape: table, sql: sql, live: true,
+          valid: { [weak self] in self?.request == ticket }, completeRead)
+        return
+      }
+      #if SQLPIER_UI_TESTS
+        let send = ws.catalogSender ?? RPC.send
+      #else
+        let send = RPC.send
+      #endif
+      send(["op": "query", "id": profile.executionID, "revision": profile.num("revision"), "sql": sql], completeRead)
     }
-    fetch(MySQLCatalog.query(db)) { data in
+    fetch(.encodings, MySQLCatalog.query(db)) { data in
       let catalog = try MySQLCatalog(rows: data)
       if let table {
         guard SQL.sameName(db, table.database) && !table.view && !table.lite else {
           throw PierError(L("structure.changed"))
         }
-        fetch(TableOptions.query(table)) { rows in
+        fetch(.options, TableOptions.query(table)) { rows in
           complete(.success((catalog, try TableOptions.existing(rows, server: catalog))))
         }
       } else {
@@ -312,6 +317,11 @@ final class TableOptionControls: NSObject, NSTextFieldDelegate {
       control.box(left, h - 56, width, 30)
     }
   }
+  func separateComment() {
+    labels[2].isHidden = true
+    comment.removeFromSuperview()
+    comment.isEnabled = true
+  }
   func layoutBody() {
     let w = body.bounds.width
     let h = body.bounds.height
@@ -320,17 +330,18 @@ final class TableOptionControls: NSObject, NSTextFieldDelegate {
     let width = floor((w - 2 * x - 2 * gap) / 3)
     let y = x + width + gap
     let z = y + width + gap
-    let top = h - 39
-    convert.box(x, top + 4, 280, 25)
+    let headerY = h - 39
+    convert.box(x, headerY + 4, 280, 25)
     let offset: CGFloat = convert.isHidden ? 0 : min(280, convert.intrinsicContentSize.width + 14)
-    note.box(x + offset, top + 6, w - 2 * x - offset, 20)
+    note.box(x + offset, headerY + 6, w - 2 * x - offset, 20)
     func place(_ index: Int, _ v: NSControl, _ left: CGFloat, _ b: CGFloat, _ width: CGFloat) {
       let size: CGFloat = min(116, max(56, ceil(labels[index].intrinsicContentSize.width) + 7))
       labels[index].box(left, b + 4, size, 19)
       let d: CGFloat = v is NSPopUpButton ? 3 : 0
       v.box(left + size - d, b - d / 2, width - size + 2 * d, 26 + d)
     }
-    place(2, comment, x, top - 30, w - 2 * x)
+    if comment.superview === body { place(2, comment, x, headerY - 30, w - 2 * x) }
+    let top = headerY + (comment.superview === body ? 0 : 30)
     place(0, format, x, top - 67, width)
     place(1, nextID, y, top - 67, width)
     place(5, average, z, top - 67, width)

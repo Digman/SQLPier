@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use tiny_http::{Header, Method, Response, Server};
@@ -109,9 +112,9 @@ fn forward(buf: &[u8], client: Uuid) -> Value {
     };
     match request(json!({"op":"mcp","request":r,"bridge":client.to_string()})) {
         Ok(mut v) if v["ok"] == true => v["data"].take(),
-        _ => {
-            json!({"jsonrpc":"2.0","id":r["id"],"error":{"code":-32603,"message":"Local service unavailable"}})
-        }
+        _ if r.get("id").is_none() && r.get("method").is_some() => Value::Null,
+        _ => json!({"jsonrpc":"2.0","id":r["id"],"error":{"code":-32603,
+            "message":"SQLPier service unavailable. Open SQLPier or start sqlpier serve."}}),
     }
 }
 pub fn stdio() -> Result<()> {
@@ -230,13 +233,48 @@ pub fn http(port: u16) -> Result<()> {
 pub(crate) struct Ticket {
     id: Uuid,
     client: Uuid,
-    job: Arc<Job>,
+    pub(crate) job: Arc<Job>,
     action: String,
     created: Instant,
-    revoked: std::sync::atomic::AtomicBool,
+    revoked: AtomicBool,
     failure: std::sync::OnceLock<Problem>,
     returned: std::sync::OnceLock<u64>,
 }
+impl Ticket {
+    /// 只能按登记的工具分类，不能靠 SQL 前缀或调用方提供的参数推断。
+    fn fixed_read(&self) -> bool {
+        matches!(
+            self.action.as_str(),
+            "list_databases"
+                | "list_tables"
+                | "search_schema"
+                | "search_columns"
+                | "describe_table"
+                | "show_create_table"
+                | "list_indexes"
+                | "list_foreign_keys"
+                | "compare_schema"
+                | "sample_table"
+        )
+    }
+
+    pub(crate) fn fixed_client(&self) -> Option<Uuid> {
+        (self.fixed_read() && !self.client.is_nil()).then_some(self.client)
+    }
+
+    /// 采样可能执行视图中的函数。空定义也可能表示对象不可见，不能把它当作成功回执。
+    pub(crate) fn reusable_result(&self, value: &Value) -> bool {
+        value["sets"] == 1
+            && value["truncated"] == false
+            && value["rows"].is_array()
+            && match self.action.as_str() {
+                "sample_table" => false,
+                "describe_table" | "show_create_table" | "compare_schema" => value["count"] != 0,
+                _ => true,
+            }
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     stopping: bool,
@@ -282,7 +320,7 @@ impl Activity {
             .iter()
             .find(|t| {
                 t.id == token
-                    && !t.revoked.load(std::sync::atomic::Ordering::Acquire)
+                    && !t.revoked.load(Ordering::Acquire)
                     && t.client == client
                     && t.job.profile == id
                     && t.action == "start_query"
@@ -290,11 +328,14 @@ impl Activity {
             .cloned()
             .ok_or(Problem::Task)?;
         if stop {
-            ticket.job.stop().map_err(|_| Problem::Failed)?;
+            // Timeout, revocation and repeated requests share one control connection.
+            if !ticket.job.cancel.swap(true, Ordering::AcqRel) {
+                ticket.job.stop().map_err(|_| Problem::Failed)?;
+            }
             return Ok(json!({"stopRequested":true}));
         }
         let mut data = ticket.job.store.lock().unwrap();
-        if ticket.job.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if ticket.job.cancel.load(Ordering::Acquire) {
             return Err(Problem::Interrupted);
         }
         if data.error.is_some() {
@@ -305,20 +346,36 @@ impl Activity {
         }
         let mut rows = data.all().map_err(|_| Problem::Failed)?;
         mask(&mut rows);
-        if ticket.revoked.load(std::sync::atomic::Ordering::Acquire) {
+        if ticket.revoked.load(Ordering::Acquire) {
             return Err(Problem::NotShared);
         }
         Ok(rows)
     }
     pub fn list(&self, owner: Option<(Uuid, &str)>) -> Value {
         let queue = self.0.lock().unwrap();
-        let rows:Vec<_>=queue.items.iter().filter(|t|!t.revoked.load(std::sync::atomic::Ordering::Acquire)).filter(|t|owner.is_none_or(|(client,id)|client==t.client && t.job.profile==id)).map(|t|{
-            let data=t.job.store.lock().unwrap();
-            let mut item=json!({"action":t.action,"connection":t.job.profile,"client":t.client.to_string()[..8].to_owned(),"age":t.created.elapsed().as_secs(),"done":data.finished,"count":t.returned.get().copied().unwrap_or(data.total as u64),"error":data.error.is_some()});
-            if owner.is_some() && t.action=="start_query"{item["task"]=json!(t.id.to_string())}
-            item
-        }).collect();
-        json!(rows)
+        let rows = queue
+            .items
+            .iter()
+            .filter(|t| !t.revoked.load(Ordering::Acquire))
+            .filter(|t| owner.is_none_or(|(client, id)| client == t.client && t.job.profile == id))
+            .map(|t| {
+                let data = t.job.store.lock().unwrap();
+                let mut item = json!({
+                    "action": t.action,
+                    "connection": t.job.profile,
+                    "client": &t.client.to_string()[..8],
+                    "age": t.created.elapsed().as_secs(),
+                    "done": data.finished,
+                    "count": t.returned.get().copied().unwrap_or(data.total as u64),
+                    "error": data.error.is_some()
+                });
+                if owner.is_some() && t.action == "start_query" {
+                    item["task"] = json!(t.id.to_string());
+                }
+                item
+            })
+            .collect();
+        Value::Array(rows)
     }
     pub fn begin_shutdown(&self) -> Result<()> {
         let mut q = self.0.lock().unwrap();
@@ -326,8 +383,26 @@ impl Activity {
         q.stopping = true;
         Ok(())
     }
+    pub(crate) fn pending_jobs(&self) -> Vec<Arc<Job>> {
+        let queue = self.0.lock().unwrap();
+        queue
+            .items
+            .iter()
+            .filter(|ticket| !ticket.job.store.lock().unwrap().finished)
+            .map(|ticket| ticket.job.clone())
+            .collect()
+    }
+    /// 换临时密码不会改变授权版本。阻止旧凭据对应的固定读取继续发送或返回数据，
+    /// 不撤销共享、不删除已有后台查询，也不使用旧密码另开控制连接。
+    pub(crate) fn credentials_changed(&self, id: &str) {
+        for ticket in &self.0.lock().unwrap().items {
+            if ticket.job.profile == id && ticket.fixed_read() {
+                ticket.job.cancel_with_expired_credentials();
+            }
+        }
+    }
+
     pub fn revoke(&self, id: &str) {
-        use std::sync::atomic::Ordering;
         let targets: Vec<_> = self
             .0
             .lock()
@@ -338,23 +413,26 @@ impl Activity {
                 if t.job.profile != id || t.revoked.swap(true, Ordering::AcqRel) {
                     return false;
                 }
-                t.job.cancel.store(true, Ordering::Release);
-                !t.job.store.lock().unwrap().finished
+                !t.job.cancel.swap(true, Ordering::AcqRel) && !t.job.store.lock().unwrap().finished
             })
             .cloned()
             .collect();
         // Keep a strong reference during cancellation. Shutdown must include
         // driver cleanup, but the profile and activity locks must not wait for I/O.
         for ticket in targets {
-            std::thread::spawn(move || {
-                let _ = ticket.job.stop();
-            });
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = ticket.job.stop();
+                })
+                .is_err()
+            {
+                crate::service::diagnostic(c"mcp.revoke: thread unavailable");
+            }
         }
     }
     pub fn reap(&self) {
         self.0.lock().unwrap().items.retain(|t| {
-            (!t.revoked.load(std::sync::atomic::Ordering::Acquire)
-                && t.created.elapsed().as_secs() < 300)
+            (!t.revoked.load(Ordering::Acquire) && t.created.elapsed().as_secs() < 300)
                 || !Self::idle(t)
         });
     }

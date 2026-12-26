@@ -26,7 +26,12 @@ while IFS= read -r -d '' source; do
 done < <(find macOS -type f -name '*.swift' -print0)
 nice -n 12 xcrun swiftc -typecheck -swift-version 5 -D SQLPIER_UI_TESTS "${swift_sources[@]}"
 nice -n 12 swift test -c release --jobs 3
-for suite in integration lifecycle transport interruptions connection_library mcp_tools; do
+suites=(
+    integration lifecycle transport interruptions connection_library
+    mcp_tools mcp_pool desktop_channel logical_pages catalog schema_metadata
+    quick_connections workspace_connections
+)
+for suite in "${suites[@]}"; do
     nice -n 12 python3 "tests/$suite.py"
 done
 printf '%s\n' 'Command-line checks passed. App windows and external databases were not used.'

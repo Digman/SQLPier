@@ -1,5 +1,20 @@
 import Foundation
 
+extension String {
+  /// 文件签名由文件入口消费。字段、分块和后续记录开头的 U+FEFF 属于数据。
+  init?<Bytes: Collection>(exactBytes bytes: Bytes, encoding: Encoding = .utf8) where Bytes.Element == UInt8 {
+    if encoding == .utf8 {
+      self.init(decoding: bytes, as: UTF8.self)
+      guard utf8.elementsEqual(bytes) else { return nil }
+    } else {
+      if encoding == .utf16LittleEndian || encoding == .utf16BigEndian {
+        guard bytes.count.isMultiple(of: 2) else { return nil }
+      }
+      self.init(bytes: bytes, encoding: encoding)
+    }
+  }
+}
+
 /// Internal tag retained by sort and filter. A literal "base64:…" string is
 /// ordinary text unless the helper marked the cell in this particular page.
 struct BinaryCell: CustomStringConvertible {
@@ -65,7 +80,7 @@ enum FieldValue: Equatable, Codable {
   var readable: String? {
     switch self {
     case .text(let value): return value
-    case .binary(let data), .encodedText(let data): return String(data: data, encoding: .utf8)
+    case .binary(let data), .encodedText(let data): return String(exactBytes: data)
     case .number(let n): return n.description
     case .null: return nil
     }
@@ -74,15 +89,22 @@ enum FieldValue: Equatable, Codable {
   func literal(lite: Bool) -> String {
     switch self {
     case .null: return "NULL"
+    case .number(.real(let number)) where !number.isFinite:
+      // 不将非有限值的显示文本当作 SQL 标识符或数字字面量。
+      return Self.textLiteral(String(number), lite: lite)
     case .number(let n): return n.description
     case .encodedText(let bytes): return "CAST(X'" + FieldCodec.hex(bytes) + "' AS TEXT)"
     case .binary(let bytes): return "X'" + FieldCodec.hex(bytes) + "'"
-    case .text(let value):
-      if lite && value.contains("\0") {
-        return "CAST(X'" + FieldCodec.hex(Data(value.utf8)) + "' AS TEXT)"
-      }
-      return SQL.literal(value, lite: lite)
+    case .text(let value): return Self.textLiteral(value, lite: lite)
     }
+  }
+
+  private static func textLiteral(_ value: String, lite: Bool) -> String {
+    if value.utf8.contains(0) || (!lite && value.utf8.contains(92)) {
+      let hex = FieldCodec.hex(Data(value.utf8))
+      return lite ? "CAST(X'\(hex)' AS TEXT)" : "CONVERT(X'\(hex)' USING utf8mb4)"
+    }
+    return "'" + value.replacingOccurrences(of: "'", with: "''", options: .literal) + "'"
   }
 
   var byteCount: Int {
@@ -129,6 +151,7 @@ enum FieldValue: Equatable, Codable {
   func literalSize(lite: Bool) -> Int {
     switch self {
     case .null: return 4
+    case .number(.real(let number)) where !number.isFinite: return byteCount + 2
     case .number: return byteCount
     case .binary: return 3 + 2 * byteCount
     case .encodedText: return "CAST(X'' AS TEXT)".utf8.count + 2 * byteCount
@@ -212,7 +235,7 @@ struct FieldEdit {
   var inlineLimit = Int.max
 
   var conditions: [(String, FieldValue)] {
-    keys.contains(where: { $0.0 == column }) ? keys : keys + [(column, original)]
+    keys.contains(where: { SQL.sameName($0.0, column) }) ? keys : keys + [(column, original)]
   }
   private var start: String { "UPDATE \(target)\nSET \(SQL.ident(column)) = " }
   private var clause: String { "\nWHERE " }
@@ -355,6 +378,51 @@ enum FieldCodec {
     return String(decoding: output, as: UTF8.self)
   }
 
+  /// 只解码一层可显示的 Unicode 转义，保留 JSON 引号、反斜杠和不可见控制符的原文。
+  static func decodeUnicode(_ text: String) -> String {
+    guard text.utf8.contains(92) else { return text }
+    let bytes = Array(text.utf8)
+    func unit(at start: Int) -> UInt16? {
+      guard start + 6 <= bytes.count, bytes[start] == 92, bytes[start + 1] == 117 else { return nil }
+      var value: UInt16 = 0
+      for byte in bytes[(start + 2)..<(start + 6)] {
+        let digit: UInt8
+        switch byte {
+        case 48...57: digit = byte - 48
+        case 65...70: digit = byte - 55
+        case 97...102: digit = byte - 87
+        default: return nil
+        }
+        value = (value << 4) | UInt16(digit)
+      }
+      return value
+    }
+
+    var output = [UInt8]()
+    var start = 0, i = 0
+    while i < bytes.count {
+      guard bytes[i] == 92 else { i += 1; continue }
+      // 连续两个反斜杠表示字面量，第二个不能再次作为转义起点。
+      guard let first = unit(at: i) else { i += 2; continue }
+      let offset = i
+      i += 6
+      var code = UInt32(first)
+      if UTF16.isLeadSurrogate(first), let last = unit(at: i), UTF16.isTrailSurrogate(last) {
+        code = CFStringGetLongCharacterForSurrogatePair(first, last)
+        i += 6
+      }
+      guard let scalar = Unicode.Scalar(code), scalar != "\"", scalar != "\\",
+        !scalar.properties.isBidiControl, scalar.properties.generalCategory != .control,
+        code != 0x2028, code != 0x2029, code != 0xFEFF else { continue }
+      output += bytes[start..<offset]
+      output += scalar.utf8
+      start = i
+    }
+    guard start > 0 else { return text }
+    output += bytes[start...]
+    return String(decoding: output, as: UTF8.self)
+  }
+
   static func timestamp(_ text: String) -> String? {
     guard var number = Double(text), number.isFinite, abs(number) < 1e15 else { return nil }
     if abs(number) > 1e11 { number /= 1000 }
@@ -364,15 +432,67 @@ enum FieldCodec {
   }
 
   static func load(_ url: URL, asBinary: Bool) throws -> FieldValue {
-    let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-    guard metadata.isRegularFile == true else { throw PierError(L("field.fileType")) }
-    guard (metadata.fileSize ?? 0) <= fileLimit else { throw PierError(L("field.limit")) }
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-    let data = try handle.read(upToCount: fileLimit + 1) ?? Data()
-    guard data.count <= fileLimit else { throw PierError(L("field.limit")) }
+    let data = try TransferFile(url).smallData(maxBytes: fileLimit, sizeError: "field.limit")
     if asBinary { return .binary(data) }
-    guard let value = String(data: data, encoding: .utf8) else { throw PierError(L("field.utf8")) }
+    guard let value = String(exactBytes: data) else { throw PierError(L("field.utf8")) }
     return .text(value)
+  }
+}
+/// Unix values are ambiguous with IDs. Infer them only for time-like column names.
+/// The field editor's explicit conversion remains available for all other names.
+struct CellTimestamp {
+  let milliseconds: Bool
+  let local: String
+  let utc: String?
+
+  init?(_ raw: String, column: String, zone: TimeZone, now: Date = Date()) {
+    guard raw.utf8.count <= 14 else { return nil }
+    let digits = raw.first == "-" ? raw.dropFirst() : raw[...]
+    let count = digits.utf8.count
+    guard count == 10 || count == 13, digits.first != "0",
+      digits.utf8.allSatisfy({ (48...57).contains($0) }),
+      let value = Int64(raw), Self.matches(column)
+    else { return nil }
+    milliseconds = count == 13
+    let date = Date(timeIntervalSince1970: Double(value) / (milliseconds ? 1000 : 1))
+    guard abs(date.timeIntervalSince(now)) < 100 * 365.25 * 86400 else { return nil }
+
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.dateFormat = milliseconds ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
+    formatter.timeZone = zone
+    let offset = zone.secondsFromGMT(for: date)
+    local = formatter.string(from: date) + "  " + Self.offset(offset)
+    if offset == 0 {
+      utc = nil
+    } else {
+      formatter.timeZone = TimeZone(secondsFromGMT: 0)
+      utc = formatter.string(from: date) + "  UTC"
+    }
+  }
+
+  static func offset(_ seconds: Int) -> String {
+    guard seconds != 0 else { return "UTC" }
+    return (seconds < 0 ? "UTC-" : "UTC+")
+      + String(format: "%02d:%02d", abs(seconds) / 3600, abs(seconds) / 60 % 60)
+  }
+
+  private static func matches(_ column: String) -> Bool {
+    var name = column.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let suffix = ["_milliseconds", "_seconds", "_ms", "_sec", "_s", "Millis", "Ms"]
+      .first(where: { name.hasSuffix($0) }) {
+      name.removeLast(suffix.count)
+    }
+    if ["Time", "Timestamp", "At", "Epoch", "时间", "时间戳"].contains(where: name.hasSuffix) {
+      return true
+    }
+    let token = name.lowercased().split { !$0.isLetter && !$0.isNumber }.last
+    switch token {
+    case "time", "timestamp", "epoch", "ts", "at", "ctime", "mtime", "atime", "utime",
+      "createtime", "updatetime", "createdat", "updatedat", "deletedat", "unixtime":
+      return true
+    default: return false
+    }
   }
 }

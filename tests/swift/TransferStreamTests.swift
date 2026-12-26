@@ -1,0 +1,385 @@
+import XCTest
+@testable import SQLPier
+
+final class TransferStreamTests: XCTestCase {
+  private var files = [URL]()
+  override func tearDownWithError() throws {
+    for file in files { try FileManager.default.removeItem(at: file) }
+    files.removeAll()
+  }
+
+  private func source(_ data: Data) throws -> TransferFile {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try data.write(to: file, options: .withoutOverwriting)
+    files.append(file)
+    return try TransferFile(file)
+  }
+
+  func testEncodingAndMultilineAcrossRefills() throws {
+    let sample = "id,name\r\n1,\"雪人 ☃️\r\nfish\"\r\n2,\\N\r\n3,\"\\N\""
+    let data = Data([255, 254]) + sample.data(using: .utf16LittleEndian)!
+    let file = try source(data)
+    let token = Progress(totalUnitCount: -1)
+    let reader = try TransferLines(file, encoding: .auto, progress: token, chunk: 5)
+    var lines = ""
+    while let next = try reader.next() { lines.append(next) }
+    XCTAssertEqual(lines, sample)
+    XCTAssertEqual(reader.offset, Int64(data.count))
+    let parts = try DelimitedStream(file, options: .init(), progress: token)
+    let a = try XCTUnwrap(parts.next(limit: 1))
+    let b = try XCTUnwrap(parts.next(limit: 2))
+    XCTAssertEqual(a.names, ["id","name"])
+    XCTAssertEqual(a.rows, [["1","雪人 ☃️\r\nfish"]])
+    XCTAssertEqual(b.names, a.names)
+    XCTAssertEqual(b.rows, [["2",nil],["3","\\N"]])
+    XCTAssertNil(try parts.next())
+    token.cancel()
+    XCTAssertThrowsError(try parts.next())
+  }
+
+  func testFileSignatureIsNotStrippedFromDataRecords() throws {
+    let marker = "\u{feff}"
+    let bytes = Data((marker + "id,value\n1,ok\n" + marker + "\\N,x\n2,\"a\n" + marker + "b\"").utf8)
+    let expected = try DelimitedImport(data: bytes, options: .init())
+    let stream = try DelimitedStream(try source(bytes), options: .init(), progress: .init(totalUnitCount: -1))
+    let input = try XCTUnwrap(stream.next())
+    XCTAssertEqual(input.names, ["id", "value"])
+    XCTAssertEqual(input.rows, [["1", "ok"], [marker + "\\N", "x"], ["2", "a\n" + marker + "b"]])
+    XCTAssertEqual(input.rows, expected.rows)
+  }
+
+  func testTruncatedUTF16IsNotACompleteFileOrStatement() throws {
+    for (encoding, bom) in [(String.Encoding.utf16LittleEndian, Data([255, 254])),
+                            (.utf16BigEndian, Data([254, 255]))] {
+      let bytes = try bom + XCTUnwrap("SELECT 42".data(using: encoding)) + Data([65])
+      let file = try source(bytes)
+      XCTAssertThrowsError(try FileEncoding.auto.decode(bytes))
+      XCTAssertThrowsError(try SQLDocument.open(file.url))
+      let script = try ScriptStream(file, encoding: .auto, lite: true, progress: .init(totalUnitCount: -1))
+      XCTAssertThrowsError(try script.next())
+    }
+  }
+
+  func testBoundedFileReadKeepsTheSelectedIdentity() throws {
+    let data = Data("SELECT 1".utf8)
+    let file = try source(data)
+    XCTAssertEqual(try file.smallData(maxBytes: data.count), data)
+    XCTAssertThrowsError(try file.smallData(maxBytes: data.count - 1))
+    try Data("SELECT 2".utf8).write(to: file.url, options: .atomic)
+    XCTAssertThrowsError(try file.smallData())
+    XCTAssertTrue(try source(Data()).smallData().isEmpty)
+  }
+
+  func testLargeInputDoesNotLoadIntoPreviewAndDetectsEdits() throws {
+    let line = "7," + String(repeating: "x", count: 2048) + "\n"
+    let file = try source(Data(("id,name\n" + String(repeating: line, count: 2400)).utf8))
+    XCTAssertThrowsError(try file.smallData())
+    let reader = try DelimitedStream(file, options: .init(), progress: .init(totalUnitCount: -1))
+    let first = try XCTUnwrap(reader.next())
+    XCTAssertEqual(first.rows.count, 200)
+    XCTAssertLessThan(reader.lines.offset, file.size / 2)
+    let handle = try FileHandle(forWritingTo: file.url)
+    try handle.truncate(atOffset: 1)
+    try handle.close()
+    XCTAssertThrowsError(try reader.lines.checkFile())
+    XCTAssertThrowsError(try file.open())
+  }
+
+  func testScriptDelimiterAndTriggerSurviveBoundaries() throws {
+    let long = String(repeating: "q", count: 33000)
+    let query = "DELIMITER $$\nCREATE PROCEDURE p() BEGIN\nSELECT 'x;$$';\nSELECT '\(long)';\nEND$$\nDELIMITER ;\nSELECT 1; SELECT 2"
+    let stream = try ScriptStream(try source(Data(query.utf8)), encoding: .auto, lite: false,
+      progress: .init(totalUnitCount: -1))
+    let procedure = try XCTUnwrap(stream.next())
+    XCTAssertEqual(procedure.first, 2)
+    XCTAssertEqual(procedure.last, 5)
+    XCTAssertTrue(procedure.sql.hasSuffix("END;"))
+    XCTAssertTrue(procedure.sql.contains("SELECT 'x;$$';"))
+    XCTAssertEqual(try stream.next()?.sql, "SELECT 1;")
+    XCTAssertEqual(try stream.next()?.sql, "SELECT 2")
+    XCTAssertNil(try stream.next())
+    let sql = "CREATE TRIGGER tr AFTER INSERT ON x BEGIN UPDATE x SET v=1; UPDATE y SET v=2; END;\nSELECT 'a;b';"
+    let sqlite = try ScriptStream(try source(Data(sql.utf8)), encoding: .auto, lite: true,
+      progress: .init(totalUnitCount: -1))
+    XCTAssertTrue(try XCTUnwrap(sqlite.next()).sql.hasSuffix("END;"))
+    XCTAssertEqual(try sqlite.next()?.sql, "SELECT 'a;b';")
+    XCTAssertNil(try sqlite.next())
+    XCTAssertEqual(TransferJob.selectedDatabase("USE app;"), "app")
+    XCTAssertEqual(TransferJob.selectedDatabase("-- database\nUSE /* target */ app; # yes"), "app")
+    XCTAssertNil(TransferJob.selectedDatabase("USEFUL DATABASE;"))
+    XCTAssertNil(TransferJob.selectedDatabase("USE db; DROP TABLE x"))
+  }
+
+  func testAmbiguousStreamIsNotDeliveredAsOneStatement() throws {
+    let sql = #"SELECT 'path\'; SELECT 2;"#
+    let stream = try ScriptStream(try source(Data(sql.utf8)), encoding: .auto, lite: false,
+      progress: .init(totalUnitCount: -1))
+    XCTAssertThrowsError(try stream.next())
+  }
+
+  func testProgressFollowsStatementBoundariesInsteadOfReadAhead() throws {
+    let prefix = "-- 注释\r\nSELECT '🌊';"
+    let sql = prefix + " SELECT 2;\nSELECT 3;"
+    for encoding in [String.Encoding.utf8, .utf16LittleEndian, .utf16BigEndian] {
+      let bom: [UInt8] = encoding == .utf8 ? [] : encoding == .utf16LittleEndian ? [255, 254] : [254, 255]
+      let data = Data(bom) + (try XCTUnwrap(sql.data(using: encoding)))
+      let stream = try ScriptStream(try source(data), encoding: .auto, lite: false,
+        progress: .init(totalUnitCount: -1))
+      let first = try XCTUnwrap(stream.next())
+      let second = try XCTUnwrap(stream.next())
+      let third = try XCTUnwrap(stream.next())
+      XCTAssertEqual(first.offset, Int64(bom.count + prefix.lengthOfBytes(using: encoding)))
+      XCTAssertLessThan(first.offset, second.offset)
+      XCTAssertLessThan(second.offset, third.offset)
+      XCTAssertEqual(third.offset, Int64(data.count))
+    }
+  }
+
+  func testMissingReceiptNeverResendsSQL() throws {
+    let file = try source(Data("SELECT 1; SELECT 2;".utf8))
+    let stream = TransferSource(script: file, encoding: .auto, lite: false)
+    var sent: [String] = []
+    var reads = 0
+    let job = TransferJob(stream, profile: ["id":"test","revision":1], database: "db") { frame, reply in
+      sent.append(frame.str("op"))
+      switch frame.str("op") {
+      case "start":
+        XCTAssertEqual(frame.str("sql"), "SELECT 1;")
+        reply(.failure(PierError("unavailable")))
+      case "receipt":
+        reads += 1
+        if reads == 1 { reply(.failure(PierError("unavailable"))) }
+        else { reply(.success(["job":"a", "lease":"lease"])) }
+      case "page": reply(.success(["done":true, "sets":1, "affected":0, "error":NSNull()]))
+      case "release", "close": reply(.success(true))
+      default: XCTFail("unexpected operation")
+      }
+    }
+    let ready = expectation(description: "preview")
+    job.onChange = { if job.phase == .ready { ready.fulfill() } }
+    job.prepare()
+    wait(for: [ready], timeout: 5)
+    job.start()
+    XCTAssertEqual(job.phase, .missing)
+    job.start()
+    XCTAssertEqual(sent, ["start","receipt"])
+    var stopped = false
+    let end = expectation(description: "stop between statements")
+    job.onChange = {
+      if job.phase == .preparing && !stopped { stopped = true; job.stop() }
+      if job.phase == .finished { end.fulfill() }
+    }
+    job.check()
+    wait(for: [end], timeout: 5)
+    job.onChange = nil
+    XCTAssertEqual(sent, ["start","receipt","receipt","page","release","close"])
+    XCTAssertEqual(job.completed, 1)
+    XCTAssertEqual(job.phase, .finished)
+    XCTAssertTrue(job.cancelled)
+    XCTAssertTrue(job.sessionClosed)
+  }
+
+  func testScriptNeedsACloseReceiptBeforeReportingSessionClosed() throws {
+    for accepted in [false, true] {
+      let file = try source(Data("SELECT 1;".utf8))
+      let stream = TransferSource(script: file, encoding: .auto, lite: false)
+      var sent = [String]()
+      let job = TransferJob(stream, profile: ["id": "test", "revision": 1], database: "db") { frame, reply in
+        sent.append(frame.str("op"))
+        switch frame.str("op") {
+        case "start" where accepted: reply(.success(["job": "a", "lease": "held"]))
+        case "page": reply(.success(["done": true, "sets": 1, "affected": 0, "error": NSNull()]))
+        case "release": reply(.success(true))
+        case "start", "receipt", "close": reply(.failure(PierError("offline")))
+        default: XCTFail("unexpected operation")
+        }
+      }
+      let ready = expectation(description: "ready"), end = expectation(description: "stopped")
+      job.onChange = {
+        if job.phase == .ready { ready.fulfill() }
+        if job.phase == .finished { end.fulfill() }
+      }
+      job.prepare()
+      wait(for: [ready], timeout: 5)
+      job.start()
+      if !accepted { job.abandon() }
+      wait(for: [end], timeout: 5)
+      job.onChange = nil
+      XCTAssertEqual(sent, accepted ? ["start", "page", "release", "close"] : ["start", "receipt"])
+      XCTAssertFalse(job.sessionClosed)
+      XCTAssertEqual(job.failure, L(accepted ? "dataRun.cleanup" : "dataRun.unknown"))
+    }
+  }
+
+  func testRecoveredReceiptStopsBeforeNextScriptStatement() throws {
+    let file = try source(Data("SELECT 1; SELECT 2;".utf8))
+    let stream = TransferSource(script: file, encoding: .utf8, lite: false)
+    var statements = [String](), reads = 0
+    let job = TransferJob(stream, profile: ["id": "test"], database: "db") { frame, reply in
+      switch frame.str("op") {
+      case "start":
+        statements.append(frame.str("sql"))
+        reply(.success(["job": "job-\(statements.count)", "lease": "lease"]))
+      case "page":
+        reads += 1
+        if reads == 1 { reply(.failure(PierError("offline"))) }
+        else { reply(.success(["done": true, "sets": 1, "affected": 0, "error": NSNull()])) }
+      case "release", "close": reply(.success(true))
+      default: XCTFail("unexpected operation")
+      }
+    }
+    let preview = expectation(description: "preview"), recovered = expectation(description: "recovered")
+    let end = expectation(description: "finished")
+    job.onChange = {
+      if job.phase == .ready && statements.isEmpty { preview.fulfill() }
+      if job.phase == .ready && !statements.isEmpty { recovered.fulfill() }
+    }
+    job.prepare()
+    wait(for: [preview], timeout: 5)
+    job.start()
+    XCTAssertEqual(job.phase, .missing)
+    job.check()
+    wait(for: [recovered], timeout: 5)
+    XCTAssertEqual(statements, ["SELECT 1;"])
+    XCTAssertEqual(job.completed, 1)
+    XCTAssertEqual(job.batch?.sql, "SELECT 2;")
+    job.onChange = { if job.phase == .finished { end.fulfill() } }
+    job.start()
+    wait(for: [end], timeout: 5)
+    job.onChange = nil
+    XCTAssertEqual(statements, ["SELECT 1;", "SELECT 2;"])
+  }
+
+  func testImportReceiptNeverWritesOrCommitsOnCheck() throws {
+    let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""]]
+    let columns = try DelimitedImport.schema(fields, lite: false).columns
+    let shape = TableShape(database: "db", table: "t", lite: false, view: false)
+    let target = ImportTarget(shape: shape, columns: columns, mapping: [0], policy: .insert)
+    let data = Data("id\n1".utf8)
+    let input = try DelimitedImport(data: data, options: .init())
+    // lost == 0：正常在途停止仍等待当前批次提交，与回读后的暂停状态分开验证。
+    for (lost, stop) in [(0, true), (1, false), (2, false), (2, true), (3, false)] {
+      let source = TransferSource(file: try source(data), target: target, input: input, stream: nil)
+      var statements = [String](), closed = 0, dropped = false
+      var pendingWrite: (() -> Void)?
+      let job = TransferJob(source, profile: ["id": "test"], database: "db") { request, reply in
+        switch request.str("op") {
+        case "start":
+          statements.append(request.str("sql"))
+          reply(.success(["job": String(statements.count), "lease": "live"]))
+        case "page":
+          if statements.count == lost && !dropped {
+            dropped = true
+            reply(.failure(PierError("offline")))
+            return
+          }
+          let metadata = statements.last == shape.editFieldsSQL
+          let writing = statements.last?.hasPrefix("INSERT") == true
+          let page: Object = ["done": true, "sets": 1, "error": NSNull(), "affected": writing ? 1 : 0,
+            "transactionActive": writing, "autoCommit": false, "manualCommit": true,
+            "pages": metadata ? 1 : 0, "rows": metadata ? fields : []]
+          if lost == 0 && writing { pendingWrite = { reply(.success(page)) } }
+          else { reply(.success(page)) }
+        case "release": reply(.success(true))
+        case "close":
+          XCTAssertEqual(request.str("lease"), "live")
+          closed += 1
+          reply(.success(true))
+        default: XCTFail("unexpected request")
+        }
+      }
+      let ready = expectation(description: "preview"), end = expectation(description: "closed")
+      job.onChange = { if job.phase == .ready { ready.fulfill() } }
+      job.prepare()
+      wait(for: [ready], timeout: 5)
+      job.onChange = { if job.phase == .finished { end.fulfill() } }
+      job.start()
+      if lost == 0 {
+        let complete = try XCTUnwrap(pendingWrite)
+        job.stop()
+        XCTAssertEqual(closed, 0)
+        complete()
+      } else {
+        XCTAssertEqual(job.phase, .missing)
+        job.check()
+        XCTAssertEqual(statements.count, lost)
+        if lost < 3 {
+          XCTAssertTrue(job.paused)
+          XCTAssertEqual(job.awaitingCommit, lost == 2)
+          XCTAssertEqual(job.completed, 0)
+          if stop { job.stop() } else { job.start() }
+        }
+      }
+      wait(for: [end], timeout: 5)
+      job.onChange = nil
+      let committed = stop && lost == 2 ? 0 : 1
+      XCTAssertEqual(job.cancelled, stop)
+      XCTAssertEqual(statements.filter { $0.hasPrefix("INSERT") }.count, 1)
+      XCTAssertEqual(statements.filter { $0 == "COMMIT" }.count, committed)
+      XCTAssertEqual(job.completed, committed)
+      XCTAssertEqual(job.affected, job.completed)
+      XCTAssertEqual(closed, 1)
+      XCTAssertNil(job.failure)
+    }
+  }
+
+  func testRecoveredCommitDoesNotAuthorizeTheNextBatch() throws {
+    let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""]]
+    let target = ImportTarget(shape: TableShape(database: "db", table: "t", lite: false, view: false),
+      columns: try DelimitedImport.schema(fields, lite: false).columns, mapping: [0], policy: .insert)
+    let data = Data(("id\n" + (1...201).map(String.init).joined(separator: "\n")).utf8)
+    let input = try DelimitedImport(data: data, options: .init())
+    for legacy in [false, true] {
+      let source = TransferSource(file: try source(data), target: target, input: input, stream: nil)
+      var sql = "", writes = 0, commits = 0, dropped = false
+      let job = TransferJob(source, profile: ["id": "test"], database: "db") { frame, reply in
+        switch frame.str("op") {
+        case "start":
+          sql = frame.str("sql")
+          if sql.hasPrefix("INSERT") { writes += 1 }
+          if sql == "COMMIT" { commits += 1 }
+          reply(.success(["job": frame.str("requestID"), "lease": "lease"]))
+        case "page":
+          let insert = sql.hasPrefix("INSERT")
+          if insert && !dropped { dropped = true; reply(.failure(PierError("offline"))); return }
+          var page: Object = ["done": true, "error": NSNull(), "sets": 1, "manualCommit": true,
+            "affected": insert ? 200 : 0]
+          if sql == target.shape.editFieldsSQL { page["pages"] = 1; page["rows"] = fields }
+          if !legacy { page["transactionActive"] = insert; page["autoCommit"] = false }
+          reply(.success(page))
+        case "release", "close": reply(.success(true))
+        default: XCTFail("unexpected request")
+        }
+      }
+      let ready = expectation(description: "first batch"), next = expectation(description: "next batch")
+      job.onChange = { if job.phase == .ready { ready.fulfill() } }
+      job.prepare()
+      wait(for: [ready], timeout: 5)
+      job.onChange = nil
+      job.start()
+      job.check()
+      XCTAssertTrue(job.awaitingCommit)
+      XCTAssertEqual(commits, 0)
+      job.onChange = { if job.paused || job.phase == .finished { next.fulfill() } }
+      job.start()
+      wait(for: [next], timeout: 5)
+      job.onChange = nil
+      XCTAssertTrue(job.paused)
+      XCTAssertEqual(writes, 1)
+      XCTAssertEqual(commits, 1)
+      XCTAssertEqual(job.completed, 200)
+      XCTAssertEqual(job.batch?.first, 201)
+      job.stop()
+      XCTAssertEqual(job.phase, .finished)
+    }
+  }
+
+  func testReadOnlyAndSampleNeverSendWrites() throws {
+    for profile: Object in [["id":"readonly", "readonly":true], ["id":"demo"]] {
+      let stream = TransferSource(script: try source(Data("SELECT 1".utf8)), encoding: .auto, lite: profile.lite)
+      let job = TransferJob(stream, profile: profile, database: "db") { _, _ in XCTFail("sent") }
+      XCTAssertFalse(job.canExecute)
+      job.start()
+    }
+  }
+}

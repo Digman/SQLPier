@@ -15,8 +15,8 @@ enum QueryOrigin {
     return values
   }
 
-  /// This hint is only for the close sheet. It never decides whether SQL
-  /// can run. An earlier transaction stays pending across later reads.
+  /// 仅用于关闭提示和信息缓存失效，不决定 SQL 是否允许执行。
+  /// 后续读取不清除先前事务的待确认状态。
   func mayChangeSession(_ sql: String, readOnly: Bool, lite: Bool) -> Bool {
     guard !readOnly, self != .reader else { return false }
     guard self == .editor else { return true }
@@ -25,8 +25,7 @@ enum QueryOrigin {
 }
 
 extension SQLScript {
-  /// Close-sheet hint only. Ignore quoted names, values and ordinary comments
-  /// when looking for a mutating CTE or an executing EXPLAIN.
+  /// 判断 CTE 写入和实际执行的 EXPLAIN 时，跳过引号内文本和普通注释。
   fileprivate var ordinaryQueryBatch: Bool {
     var index = 0
     for statement in statements {

@@ -25,7 +25,7 @@ final class ResultRead {
     }
     stop.isBordered = true
     stop.bezelStyle = .rounded
-    stop.keyEquivalent = "\u{1b}"
+    stop.useLocalKey("\u{1b}")
     DialogActions(width: panel.contentLayoutRect.width, centerY: 39).trailing([(stop, 99)])
     panel.isReleasedWhenClosed = false
     panel.contentView?.add(bar, text, stop)

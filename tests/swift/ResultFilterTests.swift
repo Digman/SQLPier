@@ -23,6 +23,33 @@ final class ResultFilterTests: XCTestCase {
     ]
   }
 
+  func testReadAllAdvancesByPublishedPrefixAndStopsOnCancellation() throws {
+    let cached = ResultFilter.Snapshot(source: source, names: ["x"], pages: 1001, count: 1001,
+      lite: false, typed: true, truncated: false)
+    var requests = 0
+    let fetch: ResultFilter.Fetch = { _, pages, _ in
+      requests += 1
+      XCTAssertLessThanOrEqual(pages.count, 250)
+      return pages.prefix(80).map { i in
+        ["page": i, "pages": 1001, "count": 1001, "sets": 2, "error": NSNull(), "done": true,
+         "truncated": false, "columns": ["x"], "rows": [[String(i)]], "binaryCells": [[Int]]()]
+      }
+    }
+    var seen = [Int]()
+    try cached.readAll(progress: token, fetch: fetch) { index, rows, _ in
+      seen.append(index)
+      XCTAssertEqual(rows[0][0] as? String, String(index))
+    }
+    XCTAssertEqual(seen, Array(0...1000))
+    XCTAssertEqual(requests, 17)
+    let cancelled = token
+    XCTAssertThrowsError(try cached.readAll(progress: cancelled, fetch: fetch) { index, _, _ in
+      XCTAssertEqual(index, 0)
+      cancelled.cancel()
+    }) { XCTAssertTrue($0 is CancellationError) }
+    XCTAssertEqual(requests, 18)
+  }
+
   func testScanFromPageSevenRepaginatesEveryHitAndRestoresTypedValues() throws {
     var visited = [Int]()
     let read: ResultFilter.Fetch = { origin, indices, _ in

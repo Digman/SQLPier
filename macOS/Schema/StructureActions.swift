@@ -35,33 +35,13 @@ extension TableShape {
     return found.count == 1 ? found[0] : nil
   }
 
-  /// Source and destination are zero-based positions in the final list. The
-  /// DDL and field list must have identical names in the same byte order.
-  func moveColumn(_ source: Int, to destination: Int, names: [String], ddl: String) throws -> String
-  {
-    guard !lite, !view, source != destination, names.indices.contains(source),
-      names.indices.contains(destination),
-      Set(names.map { Data($0.utf8) }).count == names.count
-    else { throw PierError(L("structure.changed")) }
-    let lines = ddl.components(separatedBy: .newlines).map {
-      $0.trimmingCharacters(in: .whitespaces)
-    }
+  func matchesColumns(_ names: [String], ddl: String) -> Bool {
+    let lines = ddl.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
     guard let first = lines.first, first.hasPrefix("CREATE TABLE "), first.hasSuffix("("),
-      lines.count >= names.count + 2, !lines[names.count + 1].hasPrefix("`"),
-      names.indices.allSatisfy({ i in
-        !names[i].isEmpty && lines[i + 1].utf8.starts(with: (SQL.ident(names[i]) + " ").utf8)
-      }),
-      let definition = columnDefinition(names[source], ddl: ddl)
-    else { throw PierError(L("structure.noDefinition")) }
-    let position: String
-    if destination == 0 {
-      position = " FIRST"
-    } else {
-      let previous = source < destination ? destination : destination - 1
-      position = " AFTER " + SQL.ident(names[previous])
+      lines.count >= names.count + 2, !lines[names.count + 1].hasPrefix("`") else { return false }
+    return names.indices.allSatisfy { i in
+      !names[i].isEmpty && lines[i + 1].utf8.starts(with: (SQL.ident(names[i]) + " ").utf8)
     }
-    return
-      "ALTER TABLE \(target)\n  MODIFY COLUMN \(SQL.ident(names[source])) \(definition)\(position);"
   }
 }
 
@@ -140,8 +120,8 @@ extension Structure {
     guard let ws = workspace, ws.owner?.active === ws, attached,
       ws.profile.num("revision") == profileRevision, SQL.sameName(ws.database, shape.database)
     else { return false }
-    return writable && ready && !shape.lite && !ddl.isEmpty && !loadingFields && !hasInlineChanges
-      && panel.contentView === root && selected != nil
+    return (panel.surface == nil || ws.activeTool === panel) && writable && ready && !shape.lite && !ddl.isEmpty && !loadingFields && !hasInlineChanges
+      && panel.toolContent === root && selected != nil
   }
 
   var canChangeIndex: Bool {
@@ -150,42 +130,43 @@ extension Structure {
   }
 
   func selectionChanged() {
+    guard page != 4 else { return }
     close.title = L(hasInlineChanges && draftCheck != nil ? "ui.cancel" : "ui.close")
-    let canMove = canDesign && page == 0
+    close.refreshLocalHint()
+    let canMove = acceptsInlineInput && !shape.lite && draftCheck == nil
     let index = grid.table.selectedRow
     moveUp.isEnabled = canMove && index > 0
     moveDown.isEnabled = canMove && index >= 0 && index + 1 < columns.count
     let mutable =
-      ready && writable && selected != nil && !loadingFields && (page != 1 || canChangeIndex)
+      ready && !ddl.isEmpty && writable && selected != nil && !loadingFields && (page != 1 || canChangeIndex)
     rename.isEnabled = mutable && (page != 0 || acceptsInlineInput)
     drop.isEnabled = mutable && !hasInlineChanges
-    revertColumn.isEnabled = inlineColumns?.changed(index) == true && draftCheck == nil
+    revertColumn.isEnabled = inlineColumns?.changed(sourceRow(index)) == true && draftCheck == nil
     revertColumns.isEnabled = hasInlineChanges && draftCheck == nil
-    saveColumns.isEnabled = hasInlineChanges && draftCheck == nil
-    edit.isEnabled = mutable && canDesign && page <= 1
+    saveColumns.isEnabled = hasInlineChanges && inlineSQLValid && draftCheck == nil
+    showColumnSQL.isEnabled = hasInlineChanges && draftCheck == nil
+    edit.isEnabled = page == 3 ? ready && selected != nil : mutable && canDesign && page <= 1
   }
 
   func moveSelected(_ offset: Int) {
     let source = grid.table.selectedRow
     let destination = source + offset
-    guard canDesign, page == 0, columns.indices.contains(source),
-      columns.indices.contains(destination)
-    else { return }
+    guard acceptsInlineInput, !shape.lite, draftCheck == nil, let batch = inlineColumns,
+      batch.order.indices.contains(source), batch.order.indices.contains(destination) else { return }
+    activeCell?.finish(cancel: false)
     do {
-      let sql = try shape.moveColumn(source, to: destination, names: columns, ddl: ddl)
-      recheckDefinition { owner in
-        guard owner.grid.table.selectedRow == source, owner.canDesign else { return }
-        owner.saveStructure(sql)
-      }
+      try batch.move(from: source, to: destination)
+      refreshFieldOrder(select: destination)
+      inlineChanged()
     } catch { describe(error.localizedDescription, error: true) }
   }
 
   /// Read-only verification. A late reply cannot restore a dismissed editor,
   /// change the selected row, or act on a different connection.
-  func recheckDefinition(_ finished: @escaping (Structure) -> Void) {
+  func recheckDefinition(baseline: String? = nil, _ finished: @escaping (Structure) -> Void) {
     guard draftCheck == nil, !panel.submitting else { return }
     guard let ws = workspace, attached, destination.matches, writable, ready,
-      !ddl.isEmpty, let content = panel.contentView
+      !ddl.isEmpty, let content = panel.toolContent
     else {
       showWriteError(L(ddl.isEmpty ? "structure.recheckFailed" : "structure.changed"))
       return
@@ -194,7 +175,7 @@ extension Structure {
     draftCheck = token
     if hasInlineChanges { selectionChanged() }
     let version = revision
-    let captured = ddl
+    let captured = baseline ?? ddl
     let hint = columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
     hint.stringValue = L("structure.recheck")
     hint.textColor = Design.muted
@@ -203,8 +184,8 @@ extension Structure {
       guard let self, let ws, self.draftCheck == token else { return }
       self.draftCheck = nil
       if self.hasInlineChanges { self.selectionChanged() }
-      guard self.panel.contentView === content, self.revision == version,
-        self.workspace === ws, self.attached, self.destination.matches,
+      guard self.panel.toolContent === content, self.revision == version,
+        self.workspace === ws, self.attached, self.destination.matches, self.panel.canSubmit(in: ws),
         SQL.sameName(ws.database, self.shape.database), self.writable,
         self.profileRevision == ws.profile.num("revision")
       else { self.showWriteError(L("structure.changed")); return }
@@ -225,12 +206,13 @@ extension Structure {
 
   private func positionMenu(_ menu: NSMenu, source: Int) {
     let positions = menu.group("structure.moveTo")
-    let choices = [L("column.first")] + columns.indices.filter { $0 != source }.map {
-      L("column.after", ["name": columns[$0]])
+    let choices = [L("column.first")] + columns.indices.filter { $0 != source }.map { line in
+      let id = sourceRow(line)
+      return L("column.after", ["name": inlineColumns?.value(id, .name) ?? columns[id]])
     }
     for (index, title) in choices.enumerated() {
       let item = CommandItem(title) { [weak self] in
-        guard let self, self.page == 0, self.canDesign,
+        guard let self, self.page == 0, self.acceptsInlineInput, self.draftCheck == nil,
           self.grid.table.selectedRow == source, source != index else { return }
         self.moveSelected(index - source)
       }
@@ -241,14 +223,14 @@ extension Structure {
   }
 
   func metadataMenu(row: Int, column: Int) -> NSMenu? {
-    guard ready, page < 4, panel.contentView === root else { return nil }
+    guard ready, page < 4, panel.toolContent === root else { return nil }
     let menu = NSMenu()
     let version = revision
     if grid.rows.indices.contains(row) {
       grid.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
       selectionChanged()
       if let name = selectionName {
-        let displayed = inlineColumns?.value(row, .name) ?? name
+        let displayed = inlineColumns?.value(sourceRow(row), .name) ?? name
         menu.entry("ctx.copyName", "doc.on.doc") { clipboard(displayed) }
         if page == 0, !shape.lite, let definition = shape.columnDefinition(name, ddl: ddl) {
           menu.entry(hasInlineChanges ? "inline.original" : "structure.copyColumn") {
@@ -265,14 +247,26 @@ extension Structure {
         }
       }
       menu.entry("grid.copyRow") { [weak self] in self?.grid.copy(.rows(false), column: nil) }
+      menu.items.last?.useHint("c", .command)
       menu.entry("grid.copyRowsHeader") { [weak self] in self?.grid.copy(.rows(true), column: nil) }
+      if page == 3, selectionName != nil {
+        menu.divide()
+        menu.entry("object.show", "doc.text") { [weak self] in self?.openTrigger(.source) }
+        if writable {
+          menu.entry("object.alter", "pencil") { [weak self] in self?.openTrigger(.alter) }
+          menu.entry("object.rename", "character.cursor.ibeam") { [weak self] in self?.openTrigger(.rename) }
+          menu.entry("object.addTrigger", "bolt") { [weak self] in self?.addField() }
+        }
+      }
       if writable && page <= 2 {
         menu.divide()
-        if let field = fieldAt(column), let batch = inlineColumns, batch.supports(row, field) {
-          menu.entry("inline.edit", "pencil", draftCheck == nil) { [weak self] in
-            self?.beginInline(row, field)
+        if let field = fieldAt(column), let batch = inlineColumns, batch.supports(sourceRow(row), field) {
+          if field != .name || rename.isHidden {
+            menu.entry("inline.edit", "pencil", draftCheck == nil) { [weak self] in
+              self?.beginInline(row, field)
+            }
           }
-          if batch.changed(row, field) {
+          if batch.changed(sourceRow(row), field) {
             menu.entry("inline.revertCell", "arrow.uturn.backward", draftCheck == nil) {
               [weak self] in
               self?.revertInline(row: row, field: field)
@@ -283,7 +277,7 @@ extension Structure {
           menu.entry("inline.revert", "", revertColumn.isEnabled) { [weak self] in
             self?.revertSelectedColumn()
           }
-          menu.entry("index.preview", "doc.text", saveColumns.isEnabled) { [weak self] in
+          menu.entry(sqlBox.isHidden ? "index.preview" : "inline.hideSQL", "doc.text", showColumnSQL.isEnabled) { [weak self] in
             self?.toggleColumnSQL()
           }
           menu.entry("tableChange.saveChanges", "checkmark", saveColumns.isEnabled) { [weak self] in
@@ -302,14 +296,14 @@ extension Structure {
           menu.entry("structure.rename", "", rename.isEnabled) { [weak self] in self?.renameField()
           }
         }
-        if page == 0 && !shape.lite && !hasInlineChanges {
+        if page == 0 && !shape.lite && acceptsInlineInput {
           menu.entry("structure.moveUp", "arrow.up", moveUp.isEnabled) { [weak self] in
             self?.moveSelected(-1)
           }
           menu.entry("structure.moveDown", "arrow.down", moveDown.isEnabled) { [weak self] in
             self?.moveSelected(1)
           }
-          if canDesign && columns.count > 1 { positionMenu(menu, source: row) }
+          if draftCheck == nil && columns.count > 1 { positionMenu(menu, source: row) }
         }
         if !drop.isHidden {
           menu.divide()
@@ -322,13 +316,13 @@ extension Structure {
     menu.entry(
       hasInlineChanges ? "inline.originalDDL" : "structure.copy", "doc.on.doc", !ddl.isEmpty
     ) { [weak self] in self?.copyDDL() }
-    menu.entry("ui.refresh", "arrow.clockwise", !hasInlineChanges) { [weak self] in self?.refresh()
-    }
+    menu.entry(Shortcuts.refreshView, "arrow.clockwise", canRefreshView) { [weak self] in self?.refreshView() }
     let selected = grid.table.selectedRow
     menu.requireTarget { [weak self] in
       guard let self, let ws = self.workspace else { return false }
-      return ws.owner?.active === ws && self.attached
-        && self.panel.contentView === self.root
+      return ws.owner?.active === ws && self.attached && ws.current === self.destination.tab
+        && (self.panel.surface == nil || ws.activeTool === self.panel)
+        && self.panel.toolContent === self.root
         && self.revision == version && self.ready && self.grid.table.selectedRow == selected
         && ws.profile.num("revision") == self.profileRevision
         && SQL.sameName(ws.database, self.shape.database)

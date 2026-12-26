@@ -2,24 +2,33 @@ import AppKit
 
 /// Hosts a native field editor in the actual table cell. The table remains
 /// responsible for scrolling, column resizing, selection and context menus.
-final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
+final class InlineColumnCell: InlineFieldCell, NSComboBoxDelegate {
   private weak var inspector: Structure?
   private let column: InlineColumns.Field
   private let row: Int
-  private let input = InlineTextField()
+  private let input: NSTextField
+  private let line: Int
+  private var originalType: InlineColumns.TypeDraft?
   private var checkbox: NSButton?
   private var original: String?
   private var modified = false
 
-  init(_ owner: Structure, _ row: Int, _ column: InlineColumns.Field, title: String) {
+  init(_ owner: Structure, _ row: Int, _ column: InlineColumns.Field, title: String, editable: Bool) {
     self.inspector = owner
-    self.row = row
+    self.line = row
+    self.row = owner.sourceRow(row)
     self.column = column
-    super.init(column == .nullable ? nil : input)
-    let description = L("inline.editHint", ["column": owner.columns[row], "property": title])
-    if column == .nullable {
+    if column == .type || column == .defaultValue {
+      let box = InlineTypePicker(frame: .zero)
+      box.configureField(type: owner.inlineColumns?.value(self.row, .type) ?? "", defaults: column == .defaultValue, lite: owner.shape.lite)
+      input = box
+    } else { input = InlineTextField() }
+    super.init(column.toggle ? nil : input)
+    let description = L("inline.editHint", ["column": owner.columns[self.row], "property": title])
+    if column.toggle {
       let button = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle))
       button.controlSize = .small
+      button.isEnabled = editable
       button.setAccessibilityLabel(description)
       button.font = TextRole.result.font
       button.refusesFirstResponder = false
@@ -66,9 +75,9 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     let display = batch.display(row, column)
     if let checkbox {
       checkbox.state = batch.value(row, column) == "YES" ? .on : .off
-      checkbox.title = display
+      checkbox.title = column == .nullable ? display : ""
     } else if original == nil {
-      input.stringValue = display
+      input.stringValue = column == .type ? FieldSpec(batch.value(row, .type)).base : display
       input.textColor = modified ? Design.accent : Design.text
     }
     toolTip =
@@ -85,9 +94,11 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
       present()
       return
     }
-    inspector.grid.table.selectRowIndexes([row], byExtendingSelection: false)
+    guard inspector.sourceRow(line) == row else { return }
+    inspector.grid.table.selectRowIndexes([line], byExtendingSelection: false)
     batch.set(row, column, checkbox?.state == .on ? "YES" : "NO")
     present()
+    if column != .nullable { inspector.reloadProperties(line, except: column) }
     inspector.inlineChanged()
   }
 
@@ -101,7 +112,8 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     }
     let text = batch.value(row, column)
     original = text
-    input.stringValue = text
+    originalType = batch.typeDraft(row)
+    input.stringValue = column == .type ? FieldSpec(text).base : text
     input.placeholderString = column == .defaultValue ? L("inline.empty") : nil
     input.isEditable = true
     input.isSelectable = true
@@ -109,7 +121,7 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     input.lineBreakMode = .byClipping
     input.cell?.isScrollable = true
     inspector.activeCell = self
-    inspector.close.keyEquivalent = ""
+    inspector.close.useLocalKey("")
     needsDisplay = true
     guard window.makeFirstResponder(input) else {
       finish(cancel: true)
@@ -119,14 +131,35 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     input.currentEditor()?.selectAll(nil)
     if column == .defaultValue { inspector.describe(L("inline.default")) }
     if column == .type {
-      let flags = batch.numericFlags(row)
+      let flags = batch.numericFlags(row).trimmingCharacters(in: .whitespaces)
       inspector.describe(flags.isEmpty ? L("design.typeHelp") : L("inline.flags", ["flags": flags]))
     }
   }
 
-  func controlTextDidChange(_ notification: Notification) {
-    guard let inspector, let batch = inspector.inlineColumns, original != nil else { return }
-    batch.set(row, column, input.stringValue)
+  func comboBoxSelectionDidChange(_ notification: Notification) {
+    guard original != nil, let box = notification.object as? NSComboBox,
+      let value = box.objectValueOfSelectedItem as? String else { return }
+    input.stringValue = column == .defaultValue && box.indexOfSelectedItem == 0 ? "" : value
+    updateDraft(selection: true)
+  }
+
+  func controlTextDidChange(_ notification: Notification) { updateDraft(selection: false) }
+
+  private func updateDraft(selection: Bool) {
+    guard let inspector, let batch = inspector.inlineColumns, original != nil,
+      inspector.activeCell === self, let originalType else { return }
+    if column == .type {
+      let next = FieldSpec.editType(input.stringValue, previous: originalType.type, selection: selection)
+      batch.editType(row, next, separateLength: originalType.separateLength)
+      if selection && !SQL.sameName(input.stringValue, next) { input.stringValue = next }
+      let table = inspector.grid.table
+      let index = table.column(withIdentifier: .init(String(InlineColumns.Field.length.index(lite: false))))
+      if index >= 0, let cell = table.view(atColumn: index, row: line, makeIfNecessary: false) as? InlineFieldCell {
+        cell.textField?.stringValue = FieldSpec(next).length
+      }
+    } else if column == .length {
+      batch.editLength(row, input.stringValue, from: originalType)
+    } else { batch.set(row, column, input.stringValue) }
     modified = batch.changed(row, column)
     inspector.inlineChanged()
     needsDisplay = true
@@ -138,10 +171,14 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
 
   func finish(cancel: Bool) {
     guard let old = original, let inspector, inspector.activeCell === self else { return }
-    let value = cancel ? old : input.stringValue
+    if cancel {
+      if column == .length || column == .type, let originalType {
+        inspector.inlineColumns?.editType(row, originalType.type, separateLength: originalType.separateLength)
+      } else { inspector.inlineColumns?.set(row, column, old) }
+    } else { updateDraft(selection: false) }
     original = nil
+    originalType = nil
     inspector.activeCell = nil
-    inspector.inlineColumns?.set(row, column, value)
     if input.currentEditor() != nil { _ = input.abortEditing() }
     input.isEditable = false
     input.isSelectable = false
@@ -149,8 +186,9 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     input.placeholderString = nil
     input.cell?.isScrollable = false
     input.lineBreakMode = .byTruncatingTail
-    inspector.close.keyEquivalent = "\u{1b}"
+    inspector.close.useLocalKey("\u{1b}")
     present()
+    if column == .type || column == .length { inspector.reloadProperties(line, except: column) }
     inspector.inlineChanged()
   }
 
@@ -165,8 +203,8 @@ final class InlineColumnCell: InlineFieldCell, NSTextFieldDelegate {
     default: return false
     }
     finish(cancel: action == #selector(NSResponder.cancelOperation(_:)))
-    inspector.panel.makeFirstResponder(inspector.grid.table)
-    if step != 0 { inspector.advanceInline(row: row, field: column, direction: step) }
+    inspector.panel.focus(inspector.grid.table)
+    if step != 0 { inspector.advanceInline(row: line, field: column, direction: step) }
     return true
   }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 
 @testable import SQLPier
@@ -216,6 +217,52 @@ final class DatabaseWorkflowTests: XCTestCase {
     XCTAssertEqual(events, ["complete"])
     XCTAssertEqual(closed, [false])
     XCTAssertEqual(frames.count, 3)
+  }
+
+  func testSQLiteCopyRedirectsOnlySelfReferences() throws {
+    let table = TableShape(database: "main", table: "node", lite: true, view: false)
+    let ddl = """
+      CREATE TABLE node (id INTEGER PRIMARY KEY, parent REFERENCES /* parent */ [NoDe](id),
+        a REFERENCES other(id), b REFERENCES node, c TEXT DEFAULT 'REFERENCES node',
+        "REFERENCES" TEXT, -- REFERENCES node
+        FOREIGN KEY (id) REFERENCES "node"(id) ON DELETE CASCADE)
+      """
+    let fields: Cells = [["id", "INTEGER", "NO", "PRI", NSNull(), "", ddl]]
+    for data in [false, true] {
+      let sql = try table.copyStatement(to: "new`node", data: data, fields: fields)
+      XCTAssertTrue(sql.contains("REFERENCES /* parent */ `new``node`(id)"))
+      XCTAssertTrue(sql.contains("REFERENCES other(id), b REFERENCES `new``node`,"))
+      XCTAssertTrue(sql.contains("DEFAULT 'REFERENCES node'"))
+      XCTAssertTrue(sql.contains("-- REFERENCES node\n"))
+      XCTAssertTrue(sql.contains("REFERENCES `new``node`(id) ON DELETE CASCADE"))
+    }
+    let unicode = TableShape(database: "main", table: "a'🌊", lite: true, view: false)
+    let quoted: Cells = [["id", "", "", "", NSNull(), "", "CREATE TABLE `a'🌊`(id REFERENCES 'a''🌊')"]]
+    XCTAssertTrue(try unicode.copyStatement(to: "b", data: false, fields: quoted).contains("REFERENCES `b`"))
+  }
+
+  func testSQLiteCopiedTreeIsIndependent() throws {
+    var db: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let ddl = "CREATE TABLE node(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES node(id) ON DELETE CASCADE)"
+    let fields: Cells = [
+      ["id", "INTEGER", "NO", "PRI", NSNull(), "", ddl],
+      ["parent", "INTEGER", "YES", "", NSNull(), "", NSNull()],
+    ]
+    let table = TableShape(database: "main", table: "node", lite: true, view: false)
+    let copy = try TableChange.copy(table, to: "tree", data: true, fields: fields)
+    func execute(_ sql: String, line: UInt = #line) {
+      let code = sqlite3_exec(db, sql, nil, nil, nil)
+      XCTAssertEqual(code, SQLITE_OK, String(cString: sqlite3_errmsg(db)), line: line)
+    }
+    execute("PRAGMA foreign_keys=ON; \(ddl); INSERT INTO node VALUES (1,NULL),(2,1);")
+    execute(copy.sql)
+    let before = sqlite3_total_changes(db)
+    execute("DELETE FROM node WHERE id=1;")
+    XCTAssertEqual(sqlite3_total_changes(db) - before, 2)
+    execute("DELETE FROM tree WHERE id=1;")
+    XCTAssertEqual(sqlite3_total_changes(db) - before, 4)
   }
 
   func testCopyStructureAndWritableColumns() throws {

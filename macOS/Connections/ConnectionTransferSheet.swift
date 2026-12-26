@@ -61,6 +61,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
   private var original: URL?
   private var working = false
   private var finished = false
+  private var verified = false
   private(set) var firstImported: String?
   let panel = NSPanel(
     contentRect: .init(x: 0, y: 0, width: 746, height: 504),
@@ -79,6 +80,8 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
   private let table = TransferTable()
   private lazy var scroll = scrollPane(table, horizontal: false)
   private let nothing = label(L("ui.empty_search"), InterfaceType.body)
+  private let updateExisting = NSButton(
+    checkboxWithTitle: L("transfer.updateOption"), target: nil, action: nil)
   private let credentials = NSButton(
     checkboxWithTitle: L("transfer.keychain"), target: nil, action: nil)
   private let note = label("", InterfaceType.caption)
@@ -106,7 +109,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     self.preview = preview
     selection = try TransferSelection(
       rows, layout: FavoriteFolders.decode(wire, collapsed: []), exporting: exporting,
-      ace: source.isAce)
+      ace: source.isAce, allowUpdates: preview.flag("profileUpdates"))
     super.init()
     panel.delegate = self
     panel.isReleasedWhenClosed = false
@@ -117,7 +120,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     panel.contentMinSize = .init(width: 660, height: 432)
     panel.contentView = root
     root.add(
-      header, detail, search, folderList, columns, scroll, nothing, credentials, note, summary,
+      header, detail, search, folderList, columns, scroll, nothing, credentials, updateExisting, note, summary,
       divider, submit, cancel, invert, skipped)
     header.stringValue = panel.title
     detail.textColor = Design.muted
@@ -133,7 +136,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
       source.isAce && dup == rows.count
       ? L("transfer.allExisting")
       : L(source.isAce ? "transfer.duplicateCount" : "transfer.duplicates", ["n": String(dup)])
-    detail.stringValue = description + (!exporting && dup > 0 ? "  ·  " + duplicateNote : "")
+    detail.stringValue = description + (!exporting && dup > 0 ? " · " + duplicateNote : "")
     detail.toolTip = detail.stringValue
     skipped.isHidden = source.skipped.isEmpty
     skipped.title = L("transfer.skipped", ["n": String(source.skipped.count)])
@@ -181,7 +184,12 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     scroll.drawsBackground = false
     nothing.alignment = .center
     nothing.textColor = Design.muted
-    if source.isAce { kindLabel.stringValue = L("transfer.status") }
+    updateExisting.isHidden = selection.editable.isEmpty
+    updateExisting.target = self
+    updateExisting.action = #selector(toggleUpdates)
+    updateExisting.font = InterfaceType.actionFont
+    updateExisting.toolTip = L("transfer.updateNote")
+    if source.isAce || !updateExisting.isHidden { kindLabel.stringValue = L("transfer.status") }
     credentials.isHidden = exporting || !source.isAce || rows.isEmpty
     credentials.target = self
     credentials.action = #selector(toggleCredentials)
@@ -194,12 +202,12 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     note.toolTip = note.stringValue
     summary.textColor = Design.accent
     submit.title = L(exporting ? "transfer.save" : "transfer.add")
-    submit.keyEquivalent = "\r"
+    submit.useLocalKey("\r")
     submit.target = self
     submit.action = #selector(confirm)
     cancel.target = self
     cancel.action = #selector(close)
-    cancel.keyEquivalent = "\u{1b}"
+    cancel.useLocalKey("\u{1b}")
     for b in [cancel, submit] {
       b.bezelStyle = .rounded
       b.font = InterfaceType.actionFont
@@ -227,7 +235,10 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     dbLabel.box(13 + floor(inner * 0.43), 6, inner * 0.21 - 8, 17)
     folderLabel.box(13 + floor(inner * 0.64), 6, inner * 0.36 - 102, 17)
     kindLabel.box(w - 109, 6, 85, 17)
-    let bottom: CGFloat = credentials.isHidden ? 87 : 111
+    var bottom: CGFloat = 87
+    if !credentials.isHidden { bottom += 28 }
+    if !updateExisting.isHidden { bottom += 28 }
+    updateExisting.box(inset, bottom - 32, w - 40, 25)
     scroll.box(13, bottom, inner, h - 141 - bottom)
     nothing.box(inset, floor(scroll.frame.midY) - 9, w - 40, 18)
     table.sizeLastColumnToFit()
@@ -261,6 +272,9 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     cell.boxButton.isEnabled = !working && !cell.boxButton.isHidden
     cell.boxButton.state = selection.chosen.contains(idx) ? .on : .off
     cell.titleLabel.stringValue = item.str("name")
+    if selection.updating.contains(idx), !SQL.sameName(item.str("updateName"), item.str("name")) {
+      cell.titleLabel.stringValue = item.str("updateName") + " → " + item.str("name")
+    }
     cell.address.stringValue =
       local ? item.str("sqlite") : "\(item.str("user"))@\(item.str("host")):\(item.num("port"))"
     let dbs = item["databases"] as? [String] ?? []
@@ -274,9 +288,13 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     let kind =
       local ? "SQLite" : item.flag("tls") ? "TLS" : !item.str("ssh").isEmpty ? "SSH" : "TCP"
     let status: String
-    if copied.contains(idx) {
+    if finished && !verified && selection.chosen.contains(idx) {
+      status = L("transfer.unverified")
+    } else if selection.updating.contains(idx) {
+      status = L(verified && selection.chosen.contains(idx) ? "transfer.updated" : "transfer.update")
+    } else if copied.contains(idx) {
       status = L("transfer.saved")
-    } else if finished && !copied.isEmpty && selection.chosen.contains(idx) {
+    } else if verified && selection.chosen.contains(idx) {
       status = L(duplicate ? "transfer.notSynced" : "transfer.imported")
     } else if duplicate && source.isAce {
       switch item.str("passwordState") {
@@ -299,14 +317,15 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
     }
     cell.stateLabel.stringValue = status
     cell.stateLabel.textColor =
-      selection.syncable.contains(idx) && !finished
+      (selection.syncable.contains(idx) || selection.updating.contains(idx)) && !finished
       ? Design.accent : duplicate ? (source.isAce ? Design.muted : .systemOrange) : Design.glyph
     cell.toolTip = [
       cell.titleLabel.stringValue, cell.address.stringValue, cell.database.stringValue,
       cell.folder.stringValue, kind, item.str("ssh"), item.str("ca"),
       profileLabel(item.str("environment")), status == kind ? "" : status,
+      selection.updating.contains(idx) ? changedLabels(idx) : "",
     ]
-    .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    .filter { !$0.isEmpty }.joined(separator: " · ")
     return cell
   }
 
@@ -332,6 +351,23 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
   @objc private func check(_ sender: NSButton) {
     guard !working, !finished else { return }
     selection.toggle(sender.tag)
+    redraw()
+  }
+
+  private func changedLabels(_ index: Int) -> String {
+    let row = selection.rows[index]
+    return (row["updateFields"] as? [String] ?? []).map { key in
+      switch key {
+      case "mode": return L("transfer.updateMode") + " · " + row.str("mode")
+      case "folder": return L("transfer.folder")
+      default: return L("ui.name")
+      }
+    }.joined(separator: ", ")
+  }
+
+  @objc private func toggleUpdates() {
+    guard !working, !finished else { return }
+    selection.setUpdateMode(updateExisting.state == .on)
     redraw()
   }
 
@@ -370,6 +406,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
   }
 
   private func redraw() {
+    defer { submit.refreshLocalHint(); cancel.refreshLocalHint() }
     let count = selection.chosen.count
     let available = selection.selectableVisible
     let checked = available.filter { selection.chosen.contains($0) }.count
@@ -400,6 +437,7 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
       if (!capable || !possible) && selection.rows.allSatisfy({ $0.flag("duplicate") }) {
         submit.isHidden = true
         cancel.title = L("ui.close")
+        cancel.refreshLocalHint()
       }
       let updates = selection.syncCount
       if updates > 0 || (count == 0 && existing > 0) {
@@ -430,6 +468,23 @@ final class ConnectionTransferSheet: NSObject, NSWindowDelegate, NSTableViewDele
         note.stringValue = L(source.isInstalledAce ? "transfer.importNote" : "transfer.verifyLocal")
       }
       note.toolTip = note.stringValue
+    }
+    updateExisting.isEnabled = search.isEnabled
+    if !updateExisting.isHidden && !finished {
+      if !selection.editExisting && credentials.isHidden {
+        note.stringValue = L("transfer.importNote")
+        submit.title = L("transfer.add")
+      }
+      if selection.editExisting {
+        let hasNew = selection.rows.contains { !$0.flag("duplicate") }
+        if !hasNew { credentials.isEnabled = false }
+        submit.title = L(count > selection.updateCount ? "transfer.apply" : "transfer.update")
+        note.stringValue = L("transfer.updateNote")
+      }
+      note.toolTip = note.stringValue
+      submit.isHidden = false
+      cancel.title = L("ui.cancel")
+      cancel.refreshLocalHint()
     }
     skipped.isEnabled = !working
     layout()
@@ -467,13 +522,34 @@ extension ConnectionTransferSheet {
       return
     }
     let selection = self.selection
-    if !source.isAce && selection.chosen.contains(where: { selection.rows[$0].flag("duplicate") }),
+    if selection.updateCount > 0 {
+      let lines = selection.chosen.intersection(selection.updating).sorted().map { index in
+        let item = selection.rows[index]
+        let folder = selection.paths[index].isEmpty ? L("folder.root") : selection.paths[index].joined(separator: " / ")
+        return item.str("updateName") + " → " + item.str("name") + " · " + folder + " · " + changedLabels(index)
+      }
+      let table = NSTextView()
+      let area = scrollPane(table)
+      area.box(0, 0, 562, min(235, max(72, CGFloat(lines.count) * 24 + 20)))
+      table.isEditable = false
+      table.isRichText = false
+      table.font = InterfaceType.actionFont
+      table.isVerticallyResizable = true
+      table.autoresizingMask = .width
+      table.textContainer?.widthTracksTextView = true
+      table.textContainerInset = NSSize(width: 8, height: 8)
+      table.string = lines.joined(separator: "\n")
+      table.scrollToBeginningOfDocument(nil)
+      guard FormDialog(L("transfer.reviewUpdates", ["n": String(lines.count)]), L("transfer.updateNote"),
+        confirm: submit.title, content: area, symbol: "arrow.triangle.2.circlepath").run() else { return }
+    }
+    if !source.isAce && !selection.editExisting && selection.chosen.contains(where: { selection.rows[$0].flag("duplicate") }),
       !alert(L("transfer.keepDuplicates"), L("transfer.keepNote"), confirm: submit.title)
     {
       return
     }
     let matches = credentials.state == .on && credentials.isEnabled ? self.matches : [:]
-    if selection.chosen.contains(where: { matches[$0] != nil }),
+    if selection.chosen.contains(where: { matches[$0] != nil && !selection.updating.contains($0) }),
       !alert(L("transfer.keychain"), L("transfer.keychainHint"), confirm: submit.title)
     {
       return
@@ -492,7 +568,7 @@ extension ConnectionTransferSheet {
         do {
           let batch = try result.get()
           if batch.missing > 0 {
-            if batch.sync.isEmpty && batch.indices.isEmpty {
+            if batch.sync.isEmpty && batch.indices.isEmpty && batch.updates.isEmpty {
               throw PierError(L("transfer.noPasswords"))
             }
             guard
@@ -520,6 +596,7 @@ extension ConnectionTransferSheet {
   private func apply(_ batch: TransferBatch) {
     let indices = batch.indices
     let sync = batch.sync
+    let updatedIDs = batch.updates.map { $0.str("id") }
     let targetIDs = sync.map { $0.str("id") }
     let remembered = Set(batch.credentials.map { $0.num("index") })
     let selectedDuplicates =
@@ -531,6 +608,7 @@ extension ConnectionTransferSheet {
       "credentials": batch.credentials,
     ]
     if !sync.isEmpty { request["sync"] = sync }
+    if !batch.updates.isEmpty { request["updates"] = batch.updates }
     RPC.send(request) { [weak self] result in
       guard let self else { return }
       if case .failure(let e) = result, let error = e as? PierError, error.serverReply {
@@ -541,6 +619,9 @@ extension ConnectionTransferSheet {
         let ids = receipt["ids"] as? [String], Set(ids).count == indices.count,
         ids.count == indices.count,
         receipt.num("remembered") == remembered.count, receipt.num("imported") == ids.count,
+        receipt.num("updated") == updatedIDs.count,
+        (receipt["updatedIDs"] as? [String] ?? []) == updatedIDs,
+        Set(updatedIDs).count == updatedIDs.count, Set(updatedIDs).isDisjoint(with: ids + targetIDs),
         receipt.num("synced") == targetIDs.count,
         (receipt["syncedIDs"] as? [String] ?? []) == targetIDs,
         Set(targetIDs).count == targetIDs.count, Set(targetIDs).isDisjoint(with: ids)
@@ -594,7 +675,22 @@ extension ConnectionTransferSheet {
             return
           }
         }
-        if let first = ids.first ?? targetIDs.first {
+        var refreshed = [Object]()
+        for change in batch.updates {
+          let index = change.num("index"), id = change.str("id")
+          let expected = self.selection.rows[index]
+          guard let matching = byID[id], matching.count == 1, let actual = matching.first,
+            actual.num("viewRevision") == change.num("viewRevision") + 1,
+            TransferSelection.preserved(actual, against: expected),
+            SQL.sameName(actual.str("name"), expected.str("name")), actual.str("mode") == expected.str("mode"),
+            layout.ancestors(id).map({ normalized(layout.name($0)) }) == self.selection.paths[index].map(normalized)
+          else { self.uncertain(); return }
+          refreshed.append(actual)
+        }
+        for window in (NSApp.delegate as? App)?.windows ?? [] {
+          for row in refreshed { window.applyPresentation(row) }
+        }
+        if let first = ids.first ?? targetIDs.first ?? updatedIDs.first {
           self.firstImported = first
         } else {
           // A document of empty folders still has a meaningful destination.
@@ -611,7 +707,8 @@ extension ConnectionTransferSheet {
           self.firstImported = destination.id
         }
         self.working = false
-        if remembered.isEmpty {
+        self.verified = true
+        if remembered.isEmpty && updatedIDs.isEmpty {
           self.close()
         } else {
           self.finished = true
@@ -624,9 +721,15 @@ extension ConnectionTransferSheet {
               "sync": String(sync.count),
             ])
           self.cancel.title = L("ui.close")
-          self.cancel.keyEquivalent = "\r"
+          self.cancel.refreshLocalHint()
+          self.cancel.useLocalKey("\r")
           self.credentials.isHidden = true
-          self.note.stringValue = L("transfer.copied")
+          self.updateExisting.isHidden = true
+          if !updatedIDs.isEmpty {
+            self.summary.stringValue = L("transfer.changedResult",
+              ["new": String(ids.count), "updated": String(updatedIDs.count), "saved": String(remembered.count)])
+          }
+          self.note.stringValue = L(updatedIDs.isEmpty ? "transfer.copied" : "transfer.updateNote")
           self.note.toolTip = self.note.stringValue
           self.search.stringValue = ""
           self.folderList.selectItem(at: 0)
@@ -695,9 +798,14 @@ extension ConnectionTransferSheet {
   fileprivate func uncertain() {
     finished = true
     working = false
+    updateExisting.isHidden = true
+    credentials.isHidden = true
+    note.stringValue = L("ui.outcome_unknown_verify_state")
+    note.toolTip = note.stringValue
     summary.stringValue = L("transfer.unknown")
     summary.textColor = .systemOrange
     cancel.title = L("ui.close")
+    cancel.refreshLocalHint()
     redraw()
     notice(L("transfer.unknown"), L("ui.outcome_unknown_verify_state"))
   }
@@ -866,6 +974,32 @@ extension ConnectionTransferSheet {
       precondition(!done.credentials.isEnabled && done.cancel.title == L("ui.close"))
       done.close()
       wait { !owner.transferring && host.attachedSheet == nil }
+      var updates = many
+      var sampleRows = entries
+      sampleRows[0].merge(["duplicate": true, "updateID": "local", "updateName": "Old",
+        "updateRevision": 3, "updateAccessRevision": 2, "updateMCP": true,
+        "updateReadonly": false, "updateRemember": true, "updateViewRevision": 4, "updateFields": ["name"]]) { _, new in new }
+      updates["profileUpdates"] = true
+      updates["rows"] = sampleRows
+      let update = try! owner.presentTransfer(fixture, preview: updates, exporting: false, host: host)
+      precondition(!update.updateExisting.isHidden && update.updateExisting.isEnabled)
+      update.updateExisting.performClick(nil)
+      precondition(!update.selection.chosen.contains(0) && update.selection.canSelect(0))
+      update.toggle(0)
+      precondition(update.selection.updateCount == 1 && update.submit.isEnabled)
+      precondition(!update.credentials.frame.intersects(update.updateExisting.frame))
+      update.finished = true
+      let unknown = update.tableView(update.table, viewFor: nil, row: 0) as? TransferCell
+      precondition(unknown?.stateLabel.stringValue == L("transfer.unverified"))
+      update.verified = true
+      let verified = update.tableView(update.table, viewFor: nil, row: 0) as? TransferCell
+      precondition(verified?.stateLabel.stringValue == L("transfer.updated"))
+      update.verified = false
+      update.finished = false
+      update.updateExisting.performClick(nil)
+      precondition(!update.selection.chosen.contains(0))
+      update.close()
+      wait { !owner.transferring && host.attachedSheet == nil }
       many["passwordSync"] = false
       let legacy = try! owner.presentTransfer(portable, preview: many, exporting: false, host: host)
       precondition(
@@ -1010,6 +1144,13 @@ extension ConnectionTransferSheet {
         example.toolTip?.contains("list_connections") == true
           && !copy.frame.intersects(example.frame))
       app.snapshot(settings.root, "transfer-client", folder)
+      let test = actions.first { $0.title == L("mcpTest.startCheck") }!
+      test.performClick(nil)
+      wait { test.title == L("mcpTest.startCheck") }
+      let expected = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
+      let summary = L("mcpTest.summary", ["tools": String(expected.tools), "shared": String(expected.shared),
+        "ready": String(expected.ready), "locked": String(expected.locked)])
+      precondition(allViews(settings.root).contains { ($0 as? NSTextField)?.stringValue == summary })
       print("Connection transfer, selection, credential-free import and external edits OK")
     }
   }

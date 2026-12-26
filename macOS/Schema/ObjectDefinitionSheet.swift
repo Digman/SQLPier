@@ -12,6 +12,22 @@ extension Workspace {
     return item
   }
 
+  func chooseObject(_ kind: StoredObject.Kind, dropping: Bool) -> String? {
+    let title = L("object.target", ["kind": L(kind.key)])
+    let list: [Node]
+    if kind == .view { list = nodes.dropFirst().first?.children ?? [] }
+    else { list = nodes.first(where: { $0.kind == "category" && objectKind($0) == kind.rawValue })?.children ?? [] }
+    let picker = SchemaNamePicker(title, names: list.filter { $0.kind != "pending" }.map(\.title))
+    let fields = Form(410)
+    fields.row("", picker.control)
+    let caption = L(dropping ? "object.dropTitle" : "object.definition", ["kind": L(kind.key)])
+    let dialog = FormDialog(caption, database + " · " + title,
+      confirm: L(dropping ? "object.asDraft" : "ui.open"), content: fields,
+      symbol: dropping ? "trash" : "doc.text.magnifyingglass", defaultAction: true)
+    dialog.requireText([picker.control])
+    return dialog.run() ? picker.control.stringValue : nil
+  }
+
   func presentObject(_ kind: StoredObject.Kind, mode: ObjectDefinitionSheet.Mode) {
     let key =
       kind.rawValue
@@ -24,13 +40,7 @@ extension Workspace {
     else { return }
     let db = database
     let revision = refreshID
-    let item = selectedObject(kind)
-    let name: String?
-    if let item { name = item.title } else {
-      name = inputValue(L("object.definition", ["kind": L(kind.key)]), detail: db,
-        placeholder: L("object.target", ["kind": L(kind.key)]), action: L("ui.open"),
-        symbol: "doc.text.magnifyingglass")
-    }
+    let name = selectedObject(kind)?.title ?? chooseObject(kind, dropping: false)
     guard let name, current === origin, parent.attachedSheet == nil, revision == refreshID,
       SQL.sameName(db, database), owner?.active === self, window === parent
     else { return }
@@ -39,21 +49,36 @@ extension Workspace {
       return
     }
     let object = StoredObject(kind: kind, database: db, name: name, lite: profile.lite)
-    let info = ObjectDefinitionSheet(object, mode: mode, workspace: self, tab: origin, item: item)
-    origin.definitionSheet = info
-    info.present(on: parent)
+    showObject(object, mode: mode)
+  }
+
+  func showObject(_ object: StoredObject, mode: ObjectDefinitionSheet.Mode) {
+    guard let origin = current, let owner, owner.active === self, window?.attachedSheet == nil,
+      SQL.sameName(object.database, database), object.lite == profile.lite,
+      !origin.closedSession, !origin.sessionLost, !origin.missingReceipt, !origin.running,
+      mode == .source || !profile.flag("readonly"), mode != .rename || object.kind.canRename
+    else { return }
+    if let existing = owner.toolsOpen.first(where: {
+      guard $0.source === origin, let sheet = $0.controller as? ObjectDefinitionSheet else { return false }
+      return sheet.represents(object)
+    }), let sheet = existing.controller as? ObjectDefinitionSheet {
+      existing.displayTool()
+      sheet.show(mode)
+      return
+    }
+    let info = ObjectDefinitionSheet(object, mode: mode, workspace: self, tab: origin)
+    info.present(in: owner, tab: origin)
   }
 }
 
 final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
   enum Mode: Int { case source, alter, rename }
-  let panel = NSPanel(
+  let panel = ToolPanel(
     contentRect: NSRect(x: 0, y: 0, width: 770, height: 477),
     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
   private weak var workspace: Workspace?
   private weak var origin: QueryPane?
-  private let selection: Node?
-  private let refresh: Int, revision: Int, generation: Int
+  private let revision: Int
   private let id: String, object: StoredObject
   private let writable: Bool
   private var mode: Mode
@@ -61,6 +86,13 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
   private var reader: CatalogReader?
   private var closing = false
   private var afterClose: String?
+  private var edits: String?, initial: String?
+  var dirty: Bool { initial != nil && initial != (mode == .alter ? code.string : edits) }
+  var closeState: ToolCloseState {
+    if reader != nil || closing { return .busy }
+    guard dirty || !SQL.sameName(rename.stringValue, object.name) else { return .clean }
+    return .form([draftText, rename.stringValue])
+  }
   private let root = Panel(Design.canvas), header = Panel(Design.surface)
   private let footer = Panel(.windowBackgroundColor)
   private let title = label("", InterfaceType.panelTitle, .semibold),
@@ -79,25 +111,24 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
   private lazy var open = NSButton(
     title: L("object.openEditor"), target: self, action: #selector(openEditor))
 
-  init(_ object: StoredObject, mode: Mode, workspace: Workspace, tab: QueryPane, item: Node?) {
+  init(_ object: StoredObject, mode: Mode, workspace: Workspace, tab: QueryPane) {
     self.object = object
     self.mode = mode
     self.origin = tab
     self.workspace = workspace
-    self.selection = item
     self.id = workspace.profile.str("id")
     self.revision = workspace.profile.num("revision")
-    self.refresh = workspace.refreshID
-    self.generation = tab.generation
     self.writable = !workspace.profile.flag("readonly")
     super.init()
     panel.contentMinSize = NSSize(width: 590, height: 340)
     panel.title = object.title
+    panel.workTitle = object.name + " · " + L(object.kind.key)
+    panel.preferredSave = open
     panel.contentView = root
     title.stringValue = object.name
     title.toolTip = object.target
     detail.stringValue = [L(object.kind.key), workspace.profile.str("name"), object.database]
-      .joined(separator: "  ·  ")
+      .joined(separator: " · ")
     detail.toolTip = detail.stringValue
     detail.textColor = Design.muted
     let symbol: String
@@ -120,8 +151,9 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     modes.isEnabled = false
     modes.target = self
     modes.action = #selector(switchMode)
-    code.isRichText = false
+    code.configureLiteralInput()
     code.isEditable = false
+    code.allowsUndo = true
     code.isSelectable = true
     code.usesFindBar = true
     code.font = TextRole.sql.font
@@ -141,9 +173,8 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     spinner.isDisplayedWhenStopped = false
     header.edges = .minYEdge
     footer.edges = .maxYEdge
-    close.keyEquivalent = "\u{1b}"
-    open.keyEquivalent = "\r"
-    open.keyEquivalentModifierMask = [.command]
+    close.useLocalKey("\u{1b}")
+    open.useLocalKey("\r", .command)
     for button in [close, copy, open] { button.bezelStyle = .rounded }
     open.isEnabled = false
     copy.isEnabled = false
@@ -182,14 +213,31 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     status.box(left, 17, edge - left - DialogActions.gap, 21)
   }
 
-  private var matches: Bool {
-    guard let ws = workspace, let tab = origin, tab.definitionSheet === self,
-      ws.current === tab, ws.owner?.active === ws, ws.window === panel.sheetParent,
-      generation == tab.generation, revision == ws.profile.num("revision"),
-      id == ws.profile.str("id"), !writable || !ws.profile.flag("readonly"),
-      SQL.sameName(ws.database, object.database), refresh == ws.refreshID
+  func represents(_ candidate: StoredObject) -> Bool {
+    object.kind == candidate.kind && SQL.sameName(object.target, candidate.target)
+  }
+
+  func show(_ next: Mode) {
+    guard source != nil, !closing, mode != next else { return }
+    modes.selectedSegment = next.rawValue
+    switchMode()
+  }
+
+  /// A metadata response stays attached to the original object while another
+  /// page is visible. User commands additionally require the original session.
+  private var attached: Bool {
+    guard let ws = workspace, let tab = origin, panel.source === tab,
+      panel.host === ws.owner, tab.workspace === ws, !tab.closedSession,
+      ws.tabs.contains(where: { $0 === tab }), revision == ws.profile.num("revision"),
+      id == ws.profile.str("id"), !writable || !ws.profile.flag("readonly")
     else { return false }
-    return selection == nil || ws.selectedObject(object.kind) === selection
+    return SQL.sameName(tab.dbName, object.database)
+  }
+
+  private var matches: Bool {
+    guard attached, let ws = workspace, ws.current === origin, ws.owner?.active === ws,
+      SQL.sameName(ws.database, object.database) else { return false }
+    return panel.surface == nil || ws.activeTool === panel
   }
 
   private func setStatus(_ message: String, failure: Bool = false) {
@@ -198,10 +246,14 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     status.textColor = failure ? .systemRed : Design.muted
   }
 
-  func present(on parent: NSWindow) {
+  func present(in owner: MainWindow, tab: QueryPane) {
     guard let ws = workspace else { return }
-    parent.beginSheet(panel) { [weak self] _ in self?.didClose() }
-    let reader = ws.readerForCatalog(sql: object.readSQL, database: object.database)
+    panel.present(in: owner, for: tab, retaining: self, page: .object, cancel: { [weak self] in
+      self?.dismiss()
+    }) { [weak self] _ in self?.didClose() }
+    let reader: CatalogReader
+    do { reader = try ws.schemaReader(object.readSQL, database: object.database, from: tab) }
+    catch { fail(error); return }
     self.reader = reader
     spinner.startAnimation(nil)
     layout()
@@ -230,11 +282,11 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
       self.spinner.stopAnimation(nil)
       do {
         if let error { throw error }
-        guard self.matches else { throw PierError(L("object.stale")) }
+        guard self.attached else { throw PierError(L("object.stale")) }
         guard !invalid, reader.finalCount == 1 else { throw PierError(L("object.unavailable")) }
         self.source = try self.object.source(["columns": reader.headers, "rows": entries])
         self.modes.isEnabled = true
-        self.render(focus: true)
+        self.render(focus: self.matches)
       } catch { self.fail(error) }
     }
   }
@@ -251,6 +303,7 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
 
   @objc private func switchMode() {
     guard let next = Mode(rawValue: modes.selectedSegment) else { return }
+    if mode == .alter { edits = code.string }
     mode = next
     render(focus: true)
   }
@@ -263,11 +316,13 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     guard let source else { return }
     layout()
     open.title = L(mode == .source ? "object.openEditor" : "object.asDraft")
+    if panel.surface == nil { open.refreshLocalHint() }
+    else { panel.refreshSaveHint() }
     do {
       let text: String
       if mode == .source {
         text = source.text
-        let attributes = source.attributes.map { $0.0 + "  " + $0.1 }.joined(separator: "  ·  ")
+        let attributes = source.attributes.map { $0.0 + "  " + $0.1 }.joined(separator: " · ")
         setStatus(attributes.isEmpty ? L("object.noEffect") : attributes)
       } else {
         guard writable else { throw PierError(L("ui.read_only_connection")) }
@@ -275,7 +330,16 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
           from: source.text, rename: mode == .rename ? rename.stringValue : nil)
         setStatus(L("object.noEffect"))
       }
-      code.string = text
+      code.isEditable = mode == .alter && writable
+      if mode == .alter {
+        initial = text
+        code.string = edits ?? text
+        panel.draftSQL = { [weak self] in self?.draftText ?? "" }
+      } else {
+        code.string = text
+        if edits == nil { panel.draftSQL = nil }
+      }
+      code.undoManager?.removeAllActions(withTarget: code)
       code.highlight()
       code.scrollToBeginningOfDocument(nil)
       copy.isEnabled = true
@@ -288,13 +352,15 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
     }
     if focus {
       if mode == .rename {
-        panel.makeFirstResponder(rename)
+        panel.focus(rename)
         rename.selectText(nil)
       } else {
-        panel.makeFirstResponder(code)
+        panel.focus(code)
       }
     }
   }
+
+  private var draftText: String { mode == .alter ? code.string : edits ?? "" }
 
   @objc private func copyDefinition() {
     guard matches, !code.string.isEmpty, copy.isEnabled else {
@@ -314,14 +380,26 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
         try mode == .source
         ? object.editorSource(source.text)
         : object.draft(from: source.text, rename: mode == .rename ? rename.stringValue : nil)
-      guard mode == .source || SQL.sameName(draft, code.string) else {
+      guard mode != .rename || SQL.sameName(draft, code.string) else {
         throw PierError(L("object.stale"))
       }
-      afterClose = draft
+      if mode == .alter {
+        guard initial == draft, !code.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw PierError(L("object.cannotEdit")) }
+        afterClose = code.string
+      } else {
+        guard mayDiscard() else { return }
+        afterClose = draft
+      }
       end()
     } catch { setStatus(error.localizedDescription, failure: true) }
   }
+  private func mayDiscard() -> Bool {
+    !dirty || alert(L("work.discardObject"), confirm: L("field.remove"))
+  }
+
   @objc private func dismiss() {
+    guard !closing, mayDiscard() else { return }
     guard let reader else {
       end()
       return
@@ -333,16 +411,13 @@ final class ObjectDefinitionSheet: NSObject, NSTextFieldDelegate {
   }
 
   private func end() {
-    panel.sheetParent?.endSheet(panel)
+    panel.finishTool(afterClose == nil ? .cancel : .OK)
   }
   private func didClose() {
-    guard let tab = origin, tab.definitionSheet === self else { return }
-    tab.definitionSheet = nil
-    guard let text = afterClose, let ws = workspace, ws.owner?.active === ws, ws.current === tab,
-      tab.generation == generation, ws.refreshID == refresh, id == ws.profile.str("id"),
+    guard let tab = origin, let text = afterClose, let ws = workspace, ws.owner?.active === ws,
+      ws.current === tab, tab.workspace === ws, !tab.closedSession, id == ws.profile.str("id"),
       ws.profile.num("revision") == revision, SQL.sameName(ws.database, object.database),
-      !writable || !ws.profile.flag("readonly"),
-      selection == nil || ws.selectedObject(object.kind) === selection
+      !writable || !ws.profile.flag("readonly")
     else { return }
     ws.draft(text)
   }

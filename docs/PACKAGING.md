@@ -2,13 +2,13 @@
 
 ## 校验下载
 
-从 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 ZIP 和 SHA-256 文件，将两个文件放在同一目录。在该目录打开终端，按实际版本替换文件名。
+从 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 ZIP 或 DMG 和对应的 SHA-256 文件，将两个文件放在同一目录。在该目录打开终端，将下方的 `VERSION` 替换为下载文件中的版本号，预发布版本需包含后缀。
 
 ```sh
-shasum -a 256 -c SQLPier-0.5.0-beta.1-macOS-arm64.zip.sha256
+shasum -a 256 -c SQLPier-VERSION-macOS-arm64.zip.sha256
 ```
 
-结果为 `OK` 时，解压并将其中的 `SQLPier.app` 拖入「应用程序」。校验失败时请停止安装，核对版本和下载来源。校验和用于检查文件完整性。测试版使用临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动。
+结果为 `OK` 时，解压 ZIP 或打开 DMG 并将其中的 `SQLPier.app` 拖入「应用程序」。校验失败时请停止安装，核对版本和下载来源。校验和用于检查文件完整性。测试版使用临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动。
 
 ## 交付边界
 
@@ -30,14 +30,15 @@ shasum -a 256 -c SQLPier-0.5.0-beta.1-macOS-arm64.zip.sha256
 
 ## 构建和归档
 
-使用 Xcode、Rust 和 Python 3.9 或更高版本，在项目根目录操作。工具链和测试依赖见[贡献指南](../CONTRIBUTING.md)。每个构建任务使用独立的空输出目录。已验证本次应用时可直接从归档步骤开始。以下以 `0.5.0-beta.1` 为例。
+使用 Xcode、Rust 和 Python 3.9 或更高版本，在项目根目录操作。工具链和测试依赖见[贡献指南](../CONTRIBUTING.md)。每个构建任务使用独立的空输出目录。已验证本次应用时可直接从归档步骤开始。应用、后台和 MCP 统一使用 `Cargo.toml` 的 `package.version`，macOS 构建号取自 `package.metadata.sqlpier.build`。发版时同步检查 `Cargo.lock` 中的本包版本。以下以当前构建的 `beta.1` 预发布包为例。
 
 ```sh
 set -eu
 python3 tests/release_package.py
 bash scripts/build.sh dist/SQLPier.app
 python3 scripts/package_release.py dist/SQLPier.app --prerelease beta.1
-name=SQLPier-0.5.0-beta.1-macOS-arm64
+version=$(plutil -extract CFBundleShortVersionString raw -o - dist/SQLPier.app/Contents/Info.plist)
+name="SQLPier-$version-beta.1-macOS-arm64"
 (cd dist && shasum -a 256 -c "$name.zip.sha256")
 mkdir -p target
 verify=$(mktemp -d "$PWD/target/verify-release.XXXXXXXX")
@@ -50,6 +51,20 @@ python3 scripts/check_package.py "$app"
 归档脚本读取应用版本，核对两个可执行文件的架构和签名，解压并逐文件比对，最后在 `dist` 下写入 ZIP 和 SHA-256 文件。使用 `--output` 可指定其他目录。脚本拒绝覆盖同名文件。中途终止时请改用空目录重新归档，确认两个文件都存在且校验通过后再分发。
 
 [macOS build](../.github/workflows/macos.yml) 仅在 GitHub Actions 中手动触发。它在独立目录构建，校验通过后保留这两个文件七天。工作流只有读取仓库内容的权限，不会创建标签或发布版本。
+
+## 生成磁盘映像
+
+用相同的发行应用生成只读 DMG。使用 `--tag` 时，输入的版本必须与应用的 `CFBundleShortVersionString` 相符。它只核对版本和命名，不会创建或推送 Git 标签，不能同时传 `--prerelease`。
+
+```sh
+version=$(plutil -extract CFBundleShortVersionString raw -o - dist/SQLPier.app/Contents/Info.plist)
+python3 scripts/package_release.py dist/SQLPier.app --format dmg --tag "v$version-beta.1"
+(cd dist && shasum -a 256 -c "SQLPier-$version-beta.1-macOS-arm64.dmg.sha256")
+```
+
+映像根目录包括应用、许可证、第三方声明和指向 `/Applications` 的快捷方式。打包时使用独立挂载点，校验映像、只读挂载并逐文件回读，确认签名、版本和快捷方式后卸载。遇到挂载或卸载错误时先检查 `hdiutil info`，不要对仍挂载的路径执行目录清理。
+
+普通提交和版本标签目前均不会自动创建 GitHub Release。发布者可在干净工作区对同一修订版完成构建与隔离验证，再将版本相同的归档和校验文件作为同一发布版本的附件。预发布版本应保留后缀。对外发布前单独检查签名、分发许可和公证状态。
 
 ## 隔离验证
 

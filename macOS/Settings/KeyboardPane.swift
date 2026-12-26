@@ -50,6 +50,7 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
   let search = NSSearchField()
   let filter = popup([L("keys.commands"), L("keys.assigned"), L("keys.none"), L("keys.custom")])
   let summary = label("", 11, .medium)
+  private let doubleShift = NSButton(checkboxWithTitle: L("command.doubleShift"), target: nil, action: nil)
   private let table = ShortcutTable()
   private lazy var boxView = scrollPane(table, horizontal: false)
   private let data = Shortcuts.shared
@@ -105,7 +106,10 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
     empty.alignment = .center
     empty.textColor = Design.muted
     record.bezelColor = Design.primary
-    root.add(search, filter, summary, boxView, empty, note, record, clear, reset, resetAll)
+    doubleShift.state = Preferences.doubleShift ? .on : .off
+    doubleShift.target = self
+    doubleShift.action = #selector(toggleDoubleShift)
+    root.add(search, filter, summary, doubleShift, boxView, empty, note, record, clear, reset, resetAll)
     root.onResize = { [weak self] in self?.layout() }
     reload(select: Shortcuts.run)
   }
@@ -116,7 +120,8 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
     search.box(0, h - 28, w - 274, 26)
     filter.box(w - 266, h - 30, 164, 29)
     summary.box(w - 98, h - 25, 98, 20)
-    boxView.box(0, 77, w, h - 116)
+    doubleShift.box(0, h - 57, w, 22)
+    boxView.box(0, 77, w, h - 142)
     empty.box(12, h / 2, w - 24, 24)
     let colWidth = floor(boxView.contentView.bounds.width - 22)
     for (i, column) in table.tableColumns.enumerated() {
@@ -175,6 +180,7 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
     current = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : ""
     cancel()
   }
+  @objc private func toggleDoubleShift() { Preferences.doubleShift = doubleShift.state == .on }
   func controlTextDidChange(_ n: Notification) { filterChanged() }
   @objc func filterChanged() { reload(select: current) }
   func reload(select id: String) {
@@ -182,11 +188,12 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
     rebuilding = true
     let matches = data.search(search.stringValue, filter: filter.indexOfSelectedItem)
     let frequent = [
-      Shortcuts.run, "ui.run_all_2", "ui.refresh", "ui.stop", "ui.explain_2", "ui.format",
+      Shortcuts.run, "ui.run_all_2", Shortcuts.refreshView, "ui.refresh", "ui.stop", "ui.explain_2", "ui.format",
       "ui.complete",
       "ui.browse", "structure.open", "ui.indexes", "structure.copy", "ui.inspect_field",
     ]
-    rows = frequent.filter(matches.contains) + matches.filter { !frequent.contains($0) }
+    rows = search.stringValue.isEmpty
+      ? frequent.filter(matches.contains) + matches.filter { !frequent.contains($0) } : matches
     let index = rows.firstIndex(of: id) ?? 0
     current = rows.isEmpty ? "" : rows[index]
     table.reloadData()
@@ -208,6 +215,8 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
   func cancel() {
     recording = false
     record.title = L("keys.record")
+    record.localHint(Chord("\r", []), title: record.title)
+    search.localHint(Chord("f", .command), title: search.placeholderString)
     record.isEnabled = !current.isEmpty
     reset.isEnabled = data.custom(current)
     clear.isEnabled =
@@ -234,10 +243,12 @@ final class KeyboardPane: NSObject, NSTableViewDelegate, NSTableViewDataSource,
     root.window?.makeFirstResponder(table)
     recording = true
     record.title = L("ui.cancel")
+    record.localHint(Chord("\u{1b}", []), title: record.title)
+    search.showTip(search.placeholderString ?? "")
     reset.isEnabled = false
     resetAll.isEnabled = false
     clear.isEnabled = false
-    status(data.command(current) + "   ·   " + L("keys.wait"), Design.accent)
+    status(data.command(current) + " · " + L("keys.wait"), Design.accent)
   }
   func capture(_ event: NSEvent) -> Bool {
     if !recording {

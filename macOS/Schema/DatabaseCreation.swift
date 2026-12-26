@@ -71,7 +71,7 @@ final class SchemaExecution {
     sample = example != nil
     session = example?.session ?? UUID().uuidString
     originalLease = example?.lease ?? ""
-    id = profile.str("id")
+    id = profile.executionID
     revision = profile.num("revision")
     self.send = send
     self.report = report

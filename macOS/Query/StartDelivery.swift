@@ -16,6 +16,7 @@ final class StartDelivery {
   private var initial: Object?
   private var ticket = 0
   private(set) var missing = false
+  private(set) var logicalPages = false
 
   init(_ request: Object, send: @escaping Sender = RPC.send, respond: @escaping (Outcome) -> Void) {
     initial = request
@@ -50,6 +51,7 @@ final class StartDelivery {
         let lease = reply.str("lease")
         let expected = self.lookup.str("lease")
         if !job.isEmpty, !lease.isEmpty, expected.isEmpty || expected == lease {
+          self.logicalPages = reply.num("resultPage") == 1
           self.respond(.accepted(job: job, lease: lease))
           return
         }

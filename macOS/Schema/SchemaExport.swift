@@ -115,7 +115,7 @@ extension Workspace {
       do {
         let output = try AtomicOutput(url)
         let lite = self.profile.lite
-        let reader = self.readerForCatalog(sql: SchemaDocument.sql(lite: lite), database: db)
+        let reader = try self.schemaReader(SchemaDocument.sql(lite: lite), database: db, from: tab)
         let task = SchemaExport(
           reader: reader, document: SchemaDocument(database: db, lite: lite), output: output)
         let sheet = SchemaExportSheet(task, database: db)
@@ -145,7 +145,7 @@ final class SchemaExportSheet: NSObject {
     panel.titlebarAppearsTransparent = true
     panel.titleVisibility = .hidden
     panel.title = L("schema.title")
-    let title = label(L("schema.title") + "  ·  " + database, InterfaceType.panelTitle, .semibold)
+    let title = label(L("schema.title") + " · " + database, InterfaceType.panelTitle, .semibold)
     title.toolTip = database
     title.box(22, 85, 386, 24)
     message.textColor = Design.muted
@@ -156,7 +156,7 @@ final class SchemaExportSheet: NSObject {
     stop.target = self
     stop.action = #selector(cancel)
     stop.bezelStyle = .rounded
-    stop.keyEquivalent = "\u{1b}"
+    stop.useLocalKey("\u{1b}")
     DialogActions(width: panel.contentLayoutRect.width, centerY: 32).trailing([(stop, 106)])
     panel.contentView?.add(title, message, bar, stop)
     task.status = { [weak self] state in

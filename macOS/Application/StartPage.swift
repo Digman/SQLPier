@@ -4,7 +4,7 @@ import AppKit
 private final class BrandView: NSView {
   private let mark = NSImageView()
   private let wordmark = label("SQLPier", 32, .bold)
-  private let engines = label("MySQL   ·   MariaDB   ·   SQLite", 13)
+  private let engines = label("MySQL · MariaDB · SQLite", 13)
   private let version = label("", 11, .medium)
 
   override init(frame: NSRect) {
@@ -175,7 +175,12 @@ final class StartPage: NSView {
       let b = StartAction(L(item.0), item.2, action: item.3)
       b.hint = L(item.1)
       b.setAccessibilityHelp(b.hint)
-      b.toolTip = nil
+      switch item.0 {
+      case "profiles.add", "start.workspace":
+        let key = item.0 == "profiles.add" ? item.0 : "menu.openSession"
+        Shortcuts.shared.hints.watch(b, title: b.title + " · " + b.hint, ids: [key])
+      default: b.toolTip = nil
+      }
       b.tag = i
       b.onFocus = { [weak self] in self?.highlight(i) }
       // NSButton's single-line focus mask cuts through the two custom text lines.

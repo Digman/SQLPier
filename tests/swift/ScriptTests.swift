@@ -7,13 +7,40 @@ import XCTest
 final class ScriptTests: XCTestCase {
   let zero = NSRange(location: 0, length: 0)
 
+  func testAmbiguousMySQLBoundaryRequiresExplicitRange() throws {
+    let first = #"SELECT 'path\';"#
+    let sql = first + "\nSELECT 2;"
+    let script = SQLScript(sql, lite: false)
+    XCTAssertThrowsError(try script.executable(zero))
+    XCTAssertThrowsError(try script.executable(NSRange(location: sql.utf16.count - 2, length: 0)))
+    XCTAssertEqual(try script.executable(script.text.range(of: first)), first)
+    XCTAssertEqual(try script.executable(zero, all: true), sql)
+    XCTAssertEqual(try SQLScript(sql, lite: true).executable(zero), first)
+    let safe = #"SELECT 'path\\';"#
+    XCTAssertEqual(try SQLScript(safe + " SELECT 2;", lite: false).executable(zero), safe)
+    XCTAssertEqual(try SQLScript("SELECT 0; " + sql, lite: false).executable(zero), "SELECT 0;")
+    let quoted = #"SELECT 'a\';b\'c'; SELECT 2;"#
+    XCTAssertThrowsError(try SQLScript(quoted, lite: false).executable(zero))
+  }
+
+  func testSQLiteEditorLimitUsesOnlyExecutedText() throws {
+    let one = "SELECT ';';\n"
+    let valid = String(repeating: one, count: 128)
+    let script = SQLScript(valid + "SELECT 129", lite: true)
+    XCTAssertThrowsError(try script.executable(zero, all: true))
+    XCTAssertThrowsError(try script.executable(NSRange(location: 0, length: script.text.length)))
+    XCTAssertEqual(try script.executable(zero), "SELECT ';';")
+    XCTAssertEqual(try script.executable(NSRange(location: 0, length: valid.utf16.count)), valid)
+    XCTAssertEqual(try SQLScript(valid, lite: true).executable(zero, all: true), valid)
+  }
+
   func testProcedureAndDelimiterAtCaret() throws {
     for terminator in ["$$", "//", ";;", "||", "!!"] {
       let command = """
         CREATE PROCEDURE `采购🌊`()
         BEGIN
           SELECT 'A\(terminator)B;C', 'it''s;', 1; -- \(terminator)
-          /* \(terminator) */ SELECT "a\\"b;", `c;d`;
+          /* \(terminator) */ SELECT "a""b;", `c;d`;
         END
         """
       let sql =
@@ -30,6 +57,11 @@ final class ScriptTests: XCTestCase {
       XCTAssertTrue(full.hasSuffix("SELECT 9;"))
       let selection = script.text.range(of: command + terminator)
       XCTAssertEqual(try script.executable(selection), command + ";")
+      let escaped = command.replacingOccurrences(of: "\"\"", with: "\\\"")
+      let ambiguous = SQLScript(sql.replacingOccurrences(of: command, with: escaped), lite: false)
+      XCTAssertThrowsError(try ambiguous.executable(caret))
+      XCTAssertEqual(try ambiguous.executable(selection), escaped + ";")
+      XCTAssertTrue(try ambiguous.executable(zero, all: true).contains(escaped + ";"))
       XCTAssertThrowsError(
         try script.executable(NSRange(location: selection.location, length: selection.length - 1)))
     }

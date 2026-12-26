@@ -17,7 +17,7 @@ struct TableTarget {
   }
 
   var matches: Bool {
-    guard let ws = workspace, let tab, ws.owner?.active === ws, ws.current === tab,
+    guard let ws = workspace, let tab, tab.workspace === ws, ws.owner?.active === ws, ws.current === tab,
       ws.profile.num("revision") == revision, SQL.sameName(ws.profile.str("id"), id),
       SQL.sameName(ws.database, database), SQL.sameName(tab.dbName, database)
     else { return false }
@@ -31,8 +31,7 @@ struct TableTarget {
   ) {
     guard matches, let ws = workspace, SQL.sameName(database, change.shape.database),
       change.shape.lite == ws.profile.lite,
-      panel == nil
-        || (panel?.presented == true && panel?.source === tab && panel?.showingReceipt == false)
+      panel == nil || panel?.canSubmit(in: ws) == true
     else {
       rejected(L("structure.changed"))
       return
@@ -73,7 +72,7 @@ struct TableTarget {
     completed: @escaping () -> Void, rejected: @escaping (String) -> Void
   ) {
     guard let ws = workspace, let tab, matches, ws.window?.attachedSheet == nil,
-      panel?.attachedSheet == nil,
+      panel?.attachedSheet == nil, panel == nil || panel?.canSubmit(in: ws) == true,
       !tab.running, !tab.pendingStart, !tab.statusUnknown, !tab.missingReceipt,
       tab.gridEditing.borrowed == nil, tab.rowCheck == nil, !tab.gridEditing.pending,
       tab.sampleReads.isEmpty,
@@ -94,13 +93,21 @@ struct TableTarget {
         report: { [weak ws, weak tab, weak panel] result in
           guard let ws, let tab, let operation = ws.tableWrite else { return }
           if case .missing = result {
-            DispatchQueue.main.async { [weak ws, weak operation, weak panel] in
-              guard let ws, let operation, ws.tableWrite === operation else { return }
+            ws.invalidateInfo(from: tab)
+            DispatchQueue.main.async { [weak ws, weak tab, weak operation, weak panel] in
+              guard let ws, let tab, let operation, ws.tableWrite === operation else { return }
               if alert(
                 L("tableChange.unknown"), change.sql, confirm: L("query.readStatus"))
               {
                 operation.check()
               } else {
+                // 放弃交互回读后，原清理流程仍会等候任务结束。期间新读的字段也可能过期。
+                let finish = operation.onClose
+                let cleaned = SchemaStore.shared.beginCleanup(ws, tab: tab)
+                operation.onClose = { released in
+                  cleaned(released)
+                  finish?(released)
+                }
                 operation.dismiss()
                 ws.tableWrite = nil
                 if id == "demo" { tab.interruptSample() }
@@ -117,15 +124,21 @@ struct TableTarget {
           switch result {
           case .applied:
             if id == "demo" { tab.sampleChanged = true }
-            completed()
-            if id == "demo" && ws.current !== tab { return }
+            // 先更新目录代次，再让结构卡片回读。否则本次保存的新定义会被判成过期回包。
+            defer { completed() }
+            if id == "demo" && ws.current !== tab {
+              ws.invalidateInfo(from: tab)
+              return
+            }
             if SQL.sameName(ws.database, database), ws.profile.num("revision") == revision {
               ws.tableChanged(change, reveal: matches)
-            }
+            } else { ws.invalidateInfo(from: tab) }
           case .rejected(let error):
+            ws.invalidateInfo(from: tab)
             ws.updateCatalogStatus(error, failure: true)
             rejected(error)
           case .indeterminate(let detail):
+            ws.invalidateInfo(from: tab)
             if id == "demo" { tab.interruptSample() }
             ws.updateCatalogStatus(L("tableChange.unknown"), failure: true)
             let message = [L("tableChange.unknown"), detail].filter { !$0.isEmpty }.joined(
@@ -145,6 +158,7 @@ struct TableTarget {
     operation.onSampleLease = { [weak tab] in tab?.lease = $0 }
     operation.trackCleanup(in: ws, tab: tab)
     ws.tableWrite = operation
+    SchemaStore.shared.invalidate(in: ws, tab: tab)
     panel?.setSubmitting(L("tableChange.running"))
     ws.updateCatalogStatus(L("tableChange.running"))
     ws.updateRun()
@@ -159,6 +173,32 @@ struct TableTarget {
 }
 
 extension Workspace {
+  /// Streaming inspectors and exports own one metadata job, never the source
+  /// connection. Retain the busy flag until the borrowed result is released.
+  func schemaReader(_ sql: String, database: String, from tab: QueryPane) throws -> CatalogReader {
+    guard tab.workspace === self, tabs.contains(where: { $0 === tab }), !tab.closedSession,
+      !tab.sessionLost, SQL.sameName(tab.dbName, database),
+      tab.profile.num("revision") == profile.num("revision") else {
+      throw PierError(L("structure.changed"))
+    }
+    guard profile.str("id") == "demo", tab.sampleChanged else {
+      return readerForCatalog(sql: sql, database: database)
+    }
+    guard tab.canReadSample, tab.sampleReads.isEmpty else {
+      throw PierError(L("tableChange.busy"))
+    }
+    let reader = CatalogReader(
+      profile: tab.profile, database: database, sql: sql, borrowing: (tab.session, tab.lease))
+    tab.gridEditing.borrowed = reader
+    reader.onFinish = { [weak tab, weak reader] _ in
+      guard let tab, let reader, tab.gridEditing.borrowed === reader else { return }
+      tab.gridEditing.borrowed = nil
+      tab.workspace?.updateRun()
+    }
+    updateRun()
+    return reader
+  }
+
   /// Metadata normally uses the service's read-only query path. The example is
   /// an in-memory database per tab. After a schema change, serialize its reads
   /// on that same lease and release only the individual metadata jobs.
@@ -180,7 +220,7 @@ extension Workspace {
       tab = current
     }
     let request: Object = [
-      "op": "query", "id": profile.str("id"), "revision": profile.num("revision"), "sql": sql,
+      "op": "query", "id": profile.executionID, "revision": profile.num("revision"), "sql": sql,
     ]
     #if SQLPIER_UI_TESTS
       if let schemaSender {
@@ -193,7 +233,10 @@ extension Workspace {
       return
     }
     tab.sampleReads.append((sql, done))
-    if tab.sampleReads.count == 1 { nextSampleRead(tab) }
+    if tab.sampleReads.count == 1 {
+      nextSampleRead(tab)
+      updateRun()
+    }
   }
 
   private func nextSampleRead(_ tab: QueryPane) {
@@ -226,17 +269,34 @@ extension Workspace {
   /// editor SQL. A server-side catalog can locate the destination by anchor.
   func tableChanged(_ change: TableChange, reveal: Bool) {
     let source = change.shape
+    if change.action == .copy && !SQL.sameName(source.database, change.destinationDatabase) {
+      invalidateInfo(from: current)
+      updateCatalogStatus(L("tableChange.applied", [
+        "name": SQL.qualified(change.destinationDatabase, change.destination),
+      ]))
+      return
+    }
     for tab in tabs where SQL.sameName(tab.dbName, source.database) {
       if profile.str("id") == "demo" && tab !== current { continue }
       if SQL.sameName(tab.tableName, source.table), change.action != .copy,
         !tab.gridEditing.pending
       {
+        if tab.isTablePage, change.action == .rename {
+          tab.requestNumber += 1
+          tab.previewTarget = nil
+          tab.tableSnapshot = nil
+          tab.catalogObject = nil
+          if SQL.sameName(tab.caption, source.table) { tab.caption = change.destination }
+          tab.bindTable(TableShape(database: source.database, table: change.destination,
+                                   lite: source.lite, view: false))
+        }
         tab.fields = []
         tab.pk = []
         tab.tableResult = false
         tab.gridEditing.update()
       }
     }
+    if change.action == .rename { refreshPageStrip() }
     if reveal && change.action != .drop {
       search.stringValue = ""
       searchScope = .combined

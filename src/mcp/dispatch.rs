@@ -2,10 +2,7 @@ use super::{
     Ticket, mask, metadata,
     tools::{Problem, SQL_MAX, Tool},
 };
-use crate::{
-    db::Profile,
-    service::{ReadTarget, State},
-};
+use crate::{db::Profile, service::State};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
@@ -79,9 +76,8 @@ fn read_problem(error: &anyhow::Error) -> Problem {
 }
 
 fn execute(s: &State, t: &Ticket, p: &Profile, sql: &str) -> Result<Value, Problem> {
-    let result = s
-        .read_job(t.job.clone(), sql, ReadTarget::Mcp(p))
-        .map_err(|e| read_problem(&e));
+    let result =
+        crate::service::run_background(|| s.read_mcp(t, p, sql)).map_err(|e| read_problem(&e));
     if let Err(problem) = &result {
         let _ = t.failure.set(*problem);
         t.job.done(Some("Read failed".to_string()));
@@ -95,6 +91,19 @@ fn execute(s: &State, t: &Ticket, p: &Profile, sql: &str) -> Result<Value, Probl
     let mut result = result?;
     mask(&mut result);
     Ok(result)
+}
+
+fn start_reply(
+    t: &Ticket,
+    launch: std::io::Result<std::thread::JoinHandle<()>>,
+) -> Result<Value, Problem> {
+    if launch.is_err() {
+        // 登记早于线程创建。启动失败也必须交付终态，否则队列槽位永远不能回收。
+        let _ = t.failure.set(Problem::Busy);
+        t.job.done(Some("Read failed".into()));
+        return Err(Problem::Busy);
+    }
+    Ok(json!({"task":t.id.to_string()}))
 }
 
 pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Result<Value, Problem> {
@@ -134,6 +143,9 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
         if first.revoked.load(Ordering::Acquire) || second.revoked.load(Ordering::Acquire) {
             return Err(Problem::NotShared);
         }
+        if first.job.cancel.load(Ordering::Acquire) || second.job.cancel.load(Ordering::Acquire) {
+            return Err(Problem::Interrupted);
+        }
         return Ok(json!({"equal":left==right,"left":left,"right":right,
             "scope":"describe_table","note":if lite {
                 "SQLite table_info omits hidden and generated columns. Check show_create_table for complete DDL."
@@ -145,13 +157,13 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
     let (sql, page) = metadata::query(name, a, lite)?;
     let ticket = register(s, client, &profile, name, &sql)?;
     if name == "start_query" {
-        let task = ticket.id;
         let state = s.clone();
-        std::thread::spawn(move || {
-            let ok = execute(&state, &ticket, &profile, &sql).is_ok();
-            state.log(&ticket.job.profile, "background_read", ok);
+        let worker = ticket.clone();
+        let launch = std::thread::Builder::new().spawn(move || {
+            let ok = execute(&state, &worker, &profile, &sql).is_ok();
+            state.log(&worker.job.profile, "background_read", ok);
         });
-        return Ok(json!({"task":task.to_string()}));
+        return start_reply(&ticket, launch);
     }
     let mut result = execute(s, &ticket, &profile, &sql)?;
     if let Some(page) = page {
@@ -182,6 +194,23 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_failure_releases_capacity_and_allows_shutdown() -> anyhow::Result<()> {
+        let queue = crate::mcp::Activity::default();
+        let client = Uuid::new_v4();
+        for _ in 0..33 {
+            let ticket = queue.register(client, "demo", "start_query")?;
+            let launch = Err(std::io::Error::other("fixture"));
+            assert_eq!(start_reply(&ticket, launch), Err(Problem::Busy));
+            assert_eq!(
+                queue.access(client, "demo", ticket.id, false),
+                Err(Problem::Busy)
+            );
+            assert!(queue.pending_jobs().is_empty());
+        }
+        queue.begin_shutdown()
+    }
+
     #[test]
     fn database_selection_is_per_request() {
         let mut p = Profile {

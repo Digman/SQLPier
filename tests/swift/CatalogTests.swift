@@ -83,10 +83,44 @@ final class CatalogTests: XCTestCase {
         done = last
       }
       XCTAssertTrue(done)
+      XCTAssertEqual(reader.lostLease, lease != "expected")
       XCTAssertEqual(
         calls,
         lease == "expected"
           ? ["start", "page", "release"] : ["start", "cancel", "page", "release"])
+    }
+  }
+
+  func testBorrowedTerminalLossSurvivesCancelledDelivery() {
+    for cancel in [false, true] {
+      var actions = [String]()
+      var deliverPage: ((Result<Any, Error>) -> Void)?
+      let reader = CatalogReader(
+        profile: ["id": "fixture"], database: "db", sql: "SELECT 1", borrowing: ("tab", "lease")
+      ) { frame, reply in
+        let op = frame.str("op")
+        actions.append(op)
+        switch op {
+        case "start": reply(.success(["job": "read", "lease": "lease"]))
+        case "page":
+          XCTAssertTrue(frame.flag("typed"))
+          deliverPage = reply
+        case "cancel", "release": reply(.success(true))
+        default: XCTFail(op)
+        }
+      }
+      var lost = false
+      reader.onFinish = { [weak reader] _ in lost = reader?.lostLease == true }
+      var delivered = false
+      reader.start { rows, done, error in
+        XCTAssertTrue(rows.isEmpty && done && error != nil)
+        delivered = true
+      }
+      if cancel { reader.cancel() }
+      deliverPage?(.success(["done": true, "sessionLost": true, "error": "offline"]))
+      XCTAssertTrue(lost)
+      XCTAssertEqual(delivered, !cancel)
+      XCTAssertEqual(actions, cancel ? ["start", "page", "cancel", "release"] : ["start", "page", "release"])
     }
   }
 

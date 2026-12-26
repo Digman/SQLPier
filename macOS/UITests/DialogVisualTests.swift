@@ -53,6 +53,21 @@
       for width in [viewer.panel.contentMinSize.width, size.width] {
         viewer.panel.setContentSize(.init(width: width, height: size.height))
         viewer.layout()
+        let mark = viewer.search.superview!.subviews.compactMap { $0 as? NSTextField }.first {
+          $0.alignment == .right && !$0.isEditable
+        }!
+        precondition(mark.frame.height == ceil(mark.intrinsicContentSize.height))
+        precondition(abs(mark.frame.midY - viewer.search.frame.midY) <= 0.5)
+        precondition(mark.frame.maxX + DialogActions.gap <= viewer.search.frame.minX)
+        precondition(viewer.up.frame.midY == viewer.search.frame.midY && viewer.down.frame.midY == viewer.up.frame.midY)
+        let labels = viewer.previous.superview!.subviews.compactMap { $0 as? NSTextField }.filter {
+          !$0.isEditable && !$0.isHidden
+        }
+        precondition(labels.count >= 2)
+        for text in labels {
+          precondition(text.frame.height == ceil(text.intrinsicContentSize.height))
+          precondition(abs(text.frame.midY - viewer.previous.frame.midY) <= 0.5)
+        }
         let left = [viewer.open, viewer.save].filter { !$0.isHidden }
         let right = [viewer.copy, viewer.close, viewer.apply].filter { !$0.isHidden }
         let center: [NSView] = [viewer.modes, viewer.options, viewer.nullButton]

@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from typing import Callable, Optional
 
 from transport import Peer, receive, result, send, stop_fixture
 
@@ -27,14 +28,25 @@ COL = b"\x03def\0\0\0\x01n\0\x0c\x2d\0\xff\0\0\0\xfd\0\0\0\0\0"
 NEEDLE = "order'_%?特殊".encode()
 
 
-def rows(stream, size, batch, binary=False):
+def released(stream, timeout=2):
+    deadline = time.monotonic() + timeout
+    while stream.fileno() != -1 and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert stream.fileno() == -1
+
+
+def rows(stream, size, batch, binary=False, delays=None):
     send(stream, 1, bytes([size]))
     for i in range(size):
         send(stream, 2 + i, COL)
     send(stream, 2 + size, EOF)
     seq = size + 3
     buf = bytearray()
-    for record in batch:
+    for index, record in enumerate(batch):
+        if delays and index in delays:
+            stream.sendall(buf)
+            buf.clear()
+            time.sleep(delays[index])
         payload = (b"\0\0" if binary else b"") + b"".join(bytes([len(v)]) + v for v in record)
         buf.extend(len(payload).to_bytes(3, "little") + bytes([seq]) + payload)
         seq = (seq + 1) % 256
@@ -47,27 +59,37 @@ def rows(stream, size, batch, binary=False):
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        server = self.server
+        assert isinstance(server, CatalogPeer)
         try:
-            self.exchange()
+            self.exchange(server)
         except (EOFError, ConnectionError):
             return
         except Exception as error:
-            self.server.failures.append(repr(error))
+            server.failures.append(repr(error))
 
-    def exchange(self):
-        server = self.server
+    def exchange(self, server: "CatalogPeer"):
         stream = self.request
         assert self.client_address[0] == "127.0.0.1"
         stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        stream.settimeout(10)
+        stream.settimeout(75 if server.metadata else 10)
         flags = 0x8820D
         handshake = b"\x0a8.4.0-catalog\0" + struct.pack("<I", 99) + b"12345678\0"
         handshake += struct.pack("<HBHHB", flags & 0xffff, 45, 2, flags >> 16, 21)
         send(stream, 0, handshake + bytes(10) + b"abcdefgh1234\0mysql_native_password\0")
-        assert receive(stream)[0] == 1
+        sequence, packet = receive(stream)
+        assert sequence == 1
+        if server.metadata:
+            server.default_database.append(bool(int.from_bytes(packet[:4], "little") & 8))
+            # 只识别预设测试库，不保存或打印登录包。
+            if b"other_fixture\0" in packet:
+                server.other_database.add(stream)
         if server.deny:
             send(stream, 2, b"\xff\x15\x04#28000Fixture login denied")
             return
+        server.logins += 1
+        if server.roundtrip:
+            time.sleep(server.roundtrip)
         send(stream, 2, Peer.OK)
         readonly = prepared = False
         while True:
@@ -96,6 +118,10 @@ class Handler(socketserver.BaseRequestHandler):
             else:
                 assert request[0] == 3
                 sql = request[1:].strip().rstrip(b";")
+                if server.roundtrip:
+                    time.sleep(server.roundtrip)
+                if server.metadata and server.metadata(stream, sql, readonly):
+                    continue
                 if sql == b"SELECT @@max_allowed_packet":
                     result(stream, [b"16777216"])
                 elif sql == b"SELECT @@hostname, @@port, @@server_id":
@@ -113,7 +139,7 @@ class Handler(socketserver.BaseRequestHandler):
                         send(stream, 1, b"\xff" + struct.pack("<H", 1227) + b"#42000Variable unavailable")
                     else:
                         port = str(server.server_address[1]).encode()
-                        fields = [server.host, port, b"1"]
+                        fields: list[Optional[bytes]] = [server.host, port, b"1"]
                         if server.identity_mode == "null":
                             fields[0] = None
                         elif server.identity_mode == "masked":
@@ -162,7 +188,8 @@ class Handler(socketserver.BaseRequestHandler):
                         elif server.fail_types:
                             send(stream, 1, b"\xff\x76\x04#42000Fixture types unavailable")
                             continue
-                        rows(stream, 1 if sql == NAMES else 2, server.records(sql == TYPES))
+                        rows(stream, 1 if sql == NAMES else 2, server.records(sql == TYPES),
+                             delays=server.delays if sql == NAMES else None)
                     else:
                         raise AssertionError(f"Unexpected fixture statement {sql[:90]!r}")
 
@@ -173,7 +200,13 @@ class CatalogPeer(socketserver.ThreadingTCPServer):
     def __init__(self, count):
         super().__init__(("127.0.0.1", 0), Handler)
         self.count = count
+        self.delays: dict[int, float] = {}
         self.host = b"local"
+        self.logins = 0
+        self.metadata: Optional[Callable] = None
+        self.default_database: list[bool] = []
+        self.other_database: set[socket.socket] = set()
+        self.roundtrip = 0.0
         self.identity_reads = 0
         self.identity_waiting, self.identity_resume = threading.Event(), threading.Event()
         self.identity_mode = "normal"
@@ -225,12 +258,14 @@ class CatalogPeer(socketserver.ThreadingTCPServer):
 
 
 @contextlib.contextmanager
-def fixture(binary, count=2601):
+def fixture(binary, count=2601, *, owner=None):
     with CatalogPeer(count) as peer, tempfile.TemporaryDirectory(prefix="pier-catalog-") as tmp:
         env = dict(os.environ, SQLPIER_HOME=tmp)
         thread = threading.Thread(target=peer.serve_forever, args=(.05,), daemon=True)
         thread.start()
-        child = subprocess.Popen([binary, "serve"], env=env, stdin=subprocess.DEVNULL)
+        command = "desktop-serve" if owner is not None else "serve"
+        child = subprocess.Popen([binary, command], env=env, stdout=subprocess.DEVNULL,
+                                 stdin=owner if owner is not None else subprocess.DEVNULL)
 
         def rpc(op, reject=False, **fields):
             assert child.poll() is None
@@ -261,7 +296,9 @@ def fixture(binary, count=2601):
             profile = rpc("save", profile=info, password="")
             yield peer, rpc, profile, env, restart
             assert not peer.failures, peer.failures
-            assert rpc("stop") and child.wait(timeout=6) == 0
+            if owner is None:
+                assert rpc("stop")
+            assert child.wait(timeout=6) == 0
             assert not Path(tmp, "pier.sock").exists()
         finally:
             peer.resume()
@@ -270,6 +307,24 @@ def fixture(binary, count=2601):
             thread.join(2)
             if peer.failures:
                 raise AssertionError(peer.failures)
+
+
+def check_cancel_on_exit(binary):
+    # Keep the original query blocked after a failed control connection. Owner
+    # EOF must reuse that result, even if the next identity check would succeed.
+    reader, writer = socket.socketpair()
+    with reader, writer, fixture(binary, 2, owner=reader) as (peer, rpc, profile, _, _):
+        job = rpc("start", id=profile["id"], revision=0, session="held", sql=NAMES.decode())
+        assert peer.entered.wait(3)
+        peer.identity_mode = "masked"
+        rpc("cancel", job=job["job"], reject=True)
+        assert peer.logins == 2
+        peer.identity_mode = "normal"
+        writer.close()
+        assert not peer.killed.wait(1)
+        peer.resume()
+    assert peer.logins == 2
+    print("Desktop owner EOF after failed cancellation: no second control connection OK")
 
 
 def check_optional_identity(binary):
@@ -360,7 +415,38 @@ def check_optional_identity(binary):
               "no unsafe cancel or cache reuse, full scan recovery OK")
 
 
+def check_delayed_first_row(binary):
+    # 同一份小结果仅改变首行等待时间。使用查询分页接口，不走目录索引。
+    with fixture(binary, count=21) as (peer, rpc, profile, _, _):
+        expected = [[row[0].decode()] for row in peer.records(False)]
+        for delay in (0, 160):
+            peer.pause()
+            session = f"first-row-{delay}"
+            job = rpc("start", id=profile["id"], revision=0, session=session,
+                      sql=NAMES.decode(), confirmed=False, deferCells=True)
+            assert peer.entered.wait(3)
+            if delay:
+                time.sleep(delay / 1000)
+            peer.resume()
+            deadline = time.monotonic() + 4
+            while True:
+                page = rpc("page", job=job["job"], typed=True, observed=0, waitMs=200)
+                if page["done"]:
+                    break
+                assert time.monotonic() < deadline
+            assert not page["error"] and page["count"] == len(expected)
+            pages = [page] + [rpc("page", job=job["job"], page=i, typed=True)
+                              for i in range(1, page["pages"])]
+            sizes = [len(p["rows"]) for p in pages]
+            assert [row for p in pages for row in p["rows"]] == expected
+            assert rpc("close", id=profile["id"], session=session, lease=job["lease"])
+            print(f"First row delay {delay} ms: rows per page {sizes}", flush=True)
+            assert sizes == [21], (delay, sizes)
+
+
 def check(binary, count):
+    check_delayed_first_row(binary)
+    check_cancel_on_exit(binary)
     check_optional_identity(binary)
     with fixture(binary, count) as (peer, rpc, profile, env, restart):
         assert profile["mode"] == "Auto" and rpc("ping")["objectCatalog"]
@@ -388,8 +474,14 @@ def check(binary, count):
             rpc("catalogPage", **handle, limit=1, reject=True)
 
         start_at = time.perf_counter()
-        a = start()
+        probe = rpc("test", id=profile["id"], revision=0, viewRevision=0, profile={}, reuse=True,
+                    includeVersion=True, prepareCatalog=True)
+        assert probe["serverVersion"] == "8.4.0" and probe["connectMs"] >= 0
+        assert peer.logins == 1 and peer.identity_reads == 0
+        assert all("catalogTicket" not in p and "serverVersion" not in p for p in rpc("list"))
+        a = rpc("catalogOpen", **request, catalogTicket=probe["catalogTicket"])
         assert peer.entered.wait(3)
+        assert peer.logins == 1 and peer.identity_reads == 1
         b = start()
         rpc("stop", reject=True)
         cold = page(a, "order")
@@ -429,7 +521,12 @@ def check(binary, count):
         peer.tail.set()
         done = until(a)
         assert done["count"] == count and done["verified"] and not done["error"]
+        times = done["timings"]
+        assert times["reused"] and times["cacheMs"] is None
+        assert times["identityMs"] <= times["firstExactMs"] <= times["firstNameMs"]
+        assert times["firstNameMs"] <= times["namesMs"] <= times["completeMs"]
         assert peer.scans == [NAMES, TYPES]
+        print("cold catalog stages (ms, includes fixture waits)", times, flush=True)
         assert page(a, "特殊")["groups"][1]["names"] == [name]
         last = f"orders_shard_{count-2:06}"
         assert page(a, starts=[count, 0, 0])["groups"][0]["names"][-1] == last
@@ -464,9 +561,10 @@ def check(binary, count):
         assert not peer.entered.is_set()
         rpc("unlock", id=profile["id"], revision=0, viewRevision=0, password="")
         t = time.perf_counter()
-        h = start()
+        h = rpc("catalogOpen", **request, catalogTicket=probe["catalogTicket"])
         cached = until(h, "cached")
         assert cached["count"] == count and not cached["namesReady"] and not cached["verified"]
+        assert not cached["timings"]["reused"] and cached["timings"]["cacheMs"] >= 0
         print("warm snapshot after helper restart and unlock %.2f ms" %
               ((time.perf_counter()-t)*1000), flush=True)
         peer.resume()
@@ -548,7 +646,8 @@ def check(binary, count):
 
 def check_app(app, output, count):
     for lang in ("zh-Hans", "en"):
-        with fixture(app / "Contents/Helpers/sqlpier", count) as (peer, _, profile, env, _restart):
+        with fixture(app / "Contents/Helpers/sqlpier", count) as (peer, rpc, profile, env, _restart):
+            server_pid = rpc("ping")["pid"]
             peer.pause_refresh = True
             settings = dict(env, SQLPIER_PREVIEW_BACKGROUND="1", SQLPIER_LANGUAGE=lang,
                             SQLPIER_RENDER=str(output), SQLPIER_CATALOG_FIXTURE=profile["id"],
@@ -557,11 +656,20 @@ def check_app(app, output, count):
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
             try:
                 progress = []
+                assert child.stdout is not None
                 for line in child.stdout:
                     print(line.strip(), flush=True)
                     if line.startswith("GATE "):
                         gate = line.split()[1]
                         progress.append(gate)
+                        metrics = subprocess.check_output(
+                            ["/bin/ps", "-p", f"{child.pid},{server_pid}", "-o", "pid=,rss=,time="],
+                            text=True).splitlines()
+                        readings = {int(pid): (int(rss), cpu) for pid, rss, cpu in
+                                    (row.split() for row in metrics)}
+                        for label, pid in (("AppKit", child.pid), ("helper", server_pid)):
+                            rss, cpu = readings[pid]
+                            print(f"{gate} {label} RSS {rss / 1024:.1f} MiB CPU {cpu}", flush=True)
                         if gate == "first":
                             peer.first.set()
                         elif gate == "tail":
@@ -569,7 +677,8 @@ def check_app(app, output, count):
                             peer.tail.set()
                         elif gate == "refresh":
                             peer.resume()
-                assert child.wait(timeout=5) == 0 and progress == ["first", "tail", "refresh"]
+                assert child.wait(timeout=5) == 0
+                assert progress == ["first", "tail", "refresh", "idle-start", "idle-end"]
                 assert peer.scans == [NAMES, TYPES] * 3
                 assert len(peer.lookups) <= 7
                 assert peer.indexes >= 2 and peer.triggers >= 2

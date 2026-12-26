@@ -31,7 +31,7 @@ pub(super) struct Storage {
     cleanup_required: bool,
 }
 
-fn canonical_sqlite(p: &mut Profile) -> Result<fs::Metadata> {
+pub(super) fn canonical_sqlite(p: &mut Profile) -> Result<fs::Metadata> {
     let path = fs::canonicalize(&p.sqlite).context("Choose an existing SQLite file")?;
     let meta = fs::symlink_metadata(&path)?;
     ensure!(meta.is_file(), "Choose an existing SQLite file");
@@ -263,7 +263,7 @@ impl Profiles {
                 ..Default::default()
             },
             items: snapshot.items,
-            volatile: HashMap::new(),
+            ..Self::default()
         };
         if fresh && !root.join(FILE).try_exists()? {
             store.file.save(root, &store.items, None)?;
@@ -274,8 +274,8 @@ impl Profiles {
         Ok(store)
     }
 
-    fn reload(&mut self, root: &Path, state: Option<&State>) {
-        if let Err(error) = self.reconcile(root, state) {
+    fn reload(&mut self, root: &Path, active: Option<(&State, &mut Vec<Link>)>) {
+        if let Err(error) = self.reconcile(root, active) {
             let reason = format!("{error:#}");
             if self.file.issue.as_deref() != Some(&reason) {
                 self.file.issue = Some(reason);
@@ -284,7 +284,11 @@ impl Profiles {
         }
     }
 
-    fn reconcile(&mut self, root: &Path, state: Option<&State>) -> Result<()> {
+    fn reconcile(
+        &mut self,
+        root: &Path,
+        mut active: Option<(&State, &mut Vec<Link>)>,
+    ) -> Result<()> {
         let raw =
             read_local(&root.join(FILE), MAX_BYTES)?.context("connections.json is missing")?;
         if self.file.accepted.as_ref() == Some(&raw) {
@@ -315,6 +319,7 @@ impl Profiles {
                 let mut shown = previous.clone();
                 shown.name.clone_from(&p.name);
                 shown.mode.clone_from(&p.mode);
+                shown.environment.clone_from(&p.environment);
                 let visible_changed = shown != *previous;
                 p.revision = previous.revision;
                 p.remember = previous.remember;
@@ -369,9 +374,10 @@ impl Profiles {
         }
         for p in retired {
             self.volatile.remove(&p.id);
-            if let Some(state) = state {
+            if let Some((state, closing)) = &mut active {
+                state.forget_mcp(&p.id, closing);
                 state.activity.revoke(&p.id);
-                state.catalogs.forget(root, &p.id);
+                self.invalidate_catalog(state, &p.id);
             }
             if p.remember && delete_generic_password(SERVICE, &key(&p)).is_err() {
                 self.file.cleanup_required = true;
@@ -389,12 +395,17 @@ impl Profiles {
 
 impl State {
     pub(super) fn reload_connections(&self) {
-        self.profiles.lock().unwrap().reload(&self.root, Some(self));
+        let mut closing = Vec::new();
+        self.profiles
+            .lock()
+            .unwrap()
+            .reload(&self.root, Some((self, &mut closing)));
     }
     pub(super) fn library_request(&self, op: &str, r: &Value) -> Result<Value> {
+        let mut closing = Vec::new();
         let mut store = self.profiles.lock().unwrap();
         if op == "reloadConnections" {
-            store.reload(&self.root, Some(self));
+            store.reload(&self.root, Some((self, &mut closing)));
         }
         match op {
             "connectionLibrary" | "reloadConnections" => Ok(store.library(&self.root)),

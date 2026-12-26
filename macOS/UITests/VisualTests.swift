@@ -47,7 +47,7 @@
         if phase == 2 {
           guard let editor = w.chooser?.editor, !editor.testing else { return wait() }
           guard editor.successful else { exit(83) }
-          editor.save.performClick(nil)
+          editor.connectButton.performClick(nil)
           next()
           return
         }
@@ -71,7 +71,8 @@
           print(
             "Lab: GUI test, reconnect, scoped schema load OK, first objects in", ws.firstBatchMS,
             "ms")
-          ws.openSelected()
+          guard let shape = ws.shape else { return wait() }
+          ws.openTableResult(shape)
         case 4:
           guard let t = ws.current, !t.running, !t.fields.isEmpty, t.rows.count == 6 else {
             return wait()
@@ -116,7 +117,8 @@
           sheet.dismiss()
         case 7:
           guard ws.inspector == nil, pick("wide_metrics") else { return wait() }
-          ws.openSelected()
+          guard let shape = ws.shape else { return wait() }
+          ws.openTableResult(shape)
         case 8:
           guard let t = ws.current, !t.running, t.cols.count == 131, t.fields.count == 131 else {
             return wait()
@@ -142,7 +144,8 @@
             "Lab: 131-column SELECT, last value, native picker order, SQL preview and cancel OK")
         case 10:
           guard ws.inspector == nil, pick("orders") else { return wait() }
-          ws.openSelected()
+          guard let shape = ws.shape else { return wait() }
+          ws.openTableResult(shape)
         case 11:
           guard let t = ws.current, t.tableName == "orders", t.canUseGrid, !t.fields.isEmpty,
             let index = t.display.firstIndex(where: { cellText($0[7]) == "中文与 English" })
@@ -338,7 +341,16 @@
     func capture(_ w: MainWindow, _ folder: String, attempt: Int) {
       if attempt == 0 {
         setbuf(stdout, nil)
-        if ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil { checkWorkflows(folder) }
+        if !Self.layoutReview && ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil {
+          // Start modal checks after applicationDidFinishLaunching has unwound.
+          RunLoop.main.perform {
+            self.checkWorkflows(folder)
+            self.checkEditingSurface(folder)
+            self.checkCellPreviews(folder)
+            self.capture(w, folder, attempt: 1)
+          }
+          return
+        }
       }
       if Self.layoutReview {
         checkLayout(w, folder)
@@ -353,40 +365,35 @@
           if attempt < 40 { self.capture(w, folder, attempt: attempt + 1) } else { exit(2) }
           return
         }
+        let previous = NSApp.appearance
         for (sw, sh) in [(1024, 680), (1440, 900)] {
           w.window?.setContentSize(NSSize(width: sw, height: sh))
           for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            w.window?.appearance = NSAppearance(named: appearance)
-            w.resize()
-            for _ in 0..<3 {
-              w.root.layoutSubtreeIfNeeded()
-              w.active?.layoutPanels()
-              t.layoutRegions()
+            self.prepareSnapshot(w, appearance)
+            let name = "\(sw)-\(mode)"
+            w.root.effectiveAppearance.performAsCurrentDrawingAppearance {
+              self.snapshot(w.root, name, folder)
+              if sw == 1440, let frame = w.root.superview {
+                self.snapshot(frame, "window-" + mode, folder)
+              }
             }
-            w.root.displayIfNeeded()
-            guard let bitmap = w.root.bitmapImageRepForCachingDisplay(in: w.root.bounds) else {
-              exit(3)
-            }
-            w.root.cacheDisplay(in: w.root.bounds, to: bitmap)
-            let u = URL(fileURLWithPath: folder).appendingPathComponent(
-              "\(Language.current.locale)-\(sw)-\(mode).png")
-            do {
-              try bitmap.representation(using: .png, properties: [:])!.write(
-                to: u, options: .withoutOverwriting)
-            } catch { exit(4) }
-            if sw == 1440, let frame = w.root.superview {
-              self.snapshot(frame, "window-" + mode, folder)
-            }
-            print(
-              "snapshot", u.lastPathComponent, t.rows.count, t.grid.numberOfColumns,
-              t.gridBox.bounds.width)
+            print("snapshot", name, t.rows.count, t.grid.numberOfColumns, t.gridBox.bounds.width)
           }
         }
+        NSApp.appearance = previous
         guard let profile = w.active?.profile else { exit(46) }
         let a = TableShape(database: "main", table: "orders", lite: true, view: false)
         DispatchQueue.global(qos: .userInitiated).async {
           do {
-            let schema = try SchemaMap.read(profile, database: "main")
+            let queries = SchemaMap.queries(database: "main", lite: true)
+            func rows(_ sql: String) throws -> Cells {
+              let data = try RPC.call([
+                "op": "query", "id": profile.str("id"), "revision": profile.num("revision"), "sql": sql,
+              ]) as? Object
+              guard let data, !data.flag("truncated") else { throw PierError(L("map.limited")) }
+              return data.rows
+            }
+            let schema = try SchemaMap(columns: rows(queries.columns), foreignKeys: rows(queries.links))
             precondition(
               schema.names == ["customers", "orders"]
                 && schema.fields["orders"]?.first?.primary == true)
@@ -410,12 +417,17 @@
                 ])
               let panel = RelationshipBrowser(sample, table: "orders")
               precondition(panel.canvas.links.count == 2)
-              let dialog = FormDialog(
-                L("menu.relationships"), L("map.help"), confirm: L("structure.open"),
-                content: panel.body)
-              self.snapshot(dialog.root, "relationships", folder)
+              guard let workspace = w.active, workspace.current === t else { exit(46) }
+              panel.present(workspace, table: "orders")
+              guard let page = workspace.activeTool, page.workKind == .relationships,
+                page.toolContent === panel.body else { exit(46) }
+              workspace.layoutSubtreeIfNeeded()
+              precondition(panel.count.frame.width >= panel.count.intrinsicContentSize.width)
+              self.snapshot(workspace.right, "relationships", folder)
               panel.canvas.navigate?("customers")
               precondition(panel.canvas.focus == "customers" && panel.canvas.links.count == 1)
+              page.finishTool()
+              precondition(workspace.current === t && workspace.activeTool == nil)
               print("QA: schema metadata, primary key, incoming and outgoing navigation OK")
               self.checkCatalog(w, t, folder)
             }
@@ -497,7 +509,8 @@
       ])
       designer.reload(3)
       designer.panel.orderFront(nil)
-      for column in [1, 2, 7] {
+      for column in [1, 2, designer.grid.column(withIdentifier: .init("structure.default")),
+                     designer.grid.column(withIdentifier: .init("structure.comment"))] {
         let input = checkInlineControl(designer.grid, 3, column)
         if column == 2 { precondition((input as? NSComboBox)?.isButtonBordered == false) }
         checkDesignerFocus(input)
@@ -524,6 +537,8 @@
       precondition(!designer.apply.isEnabled)
       last.stringValue = "field_final"
       designer.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: last))
+      precondition(!designer.apply.isEnabled && designer.preview.string.isEmpty && designer.prepared == nil)
+      designer.controlTextDidEndEditing(.init(name: NSControl.textDidEndEditingNotification, object: last))
       precondition(designer.apply.isEnabled && designer.preview.string.contains("`field_final`"))
       designer.panel.orderOut(nil)
       checkDefaultValueAppearance(ws, folder)
@@ -607,6 +622,10 @@
       )
       alter.install(sampleCatalog())
       precondition(!alter.full && alter.required.state == .on && !alter.apply.isEnabled)
+      alter.type.selectItem(withObjectValue: "VARCHAR(191)")
+      precondition(alter.apply.isEnabled && alter.preview.string.contains("`customer` VARCHAR(191)"))
+      alter.type.selectItem(withObjectValue: "VARCHAR(64)")
+      precondition(!alter.apply.isEnabled && !alter.preview.string.contains("VARCHAR(191)"))
       alter.encoding.charset.selectItem(withTitle: "utf8mb4")
       alter.encoding.selectCharset()
       alter.encoding.collation.selectItem(withTitle: "utf8mb4_bin")
@@ -725,6 +744,8 @@
         t.showSection(key)
         precondition(!t.detailBox.isHidden && !t.detail.string.isEmpty)
       }
+      checkMessageLog(t, folder)
+      t.showSection("ui.history")
       let historyActions = Set(t.textOutputMenu().items.compactMap { $0.identifier?.rawValue })
       precondition(
         Set(["output.saveHistory", "output.copyAll", "output.clearHistory", "ui.find"]).isSubset(
@@ -739,9 +760,14 @@
       precondition(
         t.profilerPane?.isHidden == false && t.detailBox.isHidden && t.queryReport.sql == t.lastSQL)
       t.profilerPane?.checkSectionTypography()
-      t.toggleProfiling()
-      precondition(t.profileQueries && !t.askedForAnalysis)
-      t.toggleProfiling()
+      t.profilerPane?.checkNoteLayout { self.snapshot(t.bottom, "profile-diagnostics", folder) }
+      for enabled in [false, true] {
+        let menu = t.reportMenu()
+        let item = menu.items.first { $0.identifier?.rawValue == "menu.autoProfile" } as! CommandItem
+        precondition(item.title == L("menu.autoProfile") && item.state == (enabled ? .on : .off))
+        item.invoke()
+        precondition(t.profileQueries != enabled && !t.askedForAnalysis)
+      }
       precondition(!t.profileQueries)
       t.showResult(0)
       let before = ws.side.frame.width
@@ -767,9 +793,17 @@
       if let q = ws.current {
         q.running = true
         q.job = "fixture"
+        q.pageLoading = true
+        q.sendCancellation = { _, reply in reply(.failure(PierError("offline"))) }
+        q.stop()
+        q.pageLoading = false
+        q.showPage(["done": false, "columns": ["n"], "rows": [["1"]]])
+        precondition(!q.canStop && q.summary.stringValue.contains("offline"))
         q.pageFailure(PierError("transport error"))
         precondition(q.running && q.statusUnknown && !q.checkStatus.isHidden && !q.canUseGrid)
+        precondition(q.stopNotice == L("query.stopUnknown") && q.tabButton?.indicator == nil)
         q.pageFailure(PierError("结果已过期，请重新执行"))
+        precondition(!q.stoppingQuery)
         precondition(!q.running && !q.statusUnknown && q.checkStatus.isHidden)
         q.lastSQL = "SELECT 42"
         q.showPage([
@@ -782,6 +816,8 @@
         q.pageFailure(PierError("transport error"))
         precondition(q.canReadStatus && q.checkStatus.isEnabled && q.completedReport)
         precondition(q.queryReport.sql == "SELECT 42" && q.queryReport.truncated)
+        precondition(q.statusUnknown && !q.missingReceipt)
+        precondition(SessionCloseReview(tabs: [q], subset: true, connection: nil) == nil)
       }
       ws.closeCurrent()
       precondition(ws.current === t)
@@ -794,7 +830,15 @@
       t.grid.scrollRowToVisible(0)
       w.open(ws.profile)
       guard let other = w.active, other !== ws else { exit(8) }
+      precondition(other.info.stringValue.isEmpty)
+      let tabs = w.strip.documentView!.subviews.compactMap { $0 as? Button }
+      precondition(tabs.first?.toolTip?.contains(ws.connectionDetail) == true)
       w.showPair(other, ws)
+      for side in [other, ws] {
+        side.layoutPanels()
+        precondition(!side.info.isHidden && side.info.stringValue == side.profile.str("name"))
+        precondition(!side.strip.frame.intersects(side.info.frame))
+      }
       guard
         let copy = ws.tabMenu(t).items.first(where: { $0.identifier?.rawValue == "ctx.duplicate" })
           as? CommandItem
@@ -812,6 +856,51 @@
       for i in 0..<3 {
         settings.display(i)
         snapshot(settings.root, "settings-\(i)", folder)
+      }
+      func zonePicker(_ view: NSView) -> NSPopUpButton? {
+        if view.identifier?.rawValue == "timestampZone" { return view as? NSPopUpButton }
+        return view.subviews.lazy.compactMap(zonePicker).first
+      }
+      guard let zones = zonePicker(settings.root) else {
+        preconditionFailure("Missing timestamp time zone picker")
+      }
+      let identifiers = zones.itemArray.compactMap { $0.representedObject as? String }
+      precondition(identifiers.prefix(2).elementsEqual(["system", "UTC"]))
+      precondition(identifiers.contains("Asia/Hong_Kong") && identifiers.contains("America/New_York"))
+      precondition(zones.frame.width >= 180 && zones.superview!.bounds.contains(zones.frame))
+      guard let ip = zones.superview?.subviews.first(where: { $0.identifier?.rawValue == "ip.region" }) as? NSSwitch else {
+        preconditionFailure("Missing offline IP switch")
+      }
+      precondition(ip.state == .off && ip.superview!.bounds.contains(ip.frame) && ip.frame.minY > zones.frame.maxY)
+      guard let manage = zones.superview?.subviews.first(where: { $0.identifier?.rawValue == "ip.manage" }) as? NSButton
+      else { preconditionFailure("Missing offline IP management") }
+      precondition(manage.frame.minY > ip.frame.maxY && manage.superview!.bounds.contains(manage.frame))
+      let confirm = CompactAlert(L("ip.confirm"), L("ip.source"), confirm: L("ip.install"))
+      snapshot(confirm.root, "ip-download-confirm", folder)
+      MainActor.assumeIsolated {
+        let fixture = ProcessInfo.processInfo.environment["SQLPIER_TEST_IP_FILE"].map { URL(fileURLWithPath: $0) }
+        let target = try! IPRegionTarget(fixture ?? IPRegionFile.location)
+        let manager = IPRegionManager(destination: target.destination)
+        let details = IPRegionStore.Details(version: .original, modified: Date(timeIntervalSince1970: 1_798_000_000))
+        manager.show(details, message: L("ip.installed"))
+        manager.checked(.original, target: target)
+        precondition(manager.action.title == L("ip.check"))
+        manager.panel.appearance = NSAppearance(named: .aqua)
+        self.snapshot(manager.panel.contentView!, "ip-manager-current", folder)
+        let other = IPRegionFile(version: 6, size: 38_000_000, blob: String(repeating: "b", count: 40), sha256: "")
+        manager.checked(IPRegionVersion(ipv4: .ipv4, ipv6: other), target: target)
+        precondition(manager.action.title == L("ip.update"))
+        manager.panel.appearance = NSAppearance(named: .darkAqua)
+        self.snapshot(manager.panel.contentView!, "ip-manager-update", folder)
+        manager.show(nil, message: L("ip.missing"))
+        manager.checked(.original, target: target)
+        precondition(manager.action.title == L("ip.download"))
+        let download = IPDownloadSheet()
+        download.download.progress.completedUnitCount = Int64(IPRegionFile.byteCount / 2)
+        download.update()
+        snapshot(download.panel.contentView!, "ip-download-progress", folder)
+        download.stop()
+        precondition(download.download.progress.isCancelled)
       }
       checkFonts(folder)
       settings.display(4)
@@ -840,8 +929,12 @@
       checkShortcutRows(keyboard)
       keyboard.search.stringValue = ""
       keyboard.filterChanged()
+      let record = keyboard.root.subviews.compactMap { $0 as? NSButton }.first { $0.title == L("keys.record") }
+      precondition(record?.toolTip?.hasSuffix("↩") == true && keyboard.search.toolTip?.hasSuffix("⌘F") == true)
       keyboard.begin()
+      precondition(record?.toolTip?.hasSuffix("⎋") == true && keyboard.search.toolTip == keyboard.search.placeholderString)
       keyboard.save(.function(15, .option))
+      precondition(record?.toolTip?.hasSuffix("↩") == true)
       precondition(keys.label(id) == "⌥F15" && !keys.aliases.contains { $0.hasPrefix("F9 ") })
       precondition(keys.owner(of: Chord("\r", .command)) == nil)
       keyboard.filter.selectItem(at: 3)
@@ -932,29 +1025,30 @@
             t.mode, t.preview.boxView.isHidden, t.workspace?.shape?.table == "orders")
           exit(9)
         }
-        guard self.settings.ready, w.peer?.current?.running == false, !t.preview.boxView.isHidden,
-          !t.gridEditing.waitingFields
+        guard self.settings.ready, w.peer?.current?.running == false, t.previewActive,
+          !t.previewLoading, !t.gridEditing.waitingFields
         else {
           self.checkDetails(w, t, folder, attempt + 1)
           return
         }
         precondition(self.settings.records.count == 1 && !self.settings.records[0].flag("mcp"))
         precondition(t.preview.rows.count == 100 && t.previewActive)
-        precondition(t.workspace?.tableNode?.measurement?.count == .minimum(101))
+        precondition(t.workspace?.tableNode.flatMap { t.workspace?.counts.measurement($0)?.count } == .minimum(101))
         precondition(t.tableBar.total.title == TableCount.minimum(101).title)
         let headers = ["classic.table_data", "classic.info"].map { t.outputMenu($0) }
         let previewMenu = t.previewMenu(row: 0, column: 2)
         let previewCommands = Set(previewMenu.items.compactMap { $0.identifier?.rawValue })
-        precondition(
-          Set([
-            "grid.copyCell", "grid.copyRow", "ui.find", "structure.copy", "grid.refreshPreview",
-            "ui.inspect_field",
-          ])
+        precondition(Set(["grid.copyCell", "grid.copyRow", "ui.find", "ui.inspect_field", "ui.edit_cell"])
           .isSubset(of: previewCommands))
-        precondition(
-          Set(["ui.edit_cell", "ui.insert_row", "ui.duplicate_row", "ui.delete_selected_rows"])
-            .isSubset(of: previewCommands) && GridSource(t)?.keys == [0])
-        precondition(previewCommands.contains("ctx.count"))
+        let rows = previewMenu.items.first { $0.identifier?.rawValue == "ui.row_actions" }!.submenu!
+        precondition(Set(["ui.insert_row", "ui.duplicate_row", "ui.delete_selected_rows"])
+          .isSubset(of: Set(rows.items.compactMap { $0.identifier?.rawValue })) && GridSource(t)?.keys == [0])
+        let tableOnly = Set(["ctx.count", "structure.copy", "structure.open", "menu.stickyTab", "grid.refreshPreview"])
+        precondition(previewCommands.isDisjoint(with: tableOnly))
+        precondition(previewCommands.isSuperset(of: ["grid.copyRowsHeader", "grid.copyMarkdown", "grid.moreCopy"]))
+        precondition(previewCommands.count == previewMenu.items.compactMap { $0.identifier }.count)
+        precondition(t.previewMenu(row: -1, column: -1).items.contains { $0.identifier?.rawValue == "grid.refreshPreview" })
+        precondition(tableOnly.isSubset(of: Set(headers[0].items.compactMap { $0.identifier?.rawValue })))
         let privateBoard = NSPasteboard.withUniqueName()
         defer { privateBoard.releaseGlobally() }
         t.preview.table.selectRowIndexes([0, 2], byExtendingSelection: false)
@@ -995,13 +1089,31 @@
             precondition(commands.count == Set(commands).count)
             precondition(
               !commands.contains("ctx.copyValue") && !commands.contains("ui.copy_selection"))
-            precondition(ws.tabMenu(t).items.count >= 9 && w.connectionMenu(ws).items.count >= 7)
-            precondition(t.editorMenu(NSMenu()).items.count >= 8)
-            let report =
-              [
-                objectMenu, t.rowMenu(0, 0), ws.tabMenu(t), w.connectionMenu(ws),
-                t.editorMenu(NSMenu()),
-              ].flatMap { self.menuPaths($0) } + extra
+            let objectKeys = objectMenu.items.compactMap { $0.identifier?.rawValue }
+            precondition(objectKeys.count == Set(objectKeys).count)
+            precondition(Set(["menu.refresh", "ui.indexes", "menu.renameTable"]).isSubset(of: objectKeys))
+            precondition(!objectKeys.contains("menu.columns") && !objectKeys.contains("menu.collapse"))
+            let manage = objectMenu.items.first { $0.identifier?.rawValue == "ctx.manageTable" }!.submenu!
+            precondition(!manage.items.contains { $0.identifier?.rawValue == "menu.check" })
+            let tabs = ws.tabMenu(t).items.compactMap { $0.identifier?.rawValue }
+            precondition(tabs.count == Set(tabs).count && tabs.contains("ui.close_tab") && tabs.contains("ctx.duplicate"))
+            let connections = w.connectionMenu(ws).items.compactMap { $0.identifier?.rawValue }
+            precondition(connections.contains("ui.disconnect") && connections.contains("menu.closeAll") == (w.workspaces.count > 1))
+            let editorKeys = t.editorMenu(NSMenu()).items.compactMap { $0.identifier?.rawValue }
+            precondition(editorKeys.count == Set(editorKeys).count)
+            precondition(editorKeys.contains("ui.format") && !editorKeys.contains("ui.stop"))
+            let contexts = [
+              objectMenu, t.rowMenu(0, 0), ws.tabMenu(t), w.connectionMenu(ws), t.editorMenu(NSMenu()),
+            ]
+            self.checkContextDispatch(contexts, owner: w, workspace: ws)
+            let fixture = Workspace(ws.profile, owner: w, restore: true)
+            fixture.database = ws.database
+            fixture.workPages = (1...3).map { WorkPage(QueryPane(fixture, "Tab \($0)", sql: "")) }
+            let middle = fixture.pageMenu(fixture.workPages[1])
+            precondition(middle.items.contains { $0.identifier?.rawValue == "work.detach" })
+            precondition(middle.items.contains { $0.identifier?.rawValue == "ctx.closeGroup" })
+            precondition(!fixture.pageMenu(fixture.workPages[0]).items.contains { $0.identifier?.rawValue == "ctx.closeGroup" })
+            let report = contexts.flatMap { self.menuPaths($0) } + extra + self.menuPaths(middle)
             try! report.joined(separator: "\n").write(
               to: URL(fileURLWithPath: folder).appendingPathComponent(
                 Language.current.locale + "-contexts.txt"), atomically: true, encoding: .utf8)
@@ -1027,6 +1139,8 @@
           precondition(panel.grid.table.selectedRow == 2 && panel.selectionName == panel.columns[2])
           precondition(
             fields?.items.contains { $0.identifier?.rawValue == "grid.copyRowsHeader" } == true)
+          precondition(fields?.items.contains { $0.identifier?.rawValue == "structure.rename" } == true)
+          precondition(fields?.items.contains { $0.identifier?.rawValue == "inline.edit" } == false)
           precondition(
             fields?.items.contains { $0.identifier?.rawValue == "structure.moveTo" } == false)
           panel.renameField()
@@ -1055,9 +1169,10 @@
           self.snapshot(panel.root, "structure", folder)
           panel.addField()
           guard let field = panel.columnDesigner else { exit(71) }
+          precondition(panel.panel.closeState == .clean)
           field.name.stringValue = "id"
           field.refresh()
-          precondition(!field.apply.isEnabled)
+          precondition(!field.apply.isEnabled && panel.panel.closeState != .clean)
           field.name.stringValue = "new_name"
           field.required.state = .on
           field.refresh()
@@ -1069,7 +1184,7 @@
             field.preview.string.contains("`new_name` TEXT NOT NULL DEFAULT 'a''b'")
               && field.apply.isEnabled)
           field.back()
-          precondition(panel.columnDesigner == nil && panel.panel.contentView === panel.root)
+          precondition(panel.columnDesigner == nil && panel.panel.toolContent === panel.root)
           print("QA: add field, duplicate validation, SQLite default, escaping and cancel OK")
         }
         if page == 1 {
@@ -1078,10 +1193,14 @@
             return
           }
           precondition(!editor.apply.isEnabled && editor.remaining.count == 6)
+          precondition(panel.panel.closeState == .clean)
           editor.left.selectRowIndexes(IndexSet(integersIn: 0..<5), byExtendingSelection: false)
           editor.include.performClick(nil)
           precondition(editor.model.columns.count == 5 && editor.apply.isEnabled)
+          self.respondToAlert(false)
           precondition(!w.canClose(w.workspaces) && panel.indexDesigner === editor)
+          self.respondToAlert(true)
+          precondition(w.canClose(w.workspaces) && panel.indexDesigner === editor)
           editor.move(-1)
           precondition(editor.model.columns[3].name == "status")
           editor.name.stringValue = "idx_orders_lookup"
@@ -1089,12 +1208,20 @@
           self.snapshot(editor.root, "index", folder)
           editor.back()
           precondition(
-            panel.indexDesigner == nil && panel.page == 1 && panel.panel.contentView === panel.root)
+            panel.indexDesigner == nil && panel.page == 1 && panel.panel.toolContent === panel.root)
           print("QA: embedded index editor, 5 columns, move and cancel OK")
         }
         if page == 4 {
           precondition(
             panel.text.string.hasPrefix("CREATE TABLE orders(") && panel.text.string.hasSuffix(";"))
+          precondition(panel.status.stringValue.isEmpty && panel.copySQL.isEnabled)
+          precondition(panel.text.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: 0,
+            effectiveRange: nil) as? NSColor == Design.keyword)
+          if attempt == 0 {
+            panel.refresh()
+            self.checkStructure(w, folder, page, 1)
+            return
+          }
           self.snapshot(panel.root, "ddl", folder)
           panel.dismiss()
           print("QA: metadata, indexes, constraints, triggers, original DDL OK")
@@ -1127,10 +1254,12 @@
       else { exit(72) }
       editor.saveOnly.performClick(nil)
       self.verifyOffline(manager, group, 0) {
-        w.reloadProfiles {
-          w.window?.appearance = NSAppearance(named: .aqua)
-          w.chooseConnection()
-          self.chooseMySQL(w, folder, port, home, 0)
+        self.checkSaveOnly(w, port: port) {
+          w.reloadProfiles {
+            w.window?.appearance = NSAppearance(named: .aqua)
+            w.chooseConnection()
+            self.chooseMySQL(w, folder, port, home, 0)
+          }
         }
       }
     }
@@ -1180,7 +1309,7 @@
           else { exit(27) }
           button.performClick(nil)
         }
-        guard let editor = w.editorSheet else {
+        guard let editor = w.connectionManager?.editor else {
           if attempt < 14 {
             self.chooseMySQL(w, folder, port, home, attempt + 1)
             return
@@ -1191,7 +1320,12 @@
         precondition(editor.tls.state == .off && !editor.ca.isEnabled && editor.ro.state == .off)
         editor.env.selectItem(at: environmentNames.firstIndex(of: "Production")!)
         editor.environmentChanged()
-        precondition(editor.ro.state == .on && !editor.ro.isEnabled)
+        precondition(editor.ro.state == .on && editor.ro.isEnabled)
+        editor.ro.performClick(nil)
+        editor.toggleTLS()
+        precondition(editor.ro.isEnabled && !editor.values().flag("readonly"))
+        let saved = ConnectionEditor(manager: editor.manager!, path: "", source: editor.values(), duplicate: false)
+        precondition(saved.ro.state == .off && saved.ro.isEnabled && !saved.dirty)
         editor.env.selectItem(at: 0)
         editor.environmentChanged()
         precondition(editor.ro.state == .off && editor.ro.isEnabled)
@@ -1287,14 +1421,14 @@
               UUID().uuidString + ".sqlite")
             do { try Data().write(to: file, options: .withoutOverwriting) } catch { exit(15) }
             w.connectionForm(file.path)
-            guard let form = w.editorSheet else { exit(16) }
+            guard let form = w.connectionManager?.editor else { exit(16) }
             self.waitForSheet(w, form, home, 1, 0)
           }
         } else if stage == 1 {
           precondition(editor.ro.state == .off)
           editor.ro.performClick(nil)
           precondition(editor.ro.state == .on)
-          editor.connect()
+          editor.saveAndConnect()
           precondition(editor.testing && editor.pendingSave)
           self.respondToAlert(false)
           editor.dismiss()
@@ -1302,9 +1436,10 @@
           self.waitForSheet(w, editor, home, 2, 0)
         } else if stage == 2 {
           precondition(
-            editor.successful && editor.save.isEnabled && !editor.saving && !editor.dismissed)
+            !editor.successful && editor.status.stringValue == L("profiles.saveCancelled")
+              && editor.connectButton.isEnabled && !editor.saving && !editor.dismissed)
           print("QA: cancelling save during connection test prevents commit")
-          editor.save.performClick(nil)
+          editor.saveAndConnect()
           self.waitForSheet(w, editor, home, 3, 0)
         } else if stage == 3 {
           guard let ws = w.active else { exit(117) }
@@ -1349,29 +1484,15 @@
               precondition(ws.tabs.allSatisfy { $0.profile.str("name") == tab.profile.str("name") })
               precondition(edit.original?.num("viewRevision") == 1 && edit.attached && !edit.dirty)
               edit.ro.performClick(nil)
-              precondition(
-                !edit.presentationOnly && !edit.saveOnly.isEnabled
-                  && edit.save.title == L("profiles.saveDraft"))
-              // Simulate another window closing or opening its last matching workspace.
-              guard let position = w.workspaces.firstIndex(where: { $0 === ws }) else { exit(131) }
-              w.workspaces.remove(at: position)
-              edit.connect()
-              precondition(
-                !edit.saving && !edit.testing && edit.dirty
-                  && edit.status.stringValue == L("profiles.stateChanged"))
-              w.workspaces.insert(ws, at: position)
-              edit.connect()
-              precondition(
-                !edit.saving && !edit.testing && edit.save.title == L("profiles.saveDraft"))
-              edit.connect()
-              guard let copy = w.chooser?.editor else { exit(120) }
-              precondition(copy.isCopy && copy.original == nil && copy.ro.state == .off)
-              precondition(!copy.testing && !copy.saving && ws.profile.flag("readonly"))
-              print(
-                "QA: live profile edits keep the lease, apply mode to all tabs and stage technical changes as a clean copy OK"
-              )
+              precondition(!edit.presentationOnly && edit.saveOnly.isEnabled && !edit.saveOnly.isHidden)
+              precondition(edit.connectionActions().items.first?.title == L("ui.save_connect"))
+              precondition(edit.saveOnly.toolTip == L("profiles.saveOnly"))
+              precondition(edit.status.stringValue == L("profiles.futureOnly"))
+              precondition(!edit.isCopy && edit.original != nil && ws.profile.flag("readonly"))
+              precondition(w.connectionMenu(ws).items.contains { $0.identifier?.rawValue == "start.reconnect" })
+              print("QA: presentation stays in sync; pending access edits never replace live sessions.")
               self.respondToAlert(true)
-              copy.dismiss()
+              edit.dismiss()
               DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 w.disconnect()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -1388,20 +1509,24 @@
           list.refresh()
           precondition(list.shown.count == 1 && list.open.isEnabled)
           guard let edit = list.editor, let profile = edit.original else { exit(28) }
-          precondition(edit.ro.state == .on && !edit.dirty && list.context(true).items.count >= 7)
+          precondition(edit.ro.state == .on && !edit.dirty)
+          let actions = list.context(true)
+          for key in ["ui.open", "ui.test", "profiles.edit", "profiles.copy"] {
+            precondition(actions.item(withTitle: L(key)) != nil)
+          }
           list.duplicate(profile)
           precondition(
             list.editor?.original == nil && list.editor?.keep.state == .off
               && list.editor?.password.stringValue == "")
           list.refresh(profile.str("id"))
           guard let update = list.editor else { exit(29) }
-          precondition(!update.saveOnly.isEnabled && update.save.title == L("ui.connect"))
+          precondition(!update.saveOnly.isEnabled && update.connectButton.title == L("ui.connect"))
           update.storeOnly()
           precondition(!update.testing && !update.saving)
           update.name.stringValue = "Fixture Renamed"
           update.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
           precondition(
-            update.dirty && update.saveOnly.isEnabled && update.save.title == L("ui.save_connect"))
+            update.dirty && update.saveOnly.isEnabled && update.connectButton.title == L("ui.connect"))
           list.activate()
           precondition(
             !update.testing && !update.saving && !update.dismissed
@@ -1424,7 +1549,7 @@
           {
             self.snapshot(root, "connections-edit", folder)
           }
-          form.save.performClick(nil)
+          form.connectButton.performClick(nil)
           self.waitForSheet(w, editor, home, 5, 0)
         } else {
           precondition(
@@ -1443,7 +1568,7 @@
             else { exit(18) }
             do { try FileManager.default.removeItem(atPath: editor.path) } catch { exit(19) }
             print(
-              "QA: TLS off, read/write default, Production lock, MySQL rejection, SQLite test, save, open, duplicate, edit, picker reopen, remove OK"
+              "QA: TLS off, read/write default, explicit Production access, MySQL rejection, SQLite test, save, open, duplicate, edit, picker reopen, remove OK"
             )
             self.checkMenuBar(w)
           }

@@ -232,6 +232,14 @@
       }
       precondition(ws.tree.isItemExpanded(trigger) && ws.tree.isItemExpanded(item.children[1]))
       print("Preserved selection, offscreen count, refreshed columns, triggers and indexes OK")
+      // Keep a fully loaded directory idle without the 3 ms polling used to wait for fixture events.
+      RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+      print("GATE idle-start")
+      RunLoop.current.run(until: Date().addingTimeInterval(1))
+      print("GATE idle-end")
+      var usage = rusage()
+      precondition(getrusage(RUSAGE_SELF, &usage) == 0)
+      print("AppKit peak RSS (KiB)", usage.ru_maxrss / 1024)
       ws.loadMode = "Manual"
       ws.startBrowser()
       search("not-yet-loaded")

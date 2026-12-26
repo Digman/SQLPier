@@ -51,6 +51,36 @@ final class ComparisonTests: XCTestCase {
     XCTAssertFalse(report.contains("[\""))
   }
 
+  func testLegacyColumnsAndUnknownGeneratedExpressions() throws {
+    let section = SchemaSection.columns
+    let missing = PierError("MySqlError { ERROR 1054 (42S22): Unknown column 'GENERATION_EXPRESSION' in 'field list' }")
+    XCTAssertTrue(section.canOmitExpression(missing, shape: mysql))
+    XCTAssertFalse(section.canOmitExpression(missing, shape: sqlite))
+    XCTAssertFalse(SchemaSection.indexes.canOmitExpression(missing, shape: mysql))
+    for text in ["ERROR 1054 (42S22): Unknown column 'other'", "ERROR 1142 (42000): 'GENERATION_EXPRESSION'", "offline"] {
+      XCTAssertFalse(section.canOmitExpression(PierError(text), shape: mysql))
+    }
+    let full = try XCTUnwrap(section.query(mysql))
+    XCTAssertEqual(section.query(mysql, includeExpression: false),
+      full.replacingOccurrences(of: ",GENERATION_EXPRESSION", with: ""))
+    func columns(_ extra: String, formula: [Any] = []) throws -> SchemaSnapshot {
+      let row: [Any] = ["n", "int", NSNull(), "YES", "", NSNull(), extra, "1", ""]
+      return try SchemaSnapshot(section, shape: mysql, columns: [], rows: [row + formula])
+    }
+    let normal = try columns("DEFAULT_GENERATED")
+    XCTAssertEqual(SchemaDelta.align(normal, normal).first?.status, .same)
+    let unknown = try columns("VIRTUAL GENERATED")
+    let known = try columns("VIRTUAL GENERATED", formula: ["a+1"])
+    for pair in [(unknown, unknown), (unknown, known), (known, unknown)] {
+      let changes = SchemaDelta.align(pair.0, pair.1)
+      XCTAssertEqual(changes.first?.status, .unverified)
+      XCTAssertTrue(SchemaDelta.report(changes, left: "A", right: "B").contains(L("diff.unknownExpression")))
+      XCTAssertFalse(SchemaSync.accepts(.columns, changes: changes, lite: false))
+    }
+    let absent = try SchemaSnapshot(entries: [])
+    XCTAssertFalse(SchemaSync.accepts(.columns, changes: SchemaDelta.align(unknown, absent), lite: false))
+  }
+
   func testIndexSequencePrefixAndDirection() throws {
     func schema(_ estimate: String, _ seq: String, _ prefix: Any, _ direction: String) throws
       -> SchemaSnapshot

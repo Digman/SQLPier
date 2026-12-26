@@ -81,7 +81,29 @@
         }
       }
 
+      checkCloseRequests(owner, ws, tab, folder)
+      checkCommandMatrix(owner, ws: ws, tab: tab)
       verifyViewChoices(owner, ws: ws, tab: tab)
+      ObjectDraftPage(ws, kind: .view, table: nil).present()
+      guard let draft = ws.activeTool, draft.workKind == .object,
+        let body = draft.toolContent?.subviews.compactMap({
+          ($0 as? NSScrollView)?.documentView as? Editor
+        }).first(where: { $0.isEditable }) else { preconditionFailure() }
+      let seed = body.string
+      precondition(!draft.needsDraftReview)
+      body.string = "SELECT 2 AS unsaved"
+      precondition(draft.needsDraftReview && draft.skipsDraftChanges && draft.draftSQL?() == "")
+      checkCloseDrift(whileConfirming: { body.string = "SELECT 3 AS newer" }) { owner.disconnect() }
+      precondition(draft.presented && body.string == "SELECT 3 AS newer" && ws.current === tab)
+      body.string = "SELECT 2 AS unsaved"
+      respondToAlert(false)
+      draft.cancelOperation(nil)
+      precondition(draft.presented && body.string == "SELECT 2 AS unsaved")
+      body.insertText(seed, replacementRange: NSRange(location: 0, length: body.string.utf16.count))
+      precondition(body.string == seed)
+      precondition(!draft.needsDraftReview)
+      draft.cancelOperation(nil)
+      precondition(!draft.presented && ws.current === tab)
       ws.newTab(sql: "SELECT 2;")
       source.submit(try! .rename(model, to: "later"), rejected: { _ in changeRejected = true })
       precondition(changeRejected && starts.isEmpty && ws.tableWrite == nil)
@@ -91,6 +113,43 @@
       guard let panel = owner.toolsOpen.first, let designer = panel.controller as? TableDesigner
       else { preconditionFailure() }
       precondition(owner.toolsOpen.count == 1 && panel.source === tab && panel.sheetParent == nil)
+      precondition(ws.activeTool === panel && panel.workKind == .design)
+      precondition(panel.toolContent === designer.body && designer.body.window === window)
+      precondition(!tab.acceptsEditorCommands && ws.pageCount == 3 && ws.tabs.count == 2)
+      precondition(designer.grid.headerView is GridHeader)
+      precondition(designer.grid.tableColumns.allSatisfy { $0.headerCell is ColumnTitle && !$0.title.isEmpty })
+      precondition(designer.apply.toolTip?.contains("⌘S") == true
+        && designer.apply.toolTip?.contains("⌘↩") == true)
+      let submit = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+      precondition(!Shortcuts.shared.handleAlternate(submit, workspace: ws))
+      precondition(Shortcuts.shared.change("ui.save_sql_2", Shortcuts.clear) == nil)
+      precondition(designer.apply.toolTip?.contains("⌘S") == false &&
+        designer.apply.toolTip?.contains("⌘↩") == true)
+      precondition(Shortcuts.shared.change("ui.save_sql_2", nil) == nil)
+      ws.togglePin()
+      precondition(ws.pageIndex == 0 && ws.pagePinned)
+      ws.select(1)
+      precondition(ws.activeTool == nil && ws.current === ws.tabs[1])
+      precondition(panel.visibleWindow == nil && designer.body.window == nil)
+      precondition(!panel.canSubmit(in: ws))
+      panel.displayTool()
+      precondition(ws.current === tab && ws.activeTool === panel && panel.canSubmit(in: ws))
+      precondition(!panel.needsDraftReview)
+      designer.fields[1] = ColumnDraft(name: "note", type: "TEXT")
+      designer.reload(1)
+      precondition(panel.needsDraftReview && panel.skipsDraftChanges && panel.draftSQL?() == "")
+      ws.detachPage()
+      precondition(panel.surface == nil && panel.visibleWindow === panel && designer.body.window === panel)
+      precondition(designer.apply.toolTip?.contains("⌘S") == false
+        && designer.apply.toolTip?.contains("⌘↩") == true)
+      precondition(panel.needsDraftReview && MainWindow.SavedWorkspace(ws).tabs.count == ws.tabs.count)
+      respondToAlert(false)
+      panel.cancelOperation(nil)
+      precondition(panel.presented && designer.fields[1].name == "note")
+      precondition(ws.current === tab && ws.activeTool == nil && ws.pageCount == 2)
       precondition(panel.isMovable && panel.styleMask.contains([.titled, .resizable, .closable]))
       precondition(panel.standardWindowButton(.closeButton)?.isHidden == false)
       let origin = panel.frame.origin
@@ -99,15 +158,26 @@
       panel.setContentSize(NSSize(width: 940, height: 525))
       precondition(designer.body.frame.width == 940)
       designer.tableName.stringValue = "records"
-      designer.fields[1] = ColumnDraft(name: "note", type: "TEXT")
       designer.reload(1)
+      let forms = MainWindow.SavedWorkspace(ws).tabs
+      precondition(!panel.needsDraftReview && !panel.skipsDraftChanges)
+      precondition(CloseRequest(owner, [ws]).review?.message == L("close.structures", ["count": "1"]))
+      respondToAlert(false)
+      owner.disconnect()
+      precondition(panel.presented && panel.source === tab && designer.tableName.stringValue == "records")
+      precondition(forms.count == ws.tabs.count + 1 && forms.last?.draft == true)
+      precondition(forms.last?.sql == designer.preview.string)
       precondition(
         (designer.grid.view(atColumn: 1, row: 1, makeIfNecessary: true) as? InlineFieldCell)?
           .textField?.stringValue == "note")
       precondition(designer.apply.isEnabled && designer.apply.title == L("database.create"))
-      precondition(!owner.mayReleaseTools(for: [ws], only: [tab]))
-      precondition(owner.mayReleaseTools(for: [ws], only: [ws.tabs[1]]))
+      respondToAlert(true)
+      precondition(!owner.mayReleaseTools(only: [tab]))
+      precondition(owner.mayReleaseTools(only: [ws.tabs[1]]))
+      let picker = checkInlineControl(designer.grid, 1, 2) as! NSComboBox
+      picker.selectItem(withObjectValue: "VARCHAR(128)")
       let preview = designer.preview.string
+      precondition(preview.contains("`note` VARCHAR(128)") && designer.prepared?.sql == preview)
       for (theme, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
         panel.appearance = NSAppearance(named: theme)
         panel.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -135,6 +205,8 @@
       ws.presentStructure(model)
       guard let inspector = ws.inspector else { preconditionFailure() }
       precondition(inspector.ready && inspector.panel.presented)
+      precondition(inspector.panel.closeState == .clean)
+      precondition(CloseRequest(quitting: [owner]).review == nil)
       ws.presentStructure(model, adding: true)
       guard let column = inspector.columnDesigner else { preconditionFailure() }
       column.name.stringValue = "item"
@@ -147,7 +219,8 @@
       column.accept()
       respond?(.success(["done": true, "sets": 1, "affected": 0, "error": NSNull()]))
       precondition(starts.count == 4 && inspector.columnDesigner == nil && inspector.ready)
-      inspector.panel.performClose(nil)
+      precondition(ws.activeTool === inspector.panel && inspector.panel.workKind == .structure)
+      ws.closeCurrent()
       precondition(ws.inspector == nil && owner.toolsOpen.isEmpty)
       ws.duplicateTable(model)
       guard let copy = owner.toolsOpen.last else { preconditionFailure() }
@@ -158,10 +231,22 @@
       ws.composeQuery()
       guard let builder = owner.toolsOpen.last, builder.styleMask.contains(.resizable)
       else { preconditionFailure() }
-      builder.setContentSize(.init(width: 780, height: 575))
-      builder.contentView?.layoutSubtreeIfNeeded()
-      snapshot(builder.contentView!, "query-builder", folder)
-      builder.performClose(nil)
+      guard let page = builder.controller as? QueryBuilderPage, builder.toolContent === page.root,
+        ws.activeTool === builder, builder.workKind == .builder else { preconditionFailure() }
+      page.root.layoutSubtreeIfNeeded()
+      precondition(builder.closeState == .clean)
+      snapshot(page.root, "query-builder", folder)
+      page.sections.selectedSegment = 2
+      page.switchPage()
+      page.appendGroup()
+      page.appendGroup(count: true)
+      let grouped = try! page.statement()
+      precondition(grouped.contains("COUNT(*)") && grouped.contains("GROUP BY"))
+      precondition(builder.closeState != .clean && !builder.needsDraftReview)
+      page.sections.selectedSegment = 3
+      page.switchPage()
+      snapshot(page.root, "query-builder-preview", folder)
+      ws.closeCurrent()
       precondition(!builder.presented && ws.tabs.count == 2 && owner.toolsOpen.isEmpty)
       ws.designTable()
       guard let uncertain = owner.toolsOpen.last?.controller as? TableDesigner else {
@@ -177,15 +262,16 @@
           ["done": true, "error": "connection lost", "sessionLost": true, "sets": 0] as Object))
       precondition(
         ws.tableWrite == nil && uncertain.panel.showingReceipt && uncertain.panel.presented)
-      let receipt = uncertain.panel.contentView!
+      let receipt = uncertain.panel.toolContent!
       let statement = receipt.subviews.compactMap {
         ($0 as? NSScrollView)?.documentView as? NSTextView
       }.first
       precondition(statement?.isEditable == false && statement?.string.hasSuffix(submitted) == true)
+      precondition(CloseRequest(quitting: [owner]).review?.message.contains(L("close.toolReceipt")) == true)
       uncertain.accept()
       precondition(starts.count == 5)
       snapshot(receipt, "table-unconfirmed", folder)
-      uncertain.panel.performClose(nil)
+      ws.closeCurrent()
       precondition(owner.toolsOpen.isEmpty)
       let orderShape = TableShape(database: "sales", table: "orders", lite: false, view: false)
       let fk = ForeignKeyEditor(
@@ -263,11 +349,14 @@
         default: preconditionFailure(request.str("op"))
         }
       }
-      ws.designTable()
+      precondition(ws.createTableButton.isEnabled && ws.createTableButton.image != nil)
+      precondition(ws.createTableButton.toolTip?.contains("sales") == true)
+      ws.createTableButton.performAction()
       guard let designer = owner.toolsOpen.last?.controller as? TableDesigner else {
         preconditionFailure()
       }
       precondition(designer.options.server != nil)
+      checkFieldInput(designer)
       designer.tableName.stringValue = "ledger"
       designer.fields[1] = ColumnDraft(
         name: "amount", type: "DECIMAL(12,2)", required: true, value: "0.00")
@@ -276,7 +365,8 @@
       precondition(preview.contains("CREATE TABLE " + SQL.qualified("sales", "ledger")))
       precondition(designer.panel.titleVisibility == .visible)
       let required =
-        designer.grid.view(atColumn: 4, row: 0, makeIfNecessary: true)?.subviews.first as? NSButton
+        designer.grid.view(atColumn: designer.grid.column(withIdentifier: .init("design.required")),
+                           row: 0, makeIfNecessary: true)?.subviews.first as? NSButton
       precondition(required?.state == .on && required?.isEnabled == false)
       designer.accept()
       precondition(statements == [preview] && anchors == ["ledger"] && closures == 1)
@@ -302,6 +392,9 @@
       precondition(
         statements.last == "TRUNCATE TABLE " + SQL.qualified("sales", "ledger_copy") + ";")
       precondition(closures == 3 && ws.tabs.count == 1 && original.editor.string == "SELECT 3;")
+      checkDDLMenu(ws, folder)
+      checkMySQLInfo(ws, original, folder)
+      checkFieldDraft(ws, folder)
       ws.stopBrowser()
       ws.schemaSender = nil
       ws.directorySender = nil
@@ -337,6 +430,26 @@
       ws.current?.sampleChanged = true
       ws.startBrowser(force: true)
       precondition(ws.sampleCatalogSession == ws.current?.session && reads == 0)
+      let original = ws.schemaSender
+      var statements = [String]()
+      ws.schemaSender = { frame, done in
+        let sql = frame.str("sql")
+        statements.append(sql)
+        let rows: Cells = sql.contains("pragma_table_info")
+          ? [["private_table", "id", "INTEGER", 1]] : []
+        done(.success(["rows": rows]))
+      }
+      var names = [String]()
+      SchemaMap.read(from: first, focus: "private_table", current: { true }) {
+        names = (try? $0.get().names) ?? []
+      }
+      precondition(names == ["private_table"] && statements.count == 2)
+      precondition(statements.last?.contains("pragma_foreign_key_list") == true)
+      SchemaMap.read(from: first, focus: "private_table", current: { statements.count < 3 }) {
+        _ in preconditionFailure("stale relationship read")
+      }
+      precondition(statements.count == 3 && reads == 0)
+      ws.schemaSender = original
       ws.closeCurrent()
       precondition(ws.tabs.count == 1 && ws.sampleCatalogSession == nil && reads == 1)
       var stale = false

@@ -17,7 +17,7 @@ extension GridEditing {
         self, source: draft.source, sql: plan.sql, expected: plan.expected, destination: target
       ).start()
     } catch let issue as RowMutation.Issue {
-      if let column = issue.column { table.scrollColumnToVisible(column) }
+      if let column = issue.column { table.scrollColumnToVisible(visualColumn(column)) }
       note(L(issue.key), problem: true)
     } catch { note(error.localizedDescription, problem: true) }
   }
@@ -66,7 +66,7 @@ extension GridEditing {
     note(message, problem: partial)
     tab.tableSnapshot = nil
     if let ws = tab.workspace {
-      if SQL.sameName(ws.shape?.target, source.shape.target), let node = ws.tableNode {
+      if SQL.sameName(ws.browserShape?.target, source.shape.target), let node = ws.browserNode {
         ws.counts.resetPage(node)
       }
       for other in ws.tabs
@@ -78,7 +78,7 @@ extension GridEditing {
       }
     }
     guard !tab.sessionLost, !tab.closedSession else {
-      note(message + "  ·  " + L("row.noReload"), problem: true)
+      note(message + " · " + L("row.noReload"), problem: true)
       return
     }
     if let preview = source.preview {
@@ -131,24 +131,25 @@ extension GridEditing {
         }
       }
     }
-    menu.entry("ui.insert_row", "plus", enabled && draft == nil) { [weak self] in self?.insert() }
-    menu.entry(
-      "ui.duplicate_row", "plus.square.on.square",
-      enabled && draft == nil && valid && table.numberOfSelectedRows == 1
-    ) {
-      [weak self] in self?.insert(copy: true)
-    }
-    menu.entry(
-      "ui.delete_selected_rows", "trash",
-      enabled && draft == nil && valid && !source.keys.isEmpty
-    ) { [weak self] in self?.remove() }
     if pending {
       menu.entry("gridEdit.saveRow", "checkmark", !saving) { [weak self] in self?.commit() }
       menu.entry("gridEdit.cancel", "arrow.uturn.backward", !saving) { [weak self] in
         self?.discard()
       }
+    } else {
+      let actions = valid && browsing ? menu.group("ui.row_actions") : menu
+      actions.entry("ui.insert_row", "plus", enabled) { [weak self] in self?.insert() }
+      if valid && table.numberOfSelectedRows == 1 {
+        actions.entry("ui.duplicate_row", "plus.square.on.square", enabled) { [weak self] in
+          self?.insert(copy: true)
+        }
+      }
+      addBlockMenu(actions, source: source, field: column, valid: valid && cell)
+      if valid && !source.keys.isEmpty {
+        actions.divide()
+        actions.entry("ui.delete_selected_rows", "trash", enabled) { [weak self] in self?.remove() }
+      }
     }
-    menu.divide()
   }
 
   func preset(_ row: Int, _ column: Int, _ mode: RowMutation.Mode) {
@@ -164,7 +165,7 @@ extension GridEditing {
     func stage(_ editing: GridEditing) {
       editing.draft?.model.stage(.init(mode: mode), at: column)
       editing.endEmptyDraft()
-      editing.table.reloadData(forRowIndexes: [row], columnIndexes: [column])
+      editing.table.reloadData(forRowIndexes: [row], columnIndexes: [editing.visualColumn(column)])
       editing.note()
     }
     if draft != nil {

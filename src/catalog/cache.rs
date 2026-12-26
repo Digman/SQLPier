@@ -6,6 +6,20 @@ use std::{path::Path, time::Duration};
 
 const FILE: &str = "catalog-v1.sqlite3";
 
+/// Only inspect snapshot metadata before SHOW GRANTS. Never read the
+/// object list until this exact connection has proved broad visibility.
+pub(super) fn has_candidate(root: &Path, p: &Profile, identity: &str) -> Result<bool> {
+    if !root.join(FILE).exists() {
+        return Ok(false);
+    }
+    Ok(connect(root, false)?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM snapshots
+         WHERE profile=?1 AND db=?2 AND identity=?3 AND saved >= unixepoch()-604800)",
+        params![p.id, p.database, identity],
+        |row| row.get(0),
+    )?)
+}
+
 fn connect(root: &Path, write: bool) -> Result<Connection> {
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE

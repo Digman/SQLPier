@@ -12,31 +12,71 @@ extension NSMenu {
   /// Only offer a separate block action if the rectangle is distinct from
   /// the clicked cell and from the complete rows.
   func addGridCopies(
-    selected: Int, visible: Int, block: Bool, cell: Bool,
-    perform: @escaping (GridCopy) -> Void
+    selected: Int, visible: Int, block: Bool, cell: Bool, singleCell: Bool = false,
+    formatted: ((ResultFormat) -> Void)? = nil, perform: @escaping (GridCopy) -> Void
   ) -> NSMenu {
     if block {
       entry("ui.copy_selection", "doc.on.doc") { perform(.selection(false)) }
     } else if cell {
       entry("grid.copyCell", "doc.on.doc") { perform(.cell) }
+      if singleCell { items.last?.useHint("c", .command) }
     }
     let name = selected > 1 ? "grid.copyRows" : "grid.copyRow"
-    entry(name, "rectangle.split.3x1", selected > 0) { perform(.rows(false)) }
-    items.last?.title = L(name, ["n": String(selected)])
-    let more = group("grid.moreCopy")
-    if block {
-      if cell { more.entry("grid.copyCell") { perform(.cell) } }
-      more.entry("grid.copyBlockHeader") { perform(.selection(true)) }
+    entry(name, "rectangle.split.3x1", selected > 0, args: ["n": String(selected)]) {
+      perform(.rows(false))
     }
-    more.entry("grid.copyRowsHeader", "", selected > 0) { perform(.rows(true)) }
+    if let item = items.last {
+      Shortcuts.shared.describe(item, as: "grid.copyWhole", contextual: true)
+    }
+    let partial = block || singleCell
+    let header = partial ? "grid.copyBlockHeader" : "grid.copyRowsHeader"
+    entry(header, "tablecells", selected > 0) {
+      perform(partial ? .selection(true) : .rows(true))
+    }
+    if let item = items.last {
+      Shortcuts.shared.describe(item, as: "ctx.copyWithNames", contextual: true)
+    }
+    if let formatted {
+      entry("grid.copyMarkdown", "doc.text", selected > 0) { formatted(.markdown) }
+    }
+    let more = group("grid.moreCopy")
+    if block && cell { more.entry("grid.copyCell") { perform(.cell) } }
+    if partial { more.entry("grid.copyRowsHeader", "", selected > 0) { perform(.rows(true)) } }
     if visible > selected {
-      more.entry("grid.copyVisible") { perform(.visible) }
-      more.items.last?.title = L("grid.copyVisible", ["n": String(visible)])
+      more.entry("grid.copyVisible", args: ["n": String(visible)]) { perform(.visible) }
+    }
+    if let formatted {
+      more.divide()
+      more.entry("grid.copyJSON", "", selected > 0) { formatted(.json) }
     }
     more.divide()
     if cell { more.entry("grid.columnName") { perform(.name) } }
     more.entry("grid.columnNames") { perform(.names) }
     return more
+  }
+}
+
+/// 菜单、报告确认框和异步读取都可能跨越一次刷新，不能只核对行号。
+struct MarkdownSelection: Equatable {
+  let page: ResultPage
+  let generation: Int, version: Int, request: Int
+  let rows: IndexSet, columns: IndexSet
+  let previewOrder: [NSUserInterfaceItemIdentifier]?
+
+  init(_ tab: QueryPane) {
+    page = tab.resultPage
+    generation = tab.generation
+    version = tab.gridVersion
+    request = tab.requestNumber
+    if tab.previewActive {
+      rows = tab.preview.table.selectedRowIndexes
+      columns = []
+      previewOrder = tab.preview.table.tableColumns.map(\.identifier)
+    } else {
+      rows = tab.grid.selectedRowIndexes
+      columns = tab.grid.cellColumns
+      previewOrder = nil
+    }
   }
 }
 
@@ -50,7 +90,8 @@ extension QueryPane {
         tableBar.isCurrent(request)
       else { return false }
     }
-    return SQL.sameName(workspace?.shape?.target, previewTarget)
+    if mode == "classic.info" { return infoPane?.current == true }
+    return SQL.sameName(browserShape?.target, previewTarget)
   }
 
   func copyFromFocusedGrid(headers: Bool, whole: Bool) {
@@ -87,53 +128,140 @@ extension QueryPane {
   }
 
   func addCompleteResult(_ menu: NSMenu) {
-    let group = menu.group("grid.all")
-    let available = canUseGrid && !resultTruncated && resultRows > 0 && pages > 0
-    if let item = menu.items.last {
-      item.title =
-        resultTruncated
-        ? L("grid.clipped")
-        : L("grid.all", ["n": resultRows.formatted()])
+    guard canUseGrid else { return }
+    if resultTruncated {
+      menu.entry("grid.clipped", "", false) {}
+      return
     }
+    guard resultRows > 0, pages > 0 else { return }
+    let group = menu.group("grid.all", args: ["n": resultRows.formatted()])
     for (key, kind, headers) in [
       ("grid.allTSV", ResultFormat.tsv, false), ("grid.allHeaders", .tsv, true),
       ("grid.allCSV", .csv, true), ("grid.allJSON", .json, false),
+      ("grid.allMarkdown", .markdown, true),
     ] {
-      group.entry(key, "", available) { [weak self] in
-        self?.copyCachedResult(kind, headers: headers)
-      }
-    }
-    if !available {
-      group.entry("ui.export_results", "", canUseGrid) { [weak self] in self?.exportRows() }
+      group.entry(key) { [weak self] in self?.copyCachedResult(kind, headers: headers) }
     }
   }
 
   func copyCachedResult(_ kind: ResultFormat, headers: Bool, to board: NSPasteboard = .general) {
     guard canUseGrid, !resultTruncated, resultRows > 0, pages > 0 else { return }
-    cancelSelectionRead()
-    let source = resultPage
-    let version = gridVersion
-    let selection = grid.selectedRowIndexes
-    let rectangle = grid.cellColumns
-    let change = board.changeCount
     let snapshot = ResultExport(
-      source: source, names: cols, indexes: IndexSet(cols.indices), snapshot: [],
+      source: resultPage, names: cols, indexes: IndexSet(cols.indices), snapshot: [],
       typed: typedPage, allPages: pages, expected: resultRows, truncated: resultTruncated)
-    var options = ResultFile(kind, columns: cols, target: "", lite: profile.lite)
+    copyResult(snapshot, as: kind, headers: headers, to: board)
+  }
+
+  var canCopyMarkdown: Bool {
+    canUseGrid && !gridEditing.pending && !grid.selectedRowIndexes.isEmpty
+      && (grid.selectedRowIndexes.last ?? -1) < display.count
+      && workspace?.activeTool == nil && workspace?.current === self
+  }
+
+  var canCopyMarkdownReport: Bool {
+    canCopyMarkdown && completedReport && !statusUnknown && !submissionRefused
+      && reportSource?.job == job && reportSource?.sql == lastSQL && (0..<resultCount).contains(set)
+  }
+
+  func copyMarkdownTable(to board: NSPasteboard = .general) {
+    if previewActive { copyFormattedPreview(.markdown, to: board) }
+    else if canCopyMarkdown { copyFormattedResult(.markdown, scope: .selection, to: board) }
+  }
+
+  func copyMarkdownReport(to board: NSPasteboard = .general) {
+    guard canCopyMarkdownReport, let source = reportSource, let snapshot = selectedExport(.selection),
+      let ws = workspace, ws.owner?.active === ws, window?.attachedSheet == nil else { return }
+    var report = MarkdownReport(report: queryReport, database: source.database, set: set)
+    let target = MarkdownSelection(self)
+    let change = board.changeCount
+    let form = MarkdownReportDialog(report, rows: snapshot.expected, columns: snapshot.indexes.count)
+    guard form.dialog.run() else { return }
+    guard canCopyMarkdownReport, target == MarkdownSelection(self), ws.owner?.active === ws,
+      window?.attachedSheet == nil, board.changeCount == change else {
+      notice(L("report.changed"))
+      return
+    }
+    report.includeSQL = form.sql.state == .on
+    report.includeDatabase = form.database.state == .on
+    report.includePlan = form.plan.state == .on
+    copyResult(snapshot, as: .markdown, headers: true, to: board, report: report)
+  }
+
+  private func selectedExport(_ scope: GridTransfer.Scope) -> ResultExport? {
+    guard canUseGrid,
+      let (rows, indexes) = scope.resolve(
+        display, selected: grid.selectedRowIndexes, columns: cols, rectangle: grid.cellColumns)
+    else { return nil }
+    return ResultExport(
+      source: resultPage, names: cols, indexes: indexes, snapshot: rows,
+      typed: typedPage, allPages: nil, expected: rows.count, truncated: false)
+  }
+
+  func copyFormattedResult(
+    _ kind: ResultFormat, scope: GridTransfer.Scope, to board: NSPasteboard = .general
+  ) {
+    guard let snapshot = selectedExport(scope) else { return }
+    copyResult(snapshot, as: kind, headers: true, to: board)
+  }
+
+  private func copyResult(
+    _ snapshot: ResultExport, as kind: ResultFormat, headers: Bool, to board: NSPasteboard,
+    report: MarkdownReport? = nil
+  ) {
+    let selection = MarkdownSelection(self)
+    copySnapshot(snapshot, as: kind, headers: headers, to: board, report: report) { tab in
+      tab.canUseGrid && tab.resultPage == snapshot.source && selection == MarkdownSelection(tab)
+        && (report == nil || tab.canCopyMarkdownReport)
+    }
+  }
+
+  func copyFormattedPreview(_ kind: ResultFormat, to board: NSPasteboard = .general) {
+    guard canExportPreview, let page = tableSnapshot else { return }
+    let table = preview.table
+    let selected = table.selectedRowIndexes
+    let columns = table.tableColumns
+    let order = columns.compactMap { Int($0.identifier.rawValue) }
+    guard !selected.isEmpty, !order.isEmpty, order.count == columns.count,
+      selected.allSatisfy(preview.rows.indices.contains),
+      selected.allSatisfy({ row in order.allSatisfy(preview.rows[row].indices.contains) })
+    else { return }
+    let request = requestNumber
+    let rows = selected.map { row in order.map { preview.rows[row][$0] } }
+    let snapshot = ResultExport(
+      source: ResultPage(job: "", set: 0, page: page.request.offset / page.request.limit),
+      names: columns.map(\.title), indexes: IndexSet(order.indices), snapshot: rows,
+      typed: page.typed, allPages: nil, expected: rows.count, truncated: false)
+    copySnapshot(snapshot, as: kind, headers: true, to: board) { tab in
+      tab.canExportPreview && tab.requestNumber == request
+        && tab.preview.table.selectedRowIndexes == selected
+        && tab.preview.table.tableColumns == columns
+    }
+  }
+
+  private func copySnapshot(
+    _ snapshot: ResultExport, as kind: ResultFormat, headers: Bool, to board: NSPasteboard,
+    report: MarkdownReport? = nil, current: @escaping (QueryPane) -> Bool
+  ) {
+    cancelSelectionRead()
+    let change = board.changeCount
+    let titles = snapshot.indexes.map { snapshot.names[$0] }
+    var options = ResultFile(kind, columns: titles, target: "", lite: profile.lite)
     options.header = headers
     options.crlf = false
     let format = options
-    let progress = Progress(totalUnitCount: Int64(resultRows))
+    let progress = Progress(totalUnitCount: Int64(snapshot.expected))
     selectionRead = (progress, summary.stringValue)
     summary.stringValue = L("grid.copying")
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let result = Result { try snapshot.clipboardText(format, progress: progress) }
+      let result = Result {
+        guard let report else { return try snapshot.clipboardText(format, progress: progress) }
+        return try report.text(snapshot, format: format, progress: progress)
+      }
       DispatchQueue.main.async { [weak self] in
         guard let self, progress === self.selectionRead?.progress else { return }
         self.cancelSelectionRead()
-        guard self.canUseGrid, self.resultPage == source, self.gridVersion == version,
-          self.grid.selectedRowIndexes == selection, self.grid.cellColumns == rectangle,
-          self.window?.attachedSheet == nil, self.workspace?.current === self,
+        guard current(self),
+          self.window?.attachedSheet == nil, self.workspace?.current === self, self.workspace?.activeTool == nil,
           self.workspace?.owner?.active === self.workspace, board.changeCount == change
         else { return }
         switch result {

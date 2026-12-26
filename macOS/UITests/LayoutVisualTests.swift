@@ -1,6 +1,22 @@
 #if SQLPIER_UI_TESTS
   import AppKit
 
+  extension Connections {
+    func checkHeaderLayout() {
+      let heading = L(embedded ? "start.connections" : "ui.saved_connections")
+      guard let title = side.subviews.compactMap({ $0 as? NSTextField }).first(where: { $0.stringValue == heading })
+      else { preconditionFailure("Missing connection heading") }
+      precondition(title.cell!.cellSize.width <= title.frame.width)
+      let actions = embedded ? [warning, transfer, folderButton, mysql] : [warning, folderButton, copyButton, manage]
+      var edge = title.frame.maxX
+      for action in actions {
+        precondition(edge < action.frame.minX && action.frame.midY == title.frame.midY)
+        precondition(side.bounds.contains(action.frame))
+        edge = action.frame.maxX
+      }
+    }
+  }
+
   extension App {
     static var layoutReview: Bool {
       ProcessInfo.processInfo.environment["SQLPIER_LAYOUT_REVIEW"] == "1"
@@ -16,6 +32,15 @@
         w.tab?.layoutRegions()
       }
       w.root.displayIfNeeded()
+    }
+
+    func prepareSnapshot(_ w: MainWindow, _ style: NSAppearance.Name) {
+      guard let window = w.window else { exit(172) }
+      NSApp.appearance = NSAppearance(named: style)
+      window.appearance = NSApp.appearance
+      window.displayIfNeeded()
+      RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+      settle(w)
     }
 
     private func checkTitleHit(_ w: MainWindow, frame: NSView) {
@@ -104,11 +129,7 @@
       for (width, height) in all ? [(1024, 680), (1440, 900)] : [(1120, 700)] {
         window.setContentSize(.init(width: width, height: height))
         for night in all ? [false, true] : [dark] {
-          NSApp.appearance = NSAppearance(named: night ? .darkAqua : .aqua)
-          window.appearance = NSApp.appearance
-          window.displayIfNeeded()
-          RunLoop.current.run(until: Date().addingTimeInterval(0.06))
-          settle(w)
+          prepareSnapshot(w, night ? .darkAqua : .aqua)
           checkTitleHit(w, frame: frame)
           let key = "layout-\(name)-\(width)-" + (night ? "dark" : "light")
           window.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -121,6 +142,7 @@
             "Layout:", key, "frame", frame.bounds.size, "safe", window.contentLayoutRect,
             "desk", w.workbench.frame, "title", w.tabBand.frame)
           if let list = w.embedded {
+            list.checkHeaderLayout()
             precondition(list.side.frame.maxX < list.detail.frame.minX)
             precondition(list.root.bounds.contains(list.detail.frame))
             if let editor = list.editor {
@@ -132,7 +154,11 @@
                 precondition(!editor.file.frame.intersects(editor.ro.frame))
               }
               precondition(!editor.name.frame.intersects(editor.env.frame))
-              precondition(editor.save.frame.maxX <= editor.root.bounds.width)
+              precondition(editor.connectButton.title == L("ui.connect") && editor.connectButton.keyEquivalent == "\r")
+              precondition(editor.more.frame.maxX <= editor.root.bounds.width)
+              precondition(editor.test.frame.maxX < editor.saveOnly.frame.minX
+                && editor.saveOnly.frame.maxX < editor.connectButton.frame.minX
+                && editor.connectButton.frame.maxX < editor.more.frame.minX)
             }
           }
           if let pane = w.tab, let ws = w.active {
@@ -307,7 +333,7 @@
       precondition(w.embedded?.editor === form && w.startPage == nil)
       precondition(form.path == file.path && form.file.stringValue == file.path)
       precondition(form.name.stringValue == file.lastPathComponent && !w.hasSavedProfiles)
-      precondition(form.save.title == L("ui.save_connect") && !form.testing && !form.saving)
+      precondition(form.connectButton.title == L("ui.connect") && form.usesQuickConnect && !form.testing && !form.saving)
       waitForLayout("dismiss picker") {
         window.attachedSheet == nil
       } then: {
@@ -316,35 +342,53 @@
         } else {
           form.name.stringValue = "SQLPier Lab"
         }
-        form.save.performClick(nil)
-        self.waitForLayout("open selected SQLite") {
-          w.active?.catalogBusy == false && w.tab?.running == false
+        if Self.gridFixture == nil {
+          form.connectButton.performClick(nil)
+          self.waitForLayout("Quick Connect") { w.active?.profile.isQuick == true && w.active?.catalogBusy == false } then: {
+            self.checkQuickWorkspace(w, file: file, folder: folder) {
+              self.checkStartSQLiteAfterQuick(w, sample, file, folder)
+            }
+          }
+          return
+        }
+        self.checkStartSQLiteAfterQuick(w, sample, file, folder)
+      }
+    }
+
+    private func checkStartSQLiteAfterQuick(_ w: MainWindow, _ sample: Object, _ file: URL, _ folder: String) {
+      if w.embedded == nil { w.connectionForm(file.path) }
+      guard let form = w.embedded?.editor else { exit(177) }
+      if Self.gridFixture == nil { form.ro.state = .on }
+      let actions = form.connectionActions()
+      precondition(actions.items.first?.title == L("ui.save_connect"))
+      (actions.items.first as! CommandItem).invoke()
+      self.waitForLayout("open selected SQLite") {
+        w.active?.catalogBusy == false && w.tab?.running == false
+      } then: {
+        guard let tab = w.tab, let saved = w.active?.profile else { exit(177) }
+        precondition(saved.flag("readonly") == (Self.gridFixture == nil) && !saved.flag("mcp"))
+        precondition(
+          URL(fileURLWithPath: saved.str("sqlite")).resolvingSymlinksInPath()
+            == file.resolvingSymlinksInPath())
+        tab.runSQL("SELECT 42 AS answer")
+        self.waitForLayout("query selected SQLite") {
+          !tab.running && tab.rows.count == 1
         } then: {
-          guard let tab = w.tab, let saved = w.active?.profile else { exit(177) }
-          precondition(saved.flag("readonly") == (Self.gridFixture == nil) && !saved.flag("mcp"))
-          precondition(
-            URL(fileURLWithPath: saved.str("sqlite")).resolvingSymlinksInPath()
-              == file.resolvingSymlinksInPath())
-          tab.runSQL("SELECT 42 AS answer")
-          self.waitForLayout("query selected SQLite") {
-            !tab.running && tab.rows.count == 1
-          } then: {
-            precondition(cellText(tab.rows[0][0]) == "42")
-            func finish() {
-              w.disconnect()
-              self.waitForLayout("close selected SQLite") {
-                self.pendingCloses == 0 && w.active == nil
-              } then: {
-                print(
-                  "QA: welcome SQLite cancel, attached picker, late URL, form, save, SELECT 42 OK")
-                self.checkRemovalMenu(w, sample, saved, folder)
-              }
+          precondition(cellText(tab.rows[0][0]) == "42")
+          func finish() {
+            w.disconnect()
+            self.waitForLayout("close selected SQLite") {
+              self.pendingCloses == 0 && w.active == nil
+            } then: {
+              print(
+                "QA: welcome SQLite cancel, attached picker, late URL, form, save, SELECT 42 OK")
+              self.checkRemovalMenu(w, sample, saved, folder)
             }
-            if Self.gridFixture == nil {
-              finish()
-            } else {
-              self.checkGridEdits(w, tab, folder, done: finish)
-            }
+          }
+          if Self.gridFixture == nil {
+            finish()
+          } else {
+            self.checkGridEdits(w, tab, folder, done: finish)
           }
         }
       }
@@ -359,8 +403,14 @@
         list.selected?.str("id") == id, editor.original?.str("id") == id
       else { exit(177) }
       let key = L("ui.forget_profile")
-      precondition(list.context(false).item(withTitle: key) == nil)
+      let blank = list.context(false)
+      precondition(blank.item(withTitle: key) == nil)
       let menu = list.context(true)
+      let management = menu.item(withTitle: L("ctx.connections"))?.submenu
+      for action in ["transfer.file", "transfer.export"] {
+        precondition(blank.item(withTitle: L(action)) != nil)
+        precondition(management?.item(withTitle: L(action)) != nil)
+      }
       guard let remove = menu.item(withTitle: key) as? CommandItem, remove.image != nil
       else { exit(178) }
       let chooser = Connections([sample, saved], owner: w, selectedID: "demo")
@@ -422,17 +472,43 @@
         fixture("orders", zh ? "订单服务" : "Orders", "orders.test"),
         fixture("reports", zh ? "报表数据库" : "Reports", "reports.test"),
       ]
+      w.profiles.append(fixture("primary", zh ? "订单主库" : "Primary", "primary.test"))
+      for (i, environment) in environmentNames.enumerated() {
+        w.profiles[i + 1]["environment"] = environment
+      }
       w.displayHome()
       guard let manager = w.embedded else { exit(178) }
+      let savedLibrary = manager.library
+      manager.library.folders = (0..<1500).map { .init(id: "group-\($0)", name: "Group \($0)") }
+      manager.library.collapsed = Set(manager.library.folders.map(\.id))
+      let start = DispatchTime.now().uptimeNanoseconds
+      manager.refresh("local")
+      let emptySearch = DispatchTime.now().uptimeNanoseconds
+      manager.search.stringValue = "Group 1499"
+      manager.refresh()
+      let searched = DispatchTime.now().uptimeNanoseconds
+      precondition(manager.table.numberOfRows == 1 && manager.shown.isEmpty)
+      print("QA folders: 1500 groups, empty µs", (emptySearch - start) / 1000,
+        "filtered µs", (searched - emptySearch) / 1000)
+      manager.search.stringValue = ""
+      manager.library = savedLibrary
       let local = manager.library.create(zh ? "本地开发" : "Development", under: "")!
       let qa = manager.library.create(zh ? "测试环境" : "Testing", under: "")!
       for (id, parent) in [("local", local), ("sqlite", local), ("orders", qa), ("reports", qa)] {
         precondition(manager.library.move(id, into: parent))
       }
       manager.refresh("local")
-      precondition(manager.shown.count == 4 && manager.selected?.str("id") == "local")
+      precondition(manager.shown.count == 5 && manager.selected?.str("id") == "local")
+      for profile in manager.shown {
+        let node = FavoriteNode(profile.str("id"), profile: profile)
+        let cell = manager.outlineView(manager.table, viewFor: nil, item: node) as! NSTableCellView
+        let environment = profile.str("environment")
+        precondition(cell.imageView?.contentTintColor == Design.environmentColor(environment))
+        precondition(cell.toolTip?.contains(profileLabel(environment)) == true)
+      }
       precondition(w.window?.toolbar == nil && w.workbench.isHidden)
       self.captureLayout(w, "connections", folder)
+      checkHomeConnectionUse(w, manager, folder)
       guard let edit = manager.editor else { exit(179) }
       edit.pageButtons[1].performClick(nil)
       precondition(edit.page == 1 && edit.modeButtons.count == 2)
@@ -468,6 +544,41 @@
       }
     }
 
+    private func checkEnvironmentStatus(_ w: MainWindow, _ folder: String) {
+      let lamp = w.lamp.textColor
+      let state = L("layout.connected")
+      let access = L("ui.read_write")
+      let label = w.status
+      let snapshots = Panel(Design.surface)
+      snapshots.box(0, 0, 300, 130)
+      for (i, environment) in environmentNames.enumerated() {
+        w.showStatus(state, environment: environment, access: access)
+        let name = profileLabel(environment)
+        let expected = state + " · " + name + " · " + access
+        let range = (expected as NSString).range(of: name)
+        let line = label.attributedStringValue
+        precondition(line.string == expected && label.toolTip == expected && lamp == w.lamp.textColor)
+        precondition(line.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor
+          == Design.environmentColor(environment))
+        precondition(line.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == Design.muted)
+        precondition(label.intrinsicContentSize.width <= label.frame.width)
+        let sample = NSTextField(labelWithAttributedString: line)
+        sample.box(12, CGFloat(4 - i) * 25 + 6, 278, 18)
+        snapshots.addSubview(sample)
+      }
+      for mode: NSAppearance.Name in [.aqua, .darkAqua] {
+        snapshots.appearance = NSAppearance(named: mode)
+        snapshots.effectiveAppearance.performAsCurrentDrawingAppearance {
+          snapshot(snapshots, "environment-" + (mode == .aqua ? "light" : "dark"), folder)
+        }
+      }
+      w.showStatus(L("query.stopping"))
+      precondition(label.stringValue == L("query.stopping") && label.toolTip == label.stringValue)
+      w.updateToolbar()
+      precondition(label.stringValue.contains(L("profile.local")))
+      print("QA: five environment colors, status, access, stop and restore OK")
+    }
+
     private func checkWorkspaceLayout(_ w: MainWindow, _ folder: String) {
       guard let ws = w.active, let pane = w.tab, let window = w.window else { exit(180) }
       precondition(!w.workbench.isHidden && w.startPage == nil && w.embedded == nil)
@@ -480,6 +591,16 @@
       precondition(ws.tree.row(forItem: server) < 0)
       let menu = ws.objectMenu(db, picker: true)
       precondition(menu.items.contains { $0.identifier?.rawValue == "schema.export" })
+      let originalDB = ws.database
+      ws.database = "Caf\u{e9}"
+      for name in [ws.database, "Cafe\u{301}"] {
+        let context = ws.objectMenu(Node(name, "database"))
+        for key in ["ui.create_table", "menu.relationships"] {
+          let item = context.items.first { $0.identifier?.rawValue == key }
+          precondition(item?.isEnabled == SQL.sameName(name, ws.database))
+        }
+      }
+      ws.database = originalDB
       guard let group = db.children.first(where: { $0.children.contains { $0.title == "orders" } }),
         let orders = group.children.first(where: { $0.title == "orders" })
       else { exit(182) }
@@ -498,6 +619,7 @@
         precondition(pane.summary.stringValue.isEmpty)
         self.checkWindowZoom(w.window!)
         self.captureLayout(w, "workspace", folder)
+        self.checkEnvironmentStatus(w, folder)
         let items = w.nativeBar.items.compactMap { $0 as? ToolItem }
         print("Toolbar", items.map { ($0.itemIdentifier.rawValue, $0.view?.frame ?? .zero) })
         for item in items where item.itemIdentifier.rawValue != "ui.database" {
@@ -524,18 +646,42 @@
         let before = w.nativeBar.items.map(\.itemIdentifier)
         w.nativeBar.insertItem(withItemIdentifier: insert, at: 2)
         precondition(w.nativeBar.items[2].itemIdentifier == insert)
+        let saved = w.nativeBar.items[2]
+        precondition(saved.toolTip?.contains("⌘S") == true)
+        precondition((saved.view as? NSButton)?.toolTip == saved.toolTip)
+        let refresh = w.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.refresh" }
+        precondition(refresh?.toolTip?.contains("⌥⌘R") == true && refresh?.toolTip?.contains("F5") == true)
+        precondition(Shortcuts.shared.change("ui.refresh", Chord.function(16, .command)) == nil)
+        precondition(refresh?.toolTip?.hasSuffix("⌘F16") == true && refresh?.view?.toolTip == refresh?.toolTip)
+        precondition(Shortcuts.shared.change("ui.refresh", nil) == nil)
         w.nativeBar.removeItem(at: 2)
         precondition(w.nativeBar.items.map(\.itemIdentifier) == before)
         w.nativeBar.displayMode = .iconOnly
-        w.open(ws.profile)
-        self.waitForLayout("second") {
-          w.tab?.running == false && w.active?.catalogBusy == false
-        } then: {
-          w.activate(ws)
-          self.captureLayout(w, "multi", folder, all: false)
-          w.strip.closeConnection?(1)
-          precondition(w.workspaces.count == 1 && w.active === ws && w.tab === pane)
-          self.checkTableLayout(w, ws, pane, group, folder)
+        // 先退出主队列的等待回调，剪贴板异步任务才能回到主队列完成。
+        RunLoop.main.perform {
+          self.checkInfo(w, pane, folder)
+          self.checkPaging(ws, folder)
+          self.checkPreviewLatency(pane, folder)
+          self.checkPaletteAndReport(w, pane, folder)
+          w.open(ws.profile)
+          self.waitForLayout("second") {
+            w.tab?.running == false && w.active?.catalogBusy == false
+          } then: {
+            let firstButton = ws.connectionButton!
+            self.checkPaletteNavigation(w, to: ws)
+            precondition(ws.connectionButton === firstButton && firstButton.selected)
+            precondition(w.workspaces[1].connectionButton?.selected == false)
+            self.captureLayout(w, "multi", folder, all: false)
+            let closing = w.workspaces[1]
+            closing.newTab(sql: "SELECT 2")
+            precondition(closing.tabs.count >= 2 && closing.tabs.allSatisfy { !$0.running })
+            let buttons = w.strip.documentView!.subviews.compactMap { $0 as? Button }
+            let closeButtons = buttons.filter { $0.symbol == "xmark" }
+            precondition(closeButtons.count == 2 && closeButtons[1].toolTip == L("ui.disconnect"))
+            closeButtons[1].performClick(nil)
+            precondition(w.workspaces.count == 1 && w.active === ws && w.tab === pane)
+            self.checkTableLayout(w, ws, pane, group, folder)
+          }
         }
       }
     }
@@ -606,10 +752,14 @@
           self.waitForLayout("finish found cell") {
             pane.gridEditing.editor == nil && !pane.gridEditing.pending
           } then: {
+            let range = pane.tableBar.range.frame
             pane.showSection("classic.table_data", refresh: true, offset: 100)
+            precondition(pane.previewPaging && pane.tableBar.range.frame == range)
             self.waitForLayout("second preview page") {
               pane.previewActive && pane.tableBar.request?.offset == 100
             } then: {
+              pane.tableBar.layoutSubtreeIfNeeded()
+              precondition(!pane.previewPaging && pane.tableBar.range.frame == range)
               precondition(!first.matches(pane) && pane.previewFind.search.stringValue.isEmpty)
               // Close the page search opened above before capturing the table filter alone.
               let close = pane.previewFind.subviews.compactMap { $0 as? Button }.first {
@@ -673,9 +823,7 @@
       precondition(table.selectedRowIndexes == IndexSet([2, 3]))
       guard let menu = marks.menu(for: event(2, .rightMouseDown)) else { exit(189) }
       precondition(menu.items.contains { $0.identifier?.rawValue == "grid.copyRows" })
-      let more = menu.items.first { $0.identifier?.rawValue == "grid.moreCopy" }?.submenu
-      precondition(
-        more?.items.contains { $0.identifier?.rawValue == "grid.copyRowsHeader" } == true)
+      precondition(menu.items.contains { $0.identifier?.rawValue == "grid.copyRowsHeader" })
       precondition(!menu.items.contains { $0.identifier?.rawValue == "ui.inspect_field" })
       marks.mouseDown(with: event(nil))
       precondition(table.selectedRowIndexes == IndexSet(pane.preview.rows.indices))

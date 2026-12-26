@@ -142,7 +142,7 @@ final class TableFilterControls: NSObject, NSPopoverDelegate {
     if let column, columns.indices.contains(column), let value {
       let name = columns[column]
       let options = menu.group("tableFilter.byValue")
-      let summary = String(name.prefix(48)) + "  ·  " + ColumnFilter.sample(value)
+      let summary = String(name.prefix(48)) + " · " + ColumnFilter.sample(value)
       let label = NSMenuItem(title: summary, action: nil, keyEquivalent: "")
       label.toolTip = L("tableFilter.replace")
       options.addItem(label)

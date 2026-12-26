@@ -119,14 +119,14 @@ extension GridEditing {
         requestedCell = .init(row: row, column: column, edit: true)
         note(L("row.checkFields"))
       } else if rows.indices.contains(row) {
-        tab.inspect(row: row, column: column)
+        tab.inspect(row: row, column: visualColumn(column))
       }
       return
     }
     guard source.fields.indices.contains(column) else { return }
     guard rows.indices.contains(row) || draft?.row == row else { return }
     if source.keys.isEmpty && draft == nil {
-      if typing == nil { tab.inspect(row: row, column: column) }
+      if typing == nil { tab.inspect(row: row, column: visualColumn(column)) }
       note(L("gridEdit.noKey"))
       return
     }
@@ -151,7 +151,7 @@ extension GridEditing {
     if copy && (!rows.indices.contains(selected) || table.numberOfSelectedRows != 1) { return }
     resolve(copy ? [rows[selected]] : [], source: source) { editor, data in
       let model = try source.mutation(copy ? .duplicate : .insert, row: data.first)
-      let available = model.columns.indices.filter { !model.columns[$0].rule.generated }
+      let available = editor.displayedFields(model.columns.count).filter { !model.columns[$0].rule.generated }
       guard
         let column = prefer.flatMap({
           available.contains($0) && !model.columns[$0].automatic ? $0 : nil
@@ -198,7 +198,7 @@ extension GridEditing {
     }
     editingColumn = i
     table.scrollRowToVisible(draft.row)
-    table.scrollColumnToVisible(i)
+    table.scrollColumnToVisible(visualColumn(i))
     if sheet || draft.model.needsSheet(i) {
       editLarge(draft, i)
       return
@@ -218,7 +218,8 @@ extension GridEditing {
       input.placeholderString = value == .null ? "NULL" : L("row.default")
     }
     input.delegate = self
-    let box = InlineFieldCell(input)
+    let box = FieldChoices.parse(c.type).map { ChoiceInput(input, choices: $0) as InlineFieldCell }
+      ?? InlineFieldCell(input)
     editor = input
     editorChanged = false
     table.addSubview(box, positioned: .above, relativeTo: nil)
@@ -239,7 +240,7 @@ extension GridEditing {
     guard let editor, let draft, let box = editor.superview, table === box.superview,
       table.numberOfRows > draft.row, table.tableColumns.indices.contains(editingColumn)
     else { return }
-    let rect = table.frameOfCell(atColumn: editingColumn, row: draft.row)
+    let rect = table.frameOfCell(atColumn: visualColumn(editingColumn), row: draft.row)
     if box.frame != rect { box.frame = rect }
     box.layoutSubtreeIfNeeded()
   }
@@ -297,6 +298,7 @@ extension GridEditing {
     editor = nil
     editorChanged = false
     input.abortEditing()
+    (input.superview as? ChoiceInput)?.dismissDate()
     input.superview?.removeFromSuperview()
     if !cancel && modified {
       self.draft?.model.stage(.init(mode: .text, text: text), at: editingColumn)
@@ -314,7 +316,8 @@ extension GridEditing {
   }
 
   func controlTextDidEndEditing(_ obj: Notification) {
-    guard let input = obj.object as? NSTextField, input === editor else { return }
+    guard let input = obj.object as? NSTextField, input === editor,
+      (input.superview as? ChoiceInput)?.choosing != true else { return }
     finishEditor()
   }
 
@@ -333,16 +336,19 @@ extension GridEditing {
     case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
       let direction = selector == #selector(NSResponder.insertTab(_:)) ? 1 : -1
       let columns = draft.model.columns
-      repeat {
-        next += direction
-      } while columns.indices.contains(next) && columns[next].rule.generated
-      if !columns.indices.contains(next) {
+      let fields = displayedFields(columns.count).filter { !columns[$0].rule.generated }
+      guard let index = fields.firstIndex(of: current) else { return false }
+      if fields.indices.contains(index + direction) {
+        next = fields[index + direction]
+      } else {
         target += direction
-        next = direction == 1 ? 0 : columns.count - 1
-        while columns.indices.contains(next) && columns[next].rule.generated { next += direction }
+        next = fields[direction == 1 ? 0 : fields.count - 1]
       }
     case #selector(NSResponder.insertNewline(_:)):
-      next = min(current + 1, draft.model.columns.count - 1)
+      let fields = displayedFields(draft.model.columns.count)
+      if let index = fields.firstIndex(of: current), index + 1 < fields.count {
+        next = fields[index + 1]
+      }
     case #selector(NSResponder.moveUp(_:)): target -= 1
     case #selector(NSResponder.moveDown(_:)): target += 1
     default: return false
@@ -360,7 +366,7 @@ extension GridEditing {
     } else {
       table.selectRowIndexes([target], byExtendingSelection: false)
       setColumn(next)
-      table.scrollColumnToVisible(next)
+      table.scrollColumnToVisible(visualColumn(next))
       table.scrollRowToVisible(target)
     }
     return true
@@ -369,7 +375,7 @@ extension GridEditing {
   func key(_ event: NSEvent) -> Bool {
     guard visible else { return false }
     let chord = Chord(event)
-    if chord == Chord("s", .command), hasEdits || saving {
+    if Shortcuts.shared.matches("ui.save_sql_2", chord), hasEdits || saving {
       commit()
       return true
     }

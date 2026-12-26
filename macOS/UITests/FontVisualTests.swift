@@ -42,11 +42,13 @@
         pop.table.view(atColumn: 0, row: pop.table.selectedRow, makeIfNecessary: true) != nil)
       pop.accept()
       precondition(TextRole.sql.style.family == "Menlo" && tab.editor.font?.familyName == "Menlo")
+      precondition(settings.fontControls[.sql] === section)
       for (role, n) in [(TextRole.sql, 16), (.result, 15), (.browser, 14)] {
         let control = settings.fontControls[role]!
         control.points.selectItem(at: n - role.sizes.lowerBound)
         control.resizeFont()
         precondition(role.style.size == n)
+        precondition(settings.fontControls[role] === control)
       }
       for workspace in windows.flatMap(\.workspaces) {
         precondition(workspace.tree.rowHeight >= Preferences.treeHeight)
@@ -69,6 +71,10 @@
         control.points.selectItem(at: control.points.numberOfItems - 1)
         control.resizeFont()
         precondition(role.style.size == role.sizes.upperBound)
+        control.layoutSubtreeIfNeeded()
+        precondition(control.family.frame.maxX < control.points.frame.minX)
+        precondition(control.family.frame.midY == control.points.frame.midY)
+        precondition(control.points.frame.maxX <= control.bounds.width)
       }
       precondition(tab.grid.rowHeight >= TextRole.result.style.lineHeight)
       precondition(ws.tree.rowHeight >= TextRole.browser.style.lineHeight)
@@ -76,6 +82,7 @@
       settings.display(1)
       precondition(settings.fontControls.isEmpty)
       let sample = settings.previewScroll?.documentView as? Editor
+      precondition(sample?.string == L("settings.sqlSample"))
       precondition(sample?.font?.pointSize == TextRole.sql.font.pointSize)
       precondition(sample?.font?.familyName == "Menlo")
       settings.display(2)

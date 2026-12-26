@@ -16,7 +16,7 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
   let required = NSButton(checkboxWithTitle: L("column.required"), target: nil, action: nil)
   let defaults: NSPopUpButton, position: NSPopUpButton
   let comment = field(), commentTitle = label(L("structure.comment"), 12, .medium)
-  let raw = NSTextView(), preview = NSTextView()
+  let raw = NSTextView(), preview = SQLPreview()
   lazy var definition = scrollPane(raw, horizontal: false)
   lazy var statement = scrollPane(preview, horizontal: false)
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(back))
@@ -78,24 +78,20 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
       (position, positionTitle), (comment, commentTitle),
     ] { control.setAccessibilityLabel(title.stringValue) }
     for box in [raw, preview] {
-      box.isRichText = false
-      box.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+      box.configureLiteralInput()
+      box.font = TextRole.sql.font
       box.textContainerInset = NSSize(width: 9, height: 7)
       box.autoresizingMask = [.width]
       box.backgroundColor = Design.canvas
-      box.textColor = box === preview ? Design.keyword : Design.text
-      box.isAutomaticQuoteSubstitutionEnabled = false
-      box.isAutomaticDashSubstitutionEnabled = false
     }
+    raw.textColor = Design.text
     raw.string = initial
     raw.delegate = self
     raw.setAccessibilityLabel(rawTitle.stringValue)
-    preview.isEditable = false
     preview.setAccessibilityLabel(sqlTitle.stringValue)
     for pane in [definition, statement] { pane.borderType = .bezelBorder }
-    cancel.keyEquivalent = "\u{1b}"
-    apply.keyEquivalent = "\r"
-    apply.keyEquivalentModifierMask = .command
+    cancel.useLocalKey("\u{1b}")
+    apply.useLocalKey("\r", .command)
     root.add(heading, target, nameTitle, name, sqlTitle, statement, message, cancel, apply)
     root.add(typeTitle, type, defaultTitle, defaults, value, required)
     if !shape.lite {
@@ -195,10 +191,8 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
     case 1: sql += " DEFAULT " + (try ColumnDraft.literal(value.stringValue, lite: shape.lite))
     case 2: sql += " DEFAULT NULL"
     case 3:
-      guard ["DATETIME", "TIMESTAMP"].contains(spec) else {
-        throw PierError(L("column.invalidDefault"))
-      }
-      sql += " DEFAULT CURRENT_TIMESTAMP"
+      guard let time = FieldSpec.clock(spec) else { throw PierError(L("column.invalidDefault")) }
+      sql += " DEFAULT " + time
     default: break
     }
     if !shape.lite {
@@ -209,7 +203,14 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
     }
     return sql + ";"
   }
+  func comboBoxSelectionDidChange(_ notification: Notification) {
+    guard notification.object as? NSComboBox === type, !full,
+      let value = type.objectValueOfSelectedItem as? String else { return }
+    if type.stringValue != value { type.stringValue = value }
+    refresh()
+  }
   func controlTextDidChange(_ n: Notification) { refresh() }
+  func controlTextDidEndEditing(_ n: Notification) { refresh() }
   func textDidChange(_ n: Notification) {
     if full {
       parsed = MySQLColumn(raw.string)
@@ -223,7 +224,7 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
     }
     value.isEnabled = defaults.indexOfSelectedItem == 1
     do {
-      preview.string = try sql()
+      preview.showSQL(try sql(), lite: shape.lite)
       apply.isEnabled = true
       if original != nil, let definition = try? currentDefinition(),
         definition.utf8.elementsEqual(initial.utf8),
@@ -240,7 +241,7 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
             : full
               ? "column.editTip" : (apply.isEnabled ? "structure.preview" : "options.unchanged"))
     } catch {
-      preview.string = ""
+      preview.showSQL("", lite: shape.lite)
       apply.isEnabled = false
       message.textColor = name.stringValue.isEmpty ? Design.muted : .systemRed
       message.stringValue = error.localizedDescription
@@ -321,6 +322,7 @@ extension ColumnDesigner {
         raw.string = try p.encoded(encoding.value, server)
         parsed = MySQLColumn(raw.string)
       } catch {
+        preview.showSQL("", lite: shape.lite)
         message.stringValue = error.localizedDescription
         apply.isEnabled = false
         return

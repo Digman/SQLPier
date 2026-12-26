@@ -81,25 +81,18 @@ struct ResultExport {
     progress.totalUnitCount = Int64(expected)
     try emit(try output.start())
     if let pages = allPages {
-      guard pages >= 0, pages <= expected else { throw PierError(L("ui.invalid_result")) }
-      let read = fetch ?? { try RPC.readResult($0, progress: progress) }
-      for index in 0..<pages {
-        if progress.isCancelled { throw CancellationError() }
+      let cached = ResultFilter.Snapshot(source: source, names: names, pages: pages, count: expected,
+        lite: format.lite, typed: typed, truncated: truncated)
+      let read: ResultFilter.Fetch = { source, indices, progress in
+        guard let fetch else { return try RPC.cachedPages(source, indices: indices, progress: progress) }
+        guard let index = indices.first, let value = try fetch([
+          "op": "page", "typed": true, "job": source.job, "set": source.set, "page": index,
+        ]) as? Object else { throw PierError(L("ui.invalid_result")) }
+        return [value]
+      }
+      try cached.readAll(progress: progress, fetch: read) { index, rows, _ in
         try autoreleasepool {
-          guard
-            let batch = try read([
-              "op": "page", "typed": true, "job": source.job, "set": source.set, "page": index,
-            ]) as? Object, batch.flag("done"), batch.str("error").isEmpty,
-            batch["page"] as? Int == index, batch.num("pages") == pages,
-            batch.num("count") == expected,
-            batch.flag("truncated") == truncated, !batch.rows.isEmpty,
-            batch.columns.elementsEqual(names, by: { $0.utf8.elementsEqual($1.utf8) })
-          else { throw PierError(L("ui.result_expired")) }
-          let result = TypedRows(batch, lite: format.lite)
-          guard result.validWidth else { throw PierError(L("ui.invalid_result")) }
-          try page(
-            result.rows, typed: result.reliable,
-            id: ResultPage(job: source.job, set: source.set, page: index))
+          try page(rows, typed: typed, id: ResultPage(job: source.job, set: source.set, page: index))
         }
       }
     } else {

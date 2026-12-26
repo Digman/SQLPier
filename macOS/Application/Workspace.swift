@@ -31,6 +31,14 @@ final class Node: NSObject {
 }
 final class DatabasePicker: NSPopUpButton {
   weak var workspace: Workspace?
+  func describe(_ database: String) {
+    let caption = database.isEmpty ? L("ui.select_database") : L("browser.current", ["db": database])
+    if toolTip != caption {
+      toolTip = caption
+      setAccessibilityHelp(caption)
+    }
+  }
+
   override func menu(for event: NSEvent) -> NSMenu? {
     guard let workspace, let db = workspace.selectedDB, !db.title.isEmpty else { return nil }
     return workspace.objectMenu(db, picker: true)
@@ -41,14 +49,25 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   NSSearchFieldDelegate, NSSplitViewDelegate
 {
   private(set) var profile: Object
+  // Shared by duplicate windows and detached pages, never by a saved profile or a query record.
+  var connectionOwner: WorkspaceConnection? {
+    didSet {
+      if connectionOwner?.superseded == true { configurationUpdated = true; updateConnectionLabel() }
+      if connectionOwner == nil && oldValue != nil { SchemaStore.shared.detach(self) }
+    }
+  }
+  private(set) var configurationUpdated = false
   weak var owner: MainWindow?
+  weak var connectionButton: Button?
   var tableWrite: SchemaExecution?
   var revealTable: String?
   // The array may already have changed by the time select() runs on close.
   // A modified example belongs to one tab's in-memory session.
   var sampleCatalogSession: String?
-  var database: String, tabs = [QueryPane](), index = 0, seq = 0
-  var current: QueryPane? { tabs.indices.contains(index) ? tabs[index] : nil }
+  var database: String, seq = 0
+  var workPages = [WorkPage]()
+  weak var selectedPage: WorkPage?
+  var recentPages = [MainWindow.SavedTab]()
   let split = NSSplitView(), side = Panel(Design.surface), right = Panel(Design.tabBand)
   let databases = DatabasePicker(), search = NSSearchField(), tree = BrowserTree(), strip = Strip()
   var server: Node?, selectedDB: Node?
@@ -64,6 +83,8 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var firstTree = true
   var loadMode: String
   let previewReads = PreviewReadQueue()
+  var infoNeedsVerification = false
+  var schemaRevision = 0
   lazy var counts = TableCounter(self)
   var catalogReader: CatalogReader?
   var directory: CatalogBrowser?
@@ -78,6 +99,27 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var catalogBusy: Bool {
     databaseReader != nil || catalogReader != nil || directory?.service.busy == true
   }
+  lazy var createTableButton: Button = {
+    let button = ToolButton("", tip: L("ui.create_table")) { [weak self] in
+      guard let self, let owner = self.owner else { return }
+      owner.selectFocus(self)
+      guard owner.active === self, owner.permits("ui.create_table") else { return }
+      self.designTable()
+    }
+    button.image = ToolbarIcon.image(for: "ui.create_table")
+    button.setAccessibilityIdentifier("ui.create_table")
+    return button
+  }()
+  func updateCreateTable() {
+    let enabled = !database.isEmpty && !profile.flag("readonly") && tableWrite == nil
+      && current.map { !$0.closedSession && !$0.sessionLost && !$0.running && !$0.pendingStart
+        && !$0.missingReceipt && $0.rowCheck == nil } == true
+    createTableButton.isEnabled = enabled
+    let title = database.isEmpty ? L("ui.choose_a_database") : profile.flag("readonly")
+      ? L("ui.read_only_profile") : enabled ? L("design.createHere", ["database": database]) : L("design.unavailable")
+    Shortcuts.shared.hints.watch(createTableButton, title: title, ids: enabled ? ["ui.create_table"] : [])
+    createTableButton.setAccessibilityHelp(title)
+  }
   lazy var metadataOptions = Button("", "slider.horizontal.3", tip: L("catalog.options")) {
     [weak self] in
     self?.showCatalogOptions()
@@ -91,7 +133,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     var catalogSender: CatalogReader.Sender?
     var directorySender: CatalogReader.Sender?
   #endif
-  lazy var addTab = Button("", "plus", tip: L("ui.new_query")) { [weak self] in self?.newTab() }
+  lazy var addTab = Button("", "plus", tip: L("ui.new_query"), shortcut: "ui.new_query") { [weak self] in self?.newTab() }
   init(_ p: Object, owner: MainWindow, restore: Bool = false) {
     profile = p
     database = p.lite ? "main" : p.str("database")
@@ -112,9 +154,14 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     databases.target = self
     databases.workspace = self
     databases.action = #selector(changeDB)
-    databases.font = .systemFont(ofSize: 12, weight: .medium)
+    databases.isBordered = true
+    databases.controlSize = .small
+    databases.font = .systemFont(ofSize: InterfaceType.body, weight: .medium)
+    databases.cell?.lineBreakMode = .byTruncatingMiddle
     databases.addItem(withTitle: database.isEmpty ? L("ui.select_database") : database)
     databases.setAccessibilityLabel(L("ui.database"))
+    databases.setAccessibilityIdentifier("ui.database")
+    databases.describe(database)
     search.delegate = self
     configureSearch()
     tree.headerView = nil
@@ -152,19 +199,9 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     tree.intercellSpacing = NSSize(width: 0, height: 1)
     search.focusRingType = .exterior
     search.bezelStyle = .roundedBezel
-    databases.isBordered = true
-    databases.controlSize = .small
-    databases.font = .systemFont(ofSize: 12, weight: .medium)
-    info.stringValue =
-      p.lite
-      ? (p.str("id") == "demo"
-        ? L("ui.sqlite_in_memory_demo")
-        : "SQLite   ·   " + URL(fileURLWithPath: p.str("sqlite")).lastPathComponent)
-      : "MySQL   ·   " + p.str("host") + ":" + String(p.num("port"))
-    info.textColor = p.str("environment") == "Production" ? .systemRed : Design.muted
-    info.toolTip = info.stringValue
-    info.lineBreakMode = .byTruncatingMiddle
-    side.add(sourceLabel, search, treeBox, catalogSpinner, hint, metadataOptions, loadAction)
+    info.lineBreakMode = .byTruncatingTail
+    updateConnectionLabel()
+    side.add(sourceLabel, search, treeBox, catalogSpinner, hint, createTableButton, metadataOptions, loadAction)
     right.add(strip, info)
     strip.closeSelected = { [weak self] in self?.closeCurrent() }
     tree.browser = self
@@ -173,6 +210,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     updateSearchSummary()
     right.onResize = { [weak self] in self?.layoutPanels() }
     side.onResize = { [weak self] in self?.layoutPanels() }
+    SchemaStore.shared.attach(self)
     if restore { return }
     let demo = p.str("id") == "demo"
     newTab(
@@ -200,33 +238,59 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     }
     layoutPanels()
   }
+  var connectionTitle: String {
+    let name = profile.str("name")
+    if configurationUpdated { return L("profiles.updated") + " · " + name }
+    return profile.isQuick ? L("quick.badge") + " · " + name : name
+  }
+  var connectionDetail: String {
+    if profile.lite {
+      return profile.str("id") == "demo" ? L("ui.sqlite_in_memory_demo")
+        : "SQLite · " + URL(fileURLWithPath: profile.str("sqlite")).lastPathComponent
+    }
+    return "MySQL · " + profile.str("host") + ":" + String(profile.num("port"))
+  }
+
+  func updateConnectionLabel() {
+    let production = profile.str("environment") == "Production"
+    let splitName = owner?.peer == nil ? "" : connectionTitle
+    info.stringValue = [production ? L("profile.production") : "", splitName]
+      .filter { !$0.isEmpty }.joined(separator: " · ")
+    info.textColor = production ? Design.environmentColor("Production") : Design.muted
+    info.toolTip = info.stringValue.isEmpty ? nil : info.stringValue
+    info.setAccessibilityLabel(info.stringValue)
+  }
+
   func layoutPanels() {
     let w = side.bounds.width
     let h = side.bounds.height
     let r = right.bounds
-    let header: CGFloat = sourceLabel.isHidden ? 44 : 64
-    search.box(9, h - 36, w - 48, 28)
-    metadataOptions.box(w - 35, h - 36, 28, 28)
-    sourceLabel.box(9, h - 60, w - 18, 18)
-    loadAction.box(w - 32, 0, 28, 27)
+    let pad = DialogActions.gap, edge = ToolbarGeometry.button
+    let header = pad * 2 + edge + (sourceLabel.isHidden ? 0 : 20)
+    metadataOptions.box(w - pad - edge, h - pad - edge, edge, edge)
+    createTableButton.box(metadataOptions.frame.minX - edge - DialogActions.iconGap, metadataOptions.frame.minY, edge, edge)
+    search.box(pad, metadataOptions.frame.minY, createTableButton.frame.minX - pad - DialogActions.iconGap, edge)
+    sourceLabel.box(pad, h - header + 4, w - 2 * pad, 18)
+    loadAction.box(w - pad - edge, 0, edge, edge)
     let spinnerY = (loadAction.frame.midY - catalogSpinner.frame.height / 2).rounded()
-    catalogSpinner.setFrameOrigin(NSPoint(x: 9, y: spinnerY))
-    let hintX: CGFloat = catalogSpinner.isHidden ? 9 : catalogSpinner.frame.maxX + 6
-    hint.box(hintX, 5, loadAction.frame.minX - 2 - hintX, 17)
-    treeBox.box(0, 28, w, h - header - 28)
+    catalogSpinner.setFrameOrigin(NSPoint(x: pad, y: spinnerY))
+    let hintX = catalogSpinner.isHidden ? pad : catalogSpinner.frame.maxX + 6
+    let hintHeight = ceil(hint.intrinsicContentSize.height)
+    hint.box(hintX, (edge - hintHeight) / 2, loadAction.frame.minX - 2 - hintX, hintHeight)
+    treeBox.box(0, edge, w, h - header - edge)
     let height = strip.itemHeight
-    let space = min(298, r.width - strip.tabWidth - 34)
-    info.isHidden = space < 130
+    let space = min(max(30, ceil(info.intrinsicContentSize.width) + 4), 176, floor(r.width * 0.36))
+    info.isHidden = info.stringValue.isEmpty || space < 30
     let suffix: CGFloat = info.isHidden ? 0 : space + 26
     info.box(r.width - space - 13, r.height - height + floor((height - 18) / 2), space, 18)
     strip.box(0, r.height - height, r.width - suffix, height)
-    current?.box(0, 0, r.width, r.height - height)
+    selectedPage?.content.box(0, 0, r.width, r.height - height)
     if let owner, owner.active === self, !side.isHidden, w > 0 {
       owner.fitDatabasePicker(sidebar: w)
     }
   }
   func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-    guard let tab = current, tab.gridEditing.browsing else { return true }
+    guard activeTool == nil, let tab = current, !tab.isTablePage, tab.gridEditing.browsing else { return true }
     return tab.gridEditing.canLeave()
   }
   func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -260,89 +324,56 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     }
     owner?.nativeBar.validateVisibleItems()
   }
+  func markUpdated(_ next: Object) -> Bool {
+    guard !configurationUpdated, profile.str("id") == next.str("id"),
+      profile.num("revision") < next.num("revision") else { return false }
+    configurationUpdated = true
+    connectionOwner?.superseded = true
+    updateConnectionLabel()
+    needsLayout = true
+    return true
+  }
   func applyPresentation(_ next: Object) -> Bool {
     guard profile.str("id") == next.str("id"),
       profile.num("revision") == next.num("revision"),
       profile.num("viewRevision") < next.num("viewRevision")
     else { return false }
     let changeMode = CatalogPolicy.mode(profile.str("mode")) != CatalogPolicy.mode(next.str("mode"))
-    for key in ["name", "mode", "viewRevision"] { profile[key] = next[key] }
+    for key in ["name", "mode", "environment", "viewRevision"] { profile[key] = next[key] }
+    updateConnectionLabel()
+    needsLayout = true
     for tab in tabs { tab.syncPresentation(profile) }
     if profile.lite, let server, tree.row(forItem: server) >= 0 {
       tree.reloadItem(server, reloadChildren: false)
     }
-    if changeMode { useCatalogMode(next.str("mode")) }
+    if changeMode {
+      // Saving preferences (including a library refresh in another window) must not open a connection.
+      if CatalogPolicy.mode(next.str("mode")) == "Auto" {
+        loadMode = "Auto"
+        updateCatalogStatus()
+      } else {
+        useCatalogMode(next.str("mode"))
+      }
+    }
     return true
   }
-  func updateRun() { if owner?.active === self { owner?.updateToolbar() } }
+  func updateRun() {
+    if owner?.active === self { owner?.updateToolbar() } else { updateCreateTable() }
+  }
   func newTab(sql: String = "", title: String? = nil, draft: Bool = false) {
     seq += 1
     let t = QueryPane(self, title ?? L("ui.query") + String(seq), sql: sql)
     t.changed = draft
     t.editor.options =
       SQL.sameName(current?.dbName, database) ? (current?.editor.options ?? []) : []
-    tabs.append(t)
-    select(tabs.count - 1)
-  }
-  func select(_ i: Int) {
-    guard tabs.indices.contains(i) else { return }
-    for view in right.subviews where view is QueryPane {
-      if view !== tabs[i], let tab = view as? QueryPane {
-        tab.gridEditing.finishEditor()
-        tab.cancelSelectionRead()
-        if tab.previewLoading || tab.preview.boxView.isHidden, tab.previewTarget != nil {
-          tab.requestNumber += 1
-          tab.previewTarget = nil
-        }
-      }
-      view.removeFromSuperview()
-    }
-    let reloadSample = sampleCatalogSession != (tabs[i].sampleChanged ? tabs[i].session : nil)
-    index = i
-    counts.cancelIfStale()
-    right.addSubview(tabs[i])
-    if !SQL.sameName(tabs[i].dbName, database) {
-      database = tabs[i].dbName
-      selectDatabaseItem(database)
-      startBrowser()
-    } else if reloadSample {
-      startBrowser(force: true)
-    }
-    directory?.bindCurrentTab()
-    strip.populate(
-      tabs.enumerated().map { idx, t in
-        let b = Button(t.caption, t.tableName.isEmpty ? "doc.text" : "tablecells") { [weak self] in
-          self?.select(idx)
-        }
-        t.tabButton = b
-        t.updateTabIcon()
-        b.makeContext = { [weak self, weak t] in
-          guard let t else { return nil }
-          return self?.tabMenu(t)
-        }
-        return b
-      } + [addTab], selected: i)
-    needsLayout = true
-    updateRun()
-    tabs[i].reconcilePreview()
-    window?.makeFirstResponder(tabs[i].editor)
-  }
-  func closeCurrent() {
-    guard let t = current else { return }
-    if t.running {
-      notice(L("ui.stop_the_query_first"))
-      return
-    }
-    guard owner?.canClose([self], only: [t]) == true, current === t else { return }
-    t.close()
-    t.removeFromSuperview()
-    tabs.remove(at: index)
-    if tabs.isEmpty { newTab() } else { select(min(index, tabs.count - 1)) }
+    let page = WorkPage(t)
+    workPages.append(page)
+    display(page)
   }
   func metadata(_ sql: String, item: Node? = nil, _ done: @escaping (Cells) -> Void) {
     let g = refreshID
     let version = item?.detailVersion
-    readSchema(sql) { [weak self, weak item] res in
+    let apply: SchemaStore.Reply = { [weak self, weak item] res in
       guard let self, self.refreshID == g, item?.detailVersion == version else { return }
       item?.loading = false
       switch res {
@@ -355,6 +386,10 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
         self.hint.toolTip = e.localizedDescription
       }
     }
+    if let item, item.kind == "table" || item.kind == "view" {
+      let shape = TableShape(database: database, table: item.title, lite: profile.lite, view: item.kind == "view")
+      readPart(.columns, shape: shape, sql: sql, valid: { [weak item] in item?.detailVersion == version }, apply)
+    } else { readSchema(sql, apply) }
   }
   func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
     (item as? Node)?.children.count ?? visible.count
@@ -384,6 +419,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     if cell.textField == nil {
       cell.identifier = id
       let icon = NSImageView()
+      icon.setAccessibilityElement(false)
       let title = label("")
       icon.imageScaling = .scaleProportionallyDown
       icon.imageAlignment = .alignCenter
@@ -396,6 +432,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     let group = ["group", "category", "fields", "indexes"].contains(n.kind)
     let title = n.kind == "server" && profile.lite ? "SQLite · " + profile.str("name") : n.title
     cell.textField?.stringValue = title
+    cell.textField?.setAccessibilityLabel(n.primary ? title + " · " + L("index.primary") : title)
     cell.useFont(strong: group || n === selectedDB || n.kind == "server")
     cell.isField = n.kind == "column"
     let showCount = group && (n.loaded || n.total != nil || !n.children.isEmpty)
@@ -527,9 +564,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     }
   }
   func columnSQL(_ table: String) -> String {
-    profile.lite
-      ? TableShape.sqliteFields(table: table, raw: true)
-      : "SHOW COLUMNS FROM " + SQL.qualified(database, table)
+    TableShape(database: database, table: table, lite: profile.lite, view: false).editFieldsSQL
   }
   var selected: Node? {
     guard tree.selectedRow >= 0, let n = tree.item(atRow: tree.selectedRow) as? Node,
@@ -557,6 +592,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     }
     if row != tree.selectedRow { tree.selectRowIndexes([row], byExtendingSelection: false) }
     if insertName && ["column", "view", "table", "pending", "asset"].contains(item.kind),
+      current?.acceptsEditorCommands == true,
       let editor = current?.editor
     {
       editor.insertText(SQL.ident(item.title), replacementRange: editor.selectedRange())
@@ -600,24 +636,32 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   }
   func browseSelection() {
     guard canBrowseSelection, let tab = current else { return }
+    if tab.isTablePage || activeTool != nil {
+      openSelected()
+      return
+    }
+    showTableData(in: tab)
+  }
+
+  private func showTableData(in tab: QueryPane) {
     if tab.bottom.isHidden {
       tab.bottom.isHidden = false
       tab.divider.adjustSubviews()
     }
     tab.showSection("classic.table_data")
+    if tab.mode == "classic.table_data" && !tab.gridEditing.pending { owner?.focus(.output) }
   }
 
   func openSelected(separate: Bool = false) {
     guard let node = selected else { return }
-    if !separate,
+    if !separate, !hasLocalSample,
       let existing = tabs.firstIndex(where: {
-        $0.tableName.utf8.elementsEqual(node.title.utf8)
+        $0.isTablePage && $0.tableName.utf8.elementsEqual(node.title.utf8)
           && $0.dbName.utf8.elementsEqual(database.utf8)
       }
       )
     {
       select(existing)
-      if tabs[existing].fields.isEmpty { readTabFields(tabs[existing]) }
       return
     }
     openTable(
@@ -625,8 +669,61 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
         database: database, table: node.title, lite: profile.lite, view: node.kind == "view"))
   }
 
+  private var hasLocalSample: Bool {
+    profile.str("id") == "demo" && current?.sampleChanged == true
+  }
+
+  /// The example lives only inside the originating lease. A new tab would
+  /// silently recreate the seed data, dropping all changes from its view.
+  private func browseLocalSample(_ shape: TableShape) {
+    guard let tab = current, let page = page(for: tab), tab.canReadSample,
+      tab.sampleReads.isEmpty, !tab.pageLoading, tab.gridEditing.canLeave() else {
+      notice(L("tableChange.busy"))
+      return
+    }
+    if !tab.isTablePage, !shape.view, !SQL.sameName(tab.browserShape?.target, shape.target),
+      nodes.first?.children.contains(where: {
+        $0.kind == "table" && SQL.sameName($0.title, shape.table)
+      }) == true {
+      search.stringValue = ""
+      revealTable = shape.table
+      performFilter()
+    }
+    guard tab.browserShape?.view == shape.view, SQL.sameName(tab.browserShape?.target, shape.target) else {
+      notice(L("work.sampleSession"))
+      return
+    }
+    if selectedPage !== page { display(page) }
+    guard current === tab, SQL.sameName(tab.browserShape?.target, shape.target) else {
+      notice(L("work.sampleSession"))
+      return
+    }
+    showTableData(in: tab)
+  }
+
   func openTable(_ shape: TableShape) {
+    guard SQL.sameName(database, shape.database), !shape.table.isEmpty, shape.lite == profile.lite else {
+      return
+    }
+    if hasLocalSample {
+      browseLocalSample(shape)
+      return
+    }
+    let tab = QueryPane(self, shape.table, sql: "")
+    tab.bindTable(shape)
+    let page = WorkPage(tab)
+    workPages.append(page)
+    display(page)
+  }
+
+  /// An explicit query keeps the original typed result and bulk operations.
+  /// Opening a regular data page never creates or executes an editor script.
+  func openTableResult(_ shape: TableShape) {
     guard SQL.sameName(database, shape.database), !shape.table.isEmpty else { return }
+    guard !hasLocalSample else {
+      notice(L("work.sampleSession"))
+      return
+    }
     let sql = "SELECT * FROM " + shape.target + " LIMIT 1000;"
     newTab(sql: sql, title: shape.table)
     guard let tab = current else { return }
@@ -648,7 +745,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     let table = tab.tableName
     tab.fetchingFields = true
     RPC.send([
-      "op": "query", "id": profile.str("id"), "revision": profile.num("revision"),
+      "op": "query", "id": profile.executionID, "revision": profile.num("revision"),
       "sql": columnSQL(table),
     ]) { [weak self, weak tab] response in
       guard let self, let tab, self.tabs.contains(where: { $0 === tab }) else { return }
@@ -709,16 +806,23 @@ final class SchemaCell: NSTableCellView {
 
   override func layout() {
     super.layout()
-    let width = bounds.width
+    // An inset outline can lay a cell out past the trailing edge of its clip view.
+    let clip = enclosingScrollView?.contentView
+    let rightEdge = clip.map { convert($0.bounds, from: $0).maxX } ?? bounds.maxX
+    let width = max(0, min(bounds.maxX, rightEdge) - bounds.minX)
     let left: CGFloat = isField ? 16 : 19
-    let ideal =
-      ceil((detail.stringValue as NSString).size(withAttributes: [.font: detail.font!]).width) + 6
-    let reserved = detail.stringValue.isEmpty ? 0 : min(max(0, width - 65), min(80, ideal))
+    // Right-aligned label cells need padding on both sides of the alignment rect.
+    let trailing: CGFloat = 10, gap: CGFloat = 6
+    let ideal = ceil(detail.intrinsicContentSize.width) + 6
+    let minimumTitle = max(48, TextRole.browser.font.pointSize * 4)
+    let available = width - left - minimumTitle - trailing - gap
+    let reserved = detail.stringValue.isEmpty || available < min(ideal, 30)
+      ? 0 : min(available, 132, ideal)
     detail.alignment = .right
-    let textHeight = min(bounds.height, max(17, TextRole.browser.style.lineHeight + 2))
-    let y = floor((bounds.height - textHeight) / 2)
-    detail.box(width - reserved - 4, y, reserved, textHeight)
-    textField?.box(left, y, width - reserved - left - 6, textHeight)
+    let textHeight = min(bounds.height, ceil(textField?.intrinsicContentSize.height ?? TextRole.browser.style.lineHeight))
+    let detailHeight = min(bounds.height, ceil(detail.intrinsicContentSize.height))
+    detail.box(width - reserved - trailing, bounds.midY - detailHeight / 2, reserved, detailHeight)
+    textField?.box(left, bounds.midY - textHeight / 2, width - reserved - left - (reserved > 0 ? trailing + gap : 4), textHeight)
     let side = FieldIcon.side
     imageView?.box(0, floor((bounds.height - side) / 2), side, side)
   }

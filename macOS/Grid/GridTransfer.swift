@@ -65,10 +65,12 @@ struct GridTransfer: Codable {
       }
       return block
     }
-    guard let tsv = board.string(forType: .string), tsv.utf8.count <= 8 << 20 else {
+    // 剪贴板没有文件签名。AppKit 的 string(forType:) 会丢失首字段的 U+FEFF。
+    guard let data = board.data(forType: .string), data.count <= 8 << 20,
+      let tsv = String(exactBytes: data) else {
       throw PierError(L("ui.paste_at_most_1_000_rows"))
     }
-    let plain = try SQL.csv(tsv, delimiter: 9, rowLimit: 1000, columnLimit: width)
+    let plain = try SQL.csv(tsv, delimiter: 9, rowLimit: 1000, columnLimit: width, stripBOM: false)
     guard let first = plain.first, plain.allSatisfy({ $0.count == first.count }) else {
       throw PierError(L("ui.paste_at_most_1_000_rows"))
     }
@@ -85,7 +87,14 @@ struct GridTransfer: Codable {
       rows.allSatisfy({ $0.count == width })
     else { throw PierError(L("ui.paste_at_most_1_000_rows")) }
     let positions: [Int]
-    let named = names.compactMap { name in columns.firstIndex { $0.utf8.elementsEqual(name.utf8) } }
+    var named = [Int]()
+    if !names.isEmpty {
+      let lookup = Dictionary(grouping: columns.indices) { Data(columns[$0].utf8) }
+      named = names.compactMap { name in
+        guard let matches = lookup[Data(name.utf8)], matches.count == 1 else { return nil }
+        return matches[0]
+      }
+    }
     let matched = named.count == width && Set(named).count == width
     if width == columns.count {
       guard generated.isEmpty || matched else { throw PierError(L("row.generatedSelection")) }
@@ -201,7 +210,7 @@ extension QueryPane {
         guard let self, request === self.selectionRead?.progress else { return }
         self.cancelSelectionRead()
         guard self.canUseGrid, self.resultPage == source, self.gridVersion == version,
-          self.workspace?.current === self, self.workspace?.owner?.active === self.workspace,
+          self.workspace?.current === self, self.workspace?.activeTool == nil, self.workspace?.owner?.active === self.workspace,
           self.grid.selectedRowIndexes == selected, self.grid.cellColumns == rectangle,
           board?.changeCount == count, self.window?.attachedSheet == nil
         else { return }

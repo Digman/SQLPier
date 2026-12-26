@@ -39,13 +39,14 @@
       tab.run(explain: true)
       let startTime = ProcessInfo.processInfo.systemUptime
       var millis = 0
+      let run = host.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.run" }!
       func check(_ phase: Int, _ attempt: Int = 0) {
         if attempt > (phase == 6 ? 900 : 220) {
           print("Editor timeout", phase, tab.message.prefix(60))
           exit(154)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-          if tab.running || tab.pageLoading {
+          if tab.running || tab.pageLoading || !tab.sampleReads.isEmpty {
             check(phase, attempt + 1)
             return
           }
@@ -54,13 +55,24 @@
             precondition(!tab.failed && tab.cols.contains("detail") && !tab.rows.isEmpty)
             precondition(tab.history.first?.hasPrefix("EXPLAIN QUERY PLAN SELECT name") == true)
             let sql = "SELECT sum(a.id*b.id) FROM orders a CROSS JOIN orders b CROSS JOIN orders c"
+            var stops = 0
+            tab.sendCancellation = { [weak owner = tab] request, receive in
+              stops += 1
+              precondition(stops == 1 && request.str("job") == owner?.job)
+              RPC.send(request, receive)
+            }
             tab.runSQL(sql, origin: .editor)
-            precondition(tab.running)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            precondition(tab.running && tab.tabButton?.indicator == nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
               precondition(tab.running && !tab.pendingStart && !tab.job.isEmpty)
+              precondition(tab.tabButton?.indicator?.style == .spinning && tab.canStop)
               tab.stop()
+              tab.stop()
+              precondition(stops == 1 && !tab.canStop && tab.summary.stringValue == L("query.stopping"))
             }
           case 1:
+            tab.sendCancellation = RPC.send
+            precondition(tab.tabButton?.indicator == nil && !tab.stoppingQuery)
             precondition(tab.failed && !tab.canUseGrid && tab.mode == "ui.messages")
             precondition(
               !tab.detailBox.isHidden && !tab.detail.string.isEmpty && tab.history.count == 2)
@@ -78,12 +90,14 @@
             millis = Int(ProcessInfo.processInfo.systemUptime * 1000)
             tab.runSQL(query, origin: .editor)
           case 4:
-            precondition(tab.resultRows == 1_000_000 && tab.rows.count <= 250 && tab.pages >= 4000)
+            precondition(tab.resultRows == 1_000_000 && tab.rows.count == 250 && tab.visiblePages == 4000)
             precondition(cellText(tab.display[0][0]) == "1")
             millis = Int(ProcessInfo.processInfo.systemUptime * 1000) - millis
-            tab.jump(tab.pages - 1)
+            tab.jump(tab.visiblePages - 1)
           case 5:
             precondition(cellText(tab.display.last![0]) == "1000000")
+            precondition(tab.pager.frame.width >= tab.pager.intrinsicContentSize.width)
+            precondition(tab.pager.stringValue == "\(tab.visiblePages) / \(tab.visiblePages)")
             tab.filter.stringValue = "999999"
             tab.applyFilter(debounce: true)
             tab.filter.stringValue = "1000000"
@@ -95,7 +109,7 @@
             tab.filter.stringValue = ""
             tab.applyFilter()
           case 7:
-            precondition(tab.page == 0 && tab.pager.stringValue == "1 / \(tab.pages)")
+            precondition(tab.page == 0 && tab.pager.stringValue == "1 / \(tab.visiblePages)")
             precondition(cellText(tab.display[0][0]) == "1")
             let lastValue = cellText(tab.display.last![0])
             tab.tableView(tab.grid, didClick: tab.grid.tableColumns[0])
@@ -110,7 +124,20 @@
           case 8:
             precondition(tab.page == 1)
             tab.jump(-1)
+          case 9:
+            let changed = tab.sampleChanged, lease = tab.lease
+            precondition(run.isEnabled && host.transactionTarget === tab && !lease.isEmpty)
+            tab.sampleChanged = true
+            workspace.readSchema("SELECT 1 AS value") { result in
+              guard let data = try? result.get() as? Object, data.rows.count == 1 else {
+                preconditionFailure("Sample metadata read failed")
+              }
+              precondition(tab.lease == lease)
+              tab.sampleChanged = changed
+            }
+            precondition(!run.isEnabled && host.transactionTarget == nil)
           default:
+            precondition(run.isEnabled && host.transactionTarget === tab)
             precondition(tab.page == 0 && tab.canUseGrid && tab.history.count == 4)
             print(
               "QA: editor highlight, 3 format scopes, completion, EXPLAIN, stop, messages, 2 results, 1M sorted/filtered, pages",
@@ -166,8 +193,11 @@
         precondition(FavoriteStore.shared.all.isEmpty)
         for entry in favorites { try FavoriteStore.shared.change(nil, to: entry) }
       } catch { exit(156) }
-      favoriteCommands.reload()
-      precondition(favoriteCommands.menu?.items.last?.title == FavoriteStore.shared.all.last?.title)
+      let favoritesMenu = NSApp.mainMenu!.items.compactMap(\.submenu).first { $0.delegate === favoriteCommands }!
+      favoriteCommands.menuNeedsUpdate(favoritesMenu)
+      let count = favoritesMenu.items.count
+      favoriteCommands.menuNeedsUpdate(favoritesMenu)
+      precondition(favoritesMenu.items.count == count && favoritesMenu.items.last?.title == FavoriteStore.shared.all.last?.title)
       let target = NSRange(location: 0, length: tab.editor.string.utf16.count)
       tab.editor.setSelectedRange(target)
       w.favorites()
@@ -200,6 +230,11 @@
             ui.panel.appearance = NSAppearance(named: .darkAqua)
             ui.panel.setContentSize(NSSize(width: 744, height: 360))
             precondition(ui.items.count == 4 && ui.selected?.sql == tab.history.first)
+            let record = ui.selected!.record!
+            precondition(ui.caption.stringValue == record.statusTitle && ui.caption.toolTip == record.title)
+            for field in [ui.caption, ui.summary] {
+              precondition(field.cell!.cellSize.width <= field.frame.width)
+            }
             self.snapshot(ui.root, "library-history", folder)
             ui.section.selectedSegment = 0
             ui.changeSection()
@@ -229,7 +264,7 @@
             let file = URL(fileURLWithPath: home).appendingPathComponent(UUID().uuidString + ".sql")
             do {
               for value in favorites { try FavoriteStore.shared.change(value, to: nil) }
-              self.favoriteCommands.reload()
+              self.favoriteCommands.menuNeedsUpdate(favoritesMenu)
               try Data("SELECT '香港'".utf8).write(to: file, options: .withoutOverwriting)
               w.openSQL(file)
               guard let opened = workspace.current, opened.document?.url == file else { exit(158) }

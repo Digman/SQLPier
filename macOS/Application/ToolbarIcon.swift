@@ -5,6 +5,8 @@ enum ToolbarIcon {
   private static let paths: [String: String] = [
     "ui.connect":
       #"<g transform="rotate(44 9 9)"><path d="M6.3 6.4V2.6m5.4 3.8V2.6M4.3 6.4h9.4v2.1A4.5 4.5 0 0 1 9.2 13h-.4a4.5 4.5 0 0 1-4.5-4.5zM9 13v3.4"/></g>"#,
+    "ui.create_table":
+      #"<path d="M8 14H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v4M2 6h13M2 10h6M6 6v8M13 10v6m-3-3h6"/>"#,
     "ui.new_query":
       #"<path d="M8.75 2.75H5A2.5 2.5 0 0 0 2.5 5.25v7.25A2.5 2.5 0 0 0 5 15h7.25a2.5 2.5 0 0 0 2.5-2.5V9.2M7.15 10.9l.65-2.72 6-6a1.46 1.46 0 0 1 2.06 2.06l-6 6z"/><path stroke-width="1.05" d="m12.74 3.27 2.03 2.03"/>"#,
     "ui.run":
@@ -51,12 +53,13 @@ final class ToolButton: Button {
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
     guard let image, let context = NSGraphicsContext.current?.cgContext else { return }
-    let edge: CGFloat = 18
+    let edge = ToolbarGeometry.icon
     let box = NSRect(
       x: round(bounds.midX - edge / 2), y: round(bounds.midY - edge / 2),
       width: edge, height: edge)
     let tint = contentTintColor ?? Design.glyph
-    let opacity: CGFloat = !isEnabled ? 0.38 : isHighlighted ? 0.65 : 1
+    let disabled: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.6 : 0.38
+    let opacity: CGFloat = !isEnabled ? disabled : isHighlighted ? 0.65 : 1
     context.beginTransparencyLayer(auxiliaryInfo: nil)
     image.draw(
       in: box, from: .zero, operation: .sourceOver, fraction: opacity,
@@ -70,11 +73,16 @@ final class ToolButton: Button {
 /// AppKit skips target validation for toolbar items with custom views.
 final class ToolItem: NSToolbarItem {
   weak var owner: MainWindow?
+  var labeledWidth = ToolbarGeometry.button
   @objc func performTool() { owner?.invokeTool(self) }
   override func validate() {
     guard let owner else { return }
     let enabled = owner.validateToolbarItem(self)
     if isEnabled != enabled { isEnabled = enabled }
+    if itemIdentifier.rawValue == "ui.database", let ws = owner.active {
+      if ws.databases.isEnabled != enabled { ws.databases.isEnabled = enabled }
+      owner.fitDatabasePicker(sidebar: ws.side.isHidden ? Design.size("sidebar", "width", 264) : ws.side.frame.width)
+    }
     if let button = view as? NSButton {
       if button.isEnabled != enabled { button.isEnabled = enabled }
       let tint: NSColor

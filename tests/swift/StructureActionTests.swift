@@ -31,20 +31,31 @@ final class StructureActionTests: XCTestCase {
     ]
   }
 
+  private func moveColumn(_ source: Int, to destination: Int, names: [String], ddl: String,
+                          in target: TableShape? = nil) throws -> String {
+    let table = target ?? shape
+    let metadata: Cells = names.map { [$0] + Array(repeating: "", count: table.lite ? 5 : 8) }
+    guard let columns = InlineColumns(table, rows: metadata, ddl: ddl) else {
+      throw PierError(L("structure.noDefinition"))
+    }
+    try columns.move(from: source, to: destination)
+    return try columns.sql()
+  }
+
   func testMoveUsesCompleteDefinitionAndFinalNeighbor() throws {
-    let move = try shape.moveColumn(1, to: 3, names: names, ddl: listing)
+    let move = try moveColumn(1, to: 3, names: names, ddl: listing)
     XCTAssertEqual(
       move,
       """
       ALTER TABLE `d``b`.`items`
         MODIFY COLUMN `full``name` varchar(80) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT 'k,v' COMMENT 'x,y' AFTER `updated`;
       """)
-    let first = try shape.moveColumn(3, to: 0, names: names, ddl: listing)
+    let first = try moveColumn(3, to: 0, names: names, ddl: listing)
     XCTAssertTrue(first.hasSuffix("ON UPDATE CURRENT_TIMESTAMP FIRST;"))
     XCTAssertTrue(
-      try shape.moveColumn(3, to: 2, names: names, ddl: listing).hasSuffix(" AFTER `full``name`;"))
+      try moveColumn(3, to: 2, names: names, ddl: listing).hasSuffix(" AFTER `full``name`;"))
     XCTAssertTrue(
-      try shape.moveColumn(0, to: 1, names: names, ddl: listing).hasSuffix(" AFTER `full``name`;"))
+      try moveColumn(0, to: 1, names: names, ddl: listing).hasSuffix(" AFTER `full``name`;"))
     XCTAssertEqual(SQLScript(move, lite: false).statements.count, 1)
   }
 
@@ -76,7 +87,7 @@ final class StructureActionTests: XCTestCase {
     XCTAssertEqual(TableShape.metadataRow(in: rows, key: 0, preferred: nil), 0)
     XCTAssertEqual(shape.columnDefinition(first, ddl: sql), "int")
     XCTAssertEqual(shape.columnDefinition(second, ddl: sql), "bigint")
-    let moved = try shape.moveColumn(1, to: 0, names: [first, second], ddl: sql)
+    let moved = try moveColumn(1, to: 0, names: [first, second], ddl: sql)
     XCTAssertTrue(moved.hasSuffix(" bigint FIRST;"))
     var data = self.rows
     for i in data.indices { data[i][0] = " ix`search" }
@@ -93,24 +104,24 @@ final class StructureActionTests: XCTestCase {
 
   func testRefuseStaleOrUnsafeMoves() {
     for pair in [(-1, 0), (0, 8), (0, 0)] {
-      XCTAssertThrowsError(try shape.moveColumn(pair.0, to: pair.1, names: names, ddl: listing))
+      XCTAssertThrowsError(try moveColumn(pair.0, to: pair.1, names: names, ddl: listing))
     }
     for list in [
       names.reversed().map { $0 }, Array(names.dropLast()), ["id", "id", "price", "updated"],
     ] {
-      XCTAssertThrowsError(try shape.moveColumn(1, to: 0, names: list, ddl: listing))
+      XCTAssertThrowsError(try moveColumn(1, to: 0, names: list, ddl: listing))
     }
     for invalid in [
       "int; DROP TABLE x", "int, ADD a int", "int /* extra */", "varchar(10) DEFAULT 'x",
     ] {
       let ddl = listing.replacingOccurrences(of: "bigint NOT NULL AUTO_INCREMENT", with: invalid)
-      XCTAssertThrowsError(try shape.moveColumn(0, to: 2, names: names, ddl: ddl))
+      XCTAssertThrowsError(try moveColumn(0, to: 2, names: names, ddl: ddl))
     }
     for s in [
       TableShape(database: "d", table: "items", lite: false, view: true),
       TableShape(database: "main", table: "items", lite: true, view: false),
     ] {
-      XCTAssertThrowsError(try s.moveColumn(1, to: 0, names: names, ddl: listing))
+      XCTAssertThrowsError(try moveColumn(1, to: 0, names: names, ddl: listing, in: s))
     }
   }
 
