@@ -37,4 +37,6 @@ metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdent
               CFBundlePackageType="APPL",CFBundleShortVersionString=version,CFBundleVersion=str(build),
               LSMinimumSystemVersion="13.0",NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",
               CFBundleDevelopmentRegion="en",CFBundleLocalizations=locales)
+if sys.argv[2:] == ["--local"]:
+    metadata["SQLPierLocalBuild"] = True
 (app/"Contents/Info.plist").write_bytes(plistlib.dumps(metadata))

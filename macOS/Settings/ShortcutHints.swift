@@ -66,12 +66,16 @@ final class ShortcutHints {
     update(item)
   }
 
-  private func update(_ item: ToolItem) {
+  func update(_ item: ToolItem) {
     let key = item.itemIdentifier.rawValue
     let id = key == "ui.history" ? "ui.query_history" : key
-    let tip = Shortcuts.shared.help([id], title: item.label)
+    let title = item.actionTitle
+    let tip = Shortcuts.shared.help([id], title: title)
     item.toolTip = tip
-    (item.view as? NSButton)?.showTip(tip)
+    if let button = item.view as? ToolButton {
+      button.setAccessibilityLabel(title)
+      button.showTip(tip)
+    }
   }
 
   func watch(_ bar: EditorShortcutBar) {

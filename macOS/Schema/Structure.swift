@@ -239,7 +239,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
   var inlineSQLValid = false
   let tableNote = field("", L("options.commentHint")), noteLabel = label(L("options.comment"), 12, .medium)
   var originalComment: String?
-  lazy var locateError = Button("", "scope", tip: L("design.locate")) { [weak self] in
+  lazy var locateError = Button(icon: "scope", tip: L("design.locate")) { [weak self] in
     guard let self, self.draftCheck == nil, let batch = self.inlineColumns else { return }
     if let id = batch.invalidRow, let line = batch.order.firstIndex(of: id) {
       self.beginInline(line, batch.invalidProperty)
@@ -248,7 +248,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
   let grip = PreviewGrip(), fieldReader = OptionReader()
   var sqlHeight: CGFloat?
   lazy var advanced = Button(L("design.advanced"), "slider.horizontal.3") { [weak self] in self?.toggleAdvanced() }
-  lazy var copyPreview = Button("", "doc.on.doc", tip: L("ctx.copySQL")) { [weak self] in
+  lazy var copyPreview = Button(icon: "doc.on.doc", tip: L("ctx.copySQL")) { [weak self] in
     guard let self, self.inlineSQLValid, !self.text.string.isEmpty else { return }
     clipboard(self.text.string)
   }
@@ -313,10 +313,10 @@ final class Structure: NSObject, NSTextFieldDelegate {
   var indexHeaders = [String]()
   var loadingFields = false
   var draftCheck: UUID?
-  lazy var moveUp = Button("", "arrow.up", tip: L("structure.moveUp")) { [weak self] in
+  lazy var moveUp = Button(icon: "arrow.up", tip: L("structure.moveUp")) { [weak self] in
     self?.moveSelected(-1)
   }
-  lazy var moveDown = Button("", "arrow.down", tip: L("structure.moveDown")) { [weak self] in
+  lazy var moveDown = Button(icon: "arrow.down", tip: L("structure.moveDown")) { [weak self] in
     self?.moveSelected(1)
   }
   var indexDesigner: IndexDesigner?
@@ -332,9 +332,9 @@ final class Structure: NSObject, NSTextFieldDelegate {
   lazy var drop = NSButton(title: L("structure.remove"), target: self, action: #selector(dropField))
   lazy var copySQL = NSButton(title: L("structure.copy"), target: self, action: #selector(copyDDL))
   lazy var close = NSButton(title: L("ui.close"), target: self, action: #selector(dismiss))
-  lazy var reload = NSButton(
-    image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: L("ui.refresh"))!,
-    target: self, action: #selector(refreshView))
+  lazy var reload = Button(icon: "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
+    [weak self] in self?.refreshView()
+  }
   init(_ ws: Workspace, _ shape: TableShape, _ page: Int) {
     self.workspace = ws
     destination = TableTarget(ws)
@@ -369,9 +369,6 @@ final class Structure: NSObject, NSTextFieldDelegate {
     status.lineBreakMode = .byTruncatingTail
     status.isSelectable = true
     close.useLocalKey("\u{1b}")
-    reload.bezelStyle = .rounded
-    reload.setAccessibilityLabel(L("ui.refreshView"))
-    Shortcuts.shared.hints.watch(reload, title: L("ui.refreshView"), ids: [Shortcuts.refreshView])
     root.add(title, subtitle, segment, sqlBox, copySQL, close, status, reload)
     saveColumns.isHidden = true
     saveColumns.bezelColor = Design.accent
@@ -412,7 +409,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     title.toolTip = title.stringValue
     subtitle.toolTip = subtitle.stringValue
     segment.box(w - width - 58, h - 46, width, 31)
-    reload.box(w - 52, h - 47, 38, 32)
+    reload.iconBox(segment.frame.maxX + DialogActions.gap, h - 45)
     status.box(20, 53, w - 72, 20)
     if saveColumns.superview == nil {
       sqlBox.box(0, 83, w, max(0, h - 150))
@@ -437,13 +434,13 @@ final class Structure: NSObject, NSTextFieldDelegate {
     grip.isHidden = !split
     grip.box(0, 83 + previewHeight, w, DialogActions.gap)
     copyPreview.isHidden = !split
-    copyPreview.box(w - 42, 83 + previewHeight - 30, 28, 28)
+    copyPreview.iconBox(w - 42, 83 + previewHeight - 30)
     text.textContainerInset = NSSize(width: split ? 38 : 14, height: 14)
     grid.boxView.box(0, 83 + offset, w, max(0, height - offset))
     sqlBox.box(0, 83, w, split ? previewHeight : height)
     text.frame.size.width = sqlBox.contentSize.width
     tableOptions?.area.frame = grid.boxView.frame
-    locateError.box(w - 44, 49, 28, 28)
+    locateError.iconBox(w - 44, 49)
     layoutActions()
   }
 
@@ -453,13 +450,9 @@ final class Structure: NSObject, NSTextFieldDelegate {
     let row = DialogActions(width: w, centerY: 27)
     let editing: [(NSButton, CGFloat)] = [(add, page == 3 ? 142 : 91), (rename, 107), (drop, 94), (edit, 135)]
     let end = row.leading(editing.filter { !$0.0.isHidden })
-    moveUp.box(end + DialogActions.gap, 13, 28, 28)
-    moveDown.box(moveUp.frame.maxX + DialogActions.iconGap, 13, 28, 28)
     let undoEnd = row.leading([(revertColumn, 130), (revertColumns, 116)])
-    if !revertColumns.isHidden {
-      moveUp.box(undoEnd + DialogActions.gap, 13, 28, 28)
-      moveDown.box(moveUp.frame.maxX + DialogActions.iconGap, 13, 28, 28)
-    }
+    moveUp.iconBox((revertColumns.isHidden ? end : undoEnd) + DialogActions.gap, 13)
+    moveDown.iconBox(moveUp.frame.maxX + DialogActions.iconGap, 13)
     let available = w - DialogActions.inset - 106 - DialogActions.gap
     let occupied = moveDown.isHidden ? end : moveDown.frame.maxX
     let copyWidth = min(206, available - occupied - DialogActions.gap)

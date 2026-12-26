@@ -294,10 +294,22 @@ final class SidebarRow: NSTableRowView {
 class Button: NSButton {
   var makeContext: (() -> NSMenu?)?
   override func menu(for event: NSEvent) -> NSMenu? { makeContext?() ?? super.menu(for: event) }
-  enum Style { case action, primary, connection, tab, section }
+  enum Style { case action, icon, primary, connection, tab, section }
   var style: Style = .action { didSet { needsDisplay = true } }
   var alignsLeading = false
   var iconSize: CGFloat = 15
+  // 工作台的 SVG 和系统符号使用同一套前景状态，不影响带文字按钮和标签。
+  var actionTint: NSColor {
+    guard isEnabled else { return Design.glyph }
+    return contentTintColor ?? (selected ? Design.accent : Design.glyph)
+  }
+  var actionOpacity: CGFloat {
+    if !isEnabled { return NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.6 : 0.38 }
+    return isHighlighted ? 0.65 : 1
+  }
+  func iconBox(_ x: CGFloat, _ y: CGFloat) {
+    box(x, y, ToolbarGeometry.button, ToolbarGeometry.button)
+  }
   var replacesIcon: Bool { false }
   func iconInset(for width: CGFloat) -> CGFloat {
     if alignsLeading { return 11 }
@@ -321,10 +333,11 @@ class Button: NSButton {
   var symbol = "", tracking: NSTrackingArea?, hover = false
   var block: () -> Void = {}
   override var intrinsicContentSize: NSSize {
+    if title.isEmpty { return NSSize(width: 30, height: 30) }
     let width = (title as NSString).size(withAttributes: [
       .font: font ?? NSFont.systemFont(ofSize: 12)
     ]).width
-    return NSSize(width: title.isEmpty ? 30 : ceil(width) + (symbol.isEmpty ? 20 : 42), height: 30)
+    return NSSize(width: ceil(width) + (symbol.isEmpty ? 20 : 42), height: 30)
   }
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
@@ -357,7 +370,7 @@ class Button: NSButton {
       fill = Design.primary.withAlphaComponent(
         !isEnabled ? 0.42 : pressed ? 0.72 : hover ? 0.91 : 1)
     } else if selected {
-      fill = style == .tab ? Design.canvas : Design.active
+      fill = Design.active
     } else {
       fill = NSColor.labelColor.withAlphaComponent(pressed ? 0.13 : hover && isEnabled ? 0.065 : 0)
     }
@@ -381,14 +394,19 @@ class Button: NSButton {
         width: bounds.width - 2 * inset, height: 2
       ).fill()
     }
+    // 工具栏模板由 ToolButton 绘制，局部操作只需居中绘制符号。
+    guard !title.isEmpty || !symbol.isEmpty || disclosure else { return }
+    if style == .icon {
+      drawSymbol(at: bounds.midX, tint: actionTint, opacity: actionOpacity)
+      return
+    }
     let textColor: NSColor =
       style == .primary
       ? .white
       : !isEnabled
         ? .disabledControlTextColor
         : selected ? Design.accent : style == .action ? Design.text : Design.muted
-    let tint: NSColor =
-      style == .primary || !isEnabled
+    let tint: NSColor = style == .primary || !isEnabled
       ? textColor : contentTintColor ?? (selected ? Design.accent : Design.muted)
     let attrs: [NSAttributedString.Key: Any] = [
       .font: font ?? NSFont.systemFont(ofSize: 12), .foregroundColor: textColor,
@@ -406,18 +424,8 @@ class Button: NSButton {
         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
     let inset = iconInset(for: size.width)
-    if !symbol.isEmpty, !replacesIcon,
-      let img = iconImage()?.withSymbolConfiguration(
-        NSImage.SymbolConfiguration(pointSize: iconSize - 1, weight: .medium).applying(
-          .init(paletteColors: [tint])))
-    {
-      let scale = min(iconSize / img.size.width, iconSize / img.size.height)
-      let w = img.size.width * scale
-      let h = img.size.height * scale
-      let x = title.isEmpty ? bounds.midX : inset + 8
-      img.draw(
-        in: NSRect(x: round(x - w / 2), y: round(bounds.midY - h / 2), width: w, height: h),
-        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    if !symbol.isEmpty, !replacesIcon {
+      drawSymbol(at: title.isEmpty ? bounds.midX : inset + 8, tint: tint)
     }
     if !title.isEmpty {
       let x = inset + (symbol.isEmpty ? 0 : 22)
@@ -431,6 +439,24 @@ class Button: NSButton {
           width: max(1, bounds.width - trailingInset - x - 5),
           height: ceil(size.height) + 1), withAttributes: textAttrs)
     }
+  }
+  private func drawSymbol(at x: CGFloat, tint: NSColor, opacity: CGFloat = 1) {
+    let config = NSImage.SymbolConfiguration(pointSize: iconSize - 1, weight: .medium)
+      .applying(.init(paletteColors: [tint]))
+    guard let img = iconImage()?.withSymbolConfiguration(config) else { return }
+    let scale = iconSize / max(img.size.width, img.size.height)
+    let w = img.size.width * scale, h = img.size.height * scale
+    img.draw(
+      in: NSRect(x: round(x - w / 2), y: round(bounds.midY - h / 2), width: w, height: h),
+      from: .zero, operation: .sourceOver, fraction: opacity, respectFlipped: true, hints: nil)
+  }
+  convenience init(
+    icon symbol: String, tip: String, shortcut: String? = nil, action: @escaping () -> Void
+  ) {
+    self.init("", symbol, tip: tip, shortcut: shortcut, action: action)
+    style = .icon
+    iconSize = symbol == "chevron.left" || symbol == "chevron.right"
+      ? ToolbarGeometry.navigationIcon : ToolbarGeometry.localIcon
   }
   convenience init(
     _ title: String, _ symbol: String = "", tip: String? = nil, shortcut: String? = nil,

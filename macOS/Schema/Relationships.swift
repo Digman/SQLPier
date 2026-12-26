@@ -193,7 +193,7 @@ final class RelationshipBrowser: NSObject {
   lazy var browse = Button(L("classic.table_data"), "tablecells") { [weak self] in
     self?.open(structure: false)
   }
-  lazy var refresh = Button("", "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
+  lazy var refresh = Button(icon: "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
     guard let self else { return }
     self.choose(self.names.control.stringValue, force: true)
   }
@@ -241,7 +241,7 @@ final class RelationshipBrowser: NSObject {
     let stacked = edge < 148 + 88 + summaryWidth
     let controlWidth = min(355, max(148, edge - 88 - (stacked ? 0 : summaryWidth)))
     names.control.box(16, h - 38, controlWidth, 26)
-    refresh.box(controlWidth + 24, h - 40, 28, 28)
+    refresh.iconBox(controlWidth + 24, h - 40)
     spinner.box(controlWidth + 58, h - 33, 16, 16)
     if stacked {
       count.box(16, h - 64, w - 32, 20)

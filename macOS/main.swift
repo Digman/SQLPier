@@ -3,16 +3,20 @@ import UniformTypeIdentifiers
 
 extension MainWindow {
   func actions() {
+    actionsMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+  }
+
+  func actionsMenu() -> NSMenu {
     let menu = NSMenu()
-    func item(_ key: String, _ perform: @escaping () -> Void) {
-      let button = CommandItem(L(key), perform)
+    func item(_ key: String, title: String? = nil, _ perform: @escaping () -> Void) {
+      let button = CommandItem(title ?? L(key), perform)
       button.available = { [weak self] in self?.permits(key) == true }
       Shortcuts.shared.describe(button, as: key, contextual: true)
       menu.addItem(button)
     }
     item("ui.new_query") { self.active?.newTab() }
     item("ui.open_sql") { self.openSQL() }
-    item("ui.save_sql") { self.saveCurrentPage() }
+    item("ui.save_sql", title: contextualSaveTitle) { self.saveCurrentPage() }
     item("ui.import_csv") { self.importCSV() }
     item("ui.export_results_2") { self.tab?.exportRows() }
     item("ui.query_history_2") { self.tab?.pickHistory() }
@@ -33,9 +37,8 @@ extension MainWindow {
       }
     }
     item("ui.disconnect") { self.disconnect() }
-    menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    return menu
   }
-
 }
 final class CommandItem: NSMenuItem, NSMenuItemValidation {
   var available: (() -> Bool)?

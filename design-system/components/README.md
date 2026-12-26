@@ -25,6 +25,13 @@ Use the same 16 pt leading edge for the heading or symbol, form, and footer. Use
 
 Use an AppKit toolbar with native customization. Keep the database picker visible in icons-only mode. Place search and metadata settings on the same sidebar row and show a second line only for search counts. Connection tabs occupy the leading edge of the title bar on macOS 27 and a separate strip on earlier versions. Query tabs use a 32 pt strip with a top indicator. Result tabs use a 30 pt strip with a bottom indicator. Both use a neutral blue-gray background. The 18 pt toolbar templates share a single stroke scale. The Run symbol uses the teal accent. The default action and icon variants have no permanent bezel. Keep a 28 pt hit area with visible hover, pressed, focus and disabled states. Use the standard selection and keyboard actions for table rows, outlines and native text fields. The line gutter stays in sync with text layout, outside the editable string. Results and Table Data share column headings, a numbered gutter, row selection, a 35 pt control strip and the field viewer. Show page navigation only when another page is reachable. The system contrast setting takes precedence over custom selection colors.
 
+### 工作台图标按钮
+
+- 主工具栏（含自定义项目）和对象搜索框旁的操作使用 18 pt 模板，主描边 1.38 pt，端点和转角为圆角。以同排图形实际占用面积和中心校准留白，不用系统符号的字号代替画布尺寸。
+- 表数据、信息、结构、查询结果等局部操作栏使用 14 pt 图标，翻页箭头为 12 pt。主操作和局部操作的点击区均为 28 × 28 pt。标签关闭、行内标记和嵌入式查找控件按所在容器的紧凑规格布局。
+- 普通图标使用 `glyph`，选中使用 `accent`；执行、停止等保留语义色。无常驻边框，悬停和按下共用背景，按下图标不透明度 65%，禁用为 38%（增强对比度时 60%），保留键盘焦点环。
+- 工具栏显示短标题，不附省略号。自定义面板、辅助功能和悬停提示保留完整操作名，快捷键随设置更新。标题不作为命令或布局标识。
+
 ## Table editing
 
 Use one 31 pt action strip below both editable tables. Group the pencil, insert, duplicate and delete controls at the leading edge. Keep the status beside them and the SQL, Revert and Save actions on the trailing side. Use the result font in data and structure cells. Center the text on the row and preserve numeric alignment. Highlight staged values in the positive color with a heavier weight. Show the pending state in words as well. Double-clicking the space below the data starts a new row. Show the extra row and its gutter plus sign only while drafting an insert or duplicate. Exclude the draft from record counts and copy selection.

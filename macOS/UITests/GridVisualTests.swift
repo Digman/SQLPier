@@ -7,6 +7,10 @@
       strip.layoutSubtreeIfNeeded()
       let text = strip.status
       precondition(!strip.isHidden && text.frame.height == ceil(text.intrinsicContentSize.height))
+      for button in [strip.editCell, strip.addRow, strip.duplicate, strip.delete] {
+        precondition(button.style == .icon && button.iconSize == 14)
+        precondition(button.frame.size == NSSize(width: 28, height: 28))
+      }
       for button in [
         strip.editCell, strip.addRow, strip.duplicate, strip.delete, strip.sql,
         strip.revert, strip.save,
@@ -157,6 +161,22 @@
         precondition(table.row(at: point) == row && table.column(at: point) == column)
         table.mouseDown(with: event)
       }
+      func checkDeleteSave(inFlight: Bool) {
+        let prior = menuTestWindow
+        menuTestWindow = w
+        defer { menuTestWindow = prior }
+        let keys = Shortcuts.shared, id = "ui.save_sql_2"
+        precondition(!editing.hasEdits && editing.saving == inFlight)
+        precondition(keys.isAvailable(id) == !inFlight)
+        precondition(keys.command(id) == L(inFlight ? "gridEdit.saveRow" : id))
+        let save = w.toolbar(w.nativeBar, itemForItemIdentifier: .init("ui.save_sql"),
+          willBeInsertedIntoToolbar: true)!
+        precondition(save.isEnabled == !inFlight && (save.view as? ToolButton)?.isEnabled == !inFlight)
+        let title = L(inFlight ? "gridEdit.saveRow" : "ui.save_sql")
+        precondition(save.view?.accessibilityLabel() == title)
+        let more = w.actionsMenu().item(withTitle: title) as? CommandItem
+        precondition(more?.available?() == !inFlight)
+      }
       func blockedRefresh() {
         let previous = menuTestWindow, number = pane.requestNumber, count = writes, activeJob = pane.job
         menuTestWindow = w
@@ -210,6 +230,20 @@
             precondition(w.rowCount.stringValue == L("gridEdit.editable"))
             table.selectRowIndexes([0], byExtendingSelection: false)
             self.checkEditStrip(editing)
+            let original = editing.frame
+            for width: CGFloat in [474, 475, 320, original.width] {
+              editing.setFrameSize(NSSize(width: width, height: original.height))
+              editing.layoutSubtreeIfNeeded()
+              self.checkEditStrip(editing)
+              for button in [editing.save, editing.revert] {
+                precondition(button.title.isEmpty == (width < 475))
+                precondition(button.style == (width < 475 ? .icon : .action))
+                precondition(button.iconSize == (width < 475 ? 14 : 12))
+                precondition(button.frame.size == (width < 475 ? NSSize(width: 28, height: 28) : NSSize(width: 76, height: 27)))
+              }
+              precondition(editing.save.contentTintColor == Design.positive)
+              precondition(editing.delete.frame.maxX < editing.revert.frame.minX)
+            }
             precondition(editing.editCell.toolTip?.contains("F2") == true)
             precondition(editing.save.toolTip?.contains("⌘S") == true)
             precondition(table.window?.makeFirstResponder(table) == true)
@@ -258,6 +292,12 @@
             type("Ignored", in: editing)
             command(#selector(NSResponder.cancelOperation(_:)))
             precondition(editing.hasEdits && editing.draft?.model.inputs[2].mode == .omit)
+            let save = w.toolbar(w.nativeBar, itemForItemIdentifier: .init("ui.save_sql"),
+              willBeInsertedIntoToolbar: true)!
+            let rowHint = Shortcuts.shared.help(["ui.save_sql_2"], title: L("gridEdit.saveRow"))
+            precondition(save.toolTip == rowHint && save.view?.accessibilityHelp() == rowHint)
+            precondition(save.view?.accessibilityLabel() == L("gridEdit.saveRow") && writes == 0)
+            precondition(w.actionsMenu().item(withTitle: L("gridEdit.saveRow"))?.toolTip == rowHint)
             editing.preset(0, 2, .null)
             editing.begin(0, 3)
             type("42", in: editing)
@@ -396,8 +436,10 @@
               NSApp.stopModal(withCode: .OK)
             }
             editing.remove()
+            checkDeleteSave(inFlight: true)
           case 10:
             guard rows.count == 24 && !editing.pending else { return retry() }
+            checkDeleteSave(inFlight: false)
             precondition(writes == 7 && pane.job == job && pane.lease == lease)
             pane.runSQL("BEGIN", origin: .editor)
           case 11:

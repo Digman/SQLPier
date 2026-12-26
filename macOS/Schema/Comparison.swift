@@ -221,10 +221,10 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
   let divider = Panel(Design.rule)
   let originals = [NSTextView(), NSTextView()]
   lazy var originalBoxes = originals.map { scrollPane($0, horizontal: false) }
-  lazy var swap = Button("", "arrow.left.arrow.right", tip: L("diff.swap")) { [weak self] in
+  lazy var swap = Button(icon: "arrow.left.arrow.right", tip: L("diff.swap")) { [weak self] in
     self?.swapSides()
   }
-  lazy var refresh = Button("", "arrow.clockwise", tip: L("diff.auto")) { [weak self] in
+  lazy var refresh = Button(icon: "arrow.clockwise", tip: L("diff.auto")) { [weak self] in
     self?.load()
   }
   lazy var sync = NSButton(title: L("sync.preview"), target: self, action: #selector(previewSync))
@@ -378,14 +378,14 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     let width = (w - 82) / 2
     left.layout(14, width)
     right.layout(w / 2 + 27, width)
-    swap.box(w / 2 - 16, 9, 32, 30)
+    swap.iconBox(w / 2 - 14, 10)
     strip.box(0, h - 112, w, 44)
     let segmentWidth = min(418, max(326, pages.intrinsicContentSize.width + 8))
     pages.box(13, 7, segmentWidth, 30)
     count.box(segmentWidth + 18, 13, w - segmentWidth - 423, 18)
     filter.box(w - 376, 7, 130, 30)
     search.box(w - 237, 9, 181, 26)
-    refresh.box(w - DialogActions.inset - 32, 7, 32, 30)
+    refresh.iconBox(w - DialogActions.inset - ToolbarGeometry.button, 8)
     copyRight.box(refresh.frame.minX - DialogActions.gap - 140, 6, 140, 32)
     copyLeft.box(copyRight.frame.minX - DialogActions.gap - 140, 6, 140, 32)
     let requested = CGFloat(min(12, max(5, details.count)) * 24 + 26)

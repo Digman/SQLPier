@@ -726,7 +726,7 @@ extension Workspace {
   func updateCatalogStatus(_ message: String? = nil, failure: Bool = false) {
     updateCatalogSpinner()
     let mode = profileLabel(loadMode)
-    metadataOptions.toolTip = L("catalog.options") + " · " + CatalogPolicy.modeName(loadMode)
+    metadataOptions.showTip(L("catalog.options") + " · " + CatalogPolicy.modeName(loadMode))
     let hintText: String
     var detail: String?
     // The database list and the table list may finish in either order.

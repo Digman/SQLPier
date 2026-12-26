@@ -90,7 +90,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
   lazy var details = scrollPane(fields, horizontal: false)
   let status = label("", 11.5, .medium), meta = label("", 11.5), detail = label("", 12, .medium)
   let hint = label(L("diff.detailHint"), 11), empty = label("", 13, .medium)
-  lazy var swap = Button("", "arrow.left.arrow.right", tip: L("diff.swap")) { [weak self] in
+  lazy var swap = Button(icon: "arrow.left.arrow.right", tip: L("diff.swap")) { [weak self] in
     self?.swapSides()
   }
   lazy var sync = NSButton(title: L("sync.preview"), target: self, action: #selector(previewSync))
@@ -191,7 +191,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
       side[i].box(x, 36, half, 19)
       labels[i].box(x, 11, half, 20)
     }
-    swap.box(w / 2 - 16, 16, 32, 30)
+    swap.iconBox(w / 2 - 14, 17)
     tools.box(0, h - 111, w, 47)
     matchTitle.box(14, 13, 68, 20)
     match.box(82, 9, 174, 29)

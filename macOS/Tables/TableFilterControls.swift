@@ -6,7 +6,7 @@ final class TableFilterControls: NSObject, NSPopoverDelegate {
   private var columns = [String]()
   private(set) var popover: NSPopover?
   let search = NSSearchField()
-  lazy var button = Button("", "line.3.horizontal.decrease.circle", tip: L("tableFilter.where")) {
+  lazy var button = Button(icon: "line.3.horizontal.decrease.circle", tip: L("tableFilter.where")) {
     [weak self] in self?.openEditor()
   }
   lazy var matches = Button("", "xmark", tip: L("grid.clearAll")) {
@@ -25,7 +25,6 @@ final class TableFilterControls: NSObject, NSPopoverDelegate {
     search.cell?.sendsActionOnEndEditing = false
     search.target = self
     search.action = #selector(submitSearch)
-    button.iconSize = 15
     matches.iconSize = 11
     matches.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     matches.contentTintColor = Design.accent

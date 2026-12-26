@@ -99,17 +99,12 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var catalogBusy: Bool {
     databaseReader != nil || catalogReader != nil || directory?.service.busy == true
   }
-  lazy var createTableButton: Button = {
-    let button = ToolButton("", tip: L("ui.create_table")) { [weak self] in
-      guard let self, let owner = self.owner else { return }
-      owner.selectFocus(self)
-      guard owner.active === self, owner.permits("ui.create_table") else { return }
-      self.designTable()
-    }
-    button.image = ToolbarIcon.image(for: "ui.create_table")
-    button.setAccessibilityIdentifier("ui.create_table")
-    return button
-  }()
+  lazy var createTableButton = ToolButton(template: "ui.create_table") { [weak self] in
+    guard let self, let owner = self.owner else { return }
+    owner.selectFocus(self)
+    guard owner.active === self, owner.permits("ui.create_table") else { return }
+    self.designTable()
+  }
   func updateCreateTable() {
     let enabled = !database.isEmpty && !profile.flag("readonly") && tableWrite == nil
       && current.map { !$0.closedSession && !$0.sessionLost && !$0.running && !$0.pendingStart
@@ -118,13 +113,11 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     let title = database.isEmpty ? L("ui.choose_a_database") : profile.flag("readonly")
       ? L("ui.read_only_profile") : enabled ? L("design.createHere", ["database": database]) : L("design.unavailable")
     Shortcuts.shared.hints.watch(createTableButton, title: title, ids: enabled ? ["ui.create_table"] : [])
-    createTableButton.setAccessibilityHelp(title)
   }
-  lazy var metadataOptions = Button("", "slider.horizontal.3", tip: L("catalog.options")) {
-    [weak self] in
+  lazy var metadataOptions = ToolButton(template: "catalog.options") { [weak self] in
     self?.showCatalogOptions()
   }
-  lazy var loadAction = Button("", "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
+  lazy var loadAction = Button(icon: "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
     guard let self else { return }
     if self.catalogBusy { self.cancelLoading() } else { self.refresh() }
   }
@@ -267,11 +260,11 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     let r = right.bounds
     let pad = DialogActions.gap, edge = ToolbarGeometry.button
     let header = pad * 2 + edge + (sourceLabel.isHidden ? 0 : 20)
-    metadataOptions.box(w - pad - edge, h - pad - edge, edge, edge)
-    createTableButton.box(metadataOptions.frame.minX - edge - DialogActions.iconGap, metadataOptions.frame.minY, edge, edge)
+    metadataOptions.iconBox(w - pad - edge, h - pad - edge)
+    createTableButton.iconBox(metadataOptions.frame.minX - edge - DialogActions.iconGap, metadataOptions.frame.minY)
     search.box(pad, metadataOptions.frame.minY, createTableButton.frame.minX - pad - DialogActions.iconGap, edge)
     sourceLabel.box(pad, h - header + 4, w - 2 * pad, 18)
-    loadAction.box(w - pad - edge, 0, edge, edge)
+    loadAction.iconBox(w - pad - edge, 0)
     let spinnerY = (loadAction.frame.midY - catalogSpinner.frame.height / 2).rounded()
     catalogSpinner.setFrameOrigin(NSPoint(x: pad, y: spinnerY))
     let hintX = catalogSpinner.isHidden ? pad : catalogSpinner.frame.maxX + 6

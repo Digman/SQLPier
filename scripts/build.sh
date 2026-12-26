@@ -2,6 +2,64 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=13.0
+app=${1-dist/SQLPier.app}
+mode=${2:-}
+if [[ $# -gt 2 || $app == -* || $app != *.app || ( $# -eq 2 && -z $mode ) ]]; then
+    printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local | --ui-tests]]' >&2
+    exit 2
+fi
+
+# 只有显式的本机构建才读取证书指纹。配置是数据，不能作为 Shell 脚本加载。
+local_identity() {
+    /usr/bin/python3 -IB - <<'PY'
+import os, re, stat, subprocess
+from pathlib import Path
+
+folder = Path.home() / '.config/sqlpier'
+path = folder / 'signing-identity'
+if folder.resolve() != folder or not folder.is_dir() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o022:
+    raise SystemExit('Use a private ~/.config/sqlpier directory owned by your account.')
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise SystemExit('Use a regular signing-identity file owned by your account with mode 0600.')
+        raw = os.read(fd, 42)
+    finally:
+        os.close(fd)
+except OSError:
+    raise SystemExit('Cannot read ~/.config/sqlpier/signing-identity. See docs/PACKAGING.md.')
+if not re.fullmatch(rb'[0-9a-fA-F]{40}\n?', raw):
+    raise SystemExit('Expected exactly one 40-digit certificate fingerprint.')
+identity = raw.strip().upper()
+result = subprocess.run(['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'], capture_output=True)
+if result.returncode or not re.search(rb'^\s*\d+\)\s+' + identity + rb'\s+"Apple Development: ', result.stdout, re.M):
+    raise SystemExit('The configured Apple Development signing identity is unavailable or invalid.')
+print(identity.decode('ascii'))
+PY
+}
+
+identity=-
+case "$mode" in
+    '') ;;
+    --ui-tests) [[ $app =~ ^target/[A-Za-z0-9_-]+\.app$ ]] || {
+        printf '%s\n' 'UI test bundles must use target/<name>.app --ui-tests' >&2
+        exit 2
+    } ;;
+    --local)
+        if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
+            printf '%s\n' 'Personal signing is disabled in CI.' >&2
+            exit 2
+        fi
+        identity=$(local_identity)
+        ;;
+    *) printf '%s\n' 'Unknown build mode.' >&2; exit 2 ;;
+esac
+if [[ -e "$app" || -L "$app" ]]; then
+    printf 'Choose a new output path instead of replacing %s.\n' "$app" >&2
+    exit 1
+fi
 python3 scripts/check_locales.py --self-test
 # Rust embeds source file names in diagnostics, including paths to dependencies.
 # Keep the toolchain and registry locations out of distributed executables.
@@ -17,25 +75,16 @@ encoded=$(printf '%s\x1f' "${flags[@]}")
 host=$(rustc -vV | awk '/^host: / {print $2}')
 test -n "$host"
 CARGO_ENCODED_RUSTFLAGS="${encoded%$'\x1f'}" cargo build --release --locked --target "$host"
-app=${1:-dist/SQLPier.app}
-if [[ $# -gt 1 && ( $2 != --ui-tests || ! $app =~ ^target/[A-Za-z0-9_-]+\.app$ || $# -gt 2 ) ]]; then
-    echo "UI test bundles must use target/<name>.app --ui-tests" >&2
-    exit 2
-fi
 # Swift Build may stamp the deployment target as the SDK. AppKit uses the
 # linked SDK to decide how to position title bar accessories on macOS 27.
 sdk=$(xcrun --sdk macosx --show-sdk-version)
 build=(swift build -c release)
-if [[ $# -eq 2 ]]; then
+if [[ $mode == --ui-tests ]]; then
     build+=(-Xswiftc -DSQLPIER_UI_TESTS --scratch-path target/ui-build)
 fi
 "${build[@]}" -Xlinker -platform_version -Xlinker macos \
     -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk"
 bin=$("${build[@]}" --show-bin-path)
-if [[ -e "$app" || -L "$app" ]]; then
-    echo "Choose a new output path instead of replacing $app." >&2
-    exit 1
-fi
 test -x "$bin/SQLPier"
 linked=$(xcrun vtool -show-build "$bin/SQLPier")
 printf '%s\n' "$linked" | awk -v target="$MACOSX_DEPLOYMENT_TARGET" -v sdk="$sdk" '
@@ -43,6 +92,8 @@ printf '%s\n' "$linked" | awk -v target="$MACOSX_DEPLOYMENT_TARGET" -v sdk="$sdk
     $1=="sdk" && $2 == sdk { current=1 }
     END { if (!minimum || !current) exit 1 }'
 echo "AppKit minimum $MACOSX_DEPLOYMENT_TARGET, SDK $sdk"
+mkdir -p "$(dirname "$app")"
+mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 # Swift's debug map contains absolute paths. Remove it before signing the bundle.
 xcrun strip -S -o "$app/Contents/MacOS/SQLPier" "$bin/SQLPier"
@@ -61,8 +112,26 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --timestamp=none "$app/Contents/Helpers/sqlpier"
-codesign --force --sign - --timestamp=none "$app"
-codesign --verify --deep --strict --verbose=2 "$app"
+helper="$app/Contents/Helpers/sqlpier"
+if [[ $mode == --local ]]; then
+    # 构建期间若证书或配置发生变化，不改签其他身份，也不退回临时签名。
+    if [[ $(local_identity) != "$identity" ]]; then
+        printf '%s\n' 'Local signing identity changed. Build stopped.' >&2
+        exit 1
+    fi
+    /usr/bin/codesign --force --sign "$identity" --identifier app.sqlpier.helper --timestamp=none "$helper"
+else
+    /usr/bin/codesign --force --sign - --timestamp=none "$helper"
+fi
+/usr/bin/codesign --force --sign "$identity" --timestamp=none "$app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+if [[ $mode == --local ]]; then
+    for code in "$helper" "$app"; do
+        identifier=app.sqlpier.desktop
+        if [[ $code == "$helper" ]]; then identifier=app.sqlpier.helper; fi
+        /usr/bin/codesign --verify --strict \
+            -R="identifier \"$identifier\" and anchor apple generic and certificate leaf = H\"$identity\"" "$code"
+    done
+fi
 python3 scripts/check_package.py "$app" "${2:-}"
 echo "Built $app"

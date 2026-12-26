@@ -47,27 +47,42 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(self.checksum.read_text(), f"{digest}  {self.archive.name}\n")
         self.assertEqual(set(self.output.iterdir()), {self.archive, self.checksum})
 
-    def test_dmg_tag_and_checksum(self):
+    def test_manual_and_tagged_images(self):
         def fake_dmg(temp, inputs, archive, version):
             self.assertEqual(version, "0.5.0")
             self.assertEqual({str(rel) for rel in inputs}, {*release.NOTICES, "SQLPier.app/Contents/Info.plist"})
             self.assertEqual(archive.parent, temp)
             archive.write_bytes(b"verified image")
 
+        cases = [
+            (None, "beta.1", "0.5.0-beta.1"),
+            ("v0.5.0-beta.1", "", "0.5.0-beta.1"),
+            ("v0.5.0", "", "0.5.0"),
+        ]
         with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \
                 mock.patch.object(release, "make_dmg", side_effect=fake_dmg):
-            release.package(self.app, self.output, "", "dmg", "v0.5.0-beta.1")
-            image = self.output / (self.name + ".dmg")
-            self.assertEqual(image.read_bytes(), b"verified image")
-            self.assertEqual((self.output / (image.name + ".sha256")).read_text(),
-                             f"{hashlib.sha256(image.read_bytes()).hexdigest()}  {image.name}\n")
-            with self.assertRaises(FileExistsError):
-                release.package(self.app, self.output, "", "dmg", "v0.5.0-beta.1")
-            for tag in ["v0.5.1", "v0.5.00", "v0.5.0-", "v0.5.0-../x", "0.5.0"]:
-                with self.assertRaises(ValueError):
+            for tag, suffix, version in cases:
+                with self.subTest(tag=tag):
+                    output = self.output / (tag or "manual")
+                    release.package(self.app, output, suffix, "dmg", tag)
+                    image = output / f"SQLPier-{version}-macOS-arm64.dmg"
+                    checksum = image.with_suffix(".dmg.sha256")
+                    self.assertEqual(set(output.iterdir()), {image, checksum})
+                    self.assertEqual(image.read_bytes(), b"verified image")
+                    digest = hashlib.sha256(image.read_bytes()).hexdigest()
+                    self.assertEqual(checksum.read_text(), f"{digest}  {image.name}\n")
+                    with self.assertRaises(FileExistsError):
+                        release.package(self.app, output, suffix, "dmg", tag)
+
+    def test_invalid_tags_stop_before_image_creation(self):
+        with mock.patch.object(release, "check_app"), mock.patch.object(release, "make_dmg") as make_dmg:
+            for tag in ["v0.5.1", "v0.5.00", "v0.5.0-", "v0.5.0-../x", "0.5.0", "v0.5.0-beta..1"]:
+                with self.subTest(tag=tag), self.assertRaises(ValueError):
                     release.package(self.app, self.output, "", "dmg", tag)
             with self.assertRaises(ValueError):
                 release.package(self.app, self.output, "other", "dmg", "v0.5.0")
+            make_dmg.assert_not_called()
+            self.assertEqual(list(self.output.iterdir()), [])
 
     def test_failed_image_mount_and_readback_cleanup(self):
         for fails_at in ("attach", "verify", "detach", "partly_attached"):
@@ -119,6 +134,17 @@ class PackageReleaseTests(unittest.TestCase):
         files[Path("SQLPier.app/Contents/Info.plist")] = info
         with self.assertRaisesRegex(ValueError, "version changed"):
             release.verify_tree(self.root, files, "0.4.0")
+
+    def test_local_build_cannot_be_distributed(self):
+        info = self.app / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.5.0", "SQLPierLocalBuild": True}))
+        for kind in ("dmg", "zip"):
+            with self.subTest(kind=kind), mock.patch.object(release, "check_app"), \
+                    mock.patch.object(release, "make_" + kind) as pack:
+                with self.assertRaisesRegex(ValueError, "local build"):
+                    release.package(self.app, self.output, "", kind)
+                pack.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_interrupted_image_is_never_published(self):
         with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \

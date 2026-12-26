@@ -85,17 +85,17 @@ final class TableBrowseBar: NSView {
     else { return }
     if ws.counts.counting(node) { ws.counts.cancel() } else { ws.counts.exact(browser: true) }
   }
-  private lazy var previous = Button("", "chevron.left", tip: L("ui.previous_page")) {
+  private lazy var previous = Button(icon: "chevron.left", tip: L("ui.previous_page")) {
     [weak self] in self?.move(-1)
   }
-  private lazy var next = Button("", "chevron.right", tip: L("ui.next_page")) { [weak self] in
+  private lazy var next = Button(icon: "chevron.right", tip: L("ui.next_page")) { [weak self] in
     self?.move(1)
   }
-  private lazy var refresh = Button("", "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
+  private lazy var refresh = Button(icon: "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
     [weak self] in self?.tab?.refreshView("classic.table_data")
   }
   private lazy var separate = Button(
-    "", "plus.square.on.square", tip: L("browse.keep")
+    icon: "plus.square.on.square", tip: L("browse.keep")
   ) { [weak self] in
     guard let self, let tab, let ws = tab.workspace, let request, self.isCurrent(request) else {
       return
@@ -125,8 +125,6 @@ final class TableBrowseBar: NSView {
     size.toolTip = L("browse.size")
     size.target = self
     size.action = #selector(changeSize)
-    for button in [previous, next] { button.iconSize = 12 }
-    for button in [refresh, separate] { button.iconSize = 14 }
     separate.font = .systemFont(ofSize: 11, weight: .medium)
     separate.setAccessibilityLabel(L("menu.stickyTab"))
     total.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
@@ -309,17 +307,17 @@ final class TableBrowseBar: NSView {
   }
   override func layout() {
     super.layout()
-    let end = bounds.width - 4
-    separate.box(end - 28, 3, 28, 28)
-    refresh.box(end - 56, 3, 28, 28)
+    let edge = ToolbarGeometry.button
+    separate.iconBox(bounds.width - 4 - edge, 3)
+    refresh.iconBox(separate.frame.minX - edge, 3)
     size.isHidden = pageWidth == 0
-    size.box(end - 60 - pageWidth, 5, pageWidth, 25)
+    size.box(refresh.frame.minX - 4 - pageWidth, 5, pageWidth, 25)
     for item: NSView in [next, previous, range] { item.isHidden = !paged }
-    previous.box(toolsStart, 3, 28, 28)
-    range.centerPageNumber(x: toolsStart + 28, width: rangeWidth, middle: previous.frame.midY)
-    next.box(toolsStart + 28 + rangeWidth, 3, 28, 28)
+    previous.iconBox(toolsStart, 3)
+    range.centerPageNumber(x: previous.frame.maxX, width: rangeWidth, middle: previous.frame.midY)
+    next.iconBox(previous.frame.maxX + rangeWidth, 3)
 
-    filtering.button.box(toolsStart - 33, 3, 28, 28)
+    filtering.button.iconBox(toolsStart - 33, 3)
     filtering.search.isHidden = filterArea.isEmpty
     filtering.search.frame = filterArea
     let available = max(0, (filterArea.isEmpty ? toolsStart - 33 : filterArea.minX) - 8)

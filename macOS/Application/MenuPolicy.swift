@@ -81,9 +81,21 @@ extension MainWindow {
     else if active?.activeTool == nil { tab?.stop() }
   }
 
+  // 删除行时没有编辑草稿，操作结束前保存命令仍属于表格。
+  private var rowSaveTarget: GridEditing? {
+    guard let edits = tab?.gridEditing, edits.saving || edits.hasEdits else { return nil }
+    return edits
+  }
+
+  var contextualSaveTitle: String? {
+    if active?.activeTool != nil { return L("ui.save") }
+    if rowSaveTarget != nil { return L("gridEdit.saveRow") }
+    return tab?.historyHasFocus == true ? L("output.saveHistory") : nil
+  }
+
   func saveCurrentPage() {
     if let tool = active?.activeTool { tool.saveWorkPage() }
-    else if let edits = tab?.gridEditing, edits.hasEdits || edits.saving { edits.commit() }
+    else if let edits = rowSaveTarget { edits.commit() }
     else if let tab, tab.historyHasFocus { tab.saveHistory() }
     else { saveSQL() }
   }
@@ -198,7 +210,7 @@ extension MainWindow {
     case "work.detach": return ws.canDetachPage
     case "work.reopen": return ws.canReopenPage
     case "ui.save_sql_2":
-      if tab.gridEditing.hasEdits { return !tab.gridEditing.saving && writable }
+      if let edits = rowSaveTarget { return !edits.saving && writable }
       return tab.historyHasFocus ? tab.canSaveHistory : tab.acceptsEditorCommands
     case "ui.query_history": return tab.hasQueryHistory
     case "ui.browse": return ws.canBrowseSelection

@@ -30,9 +30,9 @@ python3 scripts/check_source.py
 
 ### 测试版打包
 
-变更归档逻辑后运行 `python3 tests/release_package.py`，再按[打包说明](docs/PACKAGING.md)制作和解压真实应用包。请为每次构建选择独立的输出目录。
+变更归档逻辑后运行 `python3 tests/release_package.py`，再按[打包说明](docs/PACKAGING.md)制作并验证真实磁盘映像。请为每次构建选择独立的输出目录。
 
-维护者可在 GitHub Actions 的 **macOS build** 页面选择 **Run workflow**，指定待验证的分支和预发布后缀（例如 `beta.1`）。工作流运行静默检查，构建 Apple 芯片版本，校验后保存 ZIP 和 SHA-256 文件七天。发布版本需要单独操作。
+维护者可在 GitHub Actions 的 **macOS build** 页面选择 **Run workflow**，指定待验证的分支和预发布后缀（例如 `beta.1`）。手动构建只保存 DMG 和 SHA-256 文件七天。普通分支推送不会触发构建。推送新的[版本标签](docs/PACKAGING.md#github-actions-与版本发布)会在检查通过后自动创建 GitHub Release。
 
 ### 本地打包和可选的独立检查
 
@@ -101,8 +101,8 @@ python3 tests/local_lab.py --app target/UITests.app \
 
 Start with the [source layout](docs/DESIGN.md#从代码定位功能). Run `python3 scripts/check_source.py` to check tracked and unignored new files on disk. With Gitleaks and the toolchain installed, add `--verify` to scan, test and build a temporary copy. Review the staged diff separately, especially when staging only part of a change.
 
-Use the commands above in a fresh checkout on a signed-in Apple Silicon Mac with Xcode, Rust, Python 3 and ShellCheck. Keep credentials, database files, generated packages and private logs out of patches. The UI test bundle is instrumented and has its own build directory. The distribution ZIP contains the regular app, the project license and third-party notices. Include an isolated reproduction and tests for changes to data handling, file operations or permissions. See [localization](docs/LOCALIZATION.md) for translation work.
+Use the commands above in a fresh checkout on a signed-in Apple Silicon Mac with Xcode, Rust, Python 3 and ShellCheck. Keep credentials, database files, generated packages and private logs out of patches. The UI test bundle is instrumented and has its own build directory. The disk image contains the regular app, the project license and third-party notices. Include an isolated reproduction and tests for changes to data handling, file operations or permissions. See [localization](docs/LOCALIZATION.md) for translation work.
 
-For packaging changes, run `python3 tests/release_package.py` and verify the extracted app. Maintainers can run **macOS build** manually from the Actions tab. It stores the verified ZIP and checksum for seven days. Publishing a release is a separate step.
+For packaging changes, run `python3 tests/release_package.py` and verify a real DMG. Manual **macOS build** runs retain the disk image and checksum for seven days without publishing. Branch pushes do not trigger builds. Pushing a new [version tag](docs/PACKAGING.md#github-actions-与版本发布) publishes a GitHub Release after the checks pass. A tag with a suffix, such as `v0.7.0-beta.1`, creates a prerelease.
 
 SQLPier uses the [MIT License](LICENSE). Make sure you can contribute your code, documentation, translations or design work under these terms. Identify third-party material and keep its copyright and license notices.

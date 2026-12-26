@@ -13,9 +13,9 @@ SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 
 
 ## 安装测试版
 
-在 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 `macOS-arm64.zip` 和 `.zip.sha256` 文件。测试版适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256 后，解压并将 `SQLPier.app` 拖到「应用程序」。
+适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。在 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 `macOS-arm64.dmg` 和 `.dmg.sha256` 文件。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256，打开磁盘映像，将 `SQLPier.app` 拖到「应用程序」，然后推出映像。旧版若只提供应用 ZIP，请下载对应的 `.zip.sha256` 校验后解压安装。
 
-测试版使用临时签名，尚未经过 Apple 公证。macOS 可能会阻止首次打开。请先确认下载来源，或按下面的步骤在本机编译。
+应用使用临时签名，磁盘映像未签名，尚未经过 Apple 公证。macOS 可能会阻止首次打开。请先确认下载来源，或按下面的步骤在本机编译。
 
 ## 从源码运行
 

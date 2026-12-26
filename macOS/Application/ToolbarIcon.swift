@@ -7,6 +7,8 @@ enum ToolbarIcon {
       #"<g transform="rotate(44 9 9)"><path d="M6.3 6.4V2.6m5.4 3.8V2.6M4.3 6.4h9.4v2.1A4.5 4.5 0 0 1 9.2 13h-.4a4.5 4.5 0 0 1-4.5-4.5zM9 13v3.4"/></g>"#,
     "ui.create_table":
       #"<path d="M8 14H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v4M2 6h13M2 10h6M6 6v8M13 10v6m-3-3h6"/>"#,
+    "catalog.options":
+      #"<path d="M1.9 3.5h8.2m3.6 0h2.4M1.9 9h2.4m3.6 0h8.2M1.9 14.5h7.3m3.6 0h3.3"/><circle cx="11.9" cy="3.5" r="1.8"/><circle cx="6.1" cy="9" r="1.8"/><circle cx="11" cy="14.5" r="1.8"/>"#,
     "ui.new_query":
       #"<path d="M8.75 2.75H5A2.5 2.5 0 0 0 2.5 5.25v7.25A2.5 2.5 0 0 0 5 15h7.25a2.5 2.5 0 0 0 2.5-2.5V9.2M7.15 10.9l.65-2.72 6-6a1.46 1.46 0 0 1 2.06 2.06l-6 6z"/><path stroke-width="1.05" d="m12.74 3.27 2.03 2.03"/>"#,
     "ui.run":
@@ -30,6 +32,24 @@ enum ToolbarIcon {
       #"<rect x="1.75" y="2.95" width="14.5" height="12.1" rx="2.35"/><path d="M9 3.3v11.45"/><path fill="black" stroke="none" opacity=".1" d="M2 12.7V5.3q0-2.1 2.1-2.1H9v11.6H4.1Q2 14.8 2 12.7z"/>"#,
     "ui.tools":
       #"<g stroke="none" fill="black"><circle cx="3.6" cy="9" r="1.37"/><circle cx="9" cy="9" r="1.37"/><circle cx="14.4" cy="9" r="1.37"/></g>"#,
+    "ui.open_sql":
+      #"<path d="M1.6 6.5V5a2 2 0 0 1 2-2h2.6q.85 0 1.45.65l1.1 1.2q.4.45 1 .45h4.65a2 2 0 0 1 2 2v5.75a2 2 0 0 1-2 2H3.6a2 2 0 0 1-2-2zM1.6 7.6h14.8"/><path fill="black" opacity=".09" stroke="none" d="M2 7.6h14v5.2q0 2-2 2H4q-2 0-2-2z"/>"#,
+    "ui.save_sql":
+      #"<path d="M10.25 1.8h-5a2 2 0 0 0-2 2v10.4a2 2 0 0 0 2 2h7.5a2 2 0 0 0 2-2V6.3zM10 2v3.45q0 1.1 1.1 1.1h3.35M9 7.6v5.55m-2.4-2.3L9 13.2l2.4-2.35"/>"#,
+    "ui.import_csv":
+      #"<path d="M9 1.7v8.5M5.8 7.1 9 10.3l3.2-3.2M2 10.1v3.25a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V10.1"/>"#,
+    "ui.export_results":
+      #"<path d="M9 10.3V1.8M5.8 5 9 1.8 12.2 5M2 10.1v3.25a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V10.1"/>"#,
+    "ui.query_favorites":
+      #"<path fill="black" fill-opacity=".1" d="M8.18 2.43Q9 .83 9.82 2.43l1.74 3.44 3.79.59q1.8.28.5 1.54l-2.72 2.71.61 3.81q.29 1.75-1.3.94L9 13.69l-3.44 1.77q-1.59.81-1.3-.94l.61-3.81L2.15 8q-1.3-1.26.5-1.54l3.79-.59z"/>"#,
+    "classic.begin":
+      #"<rect x="2.15" y="2.15" width="13.7" height="13.7" rx="3.1"/><path fill="black" stroke="none" d="M7 6.25q0-.95.82-.47l4.15 2.67q.84.55 0 1.1l-4.15 2.67Q7 12.7 7 11.75z"/>"#,
+    "classic.commit":
+      #"<circle cx="9" cy="9" r="7"/><path d="m5.65 9.05 2.32 2.4 4.48-4.9" stroke-width="1.55"/>"#,
+    "classic.rollback":
+      #"<circle cx="9" cy="9" r="7"/><path d="M7.85 5.5 5.5 7.85l2.35 2.3M5.8 7.85h4.25a2.3 2.3 0 0 1 0 4.6h-1"/>"#,
+    "structure.copy":
+      #"<rect x="6.15" y="5.95" width="9.3" height="10.15" rx="1.9"/><path d="M3.7 12.05a1.9 1.9 0 0 1-1.15-1.77V3.8a1.9 1.9 0 0 1 1.9-1.9h5.5a1.9 1.9 0 0 1 1.8 1.3"/>"#,
   ]
 
   private static let templates: [String: NSImage] = paths.compactMapValues { path in
@@ -50,6 +70,12 @@ enum ToolbarIcon {
 
 /// Keep the same optical size in AppKit's icon-only and labeled toolbar groups.
 final class ToolButton: Button {
+  convenience init(template key: String, action: @escaping () -> Void) {
+    self.init("", tip: L(key), action: action)
+    image = ToolbarIcon.image(for: key)
+    setAccessibilityIdentifier(key)
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
     guard let image, let context = NSGraphicsContext.current?.cgContext else { return }
@@ -57,14 +83,11 @@ final class ToolButton: Button {
     let box = NSRect(
       x: round(bounds.midX - edge / 2), y: round(bounds.midY - edge / 2),
       width: edge, height: edge)
-    let tint = contentTintColor ?? Design.glyph
-    let disabled: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.6 : 0.38
-    let opacity: CGFloat = !isEnabled ? disabled : isHighlighted ? 0.65 : 1
     context.beginTransparencyLayer(auxiliaryInfo: nil)
     image.draw(
-      in: box, from: .zero, operation: .sourceOver, fraction: opacity,
+      in: box, from: .zero, operation: .sourceOver, fraction: actionOpacity,
       respectFlipped: true, hints: nil)
-    tint.setFill()
+    actionTint.setFill()
     box.fill(using: .sourceIn)
     context.endTransparencyLayer()
   }
@@ -74,6 +97,13 @@ final class ToolButton: Button {
 final class ToolItem: NSToolbarItem {
   weak var owner: MainWindow?
   var labeledWidth = ToolbarGeometry.button
+
+  // 自定义面板中的名称固定；已放入工具栏的保存按钮描述当前窗口的实际目标。
+  var actionTitle: String {
+    guard itemIdentifier.rawValue == "ui.save_sql", view is ToolButton, let owner else { return paletteLabel }
+    return owner.contextualSaveTitle ?? paletteLabel
+  }
+
   @objc func performTool() { owner?.invokeTool(self) }
   override func validate() {
     guard let owner else { return }
@@ -85,6 +115,9 @@ final class ToolItem: NSToolbarItem {
     }
     if let button = view as? NSButton {
       if button.isEnabled != enabled { button.isEnabled = enabled }
+      if itemIdentifier.rawValue == "ui.save_sql", button.accessibilityLabel() != actionTitle {
+        Shortcuts.shared.hints.update(self)
+      }
       let tint: NSColor
       switch itemIdentifier.rawValue {
       case "ui.run" where enabled: tint = Design.positive

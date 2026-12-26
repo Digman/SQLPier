@@ -116,6 +116,8 @@ def make_zip(temp, inputs, archive, name, version):
 def package(app, output, prerelease, kind="zip", tag=None):
     check_app(app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if info.get("SQLPierLocalBuild"):
+        raise ValueError("Cannot distribute a local build. Rebuild without --local.")
     version = info["CFBundleShortVersionString"]
     if kind not in ("zip", "dmg"):
         raise ValueError("Choose zip or dmg")

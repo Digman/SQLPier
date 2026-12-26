@@ -81,14 +81,38 @@
       for item in all where !item.keyEquivalent.isEmpty {
         precondition(item.toolTip?.contains(Chord(item).label) == true, item.title)
       }
+      let shortLabels = [
+        "ui.open_sql": L("ui.open"), "ui.save_sql": L("ui.save"), "ui.import_csv": L("transfer.add"),
+        "ui.export_results": L("toolbar.export"), "ui.query_favorites": L("library.favorites"),
+        "classic.begin": L("toolbar.begin"), "classic.commit": L("transaction.commit"),
+        "classic.rollback": L("transaction.rollback"), "structure.copy": L("toolbar.copyDDL"),
+      ]
       for action in MainWindow.actions where action.key != "ui.database" {
         guard let item = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init(action.key),
-                willBeInsertedIntoToolbar: true), let button = item.view as? NSButton
+                willBeInsertedIntoToolbar: true), let button = item.view as? ToolButton,
+          let template = ToolbarIcon.image(for: action.key)
         else { preconditionFailure(action.key) }
+        precondition(template.isTemplate && template.size == NSSize(width: 18, height: 18), action.key)
+        precondition(item.label == (shortLabels[action.key] ?? L(action.key)) && !item.label.hasSuffix("…"), action.key)
+        precondition(item.paletteLabel == L(action.key) && button.accessibilityLabel() == item.paletteLabel)
+        precondition(button.frame.size == NSSize(width: 28, height: 28) && button.image != nil)
         let id = action.key == "ui.history" ? "ui.query_history" : action.key
-        let expected = shortcuts.help([id], title: item.label)
+        let expected = shortcuts.help([id], title: L(action.key))
         precondition(item.toolTip == expected && button.toolTip == expected
           && button.accessibilityHelp() == expected, action.key)
+      }
+      let primary = ToolButton(template: "catalog.options") {}
+      let local = Button(icon: "arrow.clockwise", tip: L("ui.refreshView")) {}
+      for button in [primary, local] {
+        precondition(button.actionTint == Design.glyph && button.actionOpacity == 1)
+        button.isHighlighted = true
+        precondition(button.actionOpacity == 0.65)
+        button.isHighlighted = false
+        button.selected = true
+        precondition(button.actionTint == Design.accent)
+        button.isEnabled = false
+        precondition(button.actionTint == Design.glyph)
+        precondition(button.actionOpacity == (NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.6 : 0.38))
       }
       let run = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init("ui.run"),
         willBeInsertedIntoToolbar: true)!
@@ -127,6 +151,14 @@
       }
       precondition(button.toolTip == originalTip)
       precondition(ws.addTab.toolTip?.contains(shortcuts.primary("ui.new_query")) == true)
+      for binding in [Chord.function(16, .control), Shortcuts.clear, nil] {
+        precondition(shortcuts.change("ui.create_table", binding) == nil)
+        ws.updateCreateTable()
+        let create = ws.createTableButton
+        let expected = shortcuts.help(["ui.create_table"], title: L("design.createHere", ["database": ws.database]))
+        precondition(create.isEnabled && create.toolTip == expected && create.accessibilityHelp() == expected)
+      }
+      precondition(ws.createTableButton.accessibilityHelp()?.contains("F4") == true)
       let connectionButtons = [Button("1") {}, Button("2") {}]
       shortcuts.hints.navigation(connectionButtons, connections: true)
       precondition(connectionButtons[0].toolTip?.contains("⌘1") == true)

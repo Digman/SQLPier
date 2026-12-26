@@ -18,7 +18,7 @@
         precondition(w.pickerWidth.constant >= ToolbarGeometry.pickerMinimum)
         for item in w.nativeBar.items {
           if let button = item.view as? ToolButton {
-            precondition(!item.label.isEmpty && button.accessibilityLabel() == item.label)
+            precondition(!item.label.isEmpty && button.accessibilityLabel() == item.paletteLabel)
           }
         }
         precondition(
@@ -263,7 +263,13 @@
             precondition(ws.metadataOptions.frame.midY == ws.search.frame.midY)
             precondition(ws.search.frame.maxX + DialogActions.iconGap == ws.createTableButton.frame.minX)
             precondition(ws.createTableButton.frame.maxX + DialogActions.iconGap == ws.metadataOptions.frame.minX)
-            precondition(ws.createTableButton.frame.midY == ws.search.frame.midY && ws.createTableButton.frame.width >= 28)
+            precondition(ws.createTableButton.frame.midY == ws.search.frame.midY)
+            for (button, key) in [(ws.createTableButton, "ui.create_table"), (ws.metadataOptions, "catalog.options")] {
+              precondition(button.frame.size == NSSize(width: 28, height: 28))
+              precondition(button.image?.isTemplate == true && button.image?.size == NSSize(width: 18, height: 18))
+              precondition(button.actionTint == Design.glyph && button.accessibilityIdentifier() == key)
+            }
+            precondition(ws.metadataOptions.accessibilityHelp() == ws.metadataOptions.toolTip)
             precondition(ws.treeBox.frame.maxY == ws.search.frame.minY - 8)
             search(broad, "TENANT_", .databases)
           case 3:

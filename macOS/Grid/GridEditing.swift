@@ -102,15 +102,15 @@ final class GridEditing: NSView, NSTextFieldDelegate {
 
   let status = label("", InterfaceType.caption)
   let divider = Panel(Design.rule)
-  lazy var editCell = Button("", "pencil", tip: L("ui.edit_cell")) { [weak self] in
+  lazy var editCell = Button(icon: "pencil", tip: L("ui.edit_cell")) { [weak self] in
     guard let self else { return }
     begin(table.selectedRow, column)
   }
-  lazy var addRow = Button("", "plus", tip: L("ui.insert_row")) { [weak self] in self?.insert() }
-  lazy var duplicate = Button("", "plus.square.on.square", tip: L("ui.duplicate_row")) {
+  lazy var addRow = Button(icon: "plus", tip: L("ui.insert_row")) { [weak self] in self?.insert() }
+  lazy var duplicate = Button(icon: "plus.square.on.square", tip: L("ui.duplicate_row")) {
     [weak self] in self?.insert(copy: true)
   }
-  lazy var delete = Button("", "trash", tip: L("ui.delete_selected_rows")) { [weak self] in
+  lazy var delete = Button(icon: "trash", tip: L("ui.delete_selected_rows")) { [weak self] in
     self?.remove()
   }
   lazy var revert = Button(L("gridEdit.revert"), "arrow.uturn.backward", tip: L("gridEdit.cancel"))
@@ -129,7 +129,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     super.init(frame: .zero)
     isHidden = true
     add(divider, editCell, addRow, duplicate, delete, status, sql, revert, save)
-    for b in [editCell, addRow, duplicate, delete, sql, revert, save] {
+    for b in [sql, revert, save] {
       b.iconSize = 12
       b.font = InterfaceType.actionFont
     }
@@ -146,17 +146,23 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     super.layout()
     let w = bounds.width
     divider.box(0, bounds.height - 1, w, 1)
+    let edge = ToolbarGeometry.button, y = (bounds.height - edge) / 2
     for (i, b) in [editCell, addRow, duplicate, delete].enumerated() {
-      b.box(5 + CGFloat(i) * 30, 2, 28, 27)
+      b.iconBox(5 + CGFloat(i) * 30, y)
     }
     let narrow = w < 475
-    let width: CGFloat = narrow ? 30 : 76
-    let saveTitle = narrow ? "" : L("ui.save")
-    let cancelTitle = narrow ? "" : L("gridEdit.revert")
-    if save.title != saveTitle { save.title = saveTitle }
-    if revert.title != cancelTitle { revert.title = cancelTitle }
-    save.box(w - width - 6, 2, width, 27)
-    revert.box(save.frame.minX - width - 4, 2, width, 27)
+    if save.title.isEmpty != narrow {
+      save.title = narrow ? "" : L("ui.save")
+      revert.title = narrow ? "" : L("gridEdit.revert")
+      for button in [save, revert] {
+        button.style = narrow ? .icon : .action
+        button.iconSize = narrow ? ToolbarGeometry.localIcon : 12
+      }
+    }
+    let width: CGFloat = narrow ? edge : 76
+    let height: CGFloat = narrow ? edge : 27
+    save.box(w - width - 6, narrow ? y : 2, width, height)
+    revert.box(save.frame.minX - width - DialogActions.iconGap, save.frame.minY, width, height)
     sql.box(revert.frame.minX - 66, 2, 62, 27)
     let textHeight = ceil(status.intrinsicContentSize.height)
     let textY = floor(editCell.frame.midY - textHeight / 2)

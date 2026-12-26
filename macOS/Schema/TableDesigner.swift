@@ -19,7 +19,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     self.collapsed.toggle()
     self.layout()
   }
-  lazy var copyPreview = Button("", "doc.on.doc", tip: L("ctx.copySQL")) { [weak self] in
+  lazy var copyPreview = Button(icon: "doc.on.doc", tip: L("ctx.copySQL")) { [weak self] in
     guard let self, let prepared, self.preview.string.utf8.elementsEqual(prepared.sql.utf8) else { return }
     clipboard(prepared.sql)
   }
@@ -38,8 +38,8 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     self?.pasteNames(names)
   }
   lazy var remove = Button(L("design.remove"), "minus") { [weak self] in self?.removeField() }
-  lazy var up = Button("", "arrow.up", tip: L("index.up")) { [weak self] in self?.move(-1) }
-  lazy var down = Button("", "arrow.down", tip: L("index.down")) { [weak self] in self?.move(1) }
+  lazy var up = Button(icon: "arrow.up", tip: L("index.up")) { [weak self] in self?.move(-1) }
+  lazy var down = Button(icon: "arrow.down", tip: L("index.down")) { [weak self] in self?.move(1) }
   lazy var cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(dismiss))
   lazy var apply = NSButton(title: L("database.create"), target: self, action: #selector(accept))
   var fields = [
@@ -64,7 +64,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   var editing: ColumnDraft?
   var invalidField: UUID?
   var invalidProperty = Property.name
-  lazy var locateError = Button("", "scope", tip: L("design.locate")) { [weak self] in
+  lazy var locateError = Button(icon: "scope", tip: L("design.locate")) { [weak self] in
     guard let self, let index = self.fields.firstIndex(where: { $0.id == self.invalidField }) else { return }
     if self.activeSection != 0 { self.tabs.selectedSegment = 0; self.chooseSection() }
     self.focusField(index, self.invalidProperty)
@@ -189,8 +189,8 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let y = h - 123
     var x: CGFloat = 17
     for b in [add, duplicate, paste, remove, up, down] {
-      let width = b.intrinsicContentSize.width + 5
-      b.box(x, y, width, 28)
+      let width = b.style == .icon ? ToolbarGeometry.button : b.intrinsicContentSize.width + 5
+      b.box(x, y, width, ToolbarGeometry.button)
       x += width + DialogActions.iconGap
     }
     if !lite {
@@ -223,12 +223,12 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     sqlTitle.isEnabled = !wide
     sqlTitle.symbol = hide ? "chevron.right" : "chevron.down"
     sqlTitle.box(15, bottom - 38, sqlTitle.intrinsicContentSize.width + 6, 28)
-    copyPreview.box(w - 46, bottom - 38, 28, 28)
+    copyPreview.iconBox(w - 46, bottom - 38)
     sqlPane.box(20, 61, w - 40, bottom - 102)
     preview.frame.size.width = sqlPane.contentSize.width
     let actionWidth: CGFloat = activeSection == 3 ? 234 : 110
     let edge = DialogActions(width: w, centerY: 29).trailing([(cancel, 96), (apply, actionWidth)])
-    locateError.box(16, 15, 28, 28)
+    locateError.iconBox(16, 15)
     let start: CGFloat = locateError.isHidden ? 21 : 50
     status.box(start, 18, edge - start - DialogActions.gap, 22)
   }

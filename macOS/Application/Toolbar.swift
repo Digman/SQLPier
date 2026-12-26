@@ -3,6 +3,8 @@ import AppKit
 enum ToolbarGeometry {
   static let button: CGFloat = 28
   static let icon: CGFloat = 18
+  static let localIcon: CGFloat = 14
+  static let navigationIcon: CGFloat = 12
   static let pickerMinimum: CGFloat = 116
   static let pickerHeight = Design.size("input", "height", 24)
 
@@ -21,10 +23,12 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
   struct Tool {
     let key: String
     let symbol: String
+    let labelKey: String
     let run: (MainWindow) -> Void
-    init(_ key: String, _ symbol: String, _ run: @escaping (MainWindow) -> Void) {
+    init(_ key: String, _ symbol: String, label: String? = nil, _ run: @escaping (MainWindow) -> Void) {
       self.key = key
       self.symbol = symbol
+      self.labelKey = label ?? key
       self.run = run
     }
   }
@@ -43,17 +47,17 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     Tool("ui.history", "clock.arrow.circlepath") { $0.tab?.pickHistory() },
     Tool("ui.compare", "rectangle.split.2x1") { $0.splitCompare() },
     Tool("ui.tools", "ellipsis.circle") { $0.actions() },
-    Tool("ui.open_sql", "folder") { $0.openSQL() },
-    Tool("ui.save_sql", "square.and.arrow.down") { $0.saveCurrentPage() },
-    Tool("ui.import_csv", "tray.and.arrow.down") { $0.importCSV() },
-    Tool("ui.export_results", "tray.and.arrow.up") { $0.tab?.exportRows() },
-    Tool("ui.query_favorites", "star") { $0.favorites() },
-    Tool("classic.begin", "play.square") {
+    Tool("ui.open_sql", "folder", label: "ui.open") { $0.openSQL() },
+    Tool("ui.save_sql", "square.and.arrow.down", label: "ui.save") { $0.saveCurrentPage() },
+    Tool("ui.import_csv", "tray.and.arrow.down", label: "transfer.add") { $0.importCSV() },
+    Tool("ui.export_results", "tray.and.arrow.up", label: "toolbar.export") { $0.tab?.exportRows() },
+    Tool("ui.query_favorites", "star", label: "library.favorites") { $0.favorites() },
+    Tool("classic.begin", "play.square", label: "toolbar.begin") {
       $0.transaction($0.active?.profile.lite == true ? "BEGIN" : "START TRANSACTION")
     },
-    Tool("classic.commit", "checkmark.circle") { $0.transaction("COMMIT") },
-    Tool("classic.rollback", "arrow.uturn.backward.circle") { $0.transaction("ROLLBACK") },
-    Tool("structure.copy", "doc.on.doc") { $0.active?.copyDefinition() },
+    Tool("classic.commit", "checkmark.circle", label: "transaction.commit") { $0.transaction("COMMIT") },
+    Tool("classic.rollback", "arrow.uturn.backward.circle", label: "transaction.rollback") { $0.transaction("ROLLBACK") },
+    Tool("structure.copy", "doc.on.doc", label: "toolbar.copyDDL") { $0.active?.copyDefinition() },
   ]
   func buildToolbar() {
     nativeBar.delegate = self
@@ -105,9 +109,13 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     guard let action = Self.actions.first(where: { $0.key == id.rawValue }) else { return nil }
     let item = ToolItem(itemIdentifier: id)
     item.owner = self
-    item.label = L(action.key)
-    item.paletteLabel = item.label
-    Shortcuts.shared.hints.watch(item)
+    item.label = L(action.labelKey)
+    item.paletteLabel = action.key == action.labelKey ? item.label : L(action.key)
+    // 首次绑定和改键都由 ShortcutHints 同步到已安装的按钮。
+    defer {
+      Shortcuts.shared.hints.watch(item)
+      if item.view is ToolButton { item.validate() }
+    }
     item.labeledWidth = max(
       ToolbarGeometry.button,
       ceil((item.label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width) + 8)
@@ -118,7 +126,7 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
     }
     let icon =
       ToolbarIcon.image(for: action.key)
-      ?? NSImage(systemSymbolName: action.symbol, accessibilityDescription: item.label)?
+      ?? NSImage(systemSymbolName: action.symbol, accessibilityDescription: item.paletteLabel)?
       .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
     if ["ui.run", "ui.stop", "ui.connect", "ui.new_query"].contains(action.key) {
       item.visibilityPriority = .high
@@ -134,17 +142,12 @@ extension MainWindow: NSToolbarDelegate, NSToolbarItemValidation {
       button.isBordered = false
       button.imageScaling = .scaleNone
       button.imagePosition = .imageOnly
-      button.toolTip = item.toolTip
-      button.setAccessibilityLabel(item.label)
       button.setAccessibilityIdentifier(action.key)
-      button.setAccessibilityHelp(item.toolTip)
-      button.contentTintColor = Design.glyph
       let side = ToolbarGeometry.button
-      button.box(0, 0, side, side)
+      button.iconBox(0, 0)
       button.widthAnchor.constraint(equalToConstant: side).isActive = true
       button.heightAnchor.constraint(equalToConstant: side).isActive = true
       item.view = button
-      item.validate()
     } else {
       item.image = icon
     }

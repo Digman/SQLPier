@@ -159,15 +159,15 @@ final class InfoPane: NSView {
   private let bar = Panel(Design.chrome), document = InfoDocument()
   private lazy var scroll = scrollPane(document, horizontal: false)
   private let title = label("", 12, .semibold), note = label("", 11), counts = label("", 11)
-  private lazy var refresh = Button("", "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) { [weak self] in
+  private lazy var refresh = Button(icon: "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) { [weak self] in
     guard let self, current else { return }
     tab?.refreshView("classic.info")
   }
-  private lazy var structure = Button("", "tablecells", tip: L("structure.open")) { [weak self] in
+  private lazy var structure = Button(icon: "tablecells", tip: L("structure.open")) { [weak self] in
     guard let self, current else { return }
     tab?.workspace?.presentStructure(target.shape)
   }
-  private lazy var copy = Button("", "doc.on.doc", tip: L("structure.copy")) { [weak self] in
+  private lazy var copy = Button(icon: "doc.on.doc", tip: L("structure.copy")) { [weak self] in
     self?.copyDefinition(.ddl)
   }
   private var headings = [InfoSection: Button]()
@@ -206,7 +206,6 @@ final class InfoPane: NSView {
     note.textColor = Design.muted
     counts.textColor = Design.muted
     counts.alignment = .right
-    for button in [structure, copy, refresh] { button.iconSize = 14 }
     bar.add(title, note, counts, refresh, copy, structure)
     scroll.backgroundColor = Design.canvas
     add(bar, scroll)
@@ -595,9 +594,10 @@ final class InfoPane: NSView {
     guard !isHidden, tab?.preview.boxView.superview === document else { return }
     let w = bounds.width, top = max(0, bounds.height - 32)
     bar.box(0, top, w, 32)
-    refresh.box(w - 32, 2, 28, 28)
-    copy.box(w - 60, 2, 28, 28)
-    structure.box(w - 88, 2, 28, 28)
+    let edge = ToolbarGeometry.button
+    refresh.iconBox(w - 4 - edge, 2)
+    copy.iconBox(refresh.frame.minX - edge, 2)
+    structure.iconBox(copy.frame.minX - edge, 2)
     let space = max(0, w - 116)
     let stats = ceil((counts.stringValue as NSString).size(withAttributes: [.font: counts.font!]).width) + 14
     counts.isHidden = space < stats + 125

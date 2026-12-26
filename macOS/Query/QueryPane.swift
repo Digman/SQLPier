@@ -187,7 +187,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     guard let self else { return }
     self.present(self.viewMenu(), under: self.viewChoice)
   }
-  lazy var resultMore: Button = Button("", "ellipsis", tip: L("layout.resultOptions")) {
+  lazy var resultMore: Button = Button(icon: "ellipsis", tip: L("layout.resultOptions")) {
     [weak self] in
     guard let self else { return }
     self.present(self.outputActions(), under: self.resultMore)
@@ -201,10 +201,11 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   }
   lazy var textBox = scrollPane(editor, horizontal: false)
   lazy var gridBox = scrollPane(grid)
-  lazy var back = Button("", "chevron.left", tip: L("ui.previous_page")) { [weak self] in
+  lazy var back = Button(icon: "chevron.left", tip: L("ui.previous_page")) { [weak self] in
     self?.jump(-1)
   }
-  lazy var next = Button("", "chevron.right", tip: L("ui.next_page")) { [weak self] in self?.jump(1)
+  lazy var next = Button(icon: "chevron.right", tip: L("ui.next_page")) { [weak self] in
+    self?.jump(1)
   }
   init(_ ws: Workspace, _ title: String, sql: String) {
     workspace = ws
@@ -378,7 +379,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     let y = h - bandHeight - controlsHeight
     resultBand.box(0, h - bandHeight, w, bandHeight)
     resultTabs.box(0, 1, w - 39, max(0, bandHeight - 1))
-    resultMore.box(w - 35, 2, 30, 28)
+    resultMore.iconBox(w - 34, 2)
     let choiceWidth = max(84, viewChoice.intrinsicContentSize.width + 15)
     viewChoice.isHidden = !mode.isEmpty
     viewChoice.box(2, y + 3, choiceWidth, 29)
@@ -408,8 +409,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     clearCondition.isHidden = !hasActiveRule || !mode.isEmpty || room < 24
     clearCondition.box(start, y + 4, min(245, room), 27)
     viewDivider.isHidden = scope.isHidden && clearCondition.isHidden
-    back.box(w - 125 - extra, y + 3, 28, 28)
-    next.box(w - 32, y + 3, 28, 28)
+    back.iconBox(w - 125 - extra, y + 3)
+    next.iconBox(w - 32, y + 3)
     pager.centerPageNumber(x: back.frame.maxX, width: next.frame.minX - back.frame.maxX, middle: back.frame.midY)
     let browsing = mode == "classic.table_data" && !preview.boxView.isHidden
     let gutter: CGFloat = 42

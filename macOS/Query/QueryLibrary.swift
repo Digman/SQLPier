@@ -197,19 +197,19 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   let sql = Editor()
   lazy var rows = scrollPane(list, horizontal: false)
   lazy var preview = scrollPane(sql, horizontal: false)
-  lazy var add = Button("", "plus.circle", tip: L("library.add")) { [weak self] in
+  lazy var add = Button(icon: "plus.circle", tip: L("library.add")) { [weak self] in
     self?.addCurrent()
   }
-  lazy var rename = Button("", "pencil", tip: L("library.rename")) { [weak self] in
+  lazy var rename = Button(icon: "pencil", tip: L("library.rename")) { [weak self] in
     self?.renameFavorite()
   }
-  lazy var trash = Button("", "trash", tip: L("library.delete")) { [weak self] in
+  lazy var trash = Button(icon: "trash", tip: L("library.delete")) { [weak self] in
     self?.removeFavorite()
   }
-  lazy var reload = Button("", "arrow.clockwise", tip: L("library.refresh")) { [weak self] in
+  lazy var reload = Button(icon: "arrow.clockwise", tip: L("library.refresh")) { [weak self] in
     self?.refresh()
   }
-  lazy var copy = Button("", "doc.on.doc", tip: L("ui.copy")) { [weak self] in
+  lazy var copy = Button(icon: "doc.on.doc", tip: L("ui.copy")) { [weak self] in
     if let body = self?.selected?.sql { clipboard(body) }
   }
   lazy var done = NSButton(title: L("ui.close"), target: self, action: #selector(close))
@@ -302,7 +302,7 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let actions = history ? [add, reload] : [add, rename, trash, reload]
     let start = width - 13 - CGFloat(actions.count) * 33
     for (i, b) in actions.enumerated() {
-      b.box(start + CGFloat(i) * 33, 46, 30, 29)
+      b.iconBox(start + CGFloat(i) * 33 + 1, 46)
     }
     search.box(238, 47, start - 250, 26)
     rows.box(0, 48, left, height - 132)
@@ -313,7 +313,7 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     caption.box(13, 10, right - 196, 19)
     summary.box(right - 182, 11, 142, 16)
     summary.alignment = .right
-    copy.box(right - 37, 6, 29, 28)
+    copy.iconBox(right - 36, 6)
     preview.box(left + 1, 48, right, height - 171)
     sql.frame.size = NSSize(
       width: preview.contentSize.width, height: max(preview.contentSize.height, sql.frame.height))

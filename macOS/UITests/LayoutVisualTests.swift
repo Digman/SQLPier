@@ -621,6 +621,13 @@
         self.captureLayout(w, "workspace", folder)
         self.checkEnvironmentStatus(w, folder)
         let items = w.nativeBar.items.compactMap { $0 as? ToolItem }
+        precondition(ws.createTableButton.frame.size == NSSize(width: 28, height: 28))
+        precondition(ws.metadataOptions.frame.size == ws.createTableButton.frame.size)
+        precondition(ws.metadataOptions.image?.size == NSSize(width: 18, height: 18))
+        precondition(ws.createTableButton.image?.size == ws.metadataOptions.image?.size)
+        precondition(ws.createTableButton.actionTint == ws.metadataOptions.actionTint)
+        precondition(pane.resultMore.iconSize == 14 && pane.resultMore.frame.size == ws.metadataOptions.frame.size)
+        precondition(pane.back.iconSize == 12 && pane.next.iconSize == 12)
         print("Toolbar", items.map { ($0.itemIdentifier.rawValue, $0.view?.frame ?? .zero) })
         for item in items where item.itemIdentifier.rawValue != "ui.database" {
           precondition(ToolbarIcon.image(for: item.itemIdentifier.rawValue) != nil)
@@ -642,6 +649,14 @@
         precondition(pane.scope.stringValue == L("layout.resultCount", ["n": "100"]))
         w.nativeBar.displayMode = .iconAndLabel
         self.captureLayout(w, "labels", folder)
+        let favorites = NSToolbarItem.Identifier("ui.query_favorites")
+        let afterFormat = w.nativeBar.items.firstIndex { $0.itemIdentifier.rawValue == "ui.format" }! + 1
+        w.nativeBar.insertItem(withItemIdentifier: favorites, at: afterFormat)
+        let favorite = w.nativeBar.items[afterFormat]
+        precondition(favorite.label == L("library.favorites") && favorite.paletteLabel == L("ui.query_favorites"))
+        precondition(favorite.toolTip?.contains(L("ui.query_favorites")) == true && favorite.toolTip?.contains("⇧⌘B") == true)
+        self.captureLayout(w, "favorites", folder)
+        w.nativeBar.removeItem(at: afterFormat)
         let insert = NSToolbarItem.Identifier("ui.save_sql")
         let before = w.nativeBar.items.map(\.itemIdentifier)
         w.nativeBar.insertItem(withItemIdentifier: insert, at: 2)
@@ -649,6 +664,22 @@
         let saved = w.nativeBar.items[2]
         precondition(saved.toolTip?.contains("⌘S") == true)
         precondition((saved.view as? NSButton)?.toolTip == saved.toolTip)
+        let originalJob = pane.job
+        pane.showSection("ui.history")
+        w.focus(.output)
+        saved.validate()
+        precondition(pane.historyHasFocus && saved.view?.accessibilityLabel() == L("output.saveHistory"))
+        precondition(saved.toolTip == Shortcuts.shared.help(["ui.save_sql_2"], title: L("output.saveHistory")))
+        precondition(saved.label == L("ui.save") && saved.paletteLabel == L("ui.save_sql"))
+        precondition(Shortcuts.shared.change("ui.save_sql_2", Shortcuts.clear) == nil)
+        precondition(saved.toolTip == L("output.saveHistory") && saved.view?.accessibilityHelp() == saved.toolTip)
+        precondition(Shortcuts.shared.change("ui.save_sql_2", nil) == nil)
+        precondition(saved.toolTip?.contains("⌘S") == true)
+        w.focus(.editor)
+        saved.validate()
+        precondition(saved.view?.accessibilityLabel() == L("ui.save_sql") && saved.view?.accessibilityHelp() == saved.toolTip)
+        pane.showResult(pane.set)
+        precondition(pane.job == originalJob)
         let refresh = w.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.refresh" }
         precondition(refresh?.toolTip?.contains("⌥⌘R") == true && refresh?.toolTip?.contains("F5") == true)
         precondition(Shortcuts.shared.change("ui.refresh", Chord.function(16, .command)) == nil)

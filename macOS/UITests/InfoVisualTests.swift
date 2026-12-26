@@ -59,7 +59,10 @@
         isARepeat: false, keyCode: 15)!
       let buttons = pane.subviews.flatMap(\.subviews).compactMap { $0 as? Button }
         .filter { ["arrow.clockwise", "doc.on.doc", "tablecells"].contains($0.symbol) }
-      precondition(buttons.count == 3 && buttons.allSatisfy { $0.iconSize == 14 && $0.frame.size == NSSize(width: 28, height: 28) })
+      precondition(buttons.count == 3 && buttons.allSatisfy {
+        $0.style == .icon && $0.iconSize == 14 && $0.actionTint == Design.glyph
+          && $0.frame.size == NSSize(width: 28, height: 28)
+      })
       precondition(routeViewShortcut(event) && tab.previewLoading && pane.current)
       menuTestWindow = prior
       waitForInfo({ !tab.previewLoading })

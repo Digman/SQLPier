@@ -113,10 +113,10 @@ final class ProfilerPane: NSView {
   private let grid = PreviewGrid()
   private let sql = SQLPreview()
   private lazy var box = scrollPane(sql, horizontal: false)
-  private lazy var copyAction = Button("", "doc.on.doc", tip: L("perf.copy")) { [weak self] in
+  private lazy var copyAction = Button(icon: "doc.on.doc", tip: L("perf.copy")) { [weak self] in
     self?.tab?.copyReport()
   }
-  private lazy var saveAction = Button("", "square.and.arrow.up", tip: L("perf.save")) {
+  private lazy var saveAction = Button(icon: "square.and.arrow.up", tip: L("perf.save")) {
     [weak self] in self?.tab?.saveReport()
   }
   private var report: QueryReport?
@@ -176,9 +176,9 @@ final class ProfilerPane: NSView {
     let saveVisible = w > 260
     saveAction.isHidden = !saveVisible
     copyAction.isHidden = w <= 288
-    let right = w - (saveVisible ? 34 : 4) - (copyAction.isHidden ? 0 : 27)
-    saveAction.box(w - 32, 2, 27, 26)
-    copyAction.box(w - 59, 2, 27, 26)
+    let right = w - (saveVisible ? 34 : 4) - (copyAction.isHidden ? 0 : ToolbarGeometry.button)
+    saveAction.iconBox(w - 32, 1)
+    copyAction.iconBox(saveAction.frame.minX - ToolbarGeometry.button, 1)
     automatic.isHidden = right - automaticWidth < 96
     automatic.box(right - automaticWidth, 4, automaticWidth, 22)
     let available = max(0, right - (automatic.isHidden ? 0 : automaticWidth) - 18)

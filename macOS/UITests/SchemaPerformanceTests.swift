@@ -194,6 +194,15 @@
       }
       ws.showStructure(0)
       let page = ws.inspector!
+      precondition(page.reload.style == .icon && page.reload.iconSize == 14 && !page.reload.isBordered)
+      precondition(page.reload.frame.size == NSSize(width: 28, height: 28))
+      precondition(abs(page.reload.frame.midY - page.segment.frame.midY) <= 0.5)
+      precondition(page.reload.toolTip?.contains(L("ui.refreshView")) == true)
+      guard ws.activeTool === page.panel, let owner = ws.owner else { preconditionFailure() }
+      let save = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init("ui.save_sql"),
+        willBeInsertedIntoToolbar: true)!
+      precondition(save.view?.accessibilityLabel() == L("ui.save"))
+      precondition(save.toolTip == Shortcuts.shared.help(["ui.save_sql_2"], title: L("ui.save")))
       func select(_ index: Int) {
         page.segment.selectedSegment = index
         page.selectSection()

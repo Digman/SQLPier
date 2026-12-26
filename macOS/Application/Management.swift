@@ -90,10 +90,10 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
   private let search = NSSearchField()
   private let switcher = popup([])
   private let status = label("", 11.5), caption = label("", 12, .medium)
-  private lazy var refresh = Button("", "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
+  private lazy var refresh = Button(icon: "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in
     self?.reload()
   }
-  private lazy var cancel = Button("", "stop.circle", tip: L("ui.stop"), shortcut: "ui.stop") { [weak self] in self?.stop() }
+  private lazy var cancel = Button(icon: "stop.circle", tip: L("ui.stop"), shortcut: "ui.stop") { [weak self] in self?.stop() }
   private lazy var copy = Button(L("ui.copy"), "doc.on.doc") { [weak self] in self?.copyRows() }
   private lazy var inspect = Button(L("manage.sql"), "chevron.left.forwardslash.chevron.right") {
     [weak self] in self?.openStatement()
@@ -160,7 +160,7 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
     caption.box(219, 13, w - 530, 19)
     search.box(w - 300, 10, 216, 25)
     spinner.box(w - 72, 14, 16, 16)
-    refresh.box(w - 45, 8, 32, 29)
+    refresh.iconBox(w - 43, 8)
     cancel.frame = refresh.frame
     scroll.box(0, 41, w, h - 86)
     bottom.box(0, 0, w, 41)

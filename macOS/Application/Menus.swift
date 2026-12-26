@@ -108,10 +108,7 @@ extension App {
       }
       if id == "work.pin" { item?.state = self?.current?.active?.pagePinned == true ? .on : .off }
       if id == "ui.save_sql_2" {
-        let history = self?.current?.tab?.historyHasFocus == true
-        let title = L(self?.current?.active?.activeTool != nil ? "ui.save"
-          : self?.current?.tab?.gridEditing.hasEdits == true ? "gridEdit.saveRow"
-          : history ? "output.saveHistory" : id)
+        let title = self?.current?.contextualSaveTitle ?? L(id)
         if let item, item.title != title {
           item.title = title
           Shortcuts.shared.describe(item, as: id)

@@ -129,6 +129,8 @@
             precondition(keys.change(Shortcuts.refreshView, shortcut) == nil)
             let button = bar.subviews.compactMap { $0 as? Button }.first { $0.symbol == "arrow.clockwise" }
             precondition(button?.toolTip?.hasSuffix(shortcut.label) == true && button?.iconSize == 14)
+            precondition(controls.button.iconSize == 14 && controls.button.actionTint == Design.accent)
+            precondition(controls.button.frame.size == NSSize(width: 28, height: 28))
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .option], timestamp: 0,
               windowNumber: w.window!.windowNumber, context: nil, characters: shortcut.key,
               charactersIgnoringModifiers: shortcut.key, isARepeat: false, keyCode: 106)!
