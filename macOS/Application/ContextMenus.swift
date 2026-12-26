@@ -217,6 +217,9 @@ extension Workspace {
           action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
         }
       }
+      func addColumn() {
+        action("ui.add_column", "plus", write) { $0.tableTools(.addColumn) }
+      }
       switch node.kind {
       case "server":
         addConnectionActions()
@@ -327,12 +330,11 @@ extension Workspace {
         if !readOnly {
           m.divide()
           if table {
+            addColumn()
+            action("ui.create_index", "", write) { $0.tableTools(.createIndex) }
             action("menu.renameTable", "pencil", write) { $0.tableAction("menu.renameTable") }
             let manage = m.group("ctx.manageTable")
-            action("ui.add_column", "plus", write, in: manage) { $0.tableTools(.addColumn) }
-            action("ui.create_index", "", write, in: manage) { $0.tableTools(.createIndex) }
             action("object.addTrigger", "bolt", write, in: manage) { $0.objectDraft("CREATE", "TRIGGER") }
-            manage.divide()
             action("menu.duplicate", "plus.square.on.square", write, in: manage) { $0.tableAction("menu.duplicate") }
             manage.divide()
             for key in ["menu.emptyTable", "menu.dropTable"] {
@@ -349,7 +351,8 @@ extension Workspace {
       case "fields", "column", "indexes":
         let index = node.kind == "indexes"
         if !readOnly && shape?.view == false {
-          action("ui.create_index", "plus", write) {
+          if !index { addColumn() }
+          action("ui.create_index", index ? "plus" : "list.number", write) {
             $0.showStructure(1, adding: true, preselect: node.kind == "column" ? node.title : nil)
           }
         }

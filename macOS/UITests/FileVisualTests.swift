@@ -147,6 +147,7 @@
             guard let draft = ws.current, draft !== tab, w.window?.attachedSheet == nil else {
               return retry()
             }
+            precondition(draft.caption == L("file.importPreview"))
             precondition(
               draft.changed && draft.job.isEmpty && !draft.running && draft.history.isEmpty)
             precondition(

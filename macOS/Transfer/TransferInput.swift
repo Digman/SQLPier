@@ -4,6 +4,7 @@ import Darwin
 /// A preview and an execution must refer to the same regular file. Every
 /// refill checks the open descriptor, even if the path has since been replaced.
 struct TransferFile {
+  static let inlineLimit = 4 << 20
   let url: URL
   let size: Int64
   private let identity: stat
@@ -45,7 +46,7 @@ struct TransferFile {
   }
 
   /// Read only the size captured at selection. Recheck identity and size after the last read.
-  func smallData(maxBytes: Int = 4 << 20, sizeError: String = "ui.csv_file_limit_is_4_mib") throws -> Data {
+  func smallData(maxBytes: Int = inlineLimit, sizeError: String = "file.readLimit") throws -> Data {
     guard size <= maxBytes else { throw PierError(L(sizeError)) }
     let file = try open()
     defer { try? file.close() }
@@ -83,14 +84,8 @@ final class TransferLines {
     self.progress = progress
     chunkSize = max(4, chunk)
     try refill()
-    for (bom, kind): ([UInt8], FileEncoding) in [
-      ([0xef,0xbb,0xbf], .utf8), ([0xff,0xfe], .little), ([0xfe,0xff], .big)
-    ] where buffer.starts(with: bom) && (encoding == .auto || encoding == kind) {
-      format = kind
-      start = bom.count
-      offset = Int64(start)
-      break
-    }
+    (format, start) = encoding.header(in: buffer)
+    offset = Int64(start)
   }
   func close() { try? file.close() }
   deinit { close() }
@@ -131,8 +126,7 @@ final class TransferLines {
       if lf { break }
     }
     if start == end { return nil }
-    guard let text = String(exactBytes: buffer[start..<end], encoding: format.encoding),
-      !(format == .auto && text.utf8.contains(0)) else { throw PierError(L("file.encodingError")) }
+    let text = try format.decodeContent(buffer[start..<end])
     number += 1
     offset += Int64(end - start)
     start = end
@@ -149,7 +143,6 @@ final class DelimitedStream {
   let lines: TransferLines
   private let options: DelimitedImport.Options
   private var record = 0
-  private var rowIndex = 0
   private var heading: [String?]?
   private var width: Int?
   init(_ file: TransferFile, options: DelimitedImport.Options, progress: Progress) throws {
@@ -205,16 +198,15 @@ final class DelimitedStream {
       guard let values = next else { break }
       record += 1
       if record <= options.skip { continue }
-      if width == nil {
+      if let width {
+        guard width == values.count else {
+          throw RecordWidthError(record: record, found: values.count, expected: width)
+        }
+      } else {
         width = values.count
         if options.header { heading = values; continue }
       }
-      rowIndex += 1
-      guard let width, width == values.count else {
-        throw PierError(L("file.width", ["n": String(rowIndex), "found": String(values.count),
-          "expected": String(self.width ?? 0)]))
-      }
-      cells += width
+      cells += values.count
       rows.append(values)
       if lines.offset - offset >= 512 << 10 || cells >= 100_000 { break }
     }

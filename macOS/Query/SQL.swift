@@ -15,15 +15,6 @@ enum SQL {
   static func literal(_ v: Any, lite: Bool) -> String {
     FieldValue(v).literal(lite: lite)
   }
-  static func current(_ sql: String, _ range: NSRange, lite: Bool = false) -> String {
-    let script = SQLScript(sql, lite: lite)
-    guard let selected = script.range(range, scope: .automatic) else { return "" }
-    return script.text.substring(with: selected)
-  }
-  static func format(_ sql: String, lite: Bool = false) -> String {
-    let script = SQLScript(sql, lite: lite)
-    return script.formatted(NSRange(location: 0, length: script.text.length))
-  }
   static func csv(
     _ data: String, delimiter: UInt8 = 44, rowLimit: Int = .max, columnLimit: Int = .max,
     quote: UInt8? = 34, nullToken: String? = "\\N", cellLimit: Int = .max, stripBOM: Bool = true
@@ -71,13 +62,13 @@ enum SQL {
         hadQuote = true
         quoted = true
       } else if hadQuote || c == quote && delimiter != 9 {
-        throw PierError(L("ui.unbalanced_csv_quotes"))
+        throw PierError(L("file.unbalancedQuotes"))
       } else {
         buffer.append(c)
       }
       i += 1
     }
-    if quoted { throw PierError(L("ui.unbalanced_csv_quotes")) }
+    if quoted { throw PierError(L("file.unbalancedQuotes")) }
     if hadQuote || !fields.isEmpty || !buffer.isEmpty {
       try endField()
       lines.append(fields)
@@ -88,15 +79,6 @@ enum SQL {
     "INSERT INTO \(table) (" + cols.map(ident).joined(separator: ", ") + ") VALUES\n"
       + rows.map { row in "(" + row.map { literal($0, lite: lite) }.joined(separator: ", ") + ")" }
       .joined(separator: ",\n") + ";"
-  }
-  static func export(
-    _ fmt: String, _ cols: [String], _ rows: Cells, table: String, lite: Bool, typed: Bool = false
-  )
-    throws -> String
-  {
-    guard let format = ResultFormat(rawValue: fmt) else { throw PierError(L("ui.invalid_result")) }
-    var file = ResultFile(format, columns: cols, target: table, lite: lite)
-    return try file.start() + file.append(rows, typed: typed) + file.finish()
   }
 }
 extension SQLLex {

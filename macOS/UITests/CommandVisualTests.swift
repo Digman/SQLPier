@@ -70,7 +70,8 @@
         else { preconditionFailure(first) }
         precondition(parent.items.dropFirst(index + 1).first?.identifier?.rawValue == next, next)
       }
-      for key in ["ui.indexes", "structure.open", "structure.show", "menu.renameTable"] {
+      for key in ["ui.indexes", "structure.open", "structure.show", "ui.add_column",
+        "ui.create_index", "menu.renameTable"] {
         precondition(mapped[key]?.map { $0.menu?.title } == [L("menu.table")])
       }
       for key in ["menu.analyzeTable", "menu.optimizeTable", "menu.emptyTable", "menu.dropTable"] {
@@ -93,6 +94,7 @@
           let template = ToolbarIcon.image(for: action.key)
         else { preconditionFailure(action.key) }
         precondition(template.isTemplate && template.size == NSSize(width: 18, height: 18), action.key)
+        precondition(button.templateSize == 18, action.key)
         precondition(item.label == (shortLabels[action.key] ?? L(action.key)) && !item.label.hasSuffix("…"), action.key)
         precondition(item.paletteLabel == L(action.key) && button.accessibilityLabel() == item.paletteLabel)
         precondition(button.frame.size == NSSize(width: 28, height: 28) && button.image != nil)
@@ -101,18 +103,28 @@
         precondition(item.toolTip == expected && button.toolTip == expected
           && button.accessibilityHelp() == expected, action.key)
       }
-      let primary = ToolButton(template: "catalog.options") {}
+      let enhanced = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      let sidebar = ToolButton(sidebar: "catalog.options") {}
+      let primary = ToolButton(image: ToolbarIcon.image(for: "ui.format")!, target: nil, action: nil)
       let local = Button(icon: "arrow.clockwise", tip: L("ui.refreshView")) {}
-      for button in [primary, local] {
+      for button in [primary, local, sidebar] {
+        let resting = button === sidebar && !enhanced ? Design.muted.withAlphaComponent(0.8) : Design.glyph
+        precondition(button.actionTint == resting && button.actionOpacity == 1)
+        button.hover = true
         precondition(button.actionTint == Design.glyph && button.actionOpacity == 1)
+        button.hover = false
         button.isHighlighted = true
-        precondition(button.actionOpacity == 0.65)
+        precondition(button.actionTint == Design.glyph && button.actionOpacity == 0.65)
         button.isHighlighted = false
-        button.selected = true
-        precondition(button.actionTint == Design.accent)
-        button.isEnabled = false
-        precondition(button.actionTint == Design.glyph)
-        precondition(button.actionOpacity == (NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.6 : 0.38))
+        for selected in [true, false] {
+          button.selected = selected
+          let tint = selected ? Design.accent : resting
+          precondition(button.actionTint == tint)
+          button.isEnabled = false
+          precondition(button.actionTint == Design.glyph && button.actionOpacity == (enhanced ? 0.6 : 0.38))
+          button.isEnabled = true
+          precondition(button.actionTint == tint && button.actionOpacity == 1)
+        }
       }
       let run = owner.toolbar(owner.nativeBar, itemForItemIdentifier: .init("ui.run"),
         willBeInsertedIntoToolbar: true)!

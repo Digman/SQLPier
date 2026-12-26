@@ -99,7 +99,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var catalogBusy: Bool {
     databaseReader != nil || catalogReader != nil || directory?.service.busy == true
   }
-  lazy var createTableButton = ToolButton(template: "ui.create_table") { [weak self] in
+  lazy var createTableButton = ToolButton(sidebar: "ui.create_table") { [weak self] in
     guard let self, let owner = self.owner else { return }
     owner.selectFocus(self)
     guard owner.active === self, owner.permits("ui.create_table") else { return }
@@ -114,7 +114,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
       ? L("ui.read_only_profile") : enabled ? L("design.createHere", ["database": database]) : L("design.unavailable")
     Shortcuts.shared.hints.watch(createTableButton, title: title, ids: enabled ? ["ui.create_table"] : [])
   }
-  lazy var metadataOptions = ToolButton(template: "catalog.options") { [weak self] in
+  lazy var metadataOptions = ToolButton(sidebar: "catalog.options") { [weak self] in
     self?.showCatalogOptions()
   }
   lazy var loadAction = Button(icon: "arrow.clockwise", tip: L("ui.refresh")) { [weak self] in

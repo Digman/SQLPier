@@ -32,7 +32,8 @@ def channel(path):
                 seq += 1
                 client.sendall(wire(dict(seq=seq, request=dict(op=op, **params))))
 
-            def request(op, reject=False, **params):
+            def request(op, **params):
+                reject = params.pop("reject", False)
                 packet(op, **params)
                 reply = json.loads(stream.readline())
                 assert reply["seq"] == seq and reply["ok"] != reject, (op, reply.get("code"))
@@ -92,7 +93,7 @@ def exercise(binary, home, env, child):
                  sql="SELECT id, customer FROM orders ORDER BY id", deferCells=True)
             sock.shutdown(socket.SHUT_RDWR)
         deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
+        while True:
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(2)
                 probe.connect(str(path))
@@ -101,8 +102,8 @@ def exercise(binary, home, env, child):
                     admitted = json.loads(reader.readline())
             if admitted["ok"]:
                 break
+            assert time.monotonic() < deadline, "Missing start receipt"
             time.sleep(.02)
-        assert admitted["ok"]
         admission = admitted["data"]
         assert rpc("receipt", **origin) == admission
         job = admission["job"]
@@ -112,6 +113,11 @@ def exercise(binary, home, env, child):
             page = rpc("page", job=job, typed=True, waitMs=500, observed=page["total"])
         assert page["error"] is None and page["count"] == 1250 and page["pages"] >= 5
         assert page["rows"][0][0] == "10241"
+        # Refusing invalid SQL must not replace the most recent admission.
+        for invalid in ("  ", "X" * ((8 << 20) + 1)):
+            rpc("start", id="demo", session=origin["session"], lease=admission["lease"],
+                requestID=str(uuid.uuid4()), confirmed=True, sql=invalid, reject=True)
+            assert rpc("receipt", **origin) == admission
         batch = dict(job=job, set=0, pages=[0, page["pages"] - 1])
         expected = rpc("pageBatch", batch=batch)
         assert [p["page"] for p in expected] == batch["pages"]

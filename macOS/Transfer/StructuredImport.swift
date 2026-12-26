@@ -29,7 +29,7 @@ struct StructuredRows {
   private static let limit = 1_000_000
 
   static func read(_ data: Data, format: ImportFormat, rowTag: String) throws -> Self {
-    guard data.count <= 4 << 20 else { throw PierError(L("ui.csv_file_limit_is_4_mib")) }
+    guard data.count <= TransferFile.inlineLimit else { throw PierError(L("file.readLimit")) }
     let utf8 = data.starts(with: [0xEF,0xBB,0xBF]) ? Data(data.dropFirst(3)) : data
     guard !utf8.contains(0), String(data: utf8, encoding: .utf8) != nil else {
       throw PierError(L("file.structuredEncoding"))
@@ -87,7 +87,7 @@ struct StructuredRows {
 
   mutating func exportedRow(_ values: [String?]) throws {
     guard !names.isEmpty && values.count == names.count else {
-      throw PierError(L("file.width",["n":String(rows.count+1),"found":String(values.count),"expected":String(names.count)]))
+      throw RecordWidthError(record: rows.count + 1, found: values.count, expected: names.count)
     }
     guard values.count <= Self.limit / (rows.count + 1) else { throw PierError(L("file.cellLimit")) }
     rows.append(values)

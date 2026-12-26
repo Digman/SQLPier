@@ -7,6 +7,10 @@ import XCTest
 final class ScriptTests: XCTestCase {
   let zero = NSRange(location: 0, length: 0)
 
+  private func format(_ sql: String, lite: Bool) -> String {
+    SQLScript(sql, lite: lite).formatted(NSRange(location: 0, length: sql.utf16.count))
+  }
+
   func testAmbiguousMySQLBoundaryRequiresExplicitRange() throws {
     let first = #"SELECT 'path\';"#
     let sql = first + "\nSELECT 2;"
@@ -168,11 +172,12 @@ final class ScriptTests: XCTestCase {
     XCTAssertEqual(
       try SQLScript.plan("select 1;", lite: false, extended: true), "EXPLAIN EXTENDED select 1;")
     XCTAssertEqual(
-      SQL.format("update sum set avg = min where count = 2", lite: false),
+      format("update sum set avg = min where count = 2", lite: false),
       "UPDATE sum\nSET avg = min\nWHERE count = 2")
   }
 
   func testFormatAndNormalizeProtectSQL() throws {
+    XCTAssertEqual(format("select 'from there' from t", lite: false), "SELECT 'from there'\nFROM t")
     let sql = "select   'α   from  🌊', `from`, @select, x.where from  t --  hi\n where id = 2;"
     let script = SQLScript(sql, lite: false)
     let full = try XCTUnwrap(script.range(zero, scope: .all))
@@ -184,7 +189,7 @@ final class ScriptTests: XCTestCase {
       "SELECT   'α   from  🌊', `from`, @select, x.where\nFROM  t --  hi\n WHERE id = 2;")
     XCTAssertEqual(script.formatted(script.text.range(of: "from  🌊")), "from  🌊")
     XCTAssertEqual(
-      SQL.format("select [from where] from  jobs", lite: true), "SELECT [from where]\nFROM  jobs")
+      format("select [from where] from  jobs", lite: true), "SELECT [from where]\nFROM  jobs")
     let compound =
       "DELIMITER //\ncreate procedure p() begin select  1; end//\nDELIMITER ;\nSELECT 1;"
     let routine = SQLScript(compound, lite: false)

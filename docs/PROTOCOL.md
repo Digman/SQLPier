@@ -63,7 +63,9 @@
 
 ## 管理 RPC / Trusted local API
 
-`sqlpier rpc` 从 stdin 接收一个 UTF-8 JSON 对象，输出一行 `{"ok":true,"data":...}` 或 `{"ok":false,"error":"..."}`。命令行向 pier.sock 发送单次请求，每帧以 LF 结束。服务端限制请求 12 MiB，SQL 8 MiB，调用方限制响应 64 MiB。连接断开后原请求状态未知，禁止自动重发。管理 RPC 等同桌面用户权限，禁止暴露给模型或不受信客户端。
+`sqlpier rpc` 从 stdin 接收一个 UTF-8 JSON 对象，输出一行 `{"ok":true,"data":...}` 或 `{"ok":false,"error":"..."}`。`rpc` 和 `desktop-rpc` 的标准输入超过 12 MiB 时整条拒绝。命令行在连接或启动服务前检查编码后的请求大小，发给 `pier.sock` 的单帧请求含末尾 LF 不超过 12 MiB。调用方限制响应 64 MiB。连接断开后原请求状态未知，禁止自动重发。管理 RPC 等同桌面用户权限，禁止暴露给模型或不受信客户端。
+
+`query` 和 `start` 要求 SQL 非空且不超过 8 MiB。命令行在连接或启动服务前检查，服务端在受理请求前检查。缺少 SQL、仅有空白或 SQL 超限时，RPC 返回 `code: "error"`，不创建任务，也不替换该会话上次受理的回执。
 
 从构建 22 起，后台最多同时处理 24 个本机 RPC。错误响应中的 `code` 用于判断请求是否执行。
 

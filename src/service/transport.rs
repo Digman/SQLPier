@@ -118,17 +118,19 @@ pub(super) fn exchange(
     receive(socket, Frame::Response(limit))
 }
 
+pub(super) fn failure(err: anyhow::Error) -> Value {
+    let code = if err.to_string() == "read_policy" {
+        "read_policy"
+    } else {
+        "error"
+    };
+    json!({"ok":false,"code":code,"error":format!("{err:#}")})
+}
+
 fn reply(work: impl FnOnce() -> Result<Value>) -> Value {
     match catch_unwind(AssertUnwindSafe(work)) {
         Ok(Ok(data)) => json!({"ok":true,"data":data}),
-        Ok(Err(err)) => {
-            let code = if err.to_string() == "read_policy" {
-                "read_policy"
-            } else {
-                "error"
-            };
-            json!({"ok":false,"code":code,"error":format!("{err:#}")})
-        }
+        Ok(Err(err)) => failure(err),
         Err(_) => {
             json!({"ok":false,"code":"outcome_unknown","error":"后台处理异常，操作结果未知，请先核实"})
         }

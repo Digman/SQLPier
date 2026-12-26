@@ -334,10 +334,11 @@ extension App {
     table.divide()
     addTemplates(to: table.group("menu.sql"))
     add(table, "menu.alterTable", mysql: true, write: true) { $0.active?.showStructure() }
+    addTableTools(table, [.addColumn, .createIndex], write: true)
     let fields = table.group("menu.columns")
     addTableTools(fields, [.relations, .triggers])
     fields.divide()
-    addTableTools(fields, [.addColumn, .createIndex, .foreignKey], write: true)
+    addTableTools(fields, [.foreignKey], write: true)
     addTableTools(table, [.preview, .filter])
     table.divide()
     addTableTools(table, [.createTable], write: true)

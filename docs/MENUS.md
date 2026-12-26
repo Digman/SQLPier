@@ -87,7 +87,8 @@
 | 表 › 导入数据… | Table › Import Data… | — |
 | 表 › 导出结果… | Table › Export Results… | ⇧⌘E |
 | 表 › 修改表… | Table › Alter Table… | — |
-| 表 › 结构工具 › 建立索引 | Table › Structure Tools › Create Index | — |
+| 表 › 新增字段 | Table › Add Column | — |
+| 表 › 建立索引 | Table › Create Index | — |
 | 表 › 筛选数据 | Table › Filter Rows | — |
 | 表 › 重命名表… | Table › Rename Table… | — |
 | 表 › 管理表 › 检查表 | Table › Manage Table › Check Table | — |
@@ -183,7 +184,8 @@
 | 对象树 | 生成 SQL › 查询构建器… | Generate SQL › Query Builder… |
 | 对象树 | 生成 SQL › 搜索表数据… | Generate SQL › Search Table Data… |
 | 对象树 | 表工具 › 表关系图… | Table Tools › Table Relationships… |
-| 对象树 | 管理表 › 建立索引 | Manage Table › Create Index |
+| 对象树 | 新增字段 | Add Column |
+| 对象树 | 建立索引 | Create Index |
 | 对象树 | 管理表 › 复制表… | Manage Table › Duplicate Table… |
 | 对象树 | 刷新对象浏览器 | Refresh Object Browser |
 | 查询结果 | 复制单元格 | Copy Cell |

@@ -29,9 +29,7 @@
       checkCatalogOrdering(w)
       checkFieldIcons(w, folder)
       if backgroundTests {
-        print(
-          "QA: background window. Native double-click tracking and menu key dispatch require a foreground test."
-        )
+        print("QA: background window. Native double-click tracking requires a foreground test.")
         checkObjectEvents(w, t, folder)
         return
       }
@@ -183,11 +181,7 @@
                   calls == ["shop", "cancel.shop", "archive", "release.shop", "release.archive"])
                 ws.stopBrowser()
                 p.orderOut(nil)
-                if self.backgroundTests {
-                  self.checkEditor(w, t, folder)
-                } else {
-                  self.checkRunKeys(w, t, folder)
-                }
+                self.checkRunKeys(w, t, folder)
               }
             }
           }
@@ -266,10 +260,11 @@
             precondition(ws.createTableButton.frame.midY == ws.search.frame.midY)
             for (button, key) in [(ws.createTableButton, "ui.create_table"), (ws.metadataOptions, "catalog.options")] {
               precondition(button.frame.size == NSSize(width: 28, height: 28))
-              precondition(button.image?.isTemplate == true && button.image?.size == NSSize(width: 18, height: 18))
-              precondition(button.actionTint == Design.glyph && button.accessibilityIdentifier() == key)
+              precondition(button.image?.isTemplate == true && button.templateSize == 16)
+              precondition(button.accessibilityIdentifier() == key)
             }
             precondition(ws.metadataOptions.accessibilityHelp() == ws.metadataOptions.toolTip)
+            self.checkSidebarIcons(ws)
             precondition(ws.treeBox.frame.maxY == ws.search.frame.minY - 8)
             search(broad, "TENANT_", .databases)
           case 3:
@@ -534,6 +529,49 @@
       guard tree.item(atRow: tree.selectedRow) as? Node === item else { exit(116) }
     }
 
+    // 绘制完整按钮而非原始模板，按静止态不透明度区分边缘和实色轮廓。
+    private func checkSidebarIcons(_ ws: Workspace) {
+      let opacity: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0.8
+      let thresholds: [CGFloat] = [0.15, 0.5, 0.85]
+      func contours(_ button: ToolButton, scale: Int) -> [NSRect] {
+        let side = Int(button.bounds.width) * scale
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.size = button.bounds.size
+        NSGraphicsContext.saveGraphicsState()
+        let context = NSGraphicsContext(bitmapImageRep: bitmap)!
+        NSGraphicsContext.current = context
+        context.cgContext.clear(button.bounds)
+        button.draw(button.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        var bounds = Array(repeating: NSRect.null, count: thresholds.count)
+        for y in 0..<side {
+          for x in 0..<side {
+            let alpha = bitmap.colorAt(x: x, y: y)!.alphaComponent / opacity
+            for i in thresholds.indices where alpha >= thresholds[i] {
+              bounds[i] = bounds[i].union(NSRect(x: x, y: y, width: 1, height: 1))
+            }
+          }
+        }
+        let center = CGFloat(side) / 2
+        let edge = CGFloat(14 * scale)
+        precondition(abs(bounds[0].width - edge) <= 1 && abs(bounds[0].height - edge) <= 1)
+        for ink in bounds {
+          precondition(!ink.isNull && abs(ink.midX - center) <= 0.5 && abs(ink.midY - center) <= 0.5)
+        }
+        return bounds
+      }
+      for scale in [1, 2] {
+        let tables = contours(ws.createTableButton, scale: scale)
+        let options = contours(ws.metadataOptions, scale: scale)
+        for (table, sliders) in zip(tables, options) {
+          precondition(abs(table.width - sliders.width) <= 1 && abs(table.height - sliders.height) <= 1)
+          precondition(abs(table.midY - sliders.midY) <= 0.5)
+        }
+      }
+    }
+
     private func checkFieldIcons(_ window: MainWindow, _ folder: String) {
       for icon in FieldIcon.allCases {
         precondition(icon.image.isTemplate && icon.image.size == NSSize(width: 14, height: 14))
@@ -616,7 +654,8 @@
 
     private func checkRunKeys(_ w: MainWindow, _ original: QueryPane, _ folder: String) {
       guard let ws = w.active, let window = w.window, let menu = NSApp.mainMenu else { exit(111) }
-      window.makeKeyAndOrderFront(nil)
+      let previous = menuTestWindow
+      if backgroundTests { menuTestWindow = w } else { window.makeKeyAndOrderFront(nil) }
       let statement = "SELECT 42 AS answer"
       ws.newTab(sql: statement + " UNION ALL SELECT 99")
       guard let tab = ws.current else { exit(112) }
@@ -678,6 +717,7 @@
             print(
               "QA: menu key dispatch ⌘R selected 1 row, ⇧⌘R all 2 rows, ⌥⌘R refreshed only the tree OK"
             )
+            self.menuTestWindow = previous
             self.checkEditor(w, original, folder)
           }
         }

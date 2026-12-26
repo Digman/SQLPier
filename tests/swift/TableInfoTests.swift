@@ -63,6 +63,24 @@ final class TableInfoTests: XCTestCase {
     XCTAssertTrue(info.indexes.isEmpty)
   }
 
+  func testSQLiteColumnNamesAreSingleTokens() throws {
+    var info = TableInfo(shape: sqlite)
+    let ddl = #"CREATE TABLE t (a TEXT, "a TEXT" INT, "x""y", [a b] BLOB, 'it''s' REAL)"#
+    try info.accept(["columns": ["sql"], "rows": [[ddl]]] as Object, for: .ddl)
+    XCTAssertEqual(info.columnDefinition("a"), "a TEXT")
+    XCTAssertEqual(info.columnDefinition("a TEXT"), #""a TEXT" INT"#)
+    XCTAssertEqual(info.columnDefinition("x\"y"), #""x""y""#)
+    XCTAssertEqual(info.columnDefinition("a b"), "[a b] BLOB")
+    XCTAssertEqual(info.columnDefinition("it's"), "'it''s' REAL")
+    XCTAssertNil(info.columnDefinition("a T"))
+    let names = "CREATE TABLE t (a\u{a0}b TEXT, \u{a0}a INT, [col] [DOUBLE] PRECISION)"
+    try info.accept(["columns": ["sql"], "rows": [[names]]] as Object, for: .ddl)
+    XCTAssertEqual(info.columnDefinition("a\u{a0}b"), "a\u{a0}b TEXT")
+    XCTAssertEqual(info.columnDefinition("\u{a0}a"), "\u{a0}a INT")
+    XCTAssertNil(info.columnDefinition("a"))
+    XCTAssertNil(info.columnDefinition("col] [DOUBLE"))
+  }
+
   func testSQLiteDeclarationsAndCompositeReferences() throws {
     let sql = "CREATE INDEX idx ON t(lower(name), n DESC) WHERE active=1"
     let rows: Cells = [["idx", "0", "1", "n", "c", "1", sql, "1", "BINARY"],

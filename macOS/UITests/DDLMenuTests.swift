@@ -29,14 +29,21 @@
       let keys = menu.items.compactMap { $0.identifier?.rawValue }
       precondition(keys == ["ui.browse", "menu.tablePreview", "ctx.count", "structure.open",
         "ui.indexes", "structure.show", "structure.copy", "ctx.copyName", "ctx.copyFull", "ctx.insert", "menu.sql", "ui.table_tools",
-        "menu.refresh", "menu.renameTable", "ctx.manageTable"])
+        "menu.refresh", "ui.add_column", "ui.create_index", "menu.renameTable", "ctx.manageTable"])
       let manage = menu.items.last!.submenu!
       let drop = manage.items.last as! CommandItem
       precondition(drop.identifier?.rawValue == "menu.dropTable" && drop.validateMenuItem(drop))
+      let tools = ["ui.add_column", "ui.create_index"]
+      let changes = tools.map { key in
+        menu.items.first { $0.identifier?.rawValue == key } as! CommandItem
+      }
+      precondition(changes.allSatisfy { $0.validateMenuItem($0) })
+      precondition(Set(manage.items.compactMap { $0.identifier?.rawValue }).isDisjoint(with: tools))
       let tab = ws.current!
       checkTransactionMenu(ws.owner!, enabled: true)
       tab.running = true
       precondition(!drop.validateMenuItem(drop))
+      precondition(changes.allSatisfy { !$0.validateMenuItem($0) })
       checkTransactionMenu(ws.owner!, enabled: false)
       tab.running = false
       tab.statusUnknown = true
@@ -54,7 +61,7 @@
       for object in [readOnlyMenu, ws.objectMenu(Node("ledger_view", "view"))] {
         let sqlMenu = object.items.first { $0.identifier?.rawValue == "menu.sql" }!.submenu!
         let actions = Set(object.items.compactMap { $0.identifier?.rawValue })
-        precondition(actions.isDisjoint(with: ["ctx.manageTable", "menu.renameTable"]))
+        precondition(actions.isDisjoint(with: tools + ["ctx.manageTable", "menu.renameTable"]))
         precondition(actions.contains("ui.indexes") == (object === readOnlyMenu))
         let templates = sqlMenu.items.compactMap { $0.identifier?.rawValue }
         precondition(templates == ["SELECT", "menu.builder", "menu.dataSearch"])
@@ -126,6 +133,7 @@
       precondition(!page.copySQL.isEnabled && open() === page && replies.count == 6)
       ws.refreshID += 1
       precondition(!drop.validateMenuItem(drop))
+      precondition(changes.allSatisfy { !$0.validateMenuItem($0) })
       replies[5](result(long))
       precondition(!page.ready && text.string.isEmpty && !page.copySQL.isEnabled)
       precondition(open() === page && replies.count == 7)

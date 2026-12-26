@@ -457,6 +457,30 @@ struct SchemaDelta {
 /// sqlite_schema stores the full CREATE text. Split its outer declaration list
 /// without treating commas in expressions, comments or quoted names as fields.
 enum SQLiteDeclaration {
+  // Non-ASCII spaces are valid parts of unquoted SQLite identifiers.
+  private static let spaces = CharacterSet(charactersIn: " \t\n\r\u{0c}")
+
+  /// Match one identifier. A bare name must not consume the start of the declared type.
+  static func columnTail(_ item: String, named name: String) -> String? {
+    guard let first = item.unicodeScalars.first else { return nil }
+    let token: String
+    switch first {
+    case "[":
+      guard !name.utf8.contains(93) else { return nil }
+      token = "[" + name + "]"
+    case "\"", "'", "`":
+      let quote = String(first)
+      token = quote + name.replacingOccurrences(of: quote, with: quote + quote, options: .literal) + quote
+    default:
+      guard name.utf16.allSatisfy({ $0 >= 128 || SQLLex.isName($0) }) else { return nil }
+      token = name
+    }
+    guard item.utf8.starts(with: token.utf8) else { return nil }
+    let tail = item.unicodeScalars.dropFirst(token.unicodeScalars.count)
+    guard tail.isEmpty || tail.first.map(spaces.contains) == true else { return nil }
+    return String(tail.drop(while: spaces.contains))
+  }
+
   static func list(_ sql: String) -> [String] {
     let chars = Array(sql.utf8)
     var result = [String]()
@@ -467,7 +491,7 @@ enum SQLiteDeclaration {
     func record(_ end: Int) {
       result.append(
         String(decoding: chars[start..<end], as: UTF8.self).trimmingCharacters(
-          in: .whitespacesAndNewlines))
+          in: spaces))
     }
     while pos < chars.count {
       let value = chars[pos]

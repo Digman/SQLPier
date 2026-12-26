@@ -579,6 +579,31 @@
       print("QA: five environment colors, status, access, stop and restore OK")
     }
 
+    private func checkStructureMenuTargets(_ ws: Workspace, table: Node) {
+      guard let fields = table.children.first(where: { $0.kind == "fields" }),
+        let column = fields.children.first, let indexes = table.children.first(where: { $0.kind == "indexes" })
+      else { preconditionFailure() }
+      ws.tree.expandItem(fields)
+      for node in [fields, column, indexes] {
+        ws.tree.selectRowIndexes([ws.tree.row(forItem: node)], byExtendingSelection: false)
+        let menu = ws.objectMenu(node)
+        let keys = ["ui.add_column", "ui.create_index"]
+        let actions = menu.items.compactMap { $0 as? CommandItem }.filter {
+          keys.contains($0.identifier?.rawValue ?? "")
+        }
+        precondition(actions.compactMap { $0.identifier?.rawValue } == (node === indexes ? ["ui.create_index"] : keys))
+        var calls = 0
+        for item in actions {
+          item.handler = { calls += 1 }
+          item.invoke()
+        }
+        precondition(calls == actions.count)
+        ws.tree.selectRowIndexes([ws.tree.row(forItem: table)], byExtendingSelection: false)
+        for item in actions { item.invoke() }
+        precondition(calls == actions.count)
+      }
+    }
+
     private func checkWorkspaceLayout(_ w: MainWindow, _ folder: String) {
       guard let ws = w.active, let pane = w.tab, let window = w.window else { exit(180) }
       precondition(!w.workbench.isHidden && w.startPage == nil && w.embedded == nil)
@@ -611,7 +636,7 @@
       self.waitForLayout("fields") {
         orders.loaded && !orders.children.isEmpty
       } then: {
-        ws.tree.selectRowIndexes([ws.tree.row(forItem: orders)], byExtendingSelection: false)
+        self.checkStructureMenuTargets(ws, table: orders)
         w.nativeBar.displayMode = .iconOnly
         w.updateToolbar()
         precondition(pane.grid.usesAlternatingRowBackgroundColors == Preferences.striped)
@@ -623,8 +648,7 @@
         let items = w.nativeBar.items.compactMap { $0 as? ToolItem }
         precondition(ws.createTableButton.frame.size == NSSize(width: 28, height: 28))
         precondition(ws.metadataOptions.frame.size == ws.createTableButton.frame.size)
-        precondition(ws.metadataOptions.image?.size == NSSize(width: 18, height: 18))
-        precondition(ws.createTableButton.image?.size == ws.metadataOptions.image?.size)
+        precondition(ws.createTableButton.templateSize == 16 && ws.metadataOptions.templateSize == 16)
         precondition(ws.createTableButton.actionTint == ws.metadataOptions.actionTint)
         precondition(pane.resultMore.iconSize == 14 && pane.resultMore.frame.size == ws.metadataOptions.frame.size)
         precondition(pane.back.iconSize == 12 && pane.next.iconSize == 12)

@@ -206,8 +206,8 @@ mod tests {
                 "explain_query",
             ] {
                 let (sql, page) = query(name, &args, lite).unwrap();
-                crate::policy::read(&sql).unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(crate::policy::split(&sql, true).unwrap().len(), 1);
+                let checked = crate::policy::read(&sql).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(checked, sql, "{name}");
                 assert_eq!(sql.ends_with(" LIMIT 21 OFFSET 30"), page.is_some());
                 if name == "sample_table" {
                     assert_eq!(

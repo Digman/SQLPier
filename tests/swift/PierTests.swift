@@ -160,13 +160,12 @@ final class PierTests: XCTestCase {
     XCTAssertEqual(LanguagePack.choose(["zh-CN"], from: all)?.locale, "zh-Hans")
     XCTAssertEqual(LanguagePack.choose(["xx"], from: all)?.locale, "en")
   }
-  func testStatementRanges() {
-    let s = "SELECT '🌊;港'; /* ; */ SELECT 2;\n"
-    XCTAssertEqual(SQL.current(s, NSRange(location: 3, length: 0)), "SELECT '🌊;港';")
+  func testStatementRanges() throws {
+    let script = SQLScript("SELECT '🌊;港'; /* ; */ SELECT 2;\n", lite: false)
+    XCTAssertEqual(try script.executable(NSRange(location: 3, length: 0)), "SELECT '🌊;港';")
     XCTAssertEqual(
-      SQL.current(s, NSRange(location: (s as NSString).length, length: 0)), " /* ; */ SELECT 2;")
-    XCTAssertEqual(SQL.current(s, NSRange(location: 0, length: 6)), "SELECT")
-    XCTAssertEqual(SQL.format("select 'from there' from t"), "SELECT 'from there'\nFROM t")
+      try script.executable(NSRange(location: script.text.length, length: 0)), " /* ; */ SELECT 2;")
+    XCTAssertEqual(try script.executable(NSRange(location: 0, length: 6)), "SELECT")
   }
   func testValues() throws {
     XCTAssertEqual(SQL.literal("O'Neil", lite: true), "'O''Neil'")

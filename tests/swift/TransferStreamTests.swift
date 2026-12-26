@@ -37,6 +37,20 @@ final class TransferStreamTests: XCTestCase {
     XCTAssertThrowsError(try parts.next())
   }
 
+  func testWidthErrorUsesSourceRecordIncludingSkipAndHeader() throws {
+    let data = Data("skip\nid,text\n1,\"two\nlines\"\n2\n".utf8)
+    let options = DelimitedImport.Options(skip: 1)
+    let expected = RecordWidthError(record: 4, found: 1, expected: 2)
+    XCTAssertThrowsError(try DelimitedImport(data: data, options: options)) {
+      XCTAssertEqual($0 as? RecordWidthError, expected)
+    }
+    let stream = try DelimitedStream(source(data), options: options, progress: Progress(totalUnitCount: -1))
+    XCTAssertEqual(try stream.next(limit: 1)?.rows, [["1", "two\nlines"]])
+    XCTAssertThrowsError(try stream.next()) {
+      XCTAssertEqual($0 as? RecordWidthError, expected)
+    }
+  }
+
   func testFileSignatureIsNotStrippedFromDataRecords() throws {
     let marker = "\u{feff}"
     let bytes = Data((marker + "id,value\n1,ok\n" + marker + "\\N,x\n2,\"a\n" + marker + "b\"").utf8)

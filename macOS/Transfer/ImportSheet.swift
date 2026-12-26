@@ -59,7 +59,7 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
   let database: String, lite: Bool
   private let inputFile: TransferFile
   private let format: ImportFormat
-  private var streaming: Bool { format == .delimited && inputFile.size >= 4 << 20 }
+  private var streaming: Bool { format == .delimited && inputFile.size >= TransferFile.inlineLimit }
   private var parseProgress: Progress?
   private let rowTag = field("row")
   private let rowTagLabel = label(L("dataRun.rowTag"), 11.5, .medium)
@@ -716,7 +716,7 @@ extension ImportSheet {
           }
           let sql = try result.get()
           self.panel.finishTool()
-          ws.newTab(sql: sql, title: L("ui.csv_import_preview"), draft: true)
+          ws.newTab(sql: sql, title: L("file.importPreview"), draft: true)
         } catch {
           self.update()
           self.message.stringValue = error.localizedDescription

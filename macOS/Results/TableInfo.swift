@@ -203,13 +203,7 @@ struct TableInfo {
   func columnDefinition(_ name: String) -> String? {
     guard !shape.view, !ddl.isEmpty else { return nil }
     if !shape.lite { return shape.columnDefinition(name, ddl: ddl).map { SQL.ident(name) + " " + $0 } }
-    let quoted = "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-    let matches = SQLiteDeclaration.list(ddl).filter { line in
-      [SQL.ident(name), quoted, "[" + name + "]", name].contains { prefix in
-        line.utf8.starts(with: prefix.utf8) && (line.utf8.count == prefix.utf8.count
-          || line.dropFirst(prefix.count).first?.isWhitespace == true)
-      }
-    }
+    let matches = SQLiteDeclaration.list(ddl).filter { SQLiteDeclaration.columnTail($0, named: name) != nil }
     return matches.count == 1 ? matches[0] : nil
   }
 }

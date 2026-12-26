@@ -68,6 +68,9 @@ final class StructuredRowsTests: XCTestCase {
     let table = try read(#"{"columns":["a","a"],"rows":[[null,""],["NULL","汉"]]}"#)
     XCTAssertEqual(table.names, ["a", "a"])
     XCTAssertEqual(table.rows, [[nil, ""], ["NULL", "汉"]])
+    XCTAssertThrowsError(try read(#"{"columns":["a","b"],"rows":[[null,""],["short"]]}"#)) {
+      XCTAssertEqual($0 as? RecordWidthError, RecordWidthError(record: 2, found: 1, expected: 2))
+    }
     let xml = try read("<data><row><v>123</v></row></data>", .xml)
     XCTAssertEqual(xml.rows, [["123"]])
   }

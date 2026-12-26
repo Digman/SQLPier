@@ -8,7 +8,7 @@ enum ToolbarIcon {
     "ui.create_table":
       #"<path d="M8 14H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v4M2 6h13M2 10h6M6 6v8M13 10v6m-3-3h6"/>"#,
     "catalog.options":
-      #"<path d="M1.9 3.5h8.2m3.6 0h2.4M1.9 9h2.4m3.6 0h8.2M1.9 14.5h7.3m3.6 0h3.3"/><circle cx="11.9" cy="3.5" r="1.8"/><circle cx="6.1" cy="9" r="1.8"/><circle cx="11" cy="14.5" r="1.8"/>"#,
+      #"<path d="M2 3.8h8m3.6 0H16M2 9h2.4M8 9h8M2 14.2h7.2m3.6 0H16"/><circle cx="11.8" cy="3.8" r="1.8"/><circle cx="6.2" cy="9" r="1.8"/><circle cx="11" cy="14.2" r="1.8"/>"#,
     "ui.new_query":
       #"<path d="M8.75 2.75H5A2.5 2.5 0 0 0 2.5 5.25v7.25A2.5 2.5 0 0 0 5 15h7.25a2.5 2.5 0 0 0 2.5-2.5V9.2M7.15 10.9l.65-2.72 6-6a1.46 1.46 0 0 1 2.06 2.06l-6 6z"/><path stroke-width="1.05" d="m12.74 3.27 2.03 2.03"/>"#,
     "ui.run":
@@ -70,16 +70,27 @@ enum ToolbarIcon {
 
 /// Keep the same optical size in AppKit's icon-only and labeled toolbar groups.
 final class ToolButton: Button {
-  convenience init(template key: String, action: @escaping () -> Void) {
+  private static let sidebarTint = Design.muted.withAlphaComponent(0.8)
+  private var isSidebar = false
+  var templateSize: CGFloat { isSidebar ? 16 : ToolbarGeometry.icon }
+
+  convenience init(sidebar key: String, action: @escaping () -> Void) {
     self.init("", tip: L(key), action: action)
+    isSidebar = true
     image = ToolbarIcon.image(for: key)
     setAccessibilityIdentifier(key)
+  }
+
+  override var actionTint: NSColor {
+    guard isSidebar, isEnabled, !selected, !hover, !isHighlighted,
+      !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return super.actionTint }
+    return Self.sidebarTint
   }
 
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
     guard let image, let context = NSGraphicsContext.current?.cgContext else { return }
-    let edge = ToolbarGeometry.icon
+    let edge = templateSize
     let box = NSRect(
       x: round(bounds.midX - edge / 2), y: round(bounds.midY - edge / 2),
       width: edge, height: edge)

@@ -1,67 +1,94 @@
 use anyhow::{Result, bail, ensure};
 
-/// SQL script boundaries outside strings and comments. Real MySQL scripts
-/// go through a single COM_QUERY rather than being rewritten by this parser.
-pub fn split(input: &str, restricted: bool) -> Result<Vec<&str>> {
-    let b = input.as_bytes();
-    let (mut start, mut i) = (0, 0);
-    let mut parts = Vec::new();
-    let mut has = false;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\'' || c == b'"' || c == b'`' {
-            has = true;
-            i += 1;
-            loop {
-                ensure!(i < b.len(), "未闭合的引号");
-                if b[i] == c {
-                    i += 1;
-                    if b.get(i) == Some(&c) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else if b[i] == b'\\' {
-                    ensure!(!restricted, "只读模式不允许反斜杠转义");
-                    i += 2;
-                } else {
-                    i += 1
+const SQL_LIMIT: usize = 8 << 20;
+
+pub(crate) fn check_sql_size(sql: &str) -> Result<()> {
+    ensure!(
+        sql.len() <= SQL_LIMIT && !sql.trim().is_empty(),
+        "SQL 为空或超过 8 MiB"
+    );
+    Ok(())
+}
+
+/// Return the original statement for execution. Only the read policy uses
+/// this scanner. Writable scripts pass through to their database driver.
+fn read_statement(input: &str) -> Result<&str> {
+    // Treat EOF as the last separator, including for statements without a semicolon.
+    let mut chars = input.char_indices().chain([(input.len(), ';')]).peekable();
+    let mut start = 0;
+    let mut statement = "";
+    let mut count = 0;
+    let mut supported = true;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => loop {
+                let (_, ch) = chars
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("未闭合的引号"))?;
+                ensure!(ch != '\\', "只读模式不允许反斜杠转义");
+                if ch == c && chars.next_if(|&(_, next)| next == c).is_none() {
+                    break;
                 }
+            },
+            '#' => bail!("只读模式不接收注释"),
+            '/' if input[i..].starts_with("/*") => bail!("只读模式不接收注释"),
+            '-' if input[i..].starts_with("--")
+                && input
+                    .as_bytes()
+                    .get(i + 2)
+                    .is_none_or(u8::is_ascii_whitespace) =>
+            {
+                bail!("只读模式不接收注释");
             }
-        } else if c == b'#'
-            || (b[i..].starts_with(b"--") && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace()))
-        {
-            ensure!(!restricted, "只读模式不接收注释");
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+            ';' => {
+                let part = &input[start..i];
+                if !part.trim_ascii().is_empty() {
+                    count += 1;
+                    statement = part;
+                }
+                start = i + 1;
             }
-        } else if b[i..].starts_with(b"/*") {
-            ensure!(!restricted, "只读模式不接收注释");
-            let end = input[i + 2..]
-                .find("*/")
-                .ok_or_else(|| anyhow::anyhow!("未闭合的注释"))?;
-            has |= b[i..].starts_with(b"/*!") || b[i..].starts_with(b"/*M!");
-            i += end + 4;
-        } else if c == b';' {
-            if has {
-                parts.push(input[start..i].trim())
+            _ => {
+                supported &= c.is_ascii_alphanumeric()
+                    || c.is_whitespace()
+                    || "_.,()*/+-%><=!?|&".contains(c)
             }
-            i += 1;
-            start = i;
-            has = false;
-        } else {
-            has |= !c.is_ascii_whitespace();
-            i += 1;
         }
     }
-    if has {
-        parts.push(input[start..].trim())
-    }
-    ensure!(
-        !parts.is_empty() && parts.len() <= 128,
-        "需要 1 至 128 条语句"
-    );
-    Ok(parts)
+    ensure!((1..=128).contains(&count), "需要 1 至 128 条语句");
+    ensure!(count == 1, "只读请求只接受一条语句");
+    ensure!(supported, "只读语句含不支持的符号");
+    Ok(statement.trim())
+}
+
+/// Borrow words and punctuation from a single uppercase copy. Quotes have
+/// already been checked and their contents are never treated as SQL keywords.
+fn read_tokens(upper: &str) -> impl Iterator<Item = &str> {
+    let mut chars = upper.char_indices().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let (start, c) = chars.next()?;
+            if c.is_whitespace() {
+                continue;
+            }
+            if matches!(c, '\'' | '"' | '`') {
+                while let Some((_, ch)) = chars.next() {
+                    if ch == c && chars.next_if(|&(_, next)| next == c).is_none() {
+                        break;
+                    }
+                }
+                return Some(if c == '`' { "QUOTED ID" } else { "QUOTED" });
+            }
+            if c.is_ascii_alphanumeric() || c == '_' {
+                while chars
+                    .next_if(|&(_, ch)| ch.is_ascii_alphanumeric() || ch == '_')
+                    .is_some()
+                {}
+            }
+            let end = chars.peek().map_or(upper.len(), |&(i, _)| i);
+            return Some(&upper[start..end]);
+        }
+    })
 }
 
 /// Supplements database grants. Use a dedicated SELECT-only account.
@@ -72,7 +99,7 @@ pub fn read(sql: &str) -> Result<&str> {
 
 /// 只接受不带参数、注释或附加语句的内置诊断。调用方仍须验证租约和目标库。
 pub(crate) fn session_diagnostic(sql: &str) -> Option<&'static str> {
-    if sql.len() > 8 << 20 {
+    if sql.len() > SQL_LIMIT {
         return None;
     }
     let sql = sql.trim_ascii();
@@ -132,117 +159,53 @@ pub fn desktop_read(sql: &str, sqlite: bool) -> Result<&str> {
 }
 
 fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
-    let parts = split(sql, true)?;
-    ensure!(parts.len() == 1, "只读请求只接受一条语句");
-    let s = parts[0];
-    let mut iter = s.chars().peekable();
-    let mut tokens: Vec<String> = vec![];
-    while let Some(c) = iter.next() {
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '\'' || c == '"' || c == '`' {
-            while let Some(ch) = iter.next() {
-                if ch == c {
-                    if iter.peek() == Some(&c) {
-                        iter.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            tokens.push(if c == '`' { "QUOTED ID" } else { "QUOTED" }.into());
-        } else if c.is_ascii_alphanumeric() || c == '_' {
-            let mut w = c.to_string();
-            while let Some(&ch) = iter.peek() {
-                if ch.is_ascii_alphanumeric() || ch == '_' {
-                    w.push(ch);
-                    iter.next();
-                } else {
-                    break;
-                }
-            }
-            tokens.push(w.to_ascii_uppercase());
-        } else {
-            ensure!(" .,()*/+-%><=!?|&".contains(c), "只读语句含不支持的符号");
-            tokens.push(c.to_string());
-        }
-    }
-    let first = tokens.first().map(String::as_str).unwrap_or("");
-    ensure!(
-        matches!(
-            first,
-            "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH"
-        ),
-        "只读模式仅允许 SELECT、SHOW、DESCRIBE、EXPLAIN"
-    );
-    if first == "SHOW" {
-        // The three desktop server tools use complete SHOW commands. They
-        // are outside the set of metadata queries exposed over MCP.
-        if desktop_mysql
-            && (tokens == ["SHOW", "PROCESSLIST"]
-                || tokens == ["SHOW", "FULL", "PROCESSLIST"]
-                || tokens == ["SHOW", "STATUS"]
-                || tokens == ["SHOW", "VARIABLES"])
+    let s = read_statement(sql)?;
+    let upper = s.to_ascii_uppercase();
+    let mut rest = read_tokens(&upper);
+    // The longest exact SHOW form has six tokens. Keep one more to detect a suffix.
+    let tokens: Vec<_> = rest.by_ref().take(7).collect();
+    let first = tokens.first().copied().unwrap_or("");
+    match tokens.as_slice() {
+        ["SHOW", "PROCESSLIST" | "STATUS" | "VARIABLES"] | ["SHOW", "FULL", "PROCESSLIST"]
+            if desktop_mysql =>
         {
             return Ok(s);
         }
-        ensure!(
-            matches!(
-                tokens.get(1).map(String::as_str),
-                Some(
-                    "DATABASES"
-                        | "TABLES"
-                        | "FULL"
-                        | "COLUMNS"
-                        | "INDEX"
-                        | "INDEXES"
-                        | "CREATE"
-                        | "KEYS"
-                        | "FIELDS"
-                )
-            ),
-            "只允许查看元数据"
-        );
-        if tokens.get(1).is_some_and(|t| t == "CREATE") {
-            if desktop_mysql
-                && matches!(
-                    tokens.get(2).map(String::as_str),
-                    Some("PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT")
-                )
-            {
-                // Only the desktop's SHOW CREATE <kind> `database`.`name`.
-                // A plain word cannot be a QUOTED ID token (it contains a space).
-                ensure!(
-                    tokens[3..] == ["QUOTED ID", ".", "QUOTED ID"],
-                    "只允许查看元数据"
-                );
-                return Ok(s);
-            }
-            ensure!(
-                matches!(tokens.get(2).map(String::as_str), Some("TABLE" | "VIEW")),
-                "只允许查看表或视图定义"
-            );
+        [
+            "SHOW",
+            "CREATE",
+            "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT",
+            name @ ..,
+        ] if desktop_mysql => {
+            // A bare word cannot match QUOTED ID, which contains a space.
+            ensure!(name == ["QUOTED ID", ".", "QUOTED ID"], "只允许查看元数据");
+            return Ok(s);
         }
+        ["SHOW", "CREATE", "TABLE" | "VIEW", ..] => {}
+        ["SHOW", "CREATE", ..] => bail!("只允许查看表或视图定义"),
+        [
+            "SHOW",
+            "DATABASES" | "TABLES" | "FULL" | "COLUMNS" | "INDEX" | "INDEXES" | "KEYS" | "FIELDS",
+            ..,
+        ] => {}
+        ["SHOW", ..] => bail!("只允许查看元数据"),
+        ["EXPLAIN", "QUERY", "PLAN", "SELECT" | "WITH", ..]
+        | ["EXPLAIN", "SELECT" | "WITH", ..] => {}
+        [
+            "EXPLAIN" | "DESC" | "DESCRIBE",
+            "EXTENDED",
+            "SELECT" | "WITH",
+            ..,
+        ] if desktop_mysql => {}
+        ["EXPLAIN", ..] | ["DESC" | "DESCRIBE", "EXTENDED", "SELECT" | "WITH", ..] => {
+            bail!("只允许 EXPLAIN SELECT")
+        }
+        ["SELECT" | "DESCRIBE" | "DESC" | "WITH", ..] => {}
+        _ => bail!("只读模式仅允许 SELECT、SHOW、DESCRIBE、EXPLAIN"),
     }
-    let extended_alias = matches!(first, "DESC" | "DESCRIBE")
-        && tokens.get(1).is_some_and(|t| t == "EXTENDED")
-        && tokens.get(2).is_some_and(|t| t == "SELECT" || t == "WITH");
-    if first == "EXPLAIN" || extended_alias {
-        let target = match tokens.get(1).map(String::as_str) {
-            Some("QUERY") if tokens.get(2).is_some_and(|word| word == "PLAN") => 3,
-            Some("EXTENDED") if desktop_mysql => 2,
-            _ => 1,
-        };
-        ensure!(
-            tokens
-                .get(target)
-                .is_some_and(|t| t == "SELECT" || t == "WITH"),
-            "只允许 EXPLAIN SELECT"
-        );
-    }
-    for (i, t) in tokens.iter().enumerate() {
-        match t.as_str() {
+    let mut previous = ["", ""];
+    for (i, t) in tokens.into_iter().chain(rest).enumerate() {
+        match t {
             "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER"
             | "TRUNCATE" | "HANDLER" | "CALL" | "DO" | "PREPARE" | "EXECUTE" | "DEALLOCATE"
             | "ATTACH" | "DETACH" | "PRAGMA" | "GRANT" | "REVOKE" | "INTO" | "OUTFILE"
@@ -255,8 +218,8 @@ fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
                 bail!("只读模式禁止此操作")
             }
             "(" if i > 0 => {
-                let f = tokens[i - 1].as_str();
-                ensure!(i < 2 || tokens[i - 2] != ".", "禁止调用限定名称函数");
+                let [qualifier, f] = previous;
+                ensure!(qualifier != ".", "禁止调用限定名称函数");
                 if f.chars()
                     .next()
                     .is_some_and(|c| c.is_alphanumeric() || c == '_')
@@ -317,6 +280,7 @@ fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
             }
             _ => (),
         }
+        previous = [previous[1], t];
     }
     Ok(s)
 }
@@ -499,11 +463,12 @@ mod tests {
             assert!(read(q).is_ok(), "{q}")
         }
         assert_eq!(
-            split("select ';'; /*;*/ select 2; -- trailing", false)
-                .unwrap()
-                .len(),
-            2
+            read(" ; select 'a;''b', `c``d` ;; ").unwrap(),
+            "select 'a;''b', `c``d`"
         );
+        assert!(read("SELECT 1,2,3,4,5,6,7,8,9,10 FOR UPDATE").is_err());
+        assert!(read("SELECT 1,2,3,db.count(1)").is_err());
+        assert!(desktop_read("SHOW CREATE PROCEDURE `a`.`b` extra", false).is_err());
     }
     #[test]
     fn generated_columns_are_desktop_sqlite_only() {

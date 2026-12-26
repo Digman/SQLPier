@@ -10,6 +10,35 @@ def run(*args, data=None, env=None):
     return subprocess.check_output(args, input=data, text=True, env=env or ENV, timeout=160).strip()
 
 
+def check_input_limits():
+    # An oversized document must not act on a complete-looking JSON prefix.
+    frame = 12 << 20
+    status = b'{"op":"status"}'
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-input-") as home:
+        env = dict(ENV, SQLPIER_HOME=home)
+        for mode in ("rpc", "desktop-rpc"):
+            valid = subprocess.check_output(
+                [BIN, mode], input=status.ljust(frame), env=env, timeout=10)
+            assert json.loads(valid)["data"]["running"] is False
+            bad = subprocess.run(
+                [BIN, mode], input=status.ljust(frame) + b"{}", capture_output=True, env=env, timeout=10)
+            assert bad.returncode and not bad.stdout, mode
+        try:
+            for sql in (" ", "X" * ((8 << 20) + 1), "SELECT 1" + "\n" * (6 << 20)):
+                bad = subprocess.run(
+                    [BIN, "query", "demo"], input=sql.encode(), capture_output=True, env=env, timeout=10)
+                assert bad.returncode and not bad.stdout
+            for op in ("query", "start"):
+                for sql in (" ", "X" * ((8 << 20) + 1)):
+                    request = json.dumps(dict(op=op, id="demo", session="input", sql=sql))
+                    reply = json.loads(run(BIN, "rpc", data=request, env=env))
+                    assert reply["ok"] is False and reply["code"] == "error"
+            assert not list(pathlib.Path(home).iterdir()), "Invalid input started a service"
+        finally:
+            if (pathlib.Path(home) / "pier.sock").exists():
+                run(BIN, "stop", env=env)
+
+
 def rpc(op, **fields):
     msg = json.loads(run(BIN, "rpc", data=json.dumps(dict(op=op, **fields))))
     assert msg["ok"], (op, msg.get("error"))
@@ -943,6 +972,7 @@ if __name__=="__main__":
         raise RuntimeError("Integration checks require assertions")
     with tempfile.TemporaryDirectory(dir="/tmp",prefix="pier-") as temp:
         ENV["SQLPIER_HOME"]=temp
+        check_input_limits()
         http_check(offline=True)
         server=subprocess.Popen([BIN, "serve"],env=dict(ENV,RUST_BACKTRACE="1"))
         for _ in range(100):

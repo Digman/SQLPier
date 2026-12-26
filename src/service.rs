@@ -47,6 +47,20 @@ struct Shared {
     latest: Option<StartReceipt>,
 }
 
+impl Shared {
+    fn check_reconnect(&self) -> Result<()> {
+        let link = self
+            .link
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("请先停止当前查询"))?;
+        ensure!(
+            link.as_ref().is_none_or(Link::can_reconnect),
+            "Finish transaction before reconnecting"
+        );
+        Ok(())
+    }
+}
+
 // Only the last admission may recover its own handles. Keeping it alongside
 // the lease makes expiry and close invalidate both under the same lock.
 struct StartReceipt {
@@ -172,6 +186,16 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .with_context(|| format!("缺少 {k}"))
 }
+
+// Both standalone clients and persistent desktop channels submit these requests.
+// Reject invalid SQL before acquiring credentials, a lease or a new start receipt.
+fn check_query(request: &Value) -> Result<()> {
+    if matches!(request["op"].as_str(), Some("query" | "start")) {
+        crate::policy::check_sql_size(field(request, "sql")?)?;
+    }
+    Ok(())
+}
+
 fn key(p: &Profile) -> String {
     if p.revision == 0 {
         format!("sqlpier-{}", p.id)
@@ -507,14 +531,7 @@ impl State {
                     && approved.remove(session.as_str()) == Some(tab.lease.as_str()),
                 "Connection sessions changed"
             );
-            let link = tab
-                .link
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("请先停止当前查询"))?;
-            ensure!(
-                link.as_ref().is_none_or(Link::can_reconnect),
-                "Finish transaction before reconnecting"
-            );
+            tab.check_reconnect()?;
         }
         ensure!(approved.is_empty(), "Connection sessions changed");
         Ok(())
@@ -1228,6 +1245,7 @@ impl State {
         }
         let _request = self.requests.read().unwrap();
         ensure!(!self.quit.load(Ordering::Acquire), "服务正在关闭");
+        check_query(&r)?;
         match op {
             "ping" => {
                 let store = self.profiles.lock().unwrap();
@@ -1654,6 +1672,13 @@ pub fn request(req: Value) -> Result<Value> {
 // Desktop requests are owned by the app. An MCP bridge is only a client,
 // including when an existing client reconnects after the app has quit.
 fn send_request(req: Value, allow_start: bool) -> Result<Value> {
+    if let Err(error) = check_query(&req) {
+        return Ok(transport::failure(error));
+    }
+    // Escaping the input can increase its size. Check the actual frame before starting a service.
+    let mut data = serde_json::to_vec(&req)?;
+    ensure!(data.len() < FRAME as usize, "请求过大");
+    data.push(b'\n');
     let probe = req["op"] == "status";
     let autostart = allow_start
         && !matches!(
@@ -1721,9 +1746,6 @@ fn send_request(req: Value, allow_start: bool) -> Result<Value> {
         }
         return Ok(response);
     }
-    let mut data = serde_json::to_vec(&req)?;
-    ensure!(data.len() < FRAME as usize, "请求过大");
-    data.push(b'\n');
     let timeout = if req["op"] == "desktopQuit" || (!allow_start && req["op"] == "receipt") {
         5
     } else {
@@ -1834,6 +1856,14 @@ fn cached_pages(input: impl Read) -> Result<Value> {
     Ok(result)
 }
 
+fn cli_input() -> Result<Vec<u8>> {
+    // A valid JSON prefix at the limit is not proof that stdin ended there.
+    let mut bytes = Vec::new();
+    io::stdin().take(FRAME + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= FRAME as usize, "请求过大");
+    Ok(bytes)
+}
+
 pub fn run() -> Result<()> {
     unsafe {
         libc::umask(0o077);
@@ -1863,10 +1893,9 @@ pub fn run() -> Result<()> {
             serde_json::to_writer(io::stdout().lock(), &reply)?;
             return Ok(());
         }
-        "rpc" | "desktop-rpc" => serde_json::from_reader(io::stdin().take(FRAME))?,
+        "rpc" | "desktop-rpc" => serde_json::from_slice(&cli_input()?)?,
         "query" => {
-            let mut sql = String::new();
-            io::stdin().take(FRAME).read_to_string(&mut sql)?;
+            let sql = String::from_utf8(cli_input()?)?;
             json!({"op":"query","id":a.get(2).context("需要连接 ID")?,"sql":sql})
         }
         "ping" | "status" | "list" | "audit" | "stop" => json!({"op":arg}),

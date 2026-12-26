@@ -132,20 +132,21 @@ enum SchemaSync {
     return result
   }
 
+  // A SQLite column can start with a constraint instead of a type. For existing
+  // rows ADD COLUMN requires a non-NULL default when NOT NULL is specified.
+  private static let sqliteDefinition: String = {
+    let constraint = #"(?:CONSTRAINT|PRIMARY|NOT|NULL|UNIQUE|CHECK|DEFAULT|COLLATE|REFERENCES|GENERATED|AS)\b"#
+    let type = #"(?!\#(constraint))[A-Z][A-Z0-9_]*(?:\([0-9]+(?:,\s*[0-9]+)?\))?"#
+    let value = #"(?:[+-]?[0-9]+(?:\.[0-9]+)?|'(?:[^']|'')*')"#
+    let nullable = #"NULL|(?:NULL\s+)?DEFAULT\s+(?:NULL|\#(value))"#
+    let required = #"NOT\s+NULL\s+DEFAULT\s+\#(value)"#
+    return #"(?i)^(?:\#(type)|(?:\#(type)\s+)?(?:\#(nullable)|\#(required)))\z"#
+  }()
+
   private static func sqliteColumn(_ item: String, name: String) -> String? {
-    let quoted = "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-    let identifiers = [SQL.ident(name), quoted, "[" + name + "]", name]
-    guard let prefix = identifiers.first(where: {
-      item.utf8.starts(with: $0.utf8) && item.dropFirst($0.count).first?.isWhitespace == true
-    }) else { return nil }
-    let tail = String(item.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-    let simple = #"(?i)^[A-Z][A-Z0-9_]*(?:\([0-9]+(?:,\s*[0-9]+)?\))?(?:\s+(?:NOT\s+)?NULL)?(?:\s+DEFAULT\s+(?:NULL|[+-]?[0-9]+(?:\.[0-9]+)?|'(?:[^']|'')*'))?\z"#
-    guard tail.range(of: simple, options: .regularExpression) != nil,
+    guard let tail = SQLiteDeclaration.columnTail(item, named: name),
+      tail.range(of: sqliteDefinition, options: .regularExpression) != nil,
       MySQLColumn.singleDefinition(tail), !tail.utf8.contains(92) else { return nil }
-    let normalized = tail.uppercased()
-    if normalized.contains("NOT NULL") && (!normalized.contains(" DEFAULT ") || normalized.hasSuffix(" NULL")) {
-      return nil
-    }
     return tail
   }
 }

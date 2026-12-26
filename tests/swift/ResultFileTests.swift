@@ -4,6 +4,15 @@ import XCTest
 
 @testable import SQLPier
 
+extension SQL {
+  static func export(
+    _ fmt: String, _ cols: [String], _ rows: Cells, table: String, lite: Bool, typed: Bool = false
+  ) throws -> String {
+    var file = ResultFile(try XCTUnwrap(ResultFormat(rawValue: fmt)), columns: cols, target: table, lite: lite)
+    return try file.start() + file.append(rows, typed: typed) + file.finish()
+  }
+}
+
 final class ResultFileTests: XCTestCase {
   private let headers = ["id", "title", "payload", "note"]
   private let projection = IndexSet([0, 1, 2, 3])

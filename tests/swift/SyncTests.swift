@@ -90,14 +90,28 @@ final class SyncTests: XCTestCase {
       SchemaEntry("new col", "", [], ordinal: 2)])
     let b = try SchemaSnapshot(entries: [a.entries[0]])
     let changes = SchemaDelta.align(a,b).filter { $0.status != .same }
-    let insert = try SchemaSync.plan(section: .columns, changes: changes, target: lite, from: a, to: b,
-      ddl: "CREATE TABLE src (id INT, \"new col\" TEXT DEFAULT 'x,y')")
+    func preview(_ column: String) throws -> SyncPreview {
+      try SchemaSync.plan(section: .columns, changes: changes, target: lite, from: a, to: b,
+        ddl: "CREATE TABLE src(id INT, \(column))")
+    }
+    let insert = try preview("\"new col\" TEXT DEFAULT 'x,y'")
     XCTAssertEqual(insert.inserted, 1)
     XCTAssertTrue(insert.sql.contains("TEXT DEFAULT 'x,y'"))
-    XCTAssertThrowsError(try SchemaSync.plan(section: .columns, changes: changes, target: lite,
-      from: a, to: b, ddl: "CREATE TABLE src(id INT, \"new col\" TEXT UNIQUE)"))
-    XCTAssertThrowsError(try SchemaSync.plan(section: .columns, changes: changes, target: lite,
-      from: a, to: b, ddl: "CREATE TABLE src(id INT, \"new col\" TEXT; DROP TABLE items)"))
+    XCTAssertThrowsError(try preview("new col TEXT"))
+    for invalid in ["UNIQUE", "NOT NULL", "NOT NULL DEFAULT NULL", "CHECK(1)",
+                    "TEXT UNIQUE", "TEXT NOT  NULL", "TEXT NOT\tNULL DEFAULT NULL", "TEXT; DROP TABLE items"] {
+      XCTAssertThrowsError(try preview("\"new col\" \(invalid)"), invalid)
+    }
+    for valid in ["TEXT NOT NULL\tDEFAULT 0", "TEXT not  null default 'NULL'", "TEXT NULL DEFAULT NULL",
+                  "UNIQUE_ID", "NULL", "NOT NULL DEFAULT 1", "DEFAULT 'NOT NULL'"] {
+      let plan = try preview("\"new col\" \(valid)")
+      XCTAssertTrue(plan.sql.contains(valid), valid)
+      var db: OpaquePointer?
+      XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+      defer { sqlite3_close(db) }
+      let setup = "CREATE TABLE items(id INT); INSERT INTO items VALUES (1);"
+      XCTAssertEqual(sqlite3_exec(db, setup + plan.sql, nil, nil, nil), SQLITE_OK, valid)
+    }
     let mysqlDDL = "CREATE TABLE src (\n  `id` int,\n  `new col` varchar(45) DEFAULT 'one,two'\n);"
     let alter = try SchemaSync.plan(section: .columns, changes: changes, target: mysql, from: a, to: b,
       ddl: mysqlDDL)

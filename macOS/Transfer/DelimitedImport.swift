@@ -23,20 +23,36 @@ enum FileEncoding: String, CaseIterable {
     }
   }
 
-  func decode(_ data: Data) throws -> String {
-    var format = self
-    var offset = 0
+  /// Consume a matching byte order mark only at the start of the file.
+  func header<Bytes: Collection>(in data: Bytes) -> (format: Self, length: Int)
+    where Bytes.Element == UInt8
+  {
     for (bom, encoding): ([UInt8], FileEncoding) in [
       ([0xef, 0xbb, 0xbf], .utf8), ([0xff, 0xfe], .little), ([0xfe, 0xff], .big),
-    ] where data.starts(with: bom) && (format == .auto || format == encoding) {
-      format = encoding
-      offset = bom.count
-      break
+    ] where data.starts(with: bom) && (self == .auto || self == encoding) {
+      return (encoding, bom.count)
     }
-    guard let text = String(exactBytes: data.dropFirst(offset), encoding: format.encoding),
-      !(format == .auto && text.utf8.contains(0))
+    return (self, 0)
+  }
+
+  func decode(_ data: Data) throws -> String {
+    let (format, offset) = header(in: data)
+    return try format.decodeContent(data.dropFirst(offset))
+  }
+
+  func decodeContent<Bytes: Collection>(_ bytes: Bytes) throws -> String where Bytes.Element == UInt8 {
+    guard let text = String(exactBytes: bytes, encoding: encoding),
+      !(self == .auto && text.utf8.contains(0))
     else { throw PierError(L("file.encodingError")) }
     return text
+  }
+}
+
+struct RecordWidthError: LocalizedError, Equatable {
+  let record: Int, found: Int, expected: Int
+
+  var errorDescription: String? {
+    L("file.width", ["n": String(record), "found": String(found), "expected": String(expected)])
   }
 }
 
@@ -91,13 +107,7 @@ struct DelimitedImport {
     let data = records.dropFirst(options.skip + (options.header ? 1 : 0))
     guard !first.isEmpty, !data.isEmpty else { throw PierError(L("file.noRows")) }
     if let index = data.firstIndex(where: { $0.count != first.count }) {
-      throw PierError(
-        L(
-          "file.width",
-          [
-            "n": String(index + 1), "found": String(data[index].count),
-            "expected": String(first.count),
-          ]))
+      throw RecordWidthError(record: index + 1, found: data[index].count, expected: first.count)
     }
     rows = Array(data)
     hasHeader = options.header

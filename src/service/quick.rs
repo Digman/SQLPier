@@ -139,14 +139,7 @@ impl State {
                     && !j.store.lock().unwrap().finished),
                 "请先停止当前查询"
             );
-            let link = current
-                .link
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("请先停止当前查询"))?;
-            ensure!(
-                link.as_ref().is_none_or(Link::can_reconnect),
-                "Finish transaction before reconnecting"
-            );
+            current.check_reconnect()?;
         }
         Ok(json!(true))
     }

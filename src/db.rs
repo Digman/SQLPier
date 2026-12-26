@@ -12,6 +12,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::LazyCell,
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     sync::{
@@ -1004,10 +1005,7 @@ impl Link {
     /// Diagnostics are allowed only for one checked, read-only SELECT on a
     /// persistent desktop connection. A diagnostic failure is not a SQL failure.
     pub fn execute(&mut self, sql: &str, readonly: bool, job: &Job, collect: bool) -> Result<()> {
-        ensure!(
-            !sql.trim().is_empty() && sql.len() <= 8 << 20,
-            "SQL 为空或超过 8 MiB"
-        );
+        policy::check_sql_size(sql)?;
         let sqlite = matches!(self.backend, Backend::Sample(_));
         let sql = if self.usage == LinkUse::Report {
             ensure!(
@@ -1022,19 +1020,18 @@ impl Link {
         };
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
         let mut batch = Batch::new(job);
-        // For an interactive run a failed profiler eligibility check only
-        // suppresses diagnostics. Never change or replay the user's statement.
-        let collect = collect
-            && profiler::select(sql)
-            && (readonly || policy::desktop_read(sql, sqlite).is_ok());
+        // Profiling and the transaction fallback share one optional policy check.
+        // On a writable link its result must never prevent or rewrite execution.
+        let safe_read = LazyCell::new(|| readonly || policy::desktop_read(sql, sqlite).is_ok());
+        let collect = collect && profiler::select(sql) && *safe_read;
         match &mut self.backend {
             Backend::My(server) => {
                 ensure!(!server.session_lost, "Session lost. Open a new query tab.");
                 server.prepare_mode(readonly)?;
                 // Keep a conservative fallback until the entire response arrives.
                 if !readonly && !server.pending_transaction {
-                    server.pending_transaction = job.store.lock().unwrap().manual_commit
-                        || policy::desktop_read(sql, false).is_err();
+                    let manual_commit = job.store.lock().unwrap().manual_commit;
+                    server.pending_transaction = manual_commit || !*safe_read;
                 }
                 let _active = job.activate(server);
                 {
