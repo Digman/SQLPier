@@ -39,7 +39,7 @@ impl Reader<'_> {
     fn run(&mut self, p: &Profile, sql: &str) -> Result<Value, Problem> {
         self.check()?;
         let ticket = dispatch::register(self.state, self.client, p, self.tool, sql)?;
-        let mut data = dispatch::execute(self.state, &ticket, p, sql)?;
+        let mut data = dispatch::execute(self.state, &ticket, p, sql, &[])?;
         self.first.get_or_insert(ticket);
         if data["truncated"] != false || !data["rows"].is_array() {
             return Err(Problem::TooLarge);
@@ -95,7 +95,13 @@ impl Reader<'_> {
         let mut result =
             json!({"table":name,"columns":columns,"indexes":indexes,"foreignKeys":keys});
         if ddl {
-            let create = metadata::query("show_create_table", &json!({"table":name}), self.lite)?.0;
+            let create = metadata::query(
+                "show_create_table",
+                &json!({"table":name}),
+                self.lite,
+                &p.database,
+            )?
+            .0;
             let data = self.run(p, &create)?;
             let definition = data["rows"][0][usize::from(!self.lite)]
                 .as_str()

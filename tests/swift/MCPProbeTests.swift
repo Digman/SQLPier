@@ -134,6 +134,11 @@ final class MCPProbeTests: XCTestCase {
       "scope": "read", "writeDatabases": ["db"]]
     XCTAssertEqual(try probe(row, write: true).ready, 1)
     XCTAssertThrowsError(try probe(row, write: false))
+    var gated = row
+    gated["operations"] = ["processList": false, "killQuery": false, "exportResults": true]
+    XCTAssertThrowsError(try probe(gated, write: true))
+    gated["operations"] = ["processList": false, "killQuery": false, "exportResults": false]
+    XCTAssertEqual(try probe(gated, write: true).ready, 1)
     row["scope"] = "sample"
     XCTAssertThrowsError(try probe(row, write: true))
     row["readOnly"] = true

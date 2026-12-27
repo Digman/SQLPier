@@ -51,7 +51,9 @@ ORDER BY revenue DESC;
 
 不使用 MCP 时，可以在「查询」菜单预览脱敏上下文或从剪贴板导入 SQL 草稿。导入后会新建标签页，运行由你决定。
 
-使用 MCP 时，先让客户端列出已共享的连接和可见数据库，再按关键字查表、核对字段和索引，最后只采样需要的列。详见 [19 个 MCP 工具](docs/PROTOCOL.md#mcp-clients) 和[数据与隐私](SECURITY.md)。
+共享连接后，只要 SQLPier 后台在运行且凭据可用，MCP 就能直接查询，无需先打开数据库或编辑器标签页。也可单独运行 `sqlpier serve` 保持后台可用。
+
+使用 MCP 时，先让客户端列出已共享的连接和可见数据库，再按关键字查表、核对字段和索引，最后只采样需要的列。做统计时，可用 `count_rows` 获取精确行数，或用 `run_query` 的 `params` 绑定筛选值。详见 [MCP 工具与参数](docs/PROTOCOL.md#mcp-clients) 和[数据与隐私](SECURITY.md)。
 
 ## 开发与发布
 

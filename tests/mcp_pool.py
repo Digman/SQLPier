@@ -15,10 +15,10 @@ from integration import BIN, frame
 from transport import result, send as packet
 if TYPE_CHECKING:
     from .catalog import COL, EOF, fixture, released, rows
-    from .mcp_tools import bridge, target
+    from .mcp_tools import bridge, operations, target
 else:
     from catalog import COL, EOF, fixture, released, rows
-    from mcp_tools import bridge, target
+    from mcp_tools import bridge, operations, target
 
 
 class Reads:
@@ -112,6 +112,11 @@ class Reads:
             packet(stream, 1, b"\xff\x76\x04#42000Fixture access denied")
         elif mode == "large":
             result(stream, [b"x" * ((4 << 20) + 1)])
+        elif mode == "packet":
+            try:
+                result(stream, [b"x" * (13 << 20)])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         elif mode == "too_many":
             rows(stream, 2, [(b"orders", b"VIEW")] * 501)
         elif mode == "missing":
@@ -122,7 +127,7 @@ class Reads:
         return True
 
 
-def call(send, saved, name, *, error=None, **args):
+def call(send, saved, name, /, *, error=None, **args):
     request = frame("tools/call", name=name, arguments=dict(connection=saved["id"], **args))
     reply = send(request)["result"]
     data = reply["structuredContent"]
@@ -279,17 +284,34 @@ def query_hints():
         assert [step["to"] for step in path] == ["owners", "groups"]
         assert reads.key_reads == 1
         editor = rpc("save", profile={**saved, "readonly": False}, password="")
+        aggregate = ("/*route=fixture*/ WITH p(uid,t) AS (SELECT uid,ts FROM orders FORCE INDEX (idx_ts)) "
+                     "SELECT HOUR(FROM_UNIXTIME(t)) AS h, SUM(IF(ok=1,1,0)) AS grants "
+                     "FROM p JOIN (SELECT 1 AS ok, 0 AS uid) s USING (uid) GROUP BY h ORDER BY h, grants DESC")
+        assert call(client, saved, "run_query", sql=aggregate)["rows"] == [["42"]]
+        assert reads.queries[-1] == aggregate.encode()
+        # An editor marker never overrides the profile. Plans are reads on either profile.
+        run = dict(confirmed=True, editorRun=True)
+        read = dict(confirmed=False)
+        cases = [(saved, dict(read, editorRun=True), sql), (editor, run, sql),
+                 (saved, read, aggregate), (saved, run, aggregate), (editor, run, aggregate),
+                 (editor, read, "EXPLAIN " + aggregate),
+                 (editor, read, "EXPLAIN EXTENDED " + aggregate)]
+        expected = [(statement.encode(), profile is saved or not flags["confirmed"])
+                    for profile, flags, statement in cases]
         statements = []
         def editor_query(stream, query, readonly):
-            if query != sql.encode():
+            if query == b"SHOW SESSION VARIABLES WHERE Variable_name IN ('transaction_read_only','tx_read_only')":
+                result(stream, [b"tx_read_only", b"OFF"])
+                return True
+            if (query, readonly) not in expected:
                 return False
             statements.append((query, readonly))
             result(stream, [b"42"])
             return True
         peer.metadata = editor_query
-        for profile, writable in [(saved, False), (editor, True)]:
-            scope = dict(id=profile["id"], session=f"hints-{writable}")
-            job = rpc("start", **scope, sql=sql, revision=0, editorRun=True, confirmed=writable)
+        for index, (profile, flags, statement) in enumerate(cases):
+            scope = dict(id=profile["id"], session=f"editor-{index}")
+            job = rpc("start", **scope, sql=statement, revision=0, **flags)
             deadline = time.monotonic() + 5
             page = rpc("page", job=job["job"], observed=0, waitMs=1000)
             while not page.get("done") and not page.get("error"):
@@ -297,8 +319,8 @@ def query_hints():
                 page = rpc("page", job=job["job"], observed=page["total"], waitMs=1000)
             assert not page["error"] and page["rows"] == [["42"]]
             assert rpc("close", **scope, lease=job["lease"])
-        assert statements == [(sql.encode(), True), (sql.encode(), False)]
-        print("MCP and desktop read-only/writable tabs: OceanBase hints, comments, literal search and dialect OK")
+        assert statements == expected
+        print("MCP and desktop: OceanBase hints, comments, aggregate reads, plans, literal search and dialect OK")
 
 
 def path_boundaries():
@@ -324,6 +346,76 @@ def path_boundaries():
         assert len(call(first, saved, "get_table_context", **args)["path"]) == 2
         assert reads.key_reads == 3
         print("MCP join paths: in-flight revocation, regrant, key budget and independent clients OK")
+
+
+def compare_reads(previous):
+    """相同回环响应和计时器。比较两个本地 helper，不连接用户数据库。"""
+    from contextlib import contextmanager
+    from statistics import median
+
+    cases = {
+        "SELECT id FROM periods WHERE opened=1 ORDER BY id DESC LIMIT 1": [(b"10",)],
+        "SELECT COUNT(*), COUNT(DISTINCT uid) FROM entries WHERE period=10": [(b"500", b"401")],
+        "SELECT COUNT(*), COUNT(DISTINCT uid) FROM entries WHERE period=11": [(b"62", b"50")],
+        "SELECT prize, COUNT(*) FROM winners WHERE period=10 GROUP BY prize": [(b"A", b"15"), (b"B", b"100")],
+        "SELECT id,uid,prize FROM winners WHERE period=10 ORDER BY id": [
+            (str(i).encode(), str(i * 11).encode(), b"A" if i <= 15 else b"B") for i in range(1, 116)],
+    }
+
+    @contextmanager
+    def helper(binary, delay):
+        with fixture(binary) as (peer, rpc, saved, env, _), bridge(binary, env) as send:
+            peer.roundtrip = delay / 1000
+            peer.identity_mode, peer.version = "hidden", b"5.6.16-log"
+            received = []
+
+            def handle(stream, sql, readonly):
+                if sql.decode() not in cases:
+                    return False
+                assert readonly
+                received.append(sql)
+                first, *extra = cases[sql.decode()]
+                result(stream, first, extra=extra)
+                return True
+
+            peer.metadata = handle
+            rpc("permission", id=saved["id"], enabled=True)
+
+            def query(sql):
+                start = time.perf_counter_ns()
+                data = call(send, saved, "run_query", sql=sql)
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                assert not data["truncated"] and data["rows"] == [
+                    [cell.decode() for cell in row] for row in cases[sql]]
+                return elapsed, (data["columns"], data["rows"])
+
+            query(next(iter(cases)))
+            yield query, peer
+            assert received == [next(iter(cases)).encode()] + [sql.encode() for sql in cases] * 20
+
+    def report(samples):
+        # 每组 10 轮，最近秩 p95 是最大值。只报告时间，不用墙钟阈值判定通过。
+        return [(round(median(s), 2), round(max(s), 2)) for s in zip(*samples)]
+
+    for delay in (0, 15):
+        with helper(str(Path(previous).resolve(strict=True)), delay) as old, helper(BIN, delay) as new:
+            sides = (old, new)
+            measures = ([], [])
+            for _ in range(10):
+                current = ([], [])
+                for sql in cases:
+                    left, right = [query(sql) for query, _ in sides]
+                    assert left[1] == right[1]
+                    current[0].append(left[0])
+                    current[1].append(right[0])
+                for batch, readings in zip(measures, current):
+                    batch.append([*readings, sum(readings)])
+            for name, series, (query, peer) in zip(("before", "after"), measures, sides):
+                print(delay, name, "alternating p50/p95 ms per query and sum", report(series))
+                bursts = [[sum(query(sql)[0] for sql in cases)] for _ in range(10)]
+                print(delay, name, "back-to-back p50/p95 ms per round", report(bursts), "logins", peer.logins)
+            assert 1 <= new[1].logins <= 2
+            print("50 matching pairs and 50 consecutive reads per helper, including 115 detail rows")
 
 
 def benchmark(legacy):
@@ -392,9 +484,12 @@ def isolation():
         assert call(a, saved, "sample_table", database="other_fixture", table="orders")["rows"] == [["7"]]
         assert reads.streams[-1] is other
         released(other)
-        reused = read()
-        before = peer.logins
+        # Every user statement consumes an exclusive slot. The next borrower
+        # must see a reset and a verified read-only session on this same socket.
         for tool in ("run_query", "explain_query", "start_query"):
+            clean = read()
+            before = peer.logins
+            resets = len(peer.resets)
             reply = call(a, saved, tool, sql="SELECT 1")
             if tool == "start_query":
                 task = reply["task"]
@@ -403,10 +498,13 @@ def isolation():
                     if reply["done"]:
                         break
                     time.sleep(.01)
-            assert reply["rows"]
-        assert read() is reused and peer.logins == before + 3
+            assert reply["rows"] and peer.logins == before
+            assert read() is clean and peer.logins == before
+            assert len(peer.resets) == resets + 1 and peer.setups[-1] is clean
+        reused = read()
+        before = peer.logins
         call(a, saved, "run_query", sql="DELETE FROM orders", error="read_rejected")
-        assert peer.logins == before + 3
+        assert peer.logins == before
         request = frame("tools/call", name="list_tables", arguments=dict(connection=saved["id"]))
         for unknown in (None, "invalid", "00000000-0000-0000-0000-000000000000"):
             assert not rpc("mcp", bridge=unknown, request=request)["result"]["isError"]
@@ -421,7 +519,341 @@ def isolation():
         released(reused)
         released(distinct)
         call(a, saved, "list_tables", error="connection_locked")
-        print("MCP isolation: clients, databases, profiles, fresh rows, LRU, samples, single-use SQL, exit OK")
+        print("MCP isolation: clients, databases, profiles, fresh rows, LRU, samples, reset before reuse, exit OK")
+
+
+def standalone_reads():
+    """只有 serve 和两条 stdio 桥。没有打开的编辑器、桌面进程或预置数据库连接。"""
+    for version, command, identity in (
+            (b"8.4.0", 0x1F, "normal"), (b"5.6.16-log", 0x11, "hidden"),
+            (b"5.5.5-10.11.18-MariaDB", 0x1F, "normal")):
+        with fixture(BIN) as (peer, rpc, saved, env, restart), bridge(BIN, env) as a, bridge(BIN, env) as b:
+            peer.metadata = reads = Reads()
+            peer.version, peer.identity_mode = version, identity
+            pid = saved["id"]
+            rpc("permission", id=pid, enabled=True)
+            assert not peer.logins
+
+            def query(client, **args):
+                data = call(client, saved, "run_query", sql="SELECT 42", timing=True, **args)
+                assert data["rows"] == [["42"]]
+                timing = data["timing"]
+                assert 0 <= timing["firstRowUs"] <= timing["driverUs"]
+                assert all(timing[k] >= 0 for k in ("setupUs", "dispatchUs", "pageUs"))
+                return timing["connection"]
+
+            assert query(a) == "fresh"
+            first = reads.streams[-1]
+            assert query(a, database="fixture") == "reset" and reads.streams[-1] is first
+            assert peer.resets[0] == (first, command) and peer.logins == 1
+            assert query(b) == "fresh" and reads.streams[-1] is not first
+            assert query(a) == "reset" and reads.streams[-1] is first
+            assert query(a, database="other_fixture") == "fresh"
+            other = reads.streams[-1]
+            assert other in peer.other_database and other is not first
+            assert query(a, database="other_fixture") == "reset" and reads.streams[-1] is other
+            call(a, saved, "list_tables")
+            assert query(a) == "reused" and reads.streams[-1] is first
+            assert len(reads.streams) == 8 and peer.logins == 3
+            restart()
+            released(first)
+            released(other)
+            call(a, saved, "run_query", sql="SELECT 42", error="connection_locked")
+            assert peer.logins == 3
+            rpc("unlock", id=pid, password="")
+            assert query(a) == "fresh" and peer.logins == 4
+    print("Standalone serve: no desktop tab, private stdio sessions, 5.6 proxy, 8.4, MariaDB, restart and unlock OK")
+
+
+def reset_failures():
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        peer.metadata = reads = Reads()
+        rpc("permission", id=saved["id"], enabled=True)
+        for mode in ("disconnect", "reset_error", "denied", "database", "server", "transaction"):
+            peer.reset_mode = mode
+            before = len(reads.streams)
+            data = call(client, saved, "run_query", sql="SELECT 42")
+            assert data["rows"] == [["42"]]
+            old = reads.streams[-1]
+            released(old)
+            peer.reset_mode = ""
+            logins = peer.logins
+            call(client, saved, "list_tables")
+            assert reads.streams[-1] is not old and peer.logins == logins + 1
+            assert len(reads.streams) == before + 2, mode
+        for mode in ("manual", "readonly_tx", "transaction", "denied", "disconnect"):
+            reads.mode = mode
+            before = len(reads.streams)
+            error = "read_failed" if mode in ("denied", "disconnect") else None
+            call(client, saved, "run_query", sql="SELECT 42", error=error)
+            old = reads.streams[-1]
+            released(old)
+            assert len(reads.streams) == before + 1 and all(s is not old for s, _ in peer.resets)
+    print("MySQL cleanup: no SQL replay on failed reset, session mismatch, manual commit or lost response")
+
+
+def reset_boundaries():
+    for operation in ("rotate", "revoke", "stop", "async_stop", "limit", "timeout"):
+        with fixture(BIN) as (peer, rpc, saved, env, restart), bridge(BIN, env) as client:
+            peer.metadata = reads = Reads()
+            rpc("permission", id=saved["id"], enabled=True)
+            peer.reset_mode = "hold_error"
+            try:
+                if operation == "async_stop":
+                    token = call(client, saved, "start_query", sql="SELECT 42")["task"]
+                    assert peer.reset_waiting.wait(3)
+                    assert call(client, saved, "get_query", task=token)["done"]
+                else:
+                    assert call(client, saved, "run_query", sql="SELECT 42")["rows"] == [["42"]]
+                    assert peer.reset_waiting.wait(3)
+                old = reads.streams[-1]
+                start = time.monotonic()
+                if operation in ("stop", "async_stop"):
+                    restart()
+                elif operation == "rotate":
+                    rpc("unlock", id=saved["id"], password="temporary-new")
+                elif operation == "revoke":
+                    rpc("permission", id=saved["id"], enabled=False)
+                elif operation == "limit":
+                    # With both cleanups blocked, other reads and settings must remain responsive.
+                    peer.reset_waiting.clear()
+                    call(client, saved, "run_query", sql="SELECT 42", database="other_fixture")
+                    assert peer.reset_waiting.wait(2)
+                    for i in range(3):
+                        call(client, saved, "run_query", sql="SELECT 42", database=f"fixture_{i}")
+                        released(reads.streams[-1])
+                    assert len(peer.resets) == 2
+                    rpc("schemaTrim")
+                else:
+                    rpc("ping")
+                    peer.reset_mode = ""
+                    call(client, saved, "list_tables")
+                    assert reads.streams[-1] is not old and peer.logins == 2
+                assert time.monotonic() - start < (5 if operation == "timeout" else 2)
+            finally:
+                peer.reset_resume.set()
+            released(old)
+            assert all(cmd == 0x1F for _,cmd in peer.resets), operation
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        peer.version = b"unidentified-proxy"
+        peer.metadata = reads = Reads()
+        rpc("permission", id=saved["id"], enabled=True)
+        for _ in range(2):
+            assert call(client, saved, "run_query", sql="SELECT 42")["rows"] == [["42"]]
+            released(reads.streams[-1])
+        assert not peer.resets and peer.logins == 2
+    print("MCP cleanup: no authentication fallback, bounded cleanup, unrecognized version and exit OK")
+
+
+def owner_exit_during_reset():
+    reader, writer = socket.socketpair()
+    with (reader, writer, fixture(BIN, owner=reader) as (peer, rpc, saved, env, _),
+          bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool):
+        peer.metadata = reads = Reads()
+        rpc("permission", id=saved["id"], enabled=True)
+        peer.reset_mode = "hold_error"
+        try:
+            call(client, saved, "run_query", sql="SELECT 42")
+            assert peer.reset_waiting.wait(3)
+            pending = pool.submit(call, client, saved, "run_query", sql="SELECT 42", error="interrupted")
+            wait_for_checkout(rpc)
+            writer.close()
+            pending.result(timeout=2)
+        finally:
+            peer.reset_resume.set()
+        assert len(reads.streams) == peer.logins == 1
+    print("Desktop owner EOF during reset: waiting read neither logged in again nor executed SQL")
+
+
+def wait_for_checkout(rpc):
+    deadline = time.monotonic() + 3
+    while not any(not t["done"] for t in rpc("activity")):
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+
+
+def adaptive_reads(idle=False):
+    """Force two real checkout waits, then control the spare login independently."""
+    for operation in ("ready", "denied", "rotate", "revoke", "trim", "other", "closed",
+                      "database", "transaction", "login"):
+        with (fixture(BIN) as (peer, rpc, saved, env, _), socket.socket(socket.AF_UNIX) as opening,
+              bridge(BIN, env) as b, ThreadPoolExecutor(1) as pool):
+            pid = saved["id"]
+            rpc("permission", id=pid, enabled=True)
+            peer.version, peer.identity_mode = b"5.6.16-log", "hidden"
+            bridge_id = str(uuid4())
+            reads = Reads()
+            peer.spare_resume.clear()
+            spare = peer.spares
+            login = []
+            authenticating = threading.Event()
+
+            def hold_login(stream):
+                login.append(stream)
+                authenticating.set()
+                assert peer.spare_resume.wait(5)
+
+            def observe(stream, sql, readonly):
+                if sql == b"SELECT 42" and peer.reset_mode == "hold":
+                    peer.reset_waiting.clear()
+                    peer.reset_resume.clear()
+                return reads(stream, sql, readonly)
+
+            def a(request):
+                return rpc("mcp", bridge=bridge_id, request=request)
+
+            def triggering_read(request):
+                # The one-shot worker writes the reply before preparation and closes
+                # this socket only after publishing or discarding the spare.
+                opening.settimeout(4)
+                opening.connect(str(Path(env["SQLPIER_HOME"], "pier.sock")))
+                opening.sendall(json.dumps(dict(op="mcp", bridge=bridge_id, request=request)).encode() + b"\n")
+                with opening.makefile("rb") as stream:
+                    reply = json.loads(stream.readline())
+                assert reply["ok"], reply.get("error")
+                return reply["data"]
+
+            def query(via=a):
+                data = call(via, saved, "run_query", sql="SELECT 42", timing=True)
+                assert data["rows"] == [["42"]]
+                t = data["timing"]
+                assert t["poolWaitUs"] + t["connectUs"] <= t["setupUs"]
+                return t
+
+            peer.metadata = observe
+            peer.reset_mode = "hold"
+            try:
+                cold = query()
+                assert cold["connectionState"] == "fresh" and cold["connectUs"] > 0
+                assert cold["poolWaitUs"] == cold["resetUs"] == cold["restoreUs"] == 0
+                primary = reads.streams[0]
+                for via in (a, triggering_read):
+                    assert peer.reset_waiting.wait(3) and peer.logins == 1
+                    pending = pool.submit(query, via)
+                    wait_for_checkout(rpc)
+                    time.sleep(.01)  # Deliberately hold restoration beyond the scheduler noise floor.
+                    peer.reset_resume.set()
+                    waited = pending.result(timeout=3)
+                    assert waited["connectionState"] == "resetWait" and waited["connection"] == "reset"
+                    assert waited["poolWaitUs"] > 0 and waited["connectUs"] == 0
+                    assert waited["resetUs"] > 0 and waited["restoreUs"] > 0
+                assert peer.reset_waiting.wait(3) and reads.streams == [primary] * 3
+                peer.deny = operation == "denied"
+                if operation == "login":
+                    peer.login_hook = hold_login
+                peer.reset_mode = ""
+                peer.reset_resume.set()
+                if operation == "login":
+                    assert authenticating.wait(3)
+                    rpc("permission", id=pid, enabled=False)
+                    peer.spare_resume.set()
+                    released(login[0])
+                    assert not spare and len(reads.streams) == 3
+                    continue
+                if operation == "denied":
+                    deadline = time.monotonic() + 3
+                    while len(peer.default_database) < 2:
+                        assert time.monotonic() < deadline
+                        time.sleep(.01)
+                    assert query()["connectionState"] == "resetReady"
+                    assert reads.streams == [primary] * 4 and peer.logins == 1
+                    continue
+                assert peer.spare_waiting.wait(3) and peer.logins == 2
+                if operation in ("database", "transaction"):
+                    peer.spare_mode = operation
+                    peer.spare_resume.set()
+                    released(spare[0])
+                    assert query()["connectionState"] == "resetReady" and reads.streams == [primary] * 4
+                    continue
+                if operation in ("ready", "closed"):
+                    # The original socket is already clean while the new login is blocked.
+                    peer.reset_mode = "hold"
+                    ready = query()
+                    assert ready["connectionState"] == "resetReady" and ready["poolWaitUs"] == 0
+                    assert ready["resetUs"] > 0 and ready["restoreUs"] > 0
+                    assert peer.reset_waiting.wait(3) and reads.streams[-1] is primary
+                    peer.spare_resume.set()
+                    assert opening.recv(1) == b""
+                    # Keep the primary blocked. Only the independent, clean spare may run this read.
+                    peer.reset_mode = ""
+                    if operation == "closed":
+                        call(a, saved, "list_tables")
+                        assert reads.streams[-1] is spare[0]
+                        spare[0].shutdown(socket.SHUT_RDWR)
+                        released(spare[0])
+                        peer.deny = True
+                        peer.reset_resume.set()
+                        assert query()["connection"] == "reset" and reads.streams[-1] is primary
+                        assert len(peer.default_database) == 2
+                        continue
+                    warm = pool.submit(query).result(timeout=2)
+                    assert warm["connectionState"] == "ready" and warm["connection"] == "reused"
+                    assert warm["poolWaitUs"] == warm["connectUs"] == warm["resetUs"] == 0
+                    assert reads.streams == [primary] * 4 + spare and peer.logins == 2
+                    if idle:
+                        peer.reset_resume.set()
+                        for _ in range(3):
+                            time.sleep(16)
+                            call(a, saved, "list_tables")
+                            assert reads.streams[-1] is spare[0] and primary.fileno() != -1
+                        released(primary, 17)
+                        call(a, saved, "list_tables")
+                        assert reads.streams[-1] is spare[0] and peer.logins == 2
+                        print("MCP cooling: one of two sockets expired, the other stayed ready")
+                    rpc("permission", id=pid, enabled=False)
+                elif operation == "other":
+                    call(b, saved, "list_tables")
+                    assert reads.streams[-1] not in [primary, *spare]
+                    call(a, saved, "list_tables")
+                    assert reads.streams[-1] is primary and peer.logins == 3
+                elif operation == "rotate":
+                    rpc("unlock", id=pid, password="temporary-replacement")
+                    rpc("unlock", id=pid, password="")
+                elif operation == "revoke":
+                    rpc("permission", id=pid, enabled=False)
+                    rpc("permission", id=pid, enabled=True, accessRevision=2)
+                else:
+                    rpc("schemaTrim")
+            finally:
+                peer.spare_resume.set()
+                peer.reset_resume.set()
+            released(spare[0])
+            if operation != "other":
+                released(primary)
+            if operation in ("revoke", "rotate", "trim"):
+                assert query()["connectionState"] == "fresh" and peer.logins == 3
+                assert len(reads.streams) == 4 and reads.streams[-1] not in [primary, *spare]
+    print("Adaptive MCP: clean-first, no user SQL on standby, denied login, eviction, rotation, revoke and trim OK")
+
+
+def reset_in_flight():
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool:
+        pid = saved["id"]
+        rpc("permission", id=pid, enabled=True)
+        peer.metadata = reads = Reads()
+        for operation in ("rotate", "revoke"):
+            peer.reset_mode = "hold"
+            peer.reset_waiting.clear()
+            peer.reset_resume.clear()
+            before = len(reads.streams)
+            try:
+                assert call(client, saved, "run_query", sql="SELECT 42")["rows"] == [["42"]]
+                assert peer.reset_waiting.wait(3)
+                logins = peer.logins
+                pending = pool.submit(call, client, saved, "run_query", sql="SELECT 42",
+                                      error="connection_locked" if operation == "rotate" else "not_shared")
+                wait_for_checkout(rpc)
+                if operation == "rotate":
+                    rpc("unlock", id=pid, password="fixture-replacement")
+                else:
+                    rpc("permission", id=pid, enabled=False)
+                    rpc("permission", id=pid, enabled=True, accessRevision=2)
+            finally:
+                peer.reset_resume.set()
+            pending.result(timeout=5)
+            released(reads.streams[-1])
+            assert len(reads.streams) == before + 1 and peer.logins == logins
+        print("MCP reset: response before cleanup, credential rotation and revoke/regrant during checkout OK")
 
 
 def failures():
@@ -430,7 +862,8 @@ def failures():
         rpc("permission", id=saved["id"], enabled=True)
         for mode, error in [("disconnect", "read_failed"), ("denied", "read_failed"),
                             ("transaction", None), ("readonly_tx", None), ("manual", None),
-                            ("large", "result_too_large"), ("too_many", "result_too_large")]:
+                            ("large", "result_too_large"), ("packet", "result_too_large"),
+                            ("too_many", "result_too_large")]:
             call(client, saved, "list_tables")
             before = reads.streams[-1]
             count = len(reads.streams)
@@ -460,6 +893,396 @@ def failures():
         assert reads.streams[-1] is not old and len(reads.streams) == count + 1
         assert "SELECT" not in str(rpc("audit")) and "orders" not in str(rpc("audit"))
         print("MCP failures: disconnect, no replay, denial, transaction flags, result limits, identity OK")
+
+
+def process_read_boundaries():
+    """进程授权只开放固定报表，不能通过自定义查询、采样或导出读取原始进程行。"""
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        pid = saved["id"]
+        rpc("permission", id=pid, enabled=True)
+        sent = []
+
+        def handle(stream, sql, readonly):
+            if sql.startswith((b"SELECT `ID` FROM `PROCESSLIST`", b"SELECT `ID` FROM `threads`")):
+                assert readonly
+                sent.append(sql)
+                result(stream, [b"1"])
+                return True
+            return False
+
+        peer.metadata = handle
+        raw = "SELECT `ID` FROM `InFoRmAtIoN_ScHeMa` /* source */ . `ProcessList`"
+        for enabled in (False, True):
+            rpc("mcpOperations", **operations(pid, via=rpc, processList=enabled, exportResults=True))
+            before = peer.logins
+            for tool in ("run_query", "start_query", "explain_query", "export_results"):
+                denied = call(client, saved, tool, sql=raw, error="operation_denied")
+                assert "process_list" in denied["hint"] and raw not in str(denied)
+                for source in ("`threads`", ".`threads`", "user_variables_by_thread"):
+                    call(client, saved, tool, sql="SELECT * FROM " + source, database="performance_schema",
+                         error="operation_denied")
+            for schema, table in [("information_schema", "PROCESSLIST"), ("performance_schema", "threads"),
+                                  ("sys", "session"), ("sys", "x$processlist"), ("information_schema", "innodb_trx"),
+                                  ("performance_schema", "events_statements_current")]:
+                call(client, saved, "sample_table", database=schema, table=table, columns=["ID"],
+                     error="operation_denied")
+                call(client, saved, "count_rows", database=schema, table=table, error="operation_denied")
+            assert peer.logins == before and not (Path(env["SQLPIER_HOME"]) / "Exports").exists()
+        for table in ("PROCESSLIST", "threads"):
+            assert call(client, saved, "sample_table", table=table, columns=["ID"])["rows"] == [["1"]]
+        assert len(sent) == 2
+        rpc("permissionsScoped", scope="sample", targets=[target(pid, via=rpc)])
+        call(client, saved, "sample_table", database="information_schema", table="PROCESSLIST",
+             columns=["ID"], error="operation_denied")
+        assert len(sent) == 2
+        print("MCP 进程数据：直接读取在建连前拒绝，同名业务表可采样")
+
+
+def export_in_flight():
+    """目录和授权都可能在读取期间改变。无论失败在哪一步，都不能发布或重放。"""
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool:
+        pid = saved["id"]
+        rpc("permission", id=pid, enabled=True)
+        rpc("mcpOperations", **operations(pid, via=rpc, exportResults=True))
+        peer.metadata = reads = Reads()
+        root = Path(env["SQLPIER_HOME"]) / "Exports"
+        moved = root.with_name("previous")
+        sql = "/*route=fixture*/ SELECT 42"
+        for change in ("rename", "mode", "revoke"):
+            args = dict(sql=sql, path="result.json")
+            plan = call(client, saved, "export_results", **args)
+            args["confirmation"] = plan["confirmation"]
+            reads.hold()
+            error = "not_shared" if change == "revoke" else "operation_failed"
+            pending = pool.submit(call, client, saved, "export_results", error=error, **args)
+            try:
+                assert reads.started.wait(4)
+                if change == "rename":
+                    root.rename(moved)
+                    root.mkdir(mode=0o700)
+                elif change == "mode":
+                    root.chmod(0o755)
+                else:
+                    rpc("mcpOperations", **operations(pid, via=rpc, exportResults=False))
+            finally:
+                reads.resume.set()
+            pending.result(timeout=6)
+            assert not any(root.iterdir()) and not any(moved.iterdir())
+            root.chmod(0o700)
+            if change != "revoke":
+                call(client, saved, "export_results", error="confirmation_invalid", **args)
+        assert reads.queries == [sql.encode()] * 3
+        print("MCP export: directory changes and revocation stop publication without replay")
+
+
+def admin_and_objects(idle=False):
+    """仅连接回环模拟器。比对实际命令，不操作本机或远程数据库。"""
+    with fixture(BIN) as (peer, rpc, original, env, restart), bridge(BIN, env) as a, bridge(BIN, env) as b:
+        saved = rpc("save", profile={**original, "readonly": False, "databases": ["fixture", "other_fixture"]},
+                    password="")
+        pid = saved["id"]
+        mode = ""
+        markers: dict[socket.socket, bytes] = {}
+        checks = []
+        stops = []
+        entered, resume = threading.Event(), threading.Event()
+
+        def handle(stream, sql, readonly):
+            if sql.startswith(b"SELECT VERSION(), @@version_comment"):
+                assert readonly
+                result(stream, [b"8.4", b"fixture", b"utf8mb4", b"fixture_ci", b"151", b"0"])
+            elif sql.startswith(b"SELECT ID, USER, DB, COMMAND, TIME, STATE"):
+                assert readonly and b"INFO," not in sql and b"HOST" not in sql
+                assert sql.endswith(b"ORDER BY ID LIMIT 2 OFFSET 0")
+                rows(stream, 6, [(b"52", b"viewer", b"test", b"Query", b"2", b"running"),
+                                 (b"53", b"reader", b"test", b"Sleep", b"1", b"idle")])
+            elif sql.startswith(b"SET @sqlpier_mcp_control="):
+                assert readonly and stream not in markers
+                value = sql.partition(b"=")[2]
+                assert len(value) == 34 and value[:1] == value[-1:] == b"'"
+                assert all(c in b"0123456789abcdef" for c in value[1:-1])
+                assert value[1:-1] not in markers.values()
+                markers[stream] = value[1:-1]
+                packet(stream, 1, b"\0\0\0\x02\0\0\0")
+            elif sql.startswith(b"SELECT t.THREAD_ID,s.EVENT_ID"):
+                assert readonly and b"s.END_EVENT_ID IS NULL" in sql and b"SQL_TEXT" not in sql
+                assert b"@sqlpier_mcp_control,@@hostname,@@port,@@server_id" in sql
+                assert stream in markers and b"p.ID=52" in sql
+                assert b"FROM information_schema.PROCESSLIST p" in sql and b"t.PROCESSLIST_ID=p.ID" in sql
+                checks.append(stream)
+                if mode == "waiting":
+                    entered.set()
+                    assert resume.wait(5)
+                if mode == "invisible":
+                    rows(stream, 8, [])
+                else:
+                    marker = {"missing": None, "switched": b"0" * 32}.get(mode, markers[stream])
+                    result(stream, [b"224", b"189" if mode == "changed" else b"188", b"viewer", b"test",
+                                    marker, peer.host, str(peer.server_address[1]).encode(), b"1"])
+            elif sql.startswith(b"KILL"):
+                assert sql == b"KILL QUERY 52" and readonly
+                assert checks[-2:] == [stream, stream] and checks.count(stream) == 2
+                stops.append(sql)
+                if mode == "lost":
+                    stream.shutdown(socket.SHUT_RDWR)
+                else:
+                    packet(stream, 1, b"\0\0\0\x02\0\0\0")
+            elif sql.startswith(b"SHOW CREATE "):
+                assert readonly and sql.endswith(b"`fixture`.`item``name`")
+                kind = sql.split()[2]
+                column = {b"VIEW": 1, b"TRIGGER": 2, b"FUNCTION": 2, b"PROCEDURE": 2, b"EVENT": 3}[kind]
+                result(stream, [b"fixture"] * column + [None if mode == "hidden" else b"CREATE " + kind])
+            elif sql.startswith(b"SELECT COUNT(*) AS row_count"):
+                assert readonly and sql.endswith(b"FROM `item``name`")
+                result(stream, [b"34"])
+            elif sql.startswith((b"SELECT TABLE_NAME FROM information_schema.VIEWS", b"SELECT TRIGGER_NAME,",
+                                 b"SELECT ROUTINE_NAME,", b"SELECT TABLE_NAME,TABLE_ROWS")):
+                assert readonly and b"=DATABASE()" in sql and sql.endswith(b"LIMIT 101 OFFSET 0")
+                if b"ROUTINES" in sql:
+                    assert b"ROUTINE_TYPE='PROCEDURE'" in sql or b"ROUTINE_TYPE='FUNCTION'" in sql
+                result(stream, [b"item"])
+            else:
+                return False
+            return True
+
+        peer.metadata = handle
+        rpc("permission", id=original["id"], enabled=True)
+        rpc("mcpOperations", reject=True, **operations(original["id"], via=rpc, processList=True, killQuery=True))
+        rpc("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(pid, via=rpc)])
+        call(a, saved, "process_list", error="operation_denied")
+        call(a, saved, "kill_query", process_id=52, error="operation_denied")
+        call(a, saved, "export_results", sql="SELECT 1", error="operation_denied")
+        assert peer.logins == 0
+        assert call(a, saved, "server_info")["rows"][0][0] == "8.4"
+        assert call(a, saved, "get_query_history")["queries"][0]["count"] == 1
+        assert peer.default_database == [False]
+        current = next(p for p in rpc("list", connectionWritePermissions=True) if p["id"] == pid)
+        assert current["databases"] == ["fixture", "other_fixture"]
+        for tool in ("list_views", "list_procedures", "list_functions", "list_triggers", "table_sizes"):
+            assert call(a, saved, tool)["rows"] == [["item"]]
+        obj = "item`name"
+        assert call(a, saved, "count_rows", table=obj)["rows"] == [["34"]]
+        for kind in ("procedure", "function", "trigger", "view", "event"):
+            data = call(a, saved, "get_routine_definition", name=obj, type=kind)
+            assert data["rows"][0][-1] == "CREATE " + kind.upper()
+        mode = "hidden"
+        call(a, saved, "get_routine_definition", name=obj, type="procedure", error="definition_unavailable")
+        failed = call(a, saved, "get_query_history")["queries"][0]
+        assert failed["action"] == "get_routine_definition" and failed["done"] and failed["error"]
+        assert failed["count"] == 0
+        mode = ""
+        rpc("mcpOperations", reject=True, **operations(pid, via=rpc, killQuery=True))
+        rpc("mcpOperations", **operations(pid, via=rpc, processList=True))
+        page = call(a, saved, "process_list", limit=1)
+        assert page["columns"] == ["ID", "USER", "DB", "COMMAND", "TIME", "STATE"]
+        assert page["count"] == page["nextOffset"] == 1 and page["hasMore"] and page["rows"][0][0] == "52"
+        shown = call(a, saved, "get_query_history")["queries"][0]
+        assert shown["action"] == "process_list" and shown["count"] == 1 and not shown["error"]
+        call(a, saved, "kill_query", process_id=52, error="operation_denied")
+        rpc("mcpOperations", **operations(pid, via=rpc, killQuery=True))
+        restart()
+        call(a, saved, "kill_query", process_id=52, error="connection_locked")
+        rpc("unlock", id=pid, password="")
+        for bad in (0, -1, True, 2**32, "52; KILL 1"):
+            call(a, saved, "kill_query", process_id=bad, error="invalid_arguments")
+        call(a, saved, "kill_query", process_id=99, error="operation_failed")
+
+        def preview() -> dict:
+            info = call(a, saved, "kill_query", process_id=52)
+            assert info["preview"] and info["user"] == "viewer" and info["expiresIn"] == 60
+            assert info["database"] == "test" and info["process_id"] == 52
+            assert markers[checks[-1]].decode() not in str(info)
+            return dict(process_id=52, confirmation=info["confirmation"])
+
+        # 模拟服务端重启：新连接仍会返回完全相同的主机、线程、用户、库和事件编号。
+        pending = preview()
+        control = checks[-1]
+        control.shutdown(socket.SHUT_RDWR)
+        released(control)
+        before = peer.logins
+        call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+        assert peer.logins == before and not stops
+        for failure in ("changed", "missing", "switched", "invisible"):
+            pending = preview()
+            control = checks[-1]
+            before = peer.logins
+            call(b, saved, "kill_query", **pending, error="confirmation_invalid")
+            mode = failure
+            call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+            mode = ""
+            call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+            assert checks[-2:] == [control, control] and peer.logins == before and not stops
+            released(control)
+        mode = "invisible"
+        call(a, saved, "kill_query", process_id=52, error="operation_failed")
+        mode = ""
+        pending = preview()
+        peer.host = b"replacement"
+        call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+        peer.identity_mode = "null"
+        call(a, saved, "kill_query", process_id=52, error="operation_failed")
+        peer.identity_mode = "normal"
+        assert not stops
+        for failure in ("", "lost"):
+            pending = preview()
+            control = checks[-1]
+            before = peer.logins
+            mode = failure
+            if failure:
+                call(a, saved, "kill_query", **pending, error="operation_outcome_unknown")
+            else:
+                assert call(a, saved, "kill_query", **pending)["stopRequested"]
+            call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+            assert peer.logins == before
+            released(control)
+            mode = ""
+
+        pending = preview()
+        control = checks[-1]
+        rpc("unlock", id=pid, password="fixture-only")
+        released(control)
+        rpc("unlock", id=pid, password="")
+        call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+        pending = preview()
+        control = checks[-1]
+        for _ in range(31):
+            preview()
+        assert control.fileno() != -1
+        preview()
+        released(control)
+        call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+        assert rpc("schemaTrim")
+        for stream in checks[-32:]:
+            released(stream)
+        if idle:
+            pending = preview()
+            start = time.monotonic()
+            released(checks[-1], 65)
+            elapsed = time.monotonic() - start
+            assert 59 <= elapsed < 65
+            call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+            print(f"MCP 终止预览：空闲 {elapsed:.2f}s 释放控制连接")
+
+        abandoned = preview()
+        unused = checks[-1]
+        pending = preview()
+        before = peer.logins
+        mode = "waiting"
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(call, a, saved, "kill_query", **pending, error="not_shared")
+            try:
+                assert entered.wait(4)
+                rpc("mcpOperations", **operations(pid, via=rpc, killQuery=False))
+            finally:
+                resume.set()
+            future.result(timeout=6)
+        released(unused)
+        released(checks[-1])
+        assert peer.logins == before and not peer.killed.is_set()
+        assert stops == [b"KILL QUERY 52"] * 2
+        mode = ""
+        rpc("mcpOperations", **operations(pid, via=rpc, killQuery=True))
+        call(a, saved, "kill_query", **abandoned, error="confirmation_invalid")
+        history = rpc("audit")
+        assert any(entry["action"] == "preview_kill_query" and entry["ok"] for entry in history)
+        assert sum(entry["action"] == "kill_query" and entry["ok"] for entry in history) == 1
+        audit = str(history)
+        assert pending["confirmation"] not in audit and "viewer" not in audit and "KILL QUERY" not in audit
+        assert all(value.decode() not in audit for value in markers.values())
+        pending = preview()
+        control = checks[-1]
+        restart()
+        released(control)
+        rpc("unlock", id=pid, password="")
+        call(a, saved, "kill_query", **pending, error="confirmation_invalid")
+        assert stops == [b"KILL QUERY 52"] * 2
+        print("MCP 回环验证：多库收藏、独立授权、原会话复核、预览回收、撤权与断连不重放通过")
+
+
+def prepared_analytics():
+    """Exercise the real binary protocol, including midnight and fractional precision."""
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        value = "probe'\\?;--!"
+        sql = "SELECT FROM_UNIXTIME(0), CAST('2001-02-03' AS DATE), ? /* ? */"
+        fields = [COL[:-6] + bytes((kind, 0, 0, digits, 0, 0)) for kind, digits in [(12, 3), (10, 0)]] + [COL]
+        requests = []
+
+        def prepare(stream, req, readonly):
+            assert readonly
+            if req[0] == 0x19:
+                return
+            requests.append(req[0])
+            if req[0] == 0x16:
+                assert req[1:] == sql.encode()
+                packet(stream, 1, struct.pack("<BIHHBH", 0, 7, len(fields), 1, 0, 0))
+                for i, field in enumerate([COL, EOF, *fields, EOF], 2):
+                    packet(stream, i, field)
+                return
+            assert req[0] == 0x17 and req[14:] == bytes([len(value)]) + value.encode()
+            midnight = struct.pack("<BHBB", 4, 2001, 2, 3)
+            row = b"\0\0" + midnight * 2 + b"\x02ok"
+            for i, part in enumerate([b"\x03", *fields, EOF, row, EOF], 1):
+                packet(stream, i, part)
+
+        peer.metadata = Reads()
+        peer.prepared = prepare
+        rpc("permission", id=saved["id"], enabled=True)
+        data = call(client, saved, "run_query", sql=sql, params=[value])
+        assert data["rows"] == [["2001-02-03 00:00:00.000", "2001-02-03", "ok"]], data
+        assert call(client, saved, "run_query", sql=sql, params=[value])["rows"] == data["rows"]
+        call(client, saved, "list_tables")
+        assert peer.logins == 1 and len(peer.resets) == 2
+        assert requests == [0x16, 0x17] * 2 and value not in str(rpc("audit"))
+        print("MCP MySQL: bound value sent separately, dates and fractional midnight preserved")
+
+
+def hidden_address():
+    """A private authenticated socket can stay warm, a second session cannot infer its peer."""
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as a, bridge(BIN, env) as b:
+        reads = Reads()
+        setup = []
+
+        def handle(stream, sql, readonly):
+            if sql == b"SELECT @@hostname, @@port, @@server_id":
+                result(stream, [None, None, b"1"])
+                return True
+            if sql in (b"SELECT @@max_allowed_packet", b"SET SESSION TRANSACTION READ ONLY"):
+                setup.append(sql)
+            return reads(stream, sql, readonly)
+
+        peer.metadata = handle
+        rpc("permission", id=saved["id"], enabled=True)
+        call(a, saved, "list_tables")
+        initial = reads.streams[-1]
+        reads.table = b"changed"
+        assert call(a, saved, "list_tables")["rows"][0][0] == "changed"
+        call(a, saved, "describe_table", table="orders")
+        assert reads.streams == [initial] * 3 and peer.logins == 1
+        assert setup == [b"SET SESSION TRANSACTION READ ONLY"]
+        call(b, saved, "list_tables")
+        second = reads.streams[-1]
+        assert second is not initial
+        call(a, saved, "list_tables")
+        assert reads.streams[-1] is initial
+        reads.hold()
+        token = call(a, saved, "start_query", sql="SELECT 42")["task"]
+        try:
+            assert reads.started.wait(3)
+            active = reads.streams[-1]
+            assert active is initial and active is not second
+            before = peer.logins
+            call(b, saved, "cancel_query", task=token, error="unknown_task")
+            call(a, saved, "cancel_query", task=token, error="read_failed")
+            call(a, saved, "get_query", task=token, error="interrupted")
+            assert peer.logins == before and not peer.killed.is_set()
+        finally:
+            reads.resume.set()
+        released(active)
+        rpc("permission", id=saved["id"], enabled=False)
+        released(initial)
+        released(second)
+        call(a, saved, "list_tables", error="not_shared")
+        print("MCP proxy: private sockets, no cached rows, no remote kill, revoked sessions closed")
 
 
 def invalidate():
@@ -679,11 +1502,16 @@ def idle_expiry():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--compare-reads", metavar="PREVIOUS_SQLPIER",
+                        help="compare a trusted previous local helper with SQLPIER_BIN using isolated fixtures")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--timeout", action="store_true")
     parser.add_argument("--idle", action="store_true")
     options = parser.parse_args()
+    if options.compare_reads:
+        compare_reads(options.compare_reads)
+        raise SystemExit(0)
     if options.bench or options.legacy:
         benchmark(options.legacy)
     if not options.legacy:
@@ -692,7 +1520,18 @@ if __name__ == "__main__":
         query_hints()
         path_boundaries()
         isolation()
+        standalone_reads()
+        reset_failures()
+        reset_boundaries()
+        owner_exit_during_reset()
+        adaptive_reads(options.idle)
+        reset_in_flight()
         failures()
+        prepared_analytics()
+        process_read_boundaries()
+        export_in_flight()
+        admin_and_objects(options.idle)
+        hidden_address()
         invalidate()
         rotate_during_login()
         in_flight(options.timeout)

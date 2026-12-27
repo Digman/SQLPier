@@ -309,7 +309,7 @@
         precondition(status.num("sharedCount") == 0)
         let remaining = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
         precondition(remaining.shared == 0 && remaining.ready == 0)
-        print("QA: bundled stdio preflight found 19 tools and confirmed revocation")
+        print("QA: bundled stdio preflight found 31 tools and confirmed revocation")
         failedReadback()
         for id in [one, two, three] {
           _ = try! RPC.call(["op": "remove", "id": id, "revision": 0])
@@ -476,7 +476,27 @@
         let status = try! RPC.call(["op": "status"]) as! Object
         precondition(status.num("sharedCount") == 2 && status.num("lockedSharedCount") == 1)
         let service = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
-        precondition(service.tools == 19 && service.shared == 2 && service.ready == 1)
+        precondition(service.tools == 31 && service.shared == 2 && service.ready == 1)
+        pane.toggle(1)
+        precondition(pane.operations.isEnabled)
+        RunLoop.main.perform(inModes: [.modalPanel]) {
+          guard let panel = NSApp.modalWindow, let root = panel.contentView?.superview else { exit(171) }
+          let buttons = mcpViews(root).compactMap { $0 as? NSButton }
+          let show = buttons.first { $0.title == L("access.processList") }!
+          let stop = buttons.first { $0.title == L("access.killQuery") }!
+          let save = buttons.first { $0.title == L("access.saveOperations") }!
+          precondition(!save.isEnabled && !stop.isEnabled && show.state == .off)
+          show.performClick(nil)
+          precondition(save.isEnabled && stop.isEnabled)
+          stop.performClick(nil)
+          self.snapshot(root, "mcp-operations", folder)
+          show.performClick(nil)
+          precondition(stop.state == .off && !stop.isEnabled && !save.isEnabled)
+          NSApp.stopModal(withCode: .cancel)
+        }
+        pane.operations.performClick(nil)
+        precondition(!pane.busy)
+        pane.list.deselectAll(nil)
         precondition(
           StatusMenu.serviceTitle(status).contains(L("access.summary", ["on": "2", "locked": "1"])))
         pane.filter.selectItem(at: 3)
@@ -534,7 +554,7 @@
         precondition(status.num("sharedCount") == 0)
         let remaining = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
         precondition(remaining.shared == 0 && remaining.ready == 0)
-        print("QA: bundled stdio preflight found 19 tools and confirmed revocation")
+        print("QA: bundled stdio preflight found 31 tools and confirmed revocation")
         next {
           precondition(pane.selected.isEmpty && !pane.busy)
           next(mixed)

@@ -151,17 +151,12 @@ impl Watcher {
             .due
             .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1)
             .unwrap_or(idle);
-        let timeout = state
-            .metadata
-            .lock()
-            .unwrap()
-            .remaining()
-            .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
-        let timeout = state
-            .mcp_pool
-            .lock()
-            .unwrap()
-            .remaining()
+        let metadata = state.metadata.lock().unwrap().remaining();
+        let queries = state.mcp_pool.lock().unwrap().remaining();
+        let timeout = [metadata, queries, state.preview_wait()]
+            .into_iter()
+            .flatten()
+            .min()
             .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
         let n = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
         if n < 0 {

@@ -36,6 +36,7 @@ final class QueryOriginTests: XCTestCase {
       XCTAssertFalse(source.mayChangeSession(input, readOnly: false, lite: false), input)
     }
     for input in [
+      "SELECT 1 /*!80000 FOR UPDATE */", "/*m! UPDATE t SET a=1 */ SELECT 1",
       "BEGIN", "COMMIT;", "ROLLBACK", "INSERT INTO t VALUES (6)", "SET @x=1",
       "SELECT 1; -- note\nDELETE FROM t", "EXPLAIN ANALYZE UPDATE t SET a=1",
       "WITH c AS (SELECT REPLACE('a','a','b')) REPLACE INTO t SELECT * FROM c",

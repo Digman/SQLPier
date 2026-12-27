@@ -71,7 +71,7 @@ def send(stream, n, payload):
     stream.sendall(len(payload).to_bytes(3, "little") + bytes([n]) + payload)
 
 
-def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2):
+def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, seq=1):
     def short(s):
         size = len(s)
         if size > 65535:
@@ -79,7 +79,6 @@ def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2):
         return (bytes([size]) if size < 251 else b"\xfc" + size.to_bytes(2, "little")) + s
 
     end = b"\xfe\0\0\x02\0"
-    seq = 1
     send(stream, seq, bytes([len(values)]))
     for i in range(len(values)):
         seq += 1

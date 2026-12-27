@@ -73,14 +73,15 @@ class Handler(socketserver.BaseRequestHandler):
         assert self.client_address[0] == "127.0.0.1"
         stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         stream.settimeout(75 if server.metadata else 10)
-        flags = 0x8820D
-        handshake = b"\x0a8.4.0-catalog\0" + struct.pack("<I", 99) + b"12345678\0"
+        flags = 0xB820D
+        handshake = b"\x0a" + server.version + b"\0" + struct.pack("<I", 99) + b"12345678\0"
         handshake += struct.pack("<HBHHB", flags & 0xffff, 45, 2, flags >> 16, 21)
         send(stream, 0, handshake + bytes(10) + b"abcdefgh1234\0mysql_native_password\0")
         sequence, packet = receive(stream)
         assert sequence == 1
+        has_database = bool(int.from_bytes(packet[:4], "little") & 8)
         if server.metadata:
-            server.default_database.append(bool(int.from_bytes(packet[:4], "little") & 8))
+            server.default_database.append(has_database)
             # 只识别预设测试库，不保存或打印登录包。
             if b"other_fixture\0" in packet:
                 server.other_database.add(stream)
@@ -88,15 +89,37 @@ class Handler(socketserver.BaseRequestHandler):
             send(stream, 2, b"\xff\x15\x04#28000Fixture login denied")
             return
         server.logins += 1
+        if server.login_hook:
+            server.login_hook(stream)
         if server.roundtrip:
             time.sleep(server.roundtrip)
         send(stream, 2, Peer.OK)
         readonly = prepared = False
+        initial = True
         while True:
             seq, request = receive(stream)
+            first, initial = initial, False
             if request == b"\x01":
                 return
             assert seq == 0
+            if request[0] in (0x1F, 0x11):
+                assert server.metadata and readonly
+                # COM_CHANGE_USER carries authentication data. Record only its command byte.
+                server.resets.append((stream, request[0]))
+                if server.roundtrip:
+                    time.sleep(server.roundtrip)
+                mode = server.reset_mode
+                if mode == "disconnect":
+                    return
+                if mode in ("reset_error", "hold_error"):
+                    if mode == "hold_error":
+                        server.reset_waiting.set()
+                        assert server.reset_resume.wait(7)
+                    send(stream, 1, b"\xff\x17\x04#HY000Reset unavailable")
+                    continue
+                readonly = prepared = False
+                send(stream, 1, Peer.OK)
+                continue
             if server.prepared and request[0] in (0x16, 0x17, 0x19):
                 server.prepared(stream, request, readonly)
                 continue
@@ -123,6 +146,36 @@ class Handler(socketserver.BaseRequestHandler):
                 sql = request[1:].strip().rstrip(b";")
                 if server.roundtrip:
                     time.sleep(server.roundtrip)
+                if sql == (b"SET NAMES utf8mb4; SET SESSION TRANSACTION READ ONLY; "
+                           b"SELECT DATABASE(), @@hostname, @@port, @@server_id"):
+                    assert not readonly
+                    if first:
+                        server.spares.append(stream)
+                        server.spare_waiting.set()
+                        assert server.spare_resume.wait(5)
+                        mode = server.spare_mode
+                    else:
+                        assert any(conn is stream for conn, _ in server.resets)
+                        server.setups.append(stream)
+                        mode = server.reset_mode
+                        if mode == "hold":
+                            server.reset_waiting.set()
+                            assert server.reset_resume.wait(5)
+                    more = b"\0\0\0\x0a\0\0\0"
+                    send(stream, 1, more)
+                    if mode == "denied":
+                        send(stream, 2, b"\xff\x76\x04#42000Fixture read-only mode denied")
+                        continue
+                    readonly = True
+                    send(stream, 2, more)
+                    db = b"other_fixture" if stream in server.other_database else b"fixture"
+                    host, port = server.host, str(server.server_address[1]).encode()
+                    if server.identity_mode == "hidden":
+                        host = port = None
+                    result(stream, [b"wrong" if mode == "database" else db if has_database else None,
+                                    host, port, b"2" if mode == "server" else b"1"],
+                           seq=3, status=3 if mode == "transaction" else 2)
+                    continue
                 if server.metadata and server.metadata(stream, sql, readonly):
                     continue
                 if sql == b"SELECT @@max_allowed_packet":
@@ -145,6 +198,8 @@ class Handler(socketserver.BaseRequestHandler):
                         fields: list[Optional[bytes]] = [server.host, port, b"1"]
                         if server.identity_mode == "null":
                             fields[0] = None
+                        elif server.identity_mode == "hidden":
+                            fields[:2] = [None, None]
                         elif server.identity_mode == "masked":
                             fields[2] = b"unavailable"
                         elif server.identity_mode == "invalid_port":
@@ -206,11 +261,20 @@ class CatalogPeer(socketserver.ThreadingTCPServer):
         self.delays: dict[int, float] = {}
         self.host = b"local"
         self.logins = 0
+        self.login_hook: Optional[Callable] = None
         self.metadata: Optional[Callable] = None
         self.prepared: Optional[Callable] = None
         self.default_database: list[bool] = []
         self.other_database: set[socket.socket] = set()
         self.roundtrip = 0.0
+        self.version = b"8.4.0-catalog"
+        self.resets, self.setups = [], []
+        self.spares: list[socket.socket] = []
+        self.spare_mode = ""
+        self.spare_waiting, self.spare_resume = threading.Event(), threading.Event()
+        self.spare_resume.set()
+        self.reset_mode = ""
+        self.reset_waiting, self.reset_resume = threading.Event(), threading.Event()
         self.identity_reads = 0
         self.identity_waiting, self.identity_resume = threading.Event(), threading.Event()
         self.identity_mode = "normal"

@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -20,8 +20,10 @@ mod metadata;
 mod prompts;
 mod tools;
 pub(crate) use compat::{capabilities, helper_info, route};
+pub(crate) use dispatch::read_problem;
+pub(crate) use metadata::Page;
 use tools::TOOLS;
-pub(crate) use tools::{Problem, valid_name};
+pub(crate) use tools::{Problem, Surface, valid_name};
 
 const REQUEST_BYTES: u64 = 8 << 20;
 const QUERY_ROWS: usize = 50_000;
@@ -46,7 +48,7 @@ fn sensitive(name: &str) -> bool {
     .any(|key| lower.contains(key))
 }
 
-fn mask(result: &mut Value) {
+pub(crate) fn mask(result: &mut Value) {
     // Redaction is advisory. Database grants define access even for aliased columns.
     let sensitive: Vec<usize> = result["columns"]
         .as_array()
@@ -71,13 +73,22 @@ fn mask(result: &mut Value) {
         }
     }
 }
+/// 预览既不发 KILL，也不落盘。任务与审计使用同一动作名称。
+pub(crate) fn action_name<'a>(name: &'a str, args: &Value) -> &'a str {
+    match name {
+        "kill_query" if args.get("confirmation").is_none() => "preview_kill_query",
+        "export_results" if args.get("confirmation").is_none() => "preview_export_results",
+        _ => name,
+    }
+}
+
 fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
 /// The bridge identity is assigned by the transport. Only registered
 /// tools may run. Client-supplied IDs cannot address the local management RPC.
-fn respond(s: &Arc<State>, r: &Value, client: Uuid, writes: bool) -> Value {
+fn respond(s: &Arc<State>, r: &Value, client: Uuid, surface: Surface) -> Value {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}});
@@ -89,12 +100,12 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid, writes: bool) -> Value {
         "initialize" => {
             let version = compat::negotiate(r["params"]["protocolVersion"].as_str());
             json!({"protocolVersion":version,"capabilities":{"tools":{},"prompts":{}},
-                "instructions":tools::instructions(writes),"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
-                "_meta":{(compat::META):capabilities(writes)}})
+                "instructions":tools::instructions(surface),"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
+                "_meta":{(compat::META):capabilities(surface)}})
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":tools::catalog(writes).schemas,"_meta":{(compat::META):capabilities(writes)}})
+            json!({"tools":tools::catalog(surface).schemas,"_meta":{(compat::META):capabilities(surface)}})
         }
         "prompts/list" => prompts::list(),
         "prompts/get" => match prompts::get(&r["params"]) {
@@ -109,15 +120,15 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid, writes: bool) -> Value {
             };
             let empty = json!({});
             let a = r["params"].get("arguments").unwrap_or(&empty);
-            if spec.name == "write_row" && !valid_id(id) {
+            if tools::side_effect(spec.name) && !valid_id(id) {
                 return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"A request ID is required."}});
             }
-            let res = dispatch::call(s, spec, a, client, writes);
+            let res = dispatch::call(s, spec, a, client, surface);
             let profile = a["connection"]
                 .as_str()
                 .filter(|x| *x == "demo" || Uuid::parse_str(x).is_ok())
                 .unwrap_or("mcp");
-            s.log(profile, spec.name, res.is_ok());
+            s.log(profile, action_name(spec.name, a), res.is_ok());
             let failed = res.is_err();
             let mut data = res.unwrap_or_else(|problem| problem.details());
             if !failed
@@ -177,10 +188,68 @@ pub(crate) struct Ticket {
     revoked: AtomicBool,
     failure: std::sync::OnceLock<Problem>,
     returned: std::sync::OnceLock<u64>,
+    timing: std::sync::OnceLock<QueryTiming>,
 }
+struct QueryTiming {
+    dispatched: Instant,
+    finished: Instant,
+    connection: ConnectionTiming,
+}
+
+/// 保留旧客户端的 connection 分类，额外区分拿到连接时是否需要等待。
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConnectionState {
+    #[default]
+    Fresh,
+    Sqlite,
+    Ready,
+    ResetReady,
+    ResetWait,
+    ResetInline,
+}
+
+impl ConnectionState {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Sqlite => "sqlite",
+            Self::Ready => "reused",
+            Self::ResetReady | Self::ResetWait | Self::ResetInline => "reset",
+        }
+    }
+}
+
+/// 计时随任务保存，后续分页不重新借用连接。后台重置可能早于本次请求。
+#[derive(Default)]
+pub(crate) struct ConnectionTiming {
+    pub state: ConnectionState,
+    pub pool_wait: Duration,
+    pub connect: Duration,
+    pub reset: crate::db::McpResetTiming,
+}
+
 impl Ticket {
+    pub(crate) fn record_query(&self, dispatched: Instant, connection: ConnectionTiming) {
+        let _ = self.timing.set(QueryTiming {
+            dispatched,
+            connection,
+            finished: Instant::now(),
+        });
+    }
+
     pub(crate) fn query(&self) -> bool {
         matches!(self.action.as_str(), "run_query" | "start_query")
+    }
+
+    pub(crate) fn export(&self) -> bool {
+        self.action == "export_results"
+    }
+
+    /// 活动记录只统计实际返回的行，排除为判断下一页多读的那一行。
+    pub(crate) fn finish_page(&self, page: metadata::Page, result: &mut Value) {
+        page.finish(result, "rows");
+        let _ = self.returned.set(result["count"].as_u64().unwrap_or(0));
     }
 
     fn page(&self, page: metadata::Page) -> Result<Value, Problem> {
@@ -194,6 +263,7 @@ impl Ticket {
         if !data.finished {
             return Ok(json!({"done":false}));
         }
+        let page_start = Instant::now();
         let (offset, limit) = page.range();
         let mut rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
         let cached = data.total;
@@ -209,12 +279,33 @@ impl Ticket {
             rows["task"] = json!(self.id.to_string());
         }
         mask(&mut rows);
+        if page.timing
+            && let Some(timing) = self.timing.get()
+            && let Some(start) = self.job.mcp_started.get().copied()
+        {
+            let connection = &timing.connection;
+            rows["timing"] = json!({
+                "connection": connection.state.source(),
+                "connectionState": connection.state,
+                "poolWaitUs": connection.pool_wait.as_micros(),
+                "connectUs": connection.connect.as_micros(),
+                "resetUs": connection.reset.command.as_micros(),
+                "restoreUs": connection.reset.restore.as_micros(),
+                "dispatchUs": timing.dispatched.duration_since(self.created).as_micros(),
+                "setupUs": start.duration_since(timing.dispatched).as_micros(),
+                "driverUs": timing.finished.duration_since(start).as_micros(),
+                "pageUs": page_start.elapsed().as_micros(),
+            });
+            if let Some(first) = self.job.mcp_first_row.get() {
+                rows["timing"]["firstRowUs"] = json!(first.duration_since(start).as_micros());
+            }
+        }
         self.check_read()?;
         Ok(rows)
     }
 
     // Revocation also cancels the job. Report the permission change first.
-    fn check_read(&self) -> Result<(), Problem> {
+    pub(crate) fn check_read(&self) -> Result<(), Problem> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(Problem::NotShared);
         }
@@ -226,25 +317,41 @@ impl Ticket {
 
     /// 只能按登记的工具分类，不能靠 SQL 前缀或调用方提供的参数推断。
     fn fixed_read(&self) -> bool {
-        tools::is_metadata(&self.action) || self.action == "sample_table"
+        tools::is_metadata(&self.action)
+            || matches!(
+                self.action.as_str(),
+                "sample_table" | "count_rows" | "table_sizes" | "get_routine_definition"
+            )
     }
 
     pub(crate) fn detailed_schema(&self) -> bool {
         tools::is_detailed_schema(&self.action)
     }
 
-    pub(crate) fn fixed_client(&self) -> Option<Uuid> {
-        (self.fixed_read() && !self.client.is_nil()).then_some(self.client)
+    /// 客户端与任务按桥接进程隔离。仅以下只读工具可独占借出一条连接。
+    pub(crate) fn borrow_client(&self) -> Option<Uuid> {
+        (!self.client.is_nil() && (self.fixed_read() || self.requires_reset()))
+            .then_some(self.client)
     }
 
-    /// 采样可能执行视图中的函数。空定义也可能表示对象不可见，不能把它当作成功回执。
+    pub(crate) fn requires_reset(&self) -> bool {
+        self.query() || self.action == "explain_query"
+    }
+
+    /// 自定义查询已在驱动确认单个结果集，仍必须重置。空定义可能表示对象不可见。
     pub(crate) fn reusable_result(&self, value: &Value) -> bool {
-        value["sets"] == 1
+        if self.query() {
+            return true;
+        }
+        (self.fixed_read() || self.action == "explain_query")
+            && value["sets"] == 1
             && value["truncated"] == false
             && value["rows"].is_array()
             && match self.action.as_str() {
-                "sample_table" => false,
-                "describe_table" | "show_create_table" | "compare_schema" => value["count"] != 0,
+                "sample_table" | "count_rows" | "get_routine_definition" => false,
+                "describe_table" | "show_create_table" | "get_table_ddl" | "compare_schema" => {
+                    value["count"] != 0
+                }
                 _ => true,
             }
     }
@@ -282,7 +389,7 @@ impl Activity {
             items.remove(index);
         }
         let limit = match action {
-            "run_query" | "start_query" => QUERY_ROWS,
+            "run_query" | "start_query" | "export_results" => QUERY_ROWS,
             "sample_table" => tools::SAMPLE_MAX as usize,
             _ if tools::is_detailed_schema(action) => tools::QUERY_PAGE_MAX as usize,
             _ => 500,
@@ -296,6 +403,7 @@ impl Activity {
             revoked: false.into(),
             failure: Default::default(),
             returned: Default::default(),
+            timing: Default::default(),
         });
         items.push_front(t.clone());
         Ok(t)
@@ -381,7 +489,13 @@ impl Activity {
                 continue;
             }
             ticket.job.expire_credentials();
-            if ticket.fixed_read() || ticket.action == "write_row" {
+            if ticket.fixed_read()
+                || tools::side_effect(&ticket.action)
+                || matches!(
+                    ticket.action.as_str(),
+                    "server_info" | "process_list" | "preview_kill_query"
+                )
+            {
                 ticket.job.cancel.store(true, Ordering::Release);
             }
         }

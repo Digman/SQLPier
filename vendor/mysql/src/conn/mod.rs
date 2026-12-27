@@ -453,6 +453,29 @@ impl Conn {
         self.continue_auth(false)
     }
 
+    fn supports_reset_connection(&self) -> bool {
+        self.0.server_version.is_some_and(|v| v > (5, 7, 3))
+            || self
+                .0
+                .mariadb_server_version
+                .is_some_and(|v| v >= (10, 2, 7))
+    }
+
+    /// Issue one reset command without retrying authentication on a server
+    /// error. Known legacy servers require COM_CHANGE_USER as the first command.
+    /// Returns false for an unrecognized handshake. In that case, or on any
+    /// error, discard the connection. The caller must restore session settings.
+    pub fn reset_once(&mut self) -> Result<bool> {
+        if self.supports_reset_connection() {
+            self.exec_com_reset_connection()?;
+        } else if self.0.server_version.is_some() || self.0.mariadb_server_version.is_some() {
+            self.exec_com_change_user(ChangeUserOpts::DEFAULT)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Tries to reset the connection.
     ///
     /// This function will try to invoke COM_RESET_CONNECTION with
@@ -467,13 +490,10 @@ impl Conn {
     ///
     /// Re-executes [`Opts::get_init`].
     pub fn reset(&mut self) -> Result<()> {
-        let reset_result = match (self.0.server_version, self.0.mariadb_server_version) {
-            (Some(ref version), _) if *version > (5, 7, 3) => self.exec_com_reset_connection(),
-            (_, Some(ref version)) if *version >= (10, 2, 7) => self.exec_com_reset_connection(),
-            _ => return self.exec_com_change_user(ChangeUserOpts::DEFAULT),
-        };
-
-        match reset_result {
+        if !self.supports_reset_connection() {
+            return self.exec_com_change_user(ChangeUserOpts::DEFAULT);
+        }
+        match self.exec_com_reset_connection() {
             Ok(_) => (),
             Err(crate::Error::MySqlError(_)) => {
                 // fallback to COM_CHANGE_USER if server reports an error for COM_RESET_CONNECTION

@@ -1,6 +1,7 @@
 """Exercise the shipped MCP stdio client against a private service and synthetic data."""
 
 from contextlib import closing, contextmanager
+import csv
 import json
 from pathlib import Path
 from select import select
@@ -24,7 +25,7 @@ def stdio(binary=BIN, env=ENV, timeout=10):
     def send(req):
         stdin.write(json.dumps(req) + "\n")
         if "id" not in req:
-            return None
+            return {}
         assert select([stdout], [], [], timeout)[0], req["method"]
         reply = json.loads(stdout.readline())
         assert reply["jsonrpc"] == "2.0" and reply["id"] == req["id"]
@@ -80,6 +81,10 @@ def check_pages(call, pid, db, other):
     assert call("get_query", connection=pid, task=token, offset=501, limit=1)["rows"] == [["502"]]
     exact = call("run_query", connection=pid, sql="SELECT n FROM seq", limit=10000)
     assert exact["count"] == 10000 and exact["hasMore"] and not exact["sourceTruncated"]
+    # Leave the full sequence intact for subsequent export and truncation checks.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO seq(n) VALUES(502)")
+        conn.commit()
     assert call("sample_table", connection=pid, table="seq", limit=1000)["count"] == 1000
     call("run_query", connection=pid, sql="SELECT 1", limit=10001, error="invalid_arguments")
     wide = call("run_query", connection=pid, sql="SELECT n,padding AS api_token FROM seq CROSS JOIN big LIMIT 75")
@@ -192,12 +197,20 @@ def check_access(call, pid, token, home):
     assert call("get_table_context", connection=pid, tables=["things", "owners"],
                 include_path=True)["path"][0]["columns"] == [["owner_id", "id"]]
     call("get_query", connection=pid, task=token, error="scope_denied")
+    call("count_rows", connection=pid, table="things", error="scope_denied")
+    call("table_sizes", connection=pid, error="scope_denied")
+    call("get_routine_definition", connection=pid, type="view", name="view_things", error="scope_denied")
+    call("export_results", connection=pid, sql="SELECT 1", error="scope_denied")
+    call("server_info", connection=pid, error="scope_denied")
+    assert call("list_views", connection=pid)["rows"] == [["view_things"]]
     call("sample_table", connection=pid, table="things", columns=["id"], error="scope_denied")
     rejected("permission", id=pid, enabled=True, accessRevision=target(pid)["accessRevision"])
     change(pid, "sample")
-    for args in [{}, {"columns":["api_token"]}, {"columns":["id"], "limit":6}]:
+    for args in [{}, {"columns":["api_token"]}, {"columns":["id"], "limit":6}, {"columns":["id"], "offset":1}]:
         call("sample_table", connection=pid, table="things", error="scope_denied", **args)
     assert call("sample_table", connection=pid, table="things", columns=["说明"])["rows"] == [["中文"]]
+    call("count_rows", connection=pid, table="things", error="scope_denied")
+    call("get_routine_definition", connection=pid, type="view", name="view_things", error="scope_denied")
     for tool in ["start_query", "run_query", "explain_query"]:
         call(tool, connection=pid, sql="SELECT 1", error="scope_denied")
     change(pid, "read")
@@ -275,6 +288,176 @@ def check_write(call, pid, home, db):
     print("MCP exact grants, composite keys, parameter binding, read-only queries and revocation OK")
 
 
+def check_reads(call, pid):
+    def read(tool, **args):
+        return call(tool, connection=pid, **args)
+    hostile = "O'Neil; -- ? \\ 中文"
+    r = read("run_query", sql="SELECT ?,?, ?, ?, ?, '?' /* ? */", params=[hostile, 2, 1.25, False, None])
+    assert r["rows"] == [[hostile, "2", "1.25", "0", None, "?"]]
+    stats = read("run_query", sql="""
+        SELECT strftime('%Y-%m-%d',datetime(?,'unixepoch')) AS day,
+               COUNT(DISTINCT n) AS participants, SUM(CASE WHEN n<=? THEN 1 ELSE 0 END) AS grants
+        FROM (SELECT n FROM seq WHERE n<=?) s GROUP BY day ORDER BY day, grants DESC""", params=[946684800, 5, 20])
+    assert stats["rows"] == [["2000-01-01", "20", "5"]]
+    masked = read("run_query", sql="SELECT ? AS api_token", params=["do_not_log"])
+    assert masked["rows"] == [["[redacted]"]] and "do_not_log" not in str(masked)
+    read("run_query", sql="SELECT ?", params=[1, 2], error="invalid_arguments")
+    denied = read("run_query", sql="SELECT ?; SELECT 2", params=[1], error="read_rejected")
+    assert denied["reason"] == "multiple_statements" and denied["position"] == 11
+    prefix = "/* 查询 👋 */ SELECT "
+    for tool in ("run_query", "start_query", "explain_query"):
+        issue = read(tool, sql=prefix + "private_helper(?)", params=["do_not_log"], error="read_rejected")
+        assert issue["reason"] == "function" and issue["position"] == len(prefix) + 1
+        assert "private_helper" not in str(issue)
+    issue = read("explain_query", sql=" /*注释*/ DELETE FROM t", error="read_rejected")
+    assert issue["reason"] == "plan" and issue["position"] == len(" /*注释*/ ") + 1
+    aggregate = "SELECT COUNT(*) AS events FROM (SELECT ? AS n) HAVING (events > 0); -- 追踪;"
+    assert read("run_query", sql=aggregate, params=[1])["rows"] == [["1"]]
+    assert read("run_query", sql='WITH "x"("n") AS (SELECT 42) SELECT "n" FROM "x"')["rows"] == [["42"]]
+    assert read("run_query", sql='WITH "threads" AS (SELECT 42) SELECT * FROM "threads"')["rows"] == [["42"]]
+    for sql in ("WITH [with]([group]) AS (SELECT 42) SELECT [group] FROM [with]",
+                "WITH quoted(quoted) AS (SELECT 42) SELECT quoted FROM quoted"):
+        assert read("run_query", sql=sql)["rows"] == [["42"]]
+    query = ("WITH input(n) AS (SELECT ? UNION ALL SELECT ?), sums(s) AS "
+             "(SELECT SUM(n) FILTER (WHERE n > 0) FROM input) SELECT s, 'C:\\tmp' FROM sums")
+    assert read("run_query", sql=query, params=[12, 30])["rows"] == [["42", "C:\\tmp"]]
+    for invalid in (None, {}, [[1]], [2**53], [{}], [0]*1000):
+        read("run_query", sql="SELECT ?", params=invalid, error="invalid_arguments")
+    r = read("run_query", sql="SELECT n FROM seq ORDER BY n LIMIT ?", params=[6], offset=2, limit=2)
+    assert r["rows"] == [["3"],["4"]] and r["nextOffset"] == 4
+    assert "timing" not in r
+    page = read("get_query", task=r["task"], offset=4, timing=True)
+    assert page["rows"] == [["5"],["6"]] and page["timing"]["connection"] == "sqlite"
+    timing = page["timing"]
+    assert timing["connectionState"] == "sqlite" and 0 <= timing["connectUs"] <= timing["setupUs"]
+    assert timing["poolWaitUs"] == timing["resetUs"] == timing["restoreUs"] == 0
+    again = read("get_query", task=r["task"], offset=4, timing=True)["timing"]
+    assert all(again[k] == v for k, v in timing.items() if k != "pageUs")
+    assert 0 <= page["timing"]["firstRowUs"] <= page["timing"]["driverUs"]
+    empty = read("run_query", sql="SELECT 1 WHERE 0", timing=True, compact=True)
+    assert "firstRowUs" not in empty["timing"] and "ms" not in empty and not empty["rows"]
+    read("run_query", sql="SELECT 1", timing="on", error="invalid_arguments")
+    sample = read("sample_table", table="seq", limit=1, offset=1)
+    assert sample["rows"] == [["2"]] and sample["offset"] == 1
+    assert read("explain_query", sql="SELECT n FROM seq WHERE n=?", params=[2])["rows"]
+    full_sql = "SELECT 1".ljust(1 << 20)
+    assert read("explain_query", sql=full_sql)["rows"]
+    read("explain_query", sql=full_sql + " ", error="invalid_arguments")
+    task = read("start_query", sql="SELECT ?", params=[hostile])["task"]
+    for _ in range(100):
+        result = read("get_query", task=task)
+        if result["done"]:
+            assert result["rows"] == [[hostile]]
+            break
+        time.sleep(.01)
+    else:
+        raise TimeoutError("MCP bound result missing")
+    assert read("count_rows",table="seq")["rows"] == [["50001"]]
+    assert read("get_table_ddl",table="things")["rows"] == read("show_create_table",table="things")["rows"]
+    assert read("server_info")["rows"][0][0]
+    assert read("list_triggers")["rows"] == []
+    assert "CREATE VIEW" in read("get_routine_definition", type="view", name="view_things")["rows"][0][0]
+    read("get_routine_definition",type="view",name="things",error="table_unavailable")
+    read("get_routine_definition",type="trigger",name="missing",error="definition_unavailable")
+    failed = read("get_query_history")["queries"][0]
+    assert failed["done"] and failed["error"] and failed["count"] == 0
+    read("get_routine_definition",type="table",name="things",error="invalid_arguments")
+    for name in ("list_procedures", "list_functions", "table_sizes", "process_list"):
+        read(name,error="unsupported_engine")
+    read("kill_query",process_id=1,error="unsupported_engine")
+    print("MCP SQLite: positional values, offsets, async reads, DDL, views and exact count OK")
+
+
+def operations(pid, *, via=rpc, **values):
+    p = next(p for p in via("list", connectionWritePermissions=True) if p["id"] == pid)
+    old = p["mcpOperations"]
+    return dict(id=pid,revision=p["revision"],viewRevision=p["viewRevision"],accessRevision=p["accessRevision"],
+                expected=old,operations={**old,**values}, confirm=any(v and not old[k] for k,v in values.items()))
+
+
+def check_exports(call, pid, home, other):
+    root = home / "Exports"
+    def export(sql="SELECT api_token,id FROM things", **args):
+        return call("export_results", connection=pid, sql=sql, **args)
+    export(error="operation_denied")
+    grant = operations(pid,exportResults=True)
+    rejected("mcpOperations",**dict(grant,confirm=False))
+    rejected("mcpOperations",**operations(pid,processList=True))
+    rpc("mcpOperations",**grant)
+    rejected("mcpOperations",**grant)
+    assert "mcpOperations" not in (home/"connections.json").read_text()
+    for path in ("../leak.json", "a/b.json", "dir\\x.json", "/tmp/bad.json", ".hidden.json", "file.txt"):
+        export(path=path,error="invalid_arguments")
+    export(sql="DELETE FROM things",error="read_rejected")
+    plan = export(path="safe.json")
+    assert plan["preview"] and not root.exists()
+    assert rpc("audit")[0]["action"] == "preview_export_results"
+    export(via=other,path="safe.json",confirmation=plan["confirmation"],error="confirmation_invalid")
+    export(path="changed.json",confirmation=plan["confirmation"],error="confirmation_invalid")
+    export(path="safe.json",confirmation=plan["confirmation"],error="confirmation_invalid")
+    assert not root.exists()
+    token = export(path="safe.json")["confirmation"]
+    assert export(path="safe.json",confirmation=token)["rowsExported"] == 1
+    export(path="safe.json",confirmation=token,error="confirmation_invalid")
+    file = root/"safe.json"
+    assert file.stat().st_mode & 0o777 == 0o600 and root.stat().st_mode & 0o777 == 0o700
+    assert json.loads(file.read_bytes()) == {"columns":["api_token","id"],"rows":[["[redacted]","1"]]}
+    token = export(path="safe.json")["confirmation"]
+    export(path="safe.json",confirmation=token,error="operation_failed")
+    (root/"existing.json").symlink_to(file)
+    token = export(path="existing.json")["confirmation"]
+    export(path="existing.json",confirmation=token,error="operation_failed")
+    (root/"existing.json").unlink()
+    csv_sql = "SELECT ? AS `=head`, ? AS value, NULL AS other"
+    values = ["=1+2", 'a,\n"b"']
+    plan = export(csv_sql, params=values, format="csv")
+    export(csv_sql, params=[1,2], format="csv", confirmation=plan["confirmation"], error="confirmation_invalid")
+    plan = export(csv_sql, params=values, format="csv")
+    done = export(csv_sql, params=values, format="csv", confirmation=plan["confirmation"])
+    assert not done["preview"] and done["path"] == plan["path"]
+    with (home/done["path"]).open(newline="") as stream:
+        assert list(csv.reader(stream)) == [["'=head","value","other"],["'=1+2",'a,\n"b"',""]]
+    many = "SELECT n FROM seq ORDER BY n LIMIT 2001"
+    plan = export(sql=many)
+    done = export(sql=many,confirmation=plan["confirmation"])
+    assert done["rowsExported"] == 2001 and json.loads((home/done["path"]).read_bytes())["rows"][-1] == ["2001"]
+    too_many = "SELECT n FROM seq"
+    plan = export(sql=too_many)
+    export(sql=too_many,confirmation=plan["confirmation"],error="result_too_large")
+    assert not (home/plan["path"]).exists() and not list(root.glob("*.part"))
+    failed = call("get_query_history", connection=pid)["queries"][0]
+    assert failed["action"] == "export_results" and failed["done"] and failed["error"]
+    empty = "SELECT id, id FROM things WHERE 0"
+    plan = export(sql=empty)
+    done = export(sql=empty, confirmation=plan["confirmation"])
+    assert done["rowsExported"] == 0
+    assert json.loads((home/done["path"]).read_bytes()) == {"columns": ["id", "id"], "rows": []}
+    success = call("get_query_history", connection=pid)["queries"][0]
+    assert success["action"] == "export_results" and success["done"] and not success["error"]
+    # 在预览后通过临时目录模拟目标目录被换成软链。不可向链接指向的目录发布。
+    plan = export(path="link.json")
+    original = home/"original-exports"
+    assert not original.exists()
+    root.rename(original)
+    try:
+        root.symlink_to(original, target_is_directory=True)
+        export(path="link.json", confirmation=plan["confirmation"], error="operation_failed")
+        assert not (original/"link.json").exists()
+    finally:
+        if root.is_symlink() and root.readlink() == original:
+            root.unlink()
+        original.rename(root)
+    token = export()["confirmation"]
+    change(pid,"schema")
+    change(pid,"read")
+    export(error="operation_denied")
+    rpc("mcpOperations",**operations(pid,exportResults=True))
+    export(confirmation=token,error="confirmation_invalid")
+    rpc("mcpOperations",**operations(pid,exportResults=False))
+    assert "do_not_log" not in file.read_text() and "confirmation" not in str(rpc("audit"))
+    print("MCP exports: explicit grant, one-use preview, masking, CSV, no clobber, clipping and revocation OK")
+
+
 def check_paths(call, pid, db):
     options = dict(connection=pid, include_path=True)
     pair = ["bookings", "guests"]
@@ -308,7 +491,7 @@ def check_paths(call, pid, db):
 
 
 def check(send, other, home):
-    def call(name, *, error=None, via=send, **args):
+    def call(name, /, *, error=None, via=send, **args):
         reply = via(frame("tools/call", name=name, arguments=args))["result"]
         assert reply["isError"] == bool(error), (name, reply)
         data = reply["structuredContent"]
@@ -319,9 +502,19 @@ def check(send, other, home):
         return data
 
     specs = {t["name"]: t for t in send(frame("tools/list"))["result"]["tools"]}
-    assert len(specs) == 19
-    assert [n for n,t in specs.items() if not t["annotations"]["readOnlyHint"]] == ["write_row"]
+    assert len(specs) == 31
+    assert {"get_table_ddl", "count_rows", "table_sizes", "list_views", "list_functions", "list_procedures",
+            "list_triggers", "get_routine_definition", "server_info", "process_list", "kill_query", "export_results"} <= specs.keys()
+    assert {n for n,t in specs.items() if not t["annotations"]["readOnlyHint"]} == {"write_row", "kill_query", "export_results"}
+    for name in ("run_query", "start_query", "explain_query", "export_results"):
+        assert specs[name]["inputSchema"]["properties"]["params"]["type"] == "array"
     assert specs["write_row"]["annotations"]["destructiveHint"]
+    for name in ("run_query", "get_query"):
+        timing = specs[name]["outputSchema"]["properties"]["timing"]["properties"]
+        assert set(timing["connectionState"]["enum"]) == {
+            "sqlite", "fresh", "ready", "resetReady", "resetWait", "resetInline"}
+        for key in ("poolWaitUs", "connectUs", "resetUs", "restoreUs"):
+            assert timing[key] == {"type": "integer", "minimum": 0}
     assert all(t["outputSchema"]["type"] == "object" and
                t["inputSchema"]["additionalProperties"] is False for t in specs.values())
     prompts = send(frame("prompts/list"))["result"]["prompts"]
@@ -395,7 +588,8 @@ def check(send, other, home):
     check_connection_writes(call, other, pid, locked["id"], home)
     item = call("list_connections", keyword="analyt")["connections"][0]
     assert item == dict(id=pid, name="Analytics", engine="sqlite", readOnly=True, locked=False,
-                        database="main", environment="Testing", scope="read")
+                        database="main", environment="Testing", scope="read",
+                        operations=dict(processList=False,killQuery=False,exportResults=False))
     found = call("list_connections", limit=1)
     assert found["nextOffset"] == 1 and found["hasMore"] and found["count"] == 1
     page = call("list_connections", offset=1, limit=1)
@@ -501,11 +695,12 @@ def check(send, other, home):
     call("sample_table", connection=pid, table="things`; DROP TABLE things;--", error="table_unavailable")
     for args in [dict(columns=[]), dict(columns=[1]), dict(columns=["id", "id"]),
                  dict(columns=["x"] * 33), dict(columns=["a\\b"]), dict(limit=True),
-                 dict(limit=0), dict(limit=1001), dict(limit="1"), dict(limit=None), dict(offset=0)]:
+                 dict(limit=0), dict(limit=1001), dict(limit="1"), dict(limit=None), dict(offset=-1)]:
         call("sample_table", connection=pid, table="things", error="invalid_arguments", **args)
     for args in [dict(limit=401), dict(offset=-1), dict(offset=1.2), dict(offset=2**32)]:
         call("list_tables", connection=pid, error="invalid_arguments", **args)
     assert call("run_query", connection=pid, sql="SELECT count(*) FROM things")["rows"] == [["1"]]
+    check_reads(call, pid)
     check_pages(call, pid, db, other)
     for profile, sql, code in [
         (pid, "SELECT * FROM do_not_log", "table_unavailable"),
@@ -536,12 +731,13 @@ def check(send, other, home):
     assert rows["done"] and rows["rows"] == [["[redacted]"]]
     assert call("get_query_history", via=other, connection=pid)["queries"] == []
     check_access(call, pid, token, home)
+    check_exports(call, pid, home, other)
     check_write(call, pid, home, db)
     assert "do_not_log" not in str(rpc("audit"))
     rpc("permission", id=pid, enabled=False)
     call("get_query", connection=pid, task=token, error="not_shared")
     assert rpc("list")[1]["database"] == saved["database"]
-    print("19 MCP tools OK. 521+ table paging, field and FK search, database selection, masking, "
+    print("31 MCP tools OK. 521+ table paging, field and FK search, database selection, masking, "
           "typed errors, strict arguments, client isolation and revocation checked over stdio.")
 
 

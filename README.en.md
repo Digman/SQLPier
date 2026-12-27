@@ -51,7 +51,9 @@ Open **Settings → MCP service → Connection access**. Connections start priva
 
 Without MCP, the **Query** menu lets you preview redacted context or import a draft from the clipboard. Drafts open in a new tab and wait for you to run them.
 
-With MCP, start by listing shared connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. See the [19 MCP tools](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
+Once a connection is shared and unlocked, MCP connects on demand through the running service. No database window or editor tab is required. Run `sqlpier serve` to keep a standalone service available independently of the desktop app.
+
+With MCP, start by listing shared connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
 
 ## Development and distribution
 

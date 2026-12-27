@@ -16,8 +16,11 @@ enum MCPLevel: String {
     }
   }
 
-  func status(locked: Bool) -> String {
-    locked && self != .off ? title + " · " + L("access.lockedOn") : title
+  var supportsOperations: Bool { self == .read || isWrite }
+
+  func status(locked: Bool, extraCount: Int) -> String {
+    let access = supportsOperations && extraCount > 0 ? "\(title) +\(extraCount)" : title
+    return locked && self != .off ? access + " · " + L("access.lockedOn") : access
   }
 
   var menuTitle: String {
@@ -80,6 +83,12 @@ struct MCPChange {
     scope == .read && targets.allSatisfy { $0.databases.isEmpty && ($0.previouslyAll || !$0.prior.isEmpty) }
   }
 
+  static func hasValidRevisions(_ row: Object) -> Bool {
+    ["revision", "viewRevision", "accessRevision"].allSatisfy {
+      row.strictInt($0).map { (0..<Int.max).contains($0) } == true
+    }
+  }
+
   static func names(_ row: Object) -> [String] { row["mcpWriteDatabases"] as? [String] ?? [] }
 
   init?(_ selected: [Object], level: MCPLevel, scoped: Bool = true) {
@@ -108,11 +117,7 @@ struct MCPChange {
       let p = target.profile
       let id = p.str("id")
       guard !id.isEmpty, ids.insert(id).inserted, let current = MCPLevel.current(p),
-        !scoped || p["mcpScope"] != nil,
-        ["revision", "viewRevision", "accessRevision"].allSatisfy({
-          guard let version = p.strictInt($0) else { return false }
-          return (0..<Int.max).contains(version)
-        })
+        !scoped || p["mcpScope"] != nil, Self.hasValidRevisions(p)
       else { return nil }
       let next: MCPLevel = target.databases.isEmpty ? scope : .write
       if current != next || !target.prior.elementsEqual(target.databases, by: SQL.sameName) {
@@ -154,6 +159,10 @@ struct MCPChange {
       guard let rows = grouped[id], rows.count == 1, let now = rows.first,
         now.strictInt("revision") == p.num("revision"), now.strictInt("viewRevision") == p.num("viewRevision")
       else { return false }
+      // 基础权限变更也会撤销附加授权，不能只核对新的读写级别。
+      if p["mcpOperations"] != nil {
+        guard let extra = MCPOperations(value: now["mcpOperations"]), extra.isEmpty else { return false }
+      }
       return [changes[i], now].allSatisfy { row in
         guard row.str("id") == id, row.strictFlag("mcp") == enable,
           row.strictInt("accessRevision") == p.num("accessRevision") + 1 else { return false }
@@ -209,12 +218,13 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     let field = NSTextField(labelWithString: "")
     field.font = MCPAccess.stateFont
     return MCPLevel.choices.reduce(CGFloat.zero) { width, level in
-      field.stringValue = level.status(locked: true)
+      field.stringValue = level.status(locked: true, extraCount: 3)
       return max(width, ceil(field.intrinsicContentSize.width) + 14)
     }
   }()
   lazy var select = NSButton(
     checkboxWithTitle: L("access.select"), target: self, action: #selector(toggleAll))
+  lazy var operations = Button(L("access.operations"), "lock.shield") { [weak self] in self?.editOperations() }
   lazy var grant = Button("", "checkmark.circle") { [weak self] in self?.confirm(true) }
   lazy var revoke = Button("", "minus.circle") { [weak self] in self?.confirm(false) }
   private lazy var scroll = scrollPane(list, horizontal: false)
@@ -288,7 +298,9 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     list.delegate = self
     list.toggle = { [weak self] i in self?.toggle(i) }
     scroll.borderType = .bezelBorder
-    root.add(hint, search, environment, filter, select, totals, scroll, empty, message, level, grant, revoke)
+    operations.setAccessibilityLabel(L("access.operations"))
+    operations.toolTip = L("access.operationsTip")
+    root.add(hint, search, environment, filter, select, totals, scroll, empty, message, level, grant, revoke, operations)
     root.onResize = { [weak self] in self?.layout() }
     update()
   }
@@ -312,7 +324,9 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       column.width = width
     }
     empty.box(8, scroll.frame.midY - 20, w - 16, 24)
-    message.box(1, 36, w - 2, 23)
+    operations.box(w - 150, 35, 150, 28)
+    message.box(1, 37, w - 158, 23)
+    message.lineBreakMode = .byTruncatingTail
     revoke.box(0, 2, 126, 31)
     level.box(w - 366, 2, 202, 30)
     grant.box(w - 158, 2, 158, 31)
@@ -334,8 +348,8 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     [name(p) + " · " + profileLabel(p.str("environment")), target(p), "ID   " + p.str("id")]
       .joined(separator: "\n")
   }
-  static func state(_ p: Object) -> String {
-    MCPLevel.current(p)?.status(locked: p.flag("locked")) ?? L("access.invalid")
+  static func state(_ p: Object, extraCount: Int) -> String {
+    MCPLevel.current(p)?.status(locked: p.flag("locked"), extraCount: extraCount) ?? L("access.invalid")
   }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -384,6 +398,11 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     }
     let names = MCPChange.names(p)
     cell.toolTip = Self.identity(p) + (names.isEmpty ? "" : "\n" + L("access.writableDB") + "  " + DatabaseScope.input(names))
+    let extra = MCPOperations.current(p)
+    let labels = extra?.labels ?? []
+    if !labels.isEmpty {
+      cell.toolTip = ([cell.toolTip ?? ""] + labels).joined(separator: "\n")
+    }
     switch key.rawValue {
     case "1":
       field.stringValue = Self.name(p)
@@ -394,10 +413,11 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       field.lineBreakMode = .byTruncatingMiddle
       field.textColor = .secondaryLabelColor
     default:
-      field.stringValue = Self.state(p)
+      field.stringValue = Self.state(p, extraCount: labels.count)
+      field.setAccessibilityHelp(labels.isEmpty ? nil : labels.joined(separator: "\n"))
       field.font = Self.stateFont
       field.textColor =
-        !p.flag("mcp") ? Design.muted : MCPLevel.current(p)?.isWrite == true ? .systemRed
+        !p.flag("mcp") ? Design.muted : (MCPLevel.current(p)?.isWrite == true || extra?.killQuery == true) ? .systemRed
         : p.flag("locked") ? .systemOrange : Design.positive
     }
     return cell
@@ -538,6 +558,17 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     if !active && environmentPicker.isShown { environmentPicker.performClose(nil) }
     select.isEnabled = active && !visible.isEmpty
     let rows = selected
+    let extra = rows.count == 1 ? MCPOperations.current(rows[0]) : nil
+    operations.isEnabled = active && scoped && extra != nil
+    operations.selected = extra?.isEmpty == false
+    if let extra, !extra.isEmpty {
+      operations.toolTip = extra.labels.joined(separator: "\n")
+    } else if rows.count == 1, MCPLevel.current(rows[0])?.supportsOperations == true, rows[0]["mcpOperations"] == nil {
+      operations.toolTip = L("access.operationsUnavailable")
+    } else {
+      operations.toolTip = L("access.operationsTip")
+    }
+    operations.setAccessibilityHelp(operations.toolTip)
     let on = rows.lazy.filter { $0.flag("mcp") }.count
     level.isEnabled = active && scoped && !rows.isEmpty
     let eligible = rows.filter(MCPWriteSelection.canEdit)
@@ -615,7 +646,31 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     prepare()
     readBack(nil)
   }
-  private func readBack(_ write: (MCPChange, Result<Any, Error>)?) {
+  private struct Pending {
+    let reply: Result<Any, Error>
+    let success: String
+    let verified: (Any, [Object]) -> Bool
+  }
+
+  private func editOperations() {
+    let rows = selected, token = generation
+    guard operations.isEnabled, rows.count == 1, let old = MCPOperations.current(rows[0]),
+      let next = MCPOperationDialog(rows[0], current: old).run(), token == generation, !busy,
+      let request = next.request(rows[0]) else { return }
+    submit(request, success: L("access.operationsSaved")) {
+      next.verified(rows[0], $0, $1)
+    }
+  }
+
+  private func submit(_ request: Object, success: String, verified: @escaping (Any, [Object]) -> Bool) {
+    busy = true
+    update()
+    sender(request) { [weak self] reply in
+      self?.readBack(Pending(reply: reply, success: success, verified: verified))
+    }
+  }
+
+  private func readBack(_ write: Pending?) {
     let token = generation
     sender(["op": "list", "connectionWritePermissions": true]) { [weak self] response in
       guard let self, token == self.generation else { return }
@@ -635,12 +690,10 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       self.loaded = true
       self.feedback = ""
       self.failed = false
-      if let (change, reply) = write {
-        switch reply {
-        case .success(let receipt) where change.verified(receipt, rows):
-          self.feedback = L(
-            change.enable ? "access.enabled" : "access.disabled",
-            ["n": String(change.targets.count)])
+      if let write {
+        switch write.reply {
+        case .success(let receipt) where write.verified(receipt, rows):
+          self.feedback = write.success
         case .failure(let e) where (e as? PierError)?.serverReply == true:
           self.failed = true
           self.feedback = e.localizedDescription
@@ -693,18 +746,22 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     text.string = change.targets.enumerated().map { i, target in
       let p = target.profile
       let before = target.prior
-      let current = Self.state(p) + (before.isEmpty ? "" : "  " + DatabaseScope.input(before))
+      let extraCount = MCPOperations.current(p)?.labels.count ?? 0
+      let current = Self.state(p, extraCount: extraCount) + (before.isEmpty ? "" : "  " + DatabaseScope.input(before))
       let next = target.databases.isEmpty ? change.scope.title
         : L("access.writableDB") + "  " + DatabaseScope.input(target.databases)
       return "\(i+1).  " + Self.identity(p) + "\n" + current + " → " + next
     }.joined(separator: "\n\n")
     text.scrollRangeToVisible(NSRange(location: 0, length: 0))
-    let body: String
+    var body: String
     if change.scope == .writeAll { body = L("access.writeAllBody") }
     else if warning { body = L("access.writeBody") }
     else if change.removesWriteOnly { body = L("access.downgrade") }
     else if change.targets.contains(where: { !$0.databases.isEmpty }) { body = L("access.grantBody") }
     else { body = change.scope.help }
+    if change.targets.contains(where: { MCPOperations.current($0.profile)?.isEmpty == false }) {
+      body += "\n" + L("access.resetOperations")
+    }
     let review = FormDialog(
       warning ? L(change.scope == .writeAll ? "access.writeAllTitle" : "access.writeTitle") :
         L(enable ? "access.grantTitle" : "access.revokeTitle", ["n": String(change.targets.count)]),
@@ -717,8 +774,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     review.panel.initialFirstResponder = review.cancel
     let answer = review.run()
     guard answer, token == generation, !busy else { return }
-    busy = true
-    update()
-    sender(change.request) { [weak self] reply in self?.readBack((change, reply)) }
+    let success = L(change.enable ? "access.enabled" : "access.disabled", ["n": String(change.targets.count)])
+    submit(change.request, success: success, verified: change.verified)
   }
 }

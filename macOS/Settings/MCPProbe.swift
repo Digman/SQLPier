@@ -172,6 +172,13 @@ struct MCPProbe {
         data.strictInt("offset") == seen.count, data.strictInt("count") == rows.count
       else { throw PierError(L("mcpTest.connections")) }
       for row in rows {
+        if row["operations"] != nil {
+          guard let ops = MCPOperations(value: row["operations"]),
+            !ops.processList || (row.str("engine") == "mysql" && tools.contains("process_list")),
+            !ops.killQuery || tools.contains("kill_query"), !ops.exportResults || tools.contains("export_results"),
+            !(ops.processList || ops.exportResults) || row.str("scope") == "read"
+          else { throw PierError(L("mcpTest.connections")) }
+        }
         let all = row.strictFlag("writeAllDatabases") == true
         guard row["writeAllDatabases"] == nil || all && row["writeDatabases"] == nil,
           let databases = (row["writeDatabases"] ?? [String]()) as? [String],

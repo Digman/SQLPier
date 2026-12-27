@@ -108,7 +108,7 @@ def smoke():
     extended(responses[1]["tools"])
     rpc("permission", id="demo", enabled=False)
     assert mcp("list_tables",connection="demo")["isError"]
-    print("MCP / stdio, grant, revoke, 19 tools, masking boundary and pagination checked")
+    print("MCP / stdio, grant, revoke, 31 tools, masking boundary and pagination checked")
     started_job=rpc("start", id="demo",session="sets",confirmed=True,sql="SELECT NULL,'';SELECT '甲;乙';")
     testjob=started_job["job"]
     first=page(testjob)
@@ -306,7 +306,7 @@ def synchronous_shutdown():
 
 
 def extended(tools):
-    assert len(tools)==19
+    assert len(tools)==31
     def own(bridge,name,**args):
         r=frame("tools/call",name=name,arguments=dict(connection="demo",**args))
         return rpc("mcp",bridge=bridge,request=r)["result"]
@@ -799,6 +799,49 @@ def exercise_schema(pid):
           flush=True)
 
 
+def mcp_analytics(pid):
+    """Only exercise the two disposable --engines fixtures, through actual stdio bridges."""
+    from mcp_tools import bridge
+    sql = ("/*route=fixture*/ WITH by_region(region_id, id) AS "
+           "(SELECT region_id,id FROM pier_order FORCE INDEX (uq_note) WHERE region_id=1) "
+           "SELECT r.name,HOUR(FROM_UNIXTIME(UNIX_TIMESTAMP('2025-01-01 02:30:00'))) AS h,"
+           "COUNT(DISTINCT o.id),SUM(IF(o.id>1,1,0)) AS hits FROM by_region o "
+           "JOIN (SELECT id,name FROM pier_region) r ON r.id=o.region_id GROUP BY r.name,h")
+    expected = [["East", "2", "2", "1"]]
+    assert rpc("query", id=pid, sql=sql)["rows"] == expected
+    assert execute(pid, sql, sid="analytics")["rows"] == expected
+    rpc("close", id=pid, session="analytics", lease=LEASES.pop((pid, "analytics")))
+    with bridge(BIN, ENV) as a, bridge(BIN, ENV) as b:
+        def read(client, query, source, **values):
+            args = dict(connection=pid, sql=query, timing=True, **values)
+            result = client(frame("tools/call", name="run_query", arguments=args))["result"]
+            data = result["structuredContent"]
+            assert not result["isError"], data.get("code")
+            assert data["timing"]["connection"] == source and not data["truncated"]
+            return data["rows"]
+        info = read(a, "SELECT DATABASE() AS db_name, NOW() AS db_time, UNIX_TIMESTAMP() AS db_epoch", "fresh")
+        assert info[0][0] == "sqlpier_ci" and info[0][1] and int(info[0][2]) > 0
+        assert read(a, sql, "reset") == read(b, sql, "fresh") == expected
+        grouped = ("SELECT /*+ MAX_EXECUTION_TIME(1000) */ COUNT(*) AS events FROM pier_order "
+                   "HAVING (events > 0) ORDER BY events; /* route; */ -- 追踪")
+        desktop = execute(pid, grouped, sid="grouped")
+        assert desktop["sets"] == 1 and desktop["rows"] == read(a, grouped, "reset") == [["2"]]
+        rpc("close", id=pid, session="grouped", lease=LEASES.pop((pid, "grouped")))
+        assert read(a, "SELECT ? AS n; # trace", "reset", params=[42]) == [["42"]]
+        rollup = ("SELECT t.plan, COUNT(*) FROM (SELECT region_id AS plan FROM pier_order) t "
+                  "GROUP BY t.plan WITH ROLLUP")
+        assert read(a, rollup, "reset") == rpc("query", id=pid, sql=rollup)["rows"] == [["1", "2"], [None, "2"]]
+        for value in ["汉字", "O'Neil -- ?"]:
+            assert read(a, "SELECT ? AS note, ? AS n, ? AS opt /* ? */", "reset",
+                        params=[value, 45, None]) == [[value, "45", None]]
+        explain = a(frame("tools/call", name="explain_query", arguments=dict(connection=pid, sql=sql)))
+        assert explain["result"]["structuredContent"]["rows"]
+        detail = ("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<115) "
+                  "SELECT n, ROW_NUMBER() OVER (ORDER BY n) FROM seq ORDER BY n")
+        assert read(a, detail, "reset") == [[str(i), str(i)] for i in range(1,116)]
+    print("MCP and desktop: indexed CTE, hourly join, bindings after reset, plan and 115 rows OK", flush=True)
+
+
 def exercise(pid):
     exercise_schema(pid)
     def send(q):return execute(pid,q,confirmed=True)
@@ -827,6 +870,7 @@ def exercise(pid):
     rpc("permission",id=pid,enabled=True)
     assert not mcp("run_query",connection=pid,sql="SELECT 1")["isError"]
     assert mcp("run_query",connection=pid,sql=check)["isError"]
+    mcp_analytics(pid)
     rpc("permission",id=pid,enabled=False)
     for sid in ["main","second"]:rpc("close",id=pid,session=sid,lease=LEASES[(pid,sid)])
     print(pid[:8],"DDL, DML, rollback, multi-result, session and MCP isolation OK",flush=True)

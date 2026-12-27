@@ -30,6 +30,67 @@ final class MCPAccessTests: XCTestCase {
       "mcpScope": on ? "read" : "off", "mcpWriteDatabases": [String](),
     ]
   }
+  func testExtraAccessIsVisibleAndMissingSupportNeverEnablesEdits() throws {
+    let pane = MCPAccess()
+    var profile = row("a", true)
+    pane.sender = { request, reply in
+      XCTAssertEqual(request.str("op"), "list")
+      reply(.success([profile]))
+    }
+    pane.load(scoped: true, connectionWrites: true)
+    pane.toggle(0)
+    XCTAssertFalse(pane.operations.isEnabled)
+    XCTAssertEqual(pane.operations.toolTip, L("access.operationsUnavailable"))
+    profile["mcpOperations"] = ["processList": true, "killQuery": true, "exportResults": false]
+    pane.load()
+    pane.toggle(0)
+    XCTAssertTrue(pane.operations.isEnabled && pane.operations.selected)
+    XCTAssertTrue(pane.operations.toolTip?.contains(L("access.killQuery")) == true)
+    let cell = try XCTUnwrap(pane.tableView(pane.list, viewFor: pane.list.tableColumns[3], row: 0) as? NSTableCellView)
+    XCTAssertEqual(cell.textField?.stringValue, MCPLevel.read.title + " +2")
+    XCTAssertTrue(cell.toolTip?.contains(L("access.processList")) == true)
+    XCTAssertEqual(MCPLevel.read.status(locked: true, extraCount: 2), MCPLevel.read.title + " +2 · " + L("access.lockedOn"))
+  }
+
+  func testExtraAccessChecksScopeAndBindsBothReceipts() throws {
+    var p = row("a", true)
+    XCTAssertNil(MCPOperations.current(p))
+    p["mcpOperations"] = ["processList": false, "killQuery": false, "exportResults": false]
+    let old = try XCTUnwrap(MCPOperations.current(p))
+    XCTAssertNil(old.request(p))
+    var next = old
+    next.killQuery = true
+    XCTAssertNil(next.request(p))
+    next.processList = true
+    let request = try XCTUnwrap(next.request(p))
+    XCTAssertEqual(request.strictFlag("confirm"), true)
+    XCTAssertNil(request["password"])
+    var now = p
+    now["mcpOperations"] = next.fields
+    now["accessRevision"] = 1
+    XCTAssertTrue(next.verified(p, now, [now]))
+    XCTAssertFalse(next.verified(p, p, [now]))
+    XCTAssertFalse(next.verified(p, now, [p]))
+    XCTAssertEqual(old.request(now)?.strictFlag("confirm"), false)
+    let revoke = try XCTUnwrap(MCPChange([now], level: .off))
+    var off = row("a", false, version: 2)
+    off["mcpOperations"] = next.fields
+    XCTAssertFalse(revoke.verified([off], [off]))
+    off["mcpOperations"] = old.fields
+    XCTAssertTrue(revoke.verified([off], [off]))
+    p["readonly"] = true
+    XCTAssertNil(next.request(p))
+    p["sqlite"] = "fixture"
+    next.killQuery = false
+    XCTAssertNil(next.request(p))
+    next.processList = false
+    next.exportResults = true
+    XCTAssertNotNil(next.request(p))
+    p["mcpScope"] = "schema"
+    XCTAssertNil(next.request(p))
+    XCTAssertNil(MCPOperations(value: ["processList": false, "killQuery": true, "exportResults": false]))
+  }
+
   func testMixedSelectionOnlyTransmitsChangedIDsAndVersions() throws {
     let selected = [row("a"), row("b", true), row("c")]
     let change = try XCTUnwrap(MCPChange(selected, level: .read))

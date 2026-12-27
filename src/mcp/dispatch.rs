@@ -22,12 +22,19 @@ pub(super) fn select_database(
             return Err(Problem::DatabaseUnknown);
         }
         p.database = "main".into();
-    } else if name == "list_databases" {
+    } else if matches!(
+        name,
+        "list_databases" | "server_info" | "process_list" | "kill_query"
+    ) {
         p.database.clear();
+        p.databases.clear();
     } else if let Some(db) = requested {
         p.database = db.into();
     } else if p.database.is_empty()
-        && !matches!(name, "run_query" | "start_query" | "explain_query")
+        && !matches!(
+            name,
+            "run_query" | "start_query" | "explain_query" | "export_results"
+        )
     {
         return Err(Problem::DatabaseRequired);
     }
@@ -41,34 +48,74 @@ pub(super) fn register(
     name: &str,
     sql: &str,
 ) -> Result<Arc<Ticket>, Problem> {
-    let check = if p.is_sqlite() {
+    check_read(p.is_sqlite(), &p.database, name, sql)?;
+    s.admit_mcp(client, p, name)
+}
+
+pub(super) fn check_read<'s>(
+    sqlite: bool,
+    database: &str,
+    name: &str,
+    sql: &'s str,
+) -> Result<std::borrow::Cow<'s, str>, Problem> {
+    // EXPLAIN 前缀由服务添加，不占用户的 SQL 配额和错误位置。
+    let prefix = if name == "explain_query" {
+        metadata::explain_prefix(sqlite).len()
+    } else {
+        0
+    };
+    if sql.len() > SQL_MAX + prefix {
+        return Err(Problem::Arguments);
+    }
+    let check = if sqlite {
         crate::policy::sqlite_read(sql, tools::is_detailed_schema(name))
+    } else if name == "get_routine_definition" {
+        // 只有内部生成的 SHOW CREATE 可以使用对象查看器的固定语法。
+        crate::policy::desktop_read(sql, false)
+    } else if matches!(
+        name,
+        "run_query"
+            | "start_query"
+            | "explain_query"
+            | "sample_table"
+            | "count_rows"
+            | "export_results"
+    ) {
+        crate::policy::mcp_read(sql, database)
     } else {
         crate::policy::read(sql)
     };
-    if sql.len() > SQL_MAX || check.is_err() {
-        return Err(Problem::Rejected);
-    }
-    s.register_read(client, p, name).map_err(|e| {
-        if e.to_string() == "Access revoked" {
-            Problem::NotShared
-        } else {
-            Problem::Busy
-        }
+    check.map_err(|mut issue| {
+        issue.position = issue.position.saturating_sub(prefix).max(1);
+        Problem::Rejected(issue)
     })
 }
 
-fn read_problem(error: &anyhow::Error) -> Problem {
-    if let Some(mysql::Error::MySqlError(e)) = error.downcast_ref::<mysql::Error>() {
-        return match e.code {
-            1044 | 1049 => Problem::DatabaseUnknown,
-            1046 => Problem::DatabaseRequired,
-            1054 => Problem::ColumnsUnknown,
-            1146 => Problem::TableUnknown,
+pub(crate) fn read_problem(error: &anyhow::Error) -> Problem {
+    if let Some(e) = error.downcast_ref::<mysql::Error>() {
+        use mysql::{DriverError, Error};
+        return match e {
+            Error::DriverError(DriverError::MismatchedStmtParams(..)) => Problem::Arguments,
+            Error::DriverError(DriverError::PacketTooLarge) => Problem::TooLarge,
+            // 当前驱动未导出包解码错误类型。只匹配本地编解码器的固定提示。
+            Error::CodecError(e) if e.to_string() == "Packet is larger than max_allowed_packet" => {
+                Problem::TooLarge
+            }
+            Error::MySqlError(e) => match e.code {
+                1044 | 1049 => Problem::DatabaseUnknown,
+                1046 => Problem::DatabaseRequired,
+                1054 => Problem::ColumnsUnknown,
+                1146 => Problem::TableUnknown,
+                1305 | 1347 | 1360 | 1539 => Problem::DefinitionUnavailable,
+                _ => Problem::Failed,
+            },
             _ => Problem::Failed,
         };
     }
     if let Some(e) = error.downcast_ref::<rusqlite::Error>() {
+        if matches!(e, rusqlite::Error::InvalidParameterCount(..)) {
+            return Problem::Arguments;
+        }
         let message = e.to_string();
         if message.starts_with("no such table:") {
             return Problem::TableUnknown;
@@ -87,9 +134,15 @@ fn read_problem(error: &anyhow::Error) -> Problem {
     }
 }
 
-pub(super) fn execute(s: &State, t: &Ticket, p: &Profile, sql: &str) -> Result<Value, Problem> {
-    let result =
-        crate::service::run_background(|| s.read_mcp(t, p, sql)).map_err(|e| read_problem(&e));
+pub(super) fn execute(
+    s: &State,
+    t: &Ticket,
+    p: &Profile,
+    sql: &str,
+    params: &[Value],
+) -> Result<Value, Problem> {
+    let result = crate::service::run_background(|| s.read_mcp(t, p, sql, params))
+        .map_err(|e| read_problem(&e));
     if let Err(problem) = &result {
         let _ = t.failure.set(*problem);
         t.job.done(Some("Read failed".to_string()));
@@ -125,6 +178,7 @@ fn authorize(scope: McpScope, name: &str, args: &Value) -> Result<(), Problem> {
     }
     if scope == McpScope::Sample
         && name == "sample_table"
+        && args["offset"].as_u64().unwrap_or(0) == 0
         && args["limit"].as_u64().unwrap_or(tools::SAMPLE_DEFAULT) <= 5
         && args["columns"].as_array().is_some_and(|cols| {
             !cols.is_empty()
@@ -144,12 +198,12 @@ pub(super) fn call(
     spec: &Tool,
     a: &Value,
     client: Uuid,
-    writes: bool,
+    surface: super::Surface,
 ) -> Result<Value, Problem> {
     spec.check(a)?;
     let name = spec.name;
     if name == "list_connections" {
-        return Ok(metadata::Page::new(a).connections(s.mcp_connections(writes), a));
+        return Ok(metadata::Page::new(a).connections(s.mcp_connections(surface), a));
     }
     let id = a["connection"].as_str().unwrap();
     if name == "write_row" {
@@ -173,30 +227,61 @@ pub(super) fn call(
     if tools::is_detailed_schema(name) {
         return super::context::read(s, &profile, client, name, a);
     }
-    let (sql, page) = metadata::query(name, a, profile.is_sqlite())?;
+    let params = a["params"].as_array().map_or(&[][..], Vec::as_slice);
+    if name == "export_results" {
+        let sql = a["sql"].as_str().unwrap();
+        if !profile.mcp.operations.export_results {
+            return Err(Problem::OperationDenied);
+        }
+        check_read(profile.is_sqlite(), &profile.database, name, sql)?;
+        return s.export_mcp(client, &profile, a, params);
+    }
+    if matches!(name, "process_list" | "kill_query")
+        || (name == "server_info" && !profile.is_sqlite())
+    {
+        return s.admin_mcp(client, &profile, name, a);
+    }
+    let (sql, page) = metadata::query(name, a, profile.is_sqlite(), &profile.database)?;
     let ticket = register(s, client, &profile, name, &sql)?;
     if name == "start_query" {
         let state = s.clone();
         let worker = ticket.clone();
+        let params = params.to_vec();
         let launch = std::thread::Builder::new().spawn(move || {
-            let ok = execute(&state, &worker, &profile, &sql).is_ok();
+            let ok = execute(&state, &worker, &profile, &sql, &params).is_ok();
             state.log(&worker.job.profile, "background_read", ok);
+            state.finish_mcp_task(worker);
         });
         return start_reply(&ticket, launch);
     }
-    let mut result = execute(s, &ticket, &profile, &sql)?;
+    let result = execute(s, &ticket, &profile, &sql, params)?;
     if name == "run_query" {
         return ticket.page(metadata::Page::with_default(a, tools::QUERY_PAGE));
     }
+    // 驱动成功不代表工具拿到了可交付的定义或完整页面。
+    finish_rows(&ticket, profile.is_sqlite(), a, page, result).inspect_err(|_| {
+        let _ = ticket.returned.set(0);
+        ticket.job.done(Some("Read failed".into()));
+    })
+}
+
+fn finish_rows(
+    ticket: &Ticket,
+    sqlite: bool,
+    a: &Value,
+    page: Option<metadata::Page>,
+    mut result: Value,
+) -> Result<Value, Problem> {
+    let name = ticket.action.as_str();
     if let Some(page) = page {
         if !result["rows"].is_array() || result["truncated"] != false {
             return Err(Problem::TooLarge);
         }
-        page.finish(&mut result, "rows");
-        let _ = ticket.returned.set(result["count"].as_u64().unwrap_or(0));
+        ticket.finish_page(page, &mut result);
     }
     if name == "sample_table" {
         result["sample"] = json!(true);
+        result["offset"] = json!(a["offset"].as_u64().unwrap_or(0));
         result["limit"] = json!(a["limit"].as_u64().unwrap_or(tools::SAMPLE_DEFAULT));
         if let Some(map) = result.as_object_mut() {
             for key in ["total", "page", "pages", "truncated"] {
@@ -204,8 +289,31 @@ pub(super) fn call(
             }
         }
     }
-    if matches!(name, "describe_table" | "show_create_table")
-        && a["offset"].as_u64().unwrap_or(0) == 0
+    if name == "get_routine_definition" {
+        if result["truncated"] != false {
+            return Err(Problem::TooLarge);
+        }
+        if result["count"] == 0 && a["type"] == "view" {
+            return Err(Problem::TableUnknown);
+        }
+        // SHOW CREATE 在权限不足时可能只返回名称而定义为 NULL。
+        let column = match (sqlite, a["type"].as_str()) {
+            (true, _) => 0,
+            (_, Some("view")) => 1,
+            (_, Some("event")) => 3,
+            _ => 2,
+        };
+        if !result["rows"][0][column]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(Problem::DefinitionUnavailable);
+        }
+    }
+    if matches!(
+        name,
+        "describe_table" | "show_create_table" | "get_table_ddl"
+    ) && a["offset"].as_u64().unwrap_or(0) == 0
         && result["count"] == 0
     {
         return Err(Problem::TableUnknown);

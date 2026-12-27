@@ -5,9 +5,10 @@ use crate::db::ident;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
-pub(super) struct Page {
+pub(crate) struct Page {
     limit: usize,
     offset: u64,
+    pub(super) timing: bool,
 }
 impl Page {
     pub fn new(args: &Value) -> Self {
@@ -18,6 +19,7 @@ impl Page {
         Self {
             limit: args["limit"].as_u64().unwrap_or(default) as usize,
             offset: args["offset"].as_u64().unwrap_or(0),
+            timing: args["timing"] == true,
         }
     }
 
@@ -220,7 +222,25 @@ pub(super) fn indexes(table: &str) -> String {
     )
 }
 
-pub(super) fn query(name: &str, a: &Value, lite: bool) -> Result<(String, Option<Page>), Problem> {
+pub(super) fn explain_prefix(lite: bool) -> &'static str {
+    if lite {
+        "EXPLAIN QUERY PLAN "
+    } else {
+        "EXPLAIN "
+    }
+}
+
+pub(super) fn query(
+    name: &str,
+    a: &Value,
+    lite: bool,
+    database: &str,
+) -> Result<(String, Option<Page>), Problem> {
+    let name = if name == "get_table_ddl" {
+        "show_create_table"
+    } else {
+        name
+    };
     let table = a["table"].as_str().unwrap_or("");
     let t = literal(table);
     let mut sql = match name {
@@ -231,6 +251,30 @@ pub(super) fn query(name: &str, a: &Value, lite: bool) -> Result<(String, Option
         }
         "list_tables" if lite => "SELECT name,type FROM sqlite_schema WHERE type IN ('table','view') ORDER BY name".into(),
         "list_tables" => "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME".into(),
+        "list_views" if lite => "SELECT name FROM sqlite_schema WHERE type='view' ORDER BY name".into(),
+        "list_views" => "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME".into(),
+        "list_triggers" if lite => "SELECT name,tbl_name FROM sqlite_schema WHERE type='trigger' ORDER BY name".into(),
+        "list_triggers" => "SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME".into(),
+        "list_functions" | "list_procedures" | "table_sizes" if lite => return Err(Problem::Unsupported),
+        "list_functions" | "list_procedures" => {
+            let kind = if name == "list_functions" { "FUNCTION" } else { "PROCEDURE" };
+            format!("SELECT ROUTINE_NAME,DATA_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_TYPE='{kind}' ORDER BY ROUTINE_NAME")
+        }
+        "table_sizes" => "SELECT TABLE_NAME,TABLE_ROWS AS estimated_rows,DATA_LENGTH AS data_bytes,INDEX_LENGTH AS index_bytes,DATA_LENGTH+INDEX_LENGTH AS total_bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME".into(),
+        "server_info" if lite => return Ok(("SELECT sqlite_version() AS version".into(),None)),
+        "count_rows" => return Ok((format!("SELECT COUNT(*) AS row_count FROM {}",ident(table)),None)),
+        "get_routine_definition" => {
+            let object = a["name"].as_str().ok_or(Problem::Arguments)?;
+            let kind = a["type"].as_str().ok_or(Problem::Arguments)?;
+            let sql = if lite {
+                if !matches!(kind,"view"|"trigger") {return Err(Problem::Unsupported);}
+                format!("SELECT sql FROM sqlite_schema WHERE name={} COLLATE NOCASE AND type='{kind}'", literal(object))
+            } else {
+                if !super::valid_name(database) {return Err(Problem::DatabaseRequired);}
+                format!("SHOW CREATE {} {}.{}",kind.to_ascii_uppercase(),ident(database),ident(object))
+            };
+            return Ok((sql,None));
+        }
         "search_schema" | "search_columns" => search(a, lite, name == "search_columns"),
         "describe_table" => columns(lite, table),
         "list_indexes" if lite => format!("SELECT * FROM pragma_index_list({t}) ORDER BY seq"),
@@ -264,23 +308,16 @@ pub(super) fn query(name: &str, a: &Value, lite: bool) -> Result<(String, Option
                 })
                 .unwrap_or_else(|| "*".to_owned());
             let n = a["limit"].as_u64().unwrap_or(SAMPLE_DEFAULT);
-            return Ok((
-                format!("SELECT {columns} FROM {} LIMIT {n}", ident(table)),
-                None,
-            ));
+            let mut sql = format!("SELECT {columns} FROM {} LIMIT {n}", ident(table));
+            if let Some(offset) = a["offset"].as_u64() {
+                sql.push_str(&format!(" OFFSET {offset}"));
+            }
+            return Ok((sql,None));
         }
         "start_query" | "run_query" => return Ok((a["sql"].as_str().unwrap().to_owned(), None)),
         "explain_query" => {
             return Ok((
-                format!(
-                    "{} {}",
-                    if lite {
-                        "EXPLAIN QUERY PLAN"
-                    } else {
-                        "EXPLAIN"
-                    },
-                    a["sql"].as_str().unwrap()
-                ),
+                format!("{}{}", explain_prefix(lite), a["sql"].as_str().unwrap()),
                 None,
             ));
         }
@@ -299,8 +336,8 @@ mod tests {
         let args = json!({"keyword":"%'_! -- 余额 中文 余额","match":"all","limit":3,"offset":9});
         for lite in [true, false] {
             for name in ["search_schema", "search_columns"] {
-                let sql = query(name, &args, lite).unwrap().0;
-                crate::policy::read(&sql).unwrap();
+                let sql = query(name, &args, lite, "fixture").unwrap().0;
+                super::super::dispatch::check_read(lite, "fixture", name, &sql).unwrap();
                 assert!(sql.contains("!%''!_!!"));
                 assert_eq!(sql.matches("CASE WHEN").count(), 4);
                 assert!(sql.ends_with(" LIMIT 4 OFFSET 9"));
@@ -317,6 +354,10 @@ mod tests {
             for name in [
                 "list_databases",
                 "list_tables",
+                "list_views",
+                "list_triggers",
+                "get_table_ddl",
+                "count_rows",
                 "search_schema",
                 "search_columns",
                 "describe_table",
@@ -326,14 +367,15 @@ mod tests {
                 "sample_table",
                 "explain_query",
             ] {
-                let (sql, page) = query(name, &args, lite).unwrap();
-                let checked = crate::policy::read(&sql).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (sql, page) = query(name, &args, lite, "fixture").unwrap();
+                let checked = super::super::dispatch::check_read(lite, "fixture", name, &sql)
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 assert_eq!(checked, sql, "{name}");
                 assert_eq!(sql.ends_with(" LIMIT 21 OFFSET 30"), page.is_some());
                 if name == "sample_table" {
                     assert_eq!(
                         sql,
-                        "SELECT `time`,`group`,```` FROM `odd'``;-- name` LIMIT 20"
+                        "SELECT `time`,`group`,```` FROM `odd'``;-- name` LIMIT 20 OFFSET 30"
                     )
                 }
                 if !lite

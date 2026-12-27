@@ -702,13 +702,21 @@ enum RPC {
     return PierError(serviceKeys[reason] != nil ? reason : message)
   }
 
+  private static func policyMessage(_ response: Object) -> String {
+    let key = "error.policy." + response.str("reason")
+    let detail = L(key)
+    guard detail != key else { return L("error.policy") }
+    let position = response.num("position")
+    guard position > 0 else { return detail }
+    return L("error.policy.position", ["position": String(position), "detail": detail])
+  }
   static func checkedReply(_ response: Object) throws -> Any {
     guard response.flag("ok") else {
       let code = response.str("code")
       // A failed worker can lose the acknowledgement after the server ran SQL.
       // Keep receipt recovery and the uncertain-save UI active in that case.
       throw PierError(
-        code == "read_policy" ? L("error.policy") : response.str("error"),
+        code == "read_policy" ? policyMessage(response) : response.str("error"),
         policy: code == "read_policy", serverReply: code != "outcome_unknown")
     }
     return response["data"] ?? NSNull()

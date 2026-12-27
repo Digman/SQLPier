@@ -1,4 +1,6 @@
 mod library;
+mod mcp_export;
+mod mcp_operations;
 mod mcp_pool;
 mod metadata;
 mod pressure;
@@ -110,6 +112,7 @@ impl Profiles {
         value["mcp"] = json!(profile.mcp.enabled());
         value["mcpScope"] = json!(profile.mcp.scope());
         value["mcpWriteDatabases"] = json!(profile.mcp.write_databases);
+        value["mcpOperations"] = json!(profile.mcp.operations);
         value["locked"] = json!(self.locked(profile));
         value
     }
@@ -129,11 +132,16 @@ struct AccessTarget {
     write_databases: Option<Vec<String>>,
 }
 
-fn set_access(profile: &mut Profile, scope: McpScope) -> Result<()> {
+fn advance_access_revision(profile: &mut Profile) -> Result<()> {
     profile.access_revision = profile
         .access_revision
         .checked_add(1)
         .context("Invalid revision")?;
+    Ok(())
+}
+
+fn set_access(profile: &mut Profile, scope: McpScope) -> Result<()> {
+    advance_access_revision(profile)?;
     profile.mcp = scope.into();
     Ok(())
 }
@@ -144,6 +152,7 @@ pub struct State {
     catalogs: Catalogs,
     metadata: Mutex<metadata::Pool>,
     mcp_pool: Mutex<mcp_pool::Pool>,
+    previews: Mutex<Vec<mcp_operations::Preview>>,
     profiles: Mutex<Profiles>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     reads: Mutex<Vec<Weak<Job>>>,
@@ -209,6 +218,14 @@ fn key(p: &Profile) -> String {
         format!("sqlpier-{}-{}", p.id, p.revision)
     }
 }
+fn same_mcp_grant(p: &Profile, snapshot: &Profile) -> bool {
+    p.id == snapshot.id
+        && p.mcp.enabled()
+        && p.mcp == snapshot.mcp
+        && p.revision == snapshot.revision
+        && p.access_revision == snapshot.access_revision
+}
+
 fn keypass(p: &Profile, store: &Profiles) -> Result<String> {
     if p.is_live() {
         store.live_password(&p.id)
@@ -269,6 +286,7 @@ fn edited_profile(old: &Profile, r: &Value) -> Result<Profile> {
                 | "mcpScope"
                 | "mcpWriteAll"
                 | "mcpWriteDatabases"
+                | "mcpOperations"
         ) {
             values[name] = value.clone();
         }
@@ -294,6 +312,7 @@ impl State {
             catalogs: Catalogs::default(),
             metadata: Mutex::default(),
             mcp_pool: Mutex::default(),
+            previews: Mutex::default(),
             profiles: Mutex::new(profiles),
             jobs: Mutex::default(),
             reads: Mutex::default(),
@@ -326,7 +345,7 @@ impl State {
     }
 
     /// A legacy bridge can only display and use the read portion of a grant.
-    pub(crate) fn mcp_connections(&self, writes: bool) -> Value {
+    pub(crate) fn mcp_connections(&self, surface: mcp::Surface) -> Value {
         let store = self.profiles.lock().unwrap();
         let profiles = store
             .items
@@ -335,7 +354,7 @@ impl State {
             .map(|p| {
                 let sqlite = p.is_sqlite();
                 let all = p.mcp.scope() == McpScope::WriteAll;
-                let writable = writes
+                let writable = surface != mcp::Surface::ReadOnly
                     && p.allows_mcp_writes()
                     && p.mcp.read_scope() == McpScope::Read
                     && (all || !p.mcp.write_databases.is_empty());
@@ -344,6 +363,9 @@ impl State {
                     "environment":p.environment, "locked":store.locked(p), "scope":p.mcp.read_scope(),
                     "engine":if sqlite {"sqlite"} else {"mysql"}, "readOnly":!writable
                 });
+                if surface == mcp::Surface::Full {
+                    row["operations"] = json!(p.mcp.operations);
+                }
                 if writable && all {
                     row["writeAllDatabases"] = json!(true);
                 } else if writable {
@@ -365,24 +387,20 @@ impl State {
             .context("Connection is not shared")
     }
 
-    /// Check and register under the same profile lock as revocation. A request
-    /// authorized before a revoke/regrant must never follow the new target.
-    pub(crate) fn register_read(
+    /// 在撤权使用的同一把锁下核对并登记，旧快照不能跟随撤权后重新共享的连接。
+    pub(crate) fn admit_mcp(
         &self,
         client: Uuid,
         snapshot: &Profile,
         name: &str,
-    ) -> Result<Arc<mcp::Ticket>> {
+    ) -> Result<Arc<mcp::Ticket>, mcp::Problem> {
         let profiles = self.profiles.lock().unwrap();
-        ensure!(
-            profiles.items.iter().any(|p| p.id == snapshot.id
-                && p.mcp.enabled()
-                && p.mcp == snapshot.mcp
-                && p.revision == snapshot.revision
-                && p.access_revision == snapshot.access_revision),
-            "Access revoked"
-        );
-        self.activity.register(client, &snapshot.id, name)
+        if !profiles.items.iter().any(|p| same_mcp_grant(p, snapshot)) {
+            return Err(mcp::Problem::NotShared);
+        }
+        self.activity
+            .register(client, &snapshot.id, name)
+            .map_err(|_| mcp::Problem::Busy)
     }
 
     fn profile(&self, id: &str, is_mcp: bool) -> Result<(Profile, String)> {
@@ -941,12 +959,18 @@ impl State {
         ensure!(!j.cancel.load(Ordering::Acquire), "Access revoked");
         p.readonly = true;
         let mut link = Link::open(&p, pass, LinkUse::OneShot)?;
-        Self::read_rows(&mut link, &j, sql, false)
+        Self::read_rows(&mut link, &j, sql, false, &[])
     }
 
-    fn read_rows(link: &mut Link, j: &Job, sql: &str, detailed_schema: bool) -> Result<Value> {
+    fn read_rows(
+        link: &mut Link,
+        j: &Job,
+        sql: &str,
+        detailed_schema: bool,
+        params: &[Value],
+    ) -> Result<Value> {
         j.store.lock().unwrap().rows_only()?;
-        link.execute(sql, true, j, false)?;
+        link.execute_with_params(sql, true, j, false, params)?;
         j.done(None);
         let mut s = j.store.lock().unwrap();
         // Fixed schema queries include index attributes beyond the first eight columns.
@@ -1090,7 +1114,7 @@ impl State {
         let report = transient && crate::policy::desktop_report(&sql, sqlite);
         let editor = !transient && r["editorRun"] == true;
         if ro && !report {
-            crate::policy::desktop_read(&sql, sqlite).context("read_policy")?;
+            crate::policy::desktop_read(&sql, sqlite)?;
         }
         let token = Uuid::new_v4().to_string();
         let j = Job::new(id.clone(), session.clone(), 2_000_000)?;
@@ -1374,7 +1398,7 @@ impl State {
                 let locked = shared.clone().filter(|p| store.locked(p)).count();
                 Ok(json!({
                     "connectionLibrary":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
-                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(true),
+                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(mcp::Surface::Full),
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
                     "batchPermissions":true,"scopedPermissions":true,"connectionWritePermissions":true,
@@ -1390,6 +1414,7 @@ impl State {
             }
             "catalogCancel" | "catalogRelease" => self.catalogs.close(&r, op == "catalogRelease"),
             "permissions" | "permissionsScoped" => self.permissions(&r),
+            "mcpOperations" => self.operation_permissions(r),
             "list" => self.list(r["connectionWritePermissions"] == true),
             "test" => {
                 let (p, pass, _probe) = {
@@ -2166,16 +2191,12 @@ mod tests {
         )?;
         assert!(
             state
-                .register_read(client, &snapshot, "compare_schema")
+                .admit_mcp(client, &snapshot, "compare_schema")
                 .is_err()
         );
         let mut current = state.shared_profile("demo")?;
         current.revision += 1;
-        assert!(
-            state
-                .register_read(client, &current, "start_query")
-                .is_err()
-        );
+        assert!(state.admit_mcp(client, &current, "start_query").is_err());
         assert_eq!(state.activity.list(None), json!([]));
         Ok(())
     }
@@ -2195,7 +2216,7 @@ mod tests {
         let before = state.list(false)?;
         assert!(state.permissions(&request).is_err());
         assert_eq!(state.list(false)?, before);
-        assert_eq!(state.mcp_connections(true), json!([]));
+        assert_eq!(state.mcp_connections(mcp::Surface::Full), json!([]));
         assert!(state.audit.lock().unwrap().is_empty());
         Ok(())
     }

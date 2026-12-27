@@ -17,16 +17,21 @@ import uuid
 def test(home, service):
     sock = home / "pier.sock"
 
-    def request(op, *, lose=False, **params):
+    @contextlib.contextmanager
+    def sent(op, **params):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(6)
             s.connect(str(sock))
             s.sendall(json.dumps(dict(op=op, **params)).encode() + b"\n")
-            if lose:
-                s.shutdown(socket.SHUT_RDWR)
-                return
-            with s.makefile("rb") as source:
-                return json.loads(source.readline())
+            yield s
+
+    def request(op, **params):
+        with sent(op, **params) as s, s.makefile("rb") as source:
+            return json.loads(source.readline())
+
+    def lose_reply(op, **params):
+        with sent(op, **params) as s:
+            s.shutdown(socket.SHUT_RDWR)
 
     def rpc(op, **kwargs):
         result = request(op, **kwargs)
@@ -59,10 +64,12 @@ def test(home, service):
         assert wait(lambda: page(start["job"]))["rows"] == [["0"]]
         rpc("release", job=start["job"])
         sql = "INSERT INTO ledger(label) VALUES ('receipt-lost')"
-        assert request("start", **scope, sql=sql)["code"] == "read_policy"
+        denied = request("start", **scope, sql=sql)
+        assert denied["code"] == "read_policy" and denied["reason"] == "statement"
+        assert denied["position"] == 1 and "receipt-lost" not in str(denied)
         assert rpc("ping").get("startReceipt")
         existing = dict(scope, requestID=str(uuid.uuid4()))
-        request("start", lose=True, **existing, confirmed=True, sql=sql)
+        lose_reply("start", **existing, confirmed=True, sql=sql)
         wait(lambda: any(a["action"] == "confirmed_sql" for a in rpc("audit")))
         handles = rpc("receipt", **existing)
         assert handles["lease"] == scope["lease"] and wait(lambda: page(handles["job"]))["affected"] == 1
@@ -104,8 +111,8 @@ def test(home, service):
         for invalid in ("invalid", str(uuid.uuid1(node=0)), ""):
             assert not request("start", **dict(first, requestID=invalid), sql="SELECT 1")["ok"]
         assert not request("start", **first, transient=True, sql="SELECT 1")["ok"]
-        request("start", **first, lose=True, confirmed=True,
-                sql="BEGIN; INSERT INTO ledger(label) VALUES ('in-flight')")
+        lose_reply("start", **first, confirmed=True,
+                   sql="BEGIN; INSERT INTO ledger(label) VALUES ('in-flight')")
         recovered = wait(lambda: request("receipt", **first).get("data"))
         assert recovered["lease"] and recovered["job"]
         assert not wait(lambda: page(recovered["job"]))["error"]
@@ -133,7 +140,7 @@ def test(home, service):
     token = begin["job"]
     desktop["lease"] = begin["lease"]
     assert not rpc("page", job=token)["done"]
-    request("page", job=token, lose=True)
+    lose_reply("page", job=token)
     assert not request("start", **desktop, sql="SELECT 1")["ok"]
     assert not request("close", **desktop)["ok"]
     assert not request("stop")["ok"]

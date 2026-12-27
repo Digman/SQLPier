@@ -48,6 +48,7 @@ def retired_command(home):
 @contextmanager
 def service(home, binary=BIN):
     child = subprocess.Popen([binary, "desktop-serve"], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert child.stdin is not None and child.stdout is not None
     try:
         assert select([child.stdout], [], [], 8)[0] and child.stdout.read(1) == b"1"
         info = rpc("status")
@@ -128,7 +129,14 @@ def check_restarts(home):
             assert "read-only" in legacy["instructions"] and "write_row" not in legacy["instructions"]
             assert "write_row" not in contracts(read)
             assert legacy["_meta"][SERVICE] == read["_meta"][SERVICE]
-            assert len(read["tools"]) == legacy["_meta"][SERVICE]["toolCount"] == len(listing["tools"]) - 1
+            assert len(read["tools"]) == legacy["_meta"][SERVICE]["toolCount"] == len(listing["tools"]) - 4
+            extras = {"process_list", "kill_query", "export_results"}
+            row_only = rpc("mcp", request=TOOLS, bridge=owner, bridgeProtocol=1)["result"]
+            assert set(contracts(row_only)) == set(contracts(listing)) - extras
+            for name in extras:
+                req = frame("tools/call", name=name, arguments={"connection":"demo"})
+                for fields in ({}, {"bridgeProtocol":1}):
+                    assert rpc("mcp", request=req, bridge=owner, **fields)["error"]["data"]["code"] == "bridge_incompatible"
             assert legacy["_meta"][SERVICE]["toolset"] != info["mcp"]["toolset"]
             for fields in [dict(bridge=owner), dict(bridgeProtocol=1), dict(bridge="bad", bridgeProtocol=1)]:
                 reply = rpc("mcp", request=WRITE, **fields)
@@ -199,6 +207,12 @@ def check_contract_changes(home):
             failed = exchange(WRITE, None, checked=True)["result"]
             assert failed["isError"] and failed["structuredContent"]["code"] == "write_outcome_unknown"
             assert "Do not retry" in failed["structuredContent"]["hint"]
+            for name in ["export_results", "kill_query"]:
+                preview = frame("tools/call", name=name, arguments={"connection":"demo"})
+                assert exchange(preview, None, checked=True)["error"]["data"]["code"] == "service_unavailable"
+                packet = frame("tools/call", name=name, arguments={"connection":"demo", "confirmation":str(uuid.uuid4())})
+                failed = exchange(packet, None, checked=True)["result"]
+                assert failed["isError"] and failed["structuredContent"]["code"] == "operation_outcome_unknown"
             exchange(INIT, dict(base, _meta={SERVICE: dict(info["mcp"], protocolVersions=["retired"])},
                                 protocolVersion="retired"))
         with service(home):

@@ -8,6 +8,24 @@ final class StartDeliveryTests: XCTestCase {
     "sql": "BEGIN", "requestID": UUID().uuidString,
   ]
 
+  func testPolicyRejectionKeepsLegacyFallbackAndNeverEchoesSQL() {
+    for reason in ["", "future_reason", "function"] {
+      let response: Object = [
+        "ok": false, "code": "read_policy", "error": "private SQL", "position": 15, "reason": reason,
+      ]
+      XCTAssertThrowsError(try RPC.checkedReply(response)) { error in
+        guard let failure = error as? PierError else { return XCTFail("Missing policy error") }
+        XCTAssertTrue(failure.policy && failure.serverReply)
+        XCTAssertFalse(failure.message.contains("private SQL"))
+        if reason != "function" {
+          XCTAssertEqual(failure.message, L("error.policy"))
+        } else if L("error.policy.function") != "error.policy.function" {
+          XCTAssertTrue(failure.message.contains("15"))
+        }
+      }
+    }
+  }
+
   func testTransportClassifiesRefusalAndUnknownOutcome() {
     for (code, refused) in [("busy", true), ("outcome_unknown", false)] {
       XCTAssertThrowsError(try RPC.checkedReply(["ok": false, "code": code, "error": "fixture"])) {

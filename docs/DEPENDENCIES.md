@@ -4,7 +4,12 @@
 
 ## MySQL 驱动补丁
 
-`vendor/mysql` 来自 crates.io 的 `mysql 28.0.4`，原始归档的 SHA-256 为 `ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487`。保留源码、构建脚本、发布清单及 MIT 和 Apache 2.0 许可证。清单关闭了未随附的 README。唯一功能变更是在 `src/conn/mod.rs` 中增加只读的 `Conn::last_status_flags()`，供 SQLPier 读取当前命令的最后一个成功响应。升级时先检查上游是否已提供等价接口，再核对依赖锁、许可和 `tests/transport.py` 的事务用例。
+`vendor/mysql` 来自 crates.io 的 `mysql 28.0.4`，原始归档的 SHA-256 为 `ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487`。保留源码、构建脚本、发布清单及 MIT 和 Apache 2.0 许可证。清单关闭了未随附的 README。本地补丁集中在 `src/conn/mod.rs`。
+
+- `Conn::last_status_flags()` 供 SQLPier 核对当前命令最后一个成功响应的事务状态。
+- `Conn::reset_once()` 只按已识别的握手版本选择一种重置命令。支持原生重置时，失败即丢弃连接。旧版服务器使用一次 `COM_CHANGE_USER`。版本无法识别时跳过复用。上游 `Conn::reset()` 的回退行为保持不变。
+
+升级时先检查上游是否已提供等价接口，再核对依赖锁、许可、`tests/transport.py` 的事务用例及 `tests/mcp_pool.py` 的重置和撤权用例。
 
 ## Rust 与系统组件
 

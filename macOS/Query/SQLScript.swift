@@ -13,6 +13,7 @@ struct SQLScript {
   let text: NSString
   private(set) var statements = [NSRange]()
   private(set) var spans = [Span]()
+  private(set) var hasExecutableComment = false
 
   // The file runner carries a client delimiter across buffers and consumes only
   // terminated statements. The editor may still execute the last incomplete line.
@@ -102,7 +103,11 @@ struct SQLScript {
         i = endLine(i + 1)
       } else if c == 47 && next == 42 {
         kind = .comment
-        if !lite, at(i + 2) == 33 || (at(i + 2) == 77 && at(i + 3) == 33) { code = true }
+        let marker = at(i + 2)
+        if !lite, marker == 33 || ((marker == 77 || marker == 109) && at(i + 3) == 33) {
+          hasExecutableComment = true
+          code = true
+        }
         i += 2
         while i < count && !(units[i] == 42 && at(i + 1) == 47) { i += 1 }
         i = min(count, i + 2)
@@ -241,8 +246,6 @@ struct SQLScript {
         text.substring(with: NSRange(location: start, length: span.range.location - start))
           .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else { break }
-      let note = text.substring(with: span.range)
-      if note.hasPrefix("/*!") || note.hasPrefix("/*M!") || note.hasPrefix("/*m!") { break }
       start = NSMaxRange(span.range)
     }
     return text.substring(from: start).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -250,6 +253,9 @@ struct SQLScript {
 
   static func plan(_ sql: String, lite: Bool, extended: Bool = false) throws -> String {
     let parsed = SQLScript(sql, lite: lite)
+    guard !parsed.hasExecutableComment else {
+      throw PierError(L("error.policy.executable_comment"), policy: true)
+    }
     let trimmed = parsed.withoutLeadingComments()
     let first = trimmed.prefix { $0.isLetter || $0.isNumber || $0 == "_" }.uppercased()
     guard first == "SELECT" || first == "WITH",

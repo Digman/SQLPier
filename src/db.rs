@@ -1,3 +1,5 @@
+mod mcp_admin;
+pub(crate) use mcp_admin::Statement;
 mod mcp_write;
 pub(crate) use mcp_write::{RowChange, WriteError};
 
@@ -47,6 +49,21 @@ impl McpScope {
     }
 }
 
+/// 与行写入正交。只有桌面管理请求能授予，修改基础访问级别时一起撤销。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct McpOperations {
+    pub process_list: bool,
+    pub kill_query: bool,
+    pub export_results: bool,
+}
+
+impl McpOperations {
+    pub fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// 全连接写入单独持久化。旧后台忽略新字段时只获得读取能力，空库列表永远不代表全库。
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +75,8 @@ pub(crate) struct McpGrant {
     write_all: bool,
     #[serde(rename = "mcpWriteDatabases", skip_serializing_if = "Vec::is_empty")]
     pub(crate) write_databases: Vec<String>,
+    #[serde(rename = "mcpOperations", skip_serializing_if = "McpOperations::empty")]
+    pub(crate) operations: McpOperations,
 }
 
 impl McpGrant {
@@ -90,6 +109,7 @@ impl From<McpScope> for McpGrant {
             restricted: matches!(scope, McpScope::Schema | McpScope::Sample).then_some(scope),
             write_all: scope == McpScope::WriteAll,
             write_databases: Vec::new(),
+            operations: McpOperations::default(),
         }
     }
 }
@@ -271,6 +291,39 @@ impl Profile {
     }
 }
 
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 上一条查询的清理成本。下一条请求可能只等了其中一部分。
+#[derive(Default)]
+pub(crate) struct McpResetTiming {
+    pub command: Duration,
+    pub restore: Duration,
+}
+
+/// 每次备用登录独有。撤权可中断已登录的固定初始化，并阻止等待隧道的登录继续。
+#[derive(Default)]
+pub(crate) struct McpOpening {
+    cancelled: AtomicBool,
+    socket: OnceLock<TcpStream>,
+}
+
+impl McpOpening {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.get() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "MCP login cancelled"
+        );
+        Ok(())
+    }
+}
+
 struct Tunnel(Child);
 impl Drop for Tunnel {
     fn drop(&mut self) {
@@ -279,11 +332,14 @@ impl Drop for Tunnel {
     }
 }
 impl Tunnel {
-    fn open(p: &Profile) -> Result<(Self, u16)> {
-        Self::launch(p, Command::new("/usr/bin/ssh"))
-    }
-
-    fn launch(p: &Profile, mut client: Command) -> Result<(Self, u16)> {
+    fn launch(
+        p: &Profile,
+        mut client: Command,
+        opening: Option<&McpOpening>,
+    ) -> Result<(Self, u16)> {
+        if let Some(opening) = opening {
+            opening.check()?;
+        }
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let host = if p.host.contains(':') {
             format!("[{}]", p.host)
@@ -313,6 +369,9 @@ impl Tunnel {
         );
         for _ in 0..100 {
             thread::sleep(Duration::from_millis(100));
+            if let Some(opening) = opening {
+                opening.check()?;
+            }
             ensure!(
                 t.0.try_wait()?.is_none(),
                 "SSH 连接失败，请检查 SSH Agent、别名和已信任主机"
@@ -326,26 +385,54 @@ impl Tunnel {
 }
 pub(crate) type Identity = (String, u16, u64);
 
-/// A proxy may omit or mask server variables. Only a complete identity can
-/// authorize a second connection to cancel work or reuse a disk catalog.
-fn identity(conn: &mut Conn) -> Result<Option<Identity>> {
-    match conn.query_first_opt::<Identity, _>("SELECT @@hostname, @@port, @@server_id") {
-        Ok(Some(Ok(id))) if !id.0.trim().is_empty() && id.1 != 0 => Ok(Some(id)),
+// 代理可能同时隐藏主机和端口。此时只可继续使用原套接字，不能据服务器编号
+// 判定另一条连接指向相同实例，也不能拿它关联磁盘目录。
+#[derive(PartialEq, Eq)]
+enum ServerIdentity {
+    Verified(Identity),
+    HiddenAddress(u64),
+    Unavailable,
+}
+
+type ProbeRow = (Option<String>, Option<u16>, u64);
+
+impl ServerIdentity {
+    fn from_probe(row: ProbeRow) -> Self {
+        match row {
+            (Some(host), Some(port), id) if !host.trim().is_empty() && port != 0 => {
+                Self::Verified((host, port, id))
+            }
+            (None, None, id) if id > 0 => Self::HiddenAddress(id),
+            _ => Self::Unavailable,
+        }
+    }
+
+    fn verified(&self) -> Option<&Identity> {
+        match self {
+            Self::Verified(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+fn identity(conn: &mut Conn) -> Result<ServerIdentity> {
+    match conn.query_first_opt::<ProbeRow, _>("SELECT @@hostname, @@port, @@server_id") {
+        Ok(Some(Ok(row))) => Ok(ServerIdentity::from_probe(row)),
         Ok(_) => {
             crate::service::diagnostic(c"mysql.identity: missing or incompatible fields");
-            Ok(None)
+            Ok(ServerIdentity::Unavailable)
         }
         // Unknown variable, unsupported statement, or access denied to this probe.
         Err(mysql::Error::MySqlError(e)) if matches!(e.code, 1193 | 1235 | 1227 | 1142) => {
             crate::service::diagnostic(c"mysql.identity: variable unavailable");
-            Ok(None)
+            Ok(ServerIdentity::Unavailable)
         }
         Err(e) => Err(e.into()),
     }
 }
 
 struct Server {
-    identity: Option<Identity>,
+    identity: ServerIdentity,
     conn: Conn,
     opts: Opts,
     _tunnel: Option<Tunnel>,
@@ -358,6 +445,59 @@ struct Server {
 }
 
 impl Server {
+    fn socket(&self) -> Option<TcpStream> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        // SAFETY: the connection owns this descriptor throughout the borrow.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.conn.as_raw_fd()) };
+        Some(TcpStream::from(fd.try_clone_to_owned().ok()?))
+    }
+
+    /// 重置与备用登录共用一次固定请求，逐项核对只读设置、目标库和事务状态。
+    /// 初次登录记录本套接字的身份，重置后还须与此前身份一致。
+    fn setup_mcp(&mut self, socket: &TcpStream) -> Result<ServerIdentity> {
+        use mysql::consts::StatusFlags as Flags;
+        const SETUP: &str = "SET NAMES utf8mb4; SET SESSION TRANSACTION READ ONLY; SELECT DATABASE(), @@hostname, @@port, @@server_id";
+        let mut sets = self.conn.query_iter(SETUP)?;
+        for _ in 0..2 {
+            let mut ack = sets.iter().context("Missing MCP setup acknowledgement")?;
+            ensure!(
+                ack.columns().as_ref().is_empty() && ack.next().transpose()?.is_none(),
+                "Unexpected MCP setup result"
+            );
+        }
+        let (db, host, port, id): (Option<String>, Option<String>, Option<u16>, u64) = {
+            let mut probe = sets.iter().context("Missing MCP probe")?;
+            let row = probe.next().transpose()?.context("Missing MCP identity")?;
+            ensure!(
+                probe.next().transpose()?.is_none(),
+                "Ambiguous MCP identity"
+            );
+            mysql::from_row_opt(row).map_err(|_| anyhow::anyhow!("Invalid MCP identity"))?
+        };
+        ensure!(sets.iter().is_none(), "Unexpected MCP results");
+        drop(sets);
+        let identity = ServerIdentity::from_probe((host, port, id));
+        ensure!(
+            db.as_deref() == self.opts.get_db_name() && identity != ServerIdentity::Unavailable,
+            "Invalid MCP session"
+        );
+        let flags = self
+            .conn
+            .last_status_flags()
+            .context("Missing MCP status")?;
+        ensure!(
+            flags.contains(Flags::SERVER_STATUS_AUTOCOMMIT)
+                && !flags.intersects(
+                    Flags::SERVER_STATUS_IN_TRANS | Flags::SERVER_STATUS_IN_TRANS_READONLY
+                ),
+            "Unexpected MCP transaction"
+        );
+        socket.set_read_timeout(self.opts.get_read_timeout().copied())?;
+        socket.set_write_timeout(self.opts.get_write_timeout().copied())?;
+        self.forced_read_only = true;
+        Ok(identity)
+    }
+
     // Only a writable tab can alternate between background reads and
     // editor SQL. Leave server/user defaults alone unless we changed them.
     fn prepare_mode(&mut self, readonly: bool) -> Result<()> {
@@ -428,6 +568,8 @@ pub struct Job {
     local_cancel_only: AtomicBool,
     active: Mutex<Option<(Opts, u32, Option<Identity>)>>,
     desktop_stop: OnceLock<Result<(), String>>,
+    pub(crate) mcp_started: OnceLock<Instant>,
+    pub(crate) mcp_first_row: OnceLock<Instant>,
     pub profile: String,
     pub session: String,
 }
@@ -447,6 +589,8 @@ impl Job {
             local_cancel_only: AtomicBool::new(false),
             active: Mutex::new(None),
             desktop_stop: OnceLock::new(),
+            mcp_started: OnceLock::new(),
+            mcp_first_row: OnceLock::new(),
             profile,
             session,
         }))
@@ -454,6 +598,10 @@ impl Job {
     /// 旧凭据不再允许新建控制连接。换密时持有收藏锁，不能等待已在执行的网络取消。
     pub(crate) fn expire_credentials(&self) {
         self.local_cancel_only.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn credentials_expired(&self) -> bool {
+        self.local_cancel_only.load(Ordering::Acquire)
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -474,7 +622,7 @@ impl Job {
     }
 
     fn control_options(opts: &Opts) -> Opts {
-        let timeout = Some(Duration::from_secs(3));
+        let timeout = Some(CONTROL_TIMEOUT);
         OptsBuilder::from_opts(opts.clone())
             .tcp_connect_timeout(timeout)
             .read_timeout(timeout)
@@ -485,7 +633,7 @@ impl Job {
     fn interrupt(opts: Opts, id: u32, expected: &Identity) -> Result<()> {
         let mut ctl = Conn::new(opts).context("取消请求未送达")?;
         ensure!(
-            identity(&mut ctl)?.as_ref() == Some(expected),
+            identity(&mut ctl)?.verified() == Some(expected),
             "Database identity mismatch, cancellation not confirmed"
         );
         ctl.query_drop(format!("KILL QUERY {id}"))
@@ -499,7 +647,7 @@ impl Job {
             return Ok(());
         };
         // 等待 active 期间凭据可能已失效。普通撤权同样置 cancel，但仍应允许远程停止。
-        if self.local_cancel_only.load(Ordering::Acquire) {
+        if self.credentials_expired() {
             return Ok(());
         }
         let expected = expected
@@ -515,7 +663,7 @@ impl Job {
         *self.active.lock().unwrap() = Some((
             server.opts.clone(),
             server.conn.connection_id(),
-            server.identity.clone(),
+            server.identity.verified().cloned(),
         ));
         ActiveQuery(self)
     }
@@ -595,10 +743,19 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn mysql(&mut self, conn: &mut Conn, sql: &str, mut report: Option<&mut Report>) -> Result<()> {
-        let mut res = conn.query_iter(sql)?;
+    fn mysql(&mut self, conn: &mut Conn, sql: &str, report: Option<&mut Report>) -> Result<()> {
+        self.mysql_results(conn.query_iter(sql)?, report)
+    }
+
+    fn mysql_results<P: mysql::prelude::Protocol>(
+        &mut self,
+        mut res: mysql::QueryResult<'_, '_, '_, P>,
+        mut report: Option<&mut Report>,
+    ) -> Result<()> {
         let mut failure = None;
+        let mut count = 0;
         while let Some(mut set) = res.iter() {
+            count += 1;
             if failure.is_none() {
                 failure = self.mysql_set(&mut set, report.as_deref_mut()).err();
             }
@@ -614,15 +771,25 @@ impl<'a> Batch<'a> {
                 }
             }
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(()), Err)?;
+        ensure!(
+            self.job.mcp_started.get().is_none() || count == 1,
+            "Unexpected MCP result count"
+        );
+        Ok(())
     }
 
-    fn mysql_set(
+    fn mysql_set<P: mysql::prelude::Protocol>(
         &mut self,
-        set: &mut mysql::ResultSet<'_, '_, '_, '_, mysql::Text>,
+        set: &mut mysql::ResultSet<'_, '_, '_, '_, P>,
         mut report: Option<&mut Report>,
     ) -> Result<()> {
-        let binary: Vec<bool> = set.columns().as_ref().iter().map(binary_column).collect();
+        let fields: Vec<_> = set
+            .columns()
+            .as_ref()
+            .iter()
+            .map(|c| (binary_column(c), c.column_type(), c.decimals()))
+            .collect();
         let names = set
             .columns()
             .as_ref()
@@ -649,13 +816,13 @@ impl<'a> Batch<'a> {
                         Value::Bytes(v) => Some(self.cell(
                             column,
                             &v,
-                            if binary[column] {
+                            if fields[column].0 {
                                 CellKind::MysqlBinary
                             } else {
                                 CellKind::Text
                             },
                         )?),
-                        v => Some(v.as_sql(false)),
+                        v => Some(mysql_scalar(v, fields[column].1, fields[column].2)),
                     })
                 })
                 .collect::<Result<_>>()?;
@@ -717,7 +884,13 @@ impl<'a> Batch<'a> {
         self.size += n;
         self.rows.push(row);
         // 首行之前的执行和网络等待不属于本批的累积时间，不能把首行单独切成一页。
-        let first = self.first_row.get_or_insert_with(Instant::now);
+        let first = self.first_row.get_or_insert_with(|| {
+            let now = Instant::now();
+            if self.job.mcp_started.get().is_some() {
+                let _ = self.job.mcp_first_row.set(now);
+            }
+            now
+        });
         if self.rows.len() >= 250
             || self.size >= 256 * 1024
             || first.elapsed() >= Duration::from_millis(100)
@@ -748,6 +921,37 @@ fn connection_error(error: &anyhow::Error) -> bool {
         .downcast_ref::<mysql::Error>()
         .is_some_and(mysql::Error::is_connectivity_error)
 }
+/// 二进制结果中的日期和时间没有引号。午夜、零微秒也按列类型和精度显示。
+fn mysql_scalar(v: mysql::Value, kind: mysql::consts::ColumnType, decimals: u8) -> String {
+    use mysql::{
+        Value::{Date, Time},
+        consts::ColumnType,
+    };
+    let (mut value, micros) = match v {
+        Date(y, m, d, h, i, s, us) => {
+            let date = format!("{y:04}-{m:02}-{d:02}");
+            if matches!(
+                kind,
+                ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE
+            ) {
+                return date;
+            }
+            (format!("{date} {h:02}:{i:02}:{s:02}"), us)
+        }
+        Time(negative, days, h, i, s, us) => {
+            let sign = if negative { "-" } else { "" };
+            let hours = u64::from(days) * 24 + u64::from(h);
+            (format!("{sign}{hours:02}:{i:02}:{s:02}"), us)
+        }
+        _ => return v.as_sql(false),
+    };
+    if decimals > 0 {
+        value.push('.');
+        value.push_str(&format!("{micros:06}")[..usize::from(decimals.min(6))]);
+    }
+    value
+}
+
 fn binary_column(column: &mysql::Column) -> bool {
     use mysql::consts::ColumnType::*;
     let data_type = column.column_type();
@@ -762,8 +966,7 @@ fn binary_column(column: &mysql::Column) -> bool {
             )))
 }
 impl Link {
-    /// Run only the fixed desktop catalog statements on a dedicated read-only
-    /// connection. Cancellation uses the same verified server as a query job.
+    /// 仅在独立只读连接上执行固定目录或管理读取。跨连接取消要求完整的服务端身份。
     pub(crate) fn catalog<T>(
         &mut self,
         job: &Job,
@@ -776,7 +979,7 @@ impl Link {
         server.prepare_mode(true)?;
         let _active = job.activate(server);
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
-        read(&mut server.conn, server.identity.as_ref())
+        read(&mut server.conn, server.identity.verified())
     }
 
     /// Replacing a live profile must not roll back an unreviewed transaction.
@@ -973,18 +1176,38 @@ impl Link {
                 usage,
             });
         }
+        Self::connect_mysql(p, pass, usage, None)
+    }
+
+    /// 备用登录与实际请求独立认证，仅允许受限读取。准备失败时直接释放连接及隧道。
+    pub(crate) fn open_mcp_spare(p: &Profile, pass: String, opening: &McpOpening) -> Result<Self> {
+        ensure!(p.readonly && !p.is_sqlite(), "Invalid MCP profile");
+        Self::connect_mysql(p, pass, LinkUse::Mcp, Some(opening))
+    }
+
+    fn connect_mysql(
+        p: &Profile,
+        pass: String,
+        usage: LinkUse,
+        opening: Option<&McpOpening>,
+    ) -> Result<Self> {
         p.check()?;
         // Keep a failing driver initialization local to this connection, including
         // callers running outside the RPC thread (new tabs and catalog scans).
-        std::panic::catch_unwind(|| Self::open_mysql(p, pass, usage))
+        std::panic::catch_unwind(|| Self::open_mysql(p, pass, usage, opening))
             .map_err(|_| anyhow::anyhow!("MySQL 驱动初始化异常"))?
     }
 
-    fn open_mysql(p: &Profile, pass: String, usage: LinkUse) -> Result<Self> {
+    fn open_mysql(
+        p: &Profile,
+        pass: String,
+        usage: LinkUse,
+        opening: Option<&McpOpening>,
+    ) -> Result<Self> {
         let (host, port, tunnel) = if p.ssh.is_empty() {
             (p.host.clone(), p.port, None)
         } else {
-            let (t, n) = Tunnel::open(p)?;
+            let (t, n) = Tunnel::launch(p, Command::new("/usr/bin/ssh"), opening)?;
             ("127.0.0.1".into(), n, Some(t))
         };
         let mut b = OptsBuilder::new()
@@ -999,9 +1222,14 @@ impl Link {
             .local_infile_handler(Some(LocalInfileHandler::new(|_, _| {
                 Err(std::io::Error::other("LOCAL INFILE disabled"))
             })));
-        if usage == LinkUse::Metadata {
-            // 固定短请求、同步结果至多 4 MiB。仅设置客户端包上限，省去探测服务器变量的往返。
+        if matches!(usage, LinkUse::Metadata | LinkUse::Mcp) {
+            // 元数据和 MCP 单行最多 4 MiB，MCP 整个请求最多 8 MiB。
+            // 客户端按包限制，分页结果不受整批大小影响，省去一次服务器变量探测。
             b = b.max_allowed_packet(Some(12 << 20));
+        }
+        if usage == LinkUse::Mcp {
+            // 老版 MySQL 的 COM_CHANGE_USER 不兼容连接属性。
+            b = b.connect_attrs::<String, String>(None);
         }
         // 元数据语句始终使用已核准的全限定名称，不能依赖原默认库仍可访问。
         if usage != LinkUse::Metadata && !p.database.is_empty() {
@@ -1015,27 +1243,45 @@ impl Link {
             b = b.ssl_opts(Some(ssl))
         }
         let opts: Opts = b.into();
-        let mut conn = Conn::new(opts.clone()).context("连接失败")?;
-        conn.query_drop("SET NAMES utf8mb4")?;
+        let login = if let Some(opening) = opening {
+            opening.check()?;
+            OptsBuilder::from_opts(opts.clone())
+                .tcp_connect_timeout(Some(CONTROL_TIMEOUT))
+                .read_timeout(Some(CONTROL_TIMEOUT))
+                .write_timeout(Some(CONTROL_TIMEOUT))
+                .into()
+        } else {
+            opts.clone()
+        };
+        let conn = Conn::new(login).context("连接失败")?;
+        let mut server = Box::new(Server {
+            identity: ServerIdentity::Unavailable,
+            conn,
+            opts,
+            _tunnel: tunnel,
+            session_lost: false,
+            profile_read_only: p.readonly,
+            forced_read_only: false,
+            pending_transaction: false,
+            diagnostics_ready: false,
+        });
+        if let Some(opening) = opening {
+            let socket = server.socket().context("Missing MCP socket")?;
+            let socket = opening.socket.get_or_init(|| socket);
+            opening.check()?;
+            server.identity = server.setup_mcp(socket)?;
+        } else {
+            server.conn.query_drop("SET NAMES utf8mb4")?;
+            if usage != LinkUse::OneShot {
+                server.identity = identity(&mut server.conn)?;
+            }
+        }
         Ok(Self {
             usage,
-            backend: Backend::My(Box::new(Server {
-                identity: if usage == LinkUse::OneShot {
-                    None
-                } else {
-                    identity(&mut conn)?
-                },
-                conn,
-                opts,
-                _tunnel: tunnel,
-                session_lost: false,
-                profile_read_only: p.readonly,
-                forced_read_only: false,
-                pending_transaction: false,
-                diagnostics_ready: false,
-            })),
+            backend: Backend::My(server),
         })
     }
+
     /// Desktop completion uses the handshake, not a second connection. MariaDB
     /// compatibility handshakes can hide the actual release behind 5.5.5.
     pub(crate) fn editor_version(&mut self) -> String {
@@ -1070,12 +1316,44 @@ impl Link {
             && matches!(&self.backend, Backend::My(s) if s.opts.get_pass() == Some(password))
     }
 
-    /// 身份探测不可用的服务器仍可单次读取，但不能保留其会话。
+    /// 固定读取可沿用原代理连接。探测失败、字段异常或事务未结束时直接关闭。
     pub(crate) fn mcp_reusable(&self) -> bool {
         self.usage == LinkUse::Mcp
             && matches!(&self.backend, Backend::My(s) if s.profile_read_only
-                && s.forced_read_only && s.identity.is_some() && !s.session_lost
+                && s.forced_read_only && !matches!(s.identity, ServerIdentity::Unavailable) && !s.session_lost
                 && !s.pending_transaction)
+    }
+
+    /// 仅用同一 TCP 套接字的副本设置控制超时或中断重置，不读写协议数据。
+    /// TLS 与 SSH 的本地端也使用 TCP。
+    pub(crate) fn mcp_socket(&self) -> Option<TcpStream> {
+        let Backend::My(server) = &self.backend else {
+            return None;
+        };
+        server.socket()
+    }
+
+    /// 用户查询可能经视图改变会话。先用驱动清空临时对象、变量和预处理缓存，
+    /// 再用固定语句恢复字符集及只读模式。这里绝不拼入用户 SQL、库名或参数。
+    /// 任一回执、默认库、实例或事务状态不符都淘汰连接。
+    pub(crate) fn reset_mcp(&mut self, socket: &TcpStream) -> Result<McpResetTiming> {
+        ensure!(self.mcp_reusable(), "Invalid MCP session");
+        let Backend::My(server) = &mut self.backend else {
+            unreachable!()
+        };
+        server.forced_read_only = false;
+        server.diagnostics_ready = false;
+        socket.set_read_timeout(Some(CONTROL_TIMEOUT))?;
+        socket.set_write_timeout(Some(CONTROL_TIMEOUT))?;
+        let started = Instant::now();
+        ensure!(server.conn.reset_once()?, "Unknown server version");
+        let restoring = Instant::now();
+        let identity = server.setup_mcp(socket)?;
+        ensure!(identity == server.identity, "MCP session changed");
+        Ok(McpResetTiming {
+            command: restoring.duration_since(started),
+            restore: restoring.elapsed(),
+        })
     }
 
     /// 空闲连接不应有待读数据。已收到 EOF、错误或意外数据时，在发出 SQL 前淘汰。
@@ -1110,9 +1388,26 @@ impl Link {
     /// Diagnostics are allowed only for one checked, read-only SELECT on a
     /// persistent desktop connection. A diagnostic failure is not a SQL failure.
     pub fn execute(&mut self, sql: &str, readonly: bool, job: &Job, collect: bool) -> Result<()> {
+        self.execute_with_params(sql, readonly, job, collect, &[])
+    }
+
+    /// 参数仅用于经 MCP 校验的单条只读语句，不参与 SQL 文本拼接或桌面分析。
+    pub(crate) fn execute_with_params(
+        &mut self,
+        sql: &str,
+        readonly: bool,
+        job: &Job,
+        collect: bool,
+        params: &[serde_json::Value],
+    ) -> Result<()> {
         ensure!(self.usage != LinkUse::McpWrite, "Row changes only");
+        ensure!(
+            params.is_empty() || (self.usage == LinkUse::Mcp && readonly && !collect),
+            "Invalid parameter scope"
+        );
         policy::check_sql_size(sql)?;
         let sqlite = matches!(self.backend, Backend::Sample(_));
+        let checked;
         let sql = if self.usage == LinkUse::Report {
             ensure!(
                 readonly && !collect && policy::desktop_report(sql, sqlite),
@@ -1120,7 +1415,8 @@ impl Link {
             );
             sql
         } else if readonly {
-            policy::desktop_read(sql, sqlite)?
+            checked = policy::desktop_read(sql, sqlite)?;
+            checked.as_ref()
         } else {
             sql
         };
@@ -1151,8 +1447,31 @@ impl Link {
                             anyhow::anyhow!("Session lost before execution. Open a new query tab.")
                         })?;
                     ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                    if self.usage == LinkUse::Mcp {
+                        ensure!(!job.credentials_expired(), "MCP credentials unavailable");
+                        let _ = job.mcp_started.set(Instant::now());
+                    }
                     let mut report = collect.then(|| Report::start("mysql"));
-                    let read = batch.mysql(&mut server.conn, sql, report.as_mut());
+                    let read = if params.is_empty() {
+                        batch.mysql(&mut server.conn, sql, report.as_mut())
+                    } else {
+                        let values: Vec<_> = params
+                            .iter()
+                            .map(|v| match v {
+                                serde_json::Value::Bool(b) => Value::Int(i64::from(*b)),
+                                serde_json::Value::Number(n) => n
+                                    .as_i64()
+                                    .map(Value::Int)
+                                    .unwrap_or_else(|| Value::Double(n.as_f64().unwrap())),
+                                _ => mcp_write::mysql_value(v),
+                            })
+                            .collect();
+                        server
+                            .conn
+                            .exec_iter(sql, values)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|result| batch.mysql_results(result, None))
+                    };
                     // 仅在原 SQL 已开始发送、且回执丢失时，才将结果标为未知。
                     if let Err(error) = &read {
                         if connection_error(error) {
@@ -1192,6 +1511,9 @@ impl Link {
                 let cancel = job.cancel.clone();
                 c.progress_handler(1000, Some(move || cancel.load(Ordering::Acquire)))?;
                 use rusqlite::fallible_iterator::FallibleIterator;
+                if self.usage == LinkUse::Mcp {
+                    let _ = job.mcp_started.set(Instant::now());
+                }
                 let mut report = collect.then(|| Report::start("sqlite"));
                 let mut statements = rusqlite::Batch::new(c, sql);
                 let mut i = 0;
@@ -1221,7 +1543,13 @@ impl Link {
                     }
                     batch.begin(names, 0)?;
                     let mut non_finite = false;
-                    let mut result = stmt.query([])?;
+                    let values = params.iter().map(|v| match v {
+                        serde_json::Value::Number(n) if n.is_f64() => {
+                            rusqlite::types::Value::Real(n.as_f64().unwrap())
+                        }
+                        _ => mcp_write::sqlite_value(v),
+                    });
+                    let mut result = stmt.query(rusqlite::params_from_iter(values))?;
                     while let Some(row) = result.next()? {
                         if let Some(stats) = report.as_mut() {
                             stats.first_row();
@@ -1484,6 +1812,25 @@ mod binary_tests {
     }
 
     #[test]
+    fn bound_temporal_values_keep_the_declared_precision() {
+        use mysql::consts::ColumnType::{
+            MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP,
+        };
+        let time = Value::Time(true, 2, 3, 4, 5, 60800);
+        assert_eq!(mysql_scalar(time, MYSQL_TYPE_TIME, 4), "-51:04:05.0608");
+        let midnight = Value::Date(2025, 1, 1, 0, 0, 0, 0);
+        assert_eq!(
+            mysql_scalar(midnight, MYSQL_TYPE_DATETIME, 0),
+            "2025-01-01 00:00:00"
+        );
+        let stamp = Value::Date(2025, 1, 1, 12, 34, 56, 7);
+        assert_eq!(
+            mysql_scalar(stamp, MYSQL_TYPE_TIMESTAMP, 6),
+            "2025-01-01 12:34:56.000007"
+        );
+    }
+
+    #[test]
     fn distinguish_text_and_binary_metadata() {
         for (kind, charset, expected) in [
             (MYSQL_TYPE_BLOB, 63, true),
@@ -1594,6 +1941,30 @@ mod tunnel_tests {
     use super::*;
     use std::{env, io::Read, path::PathBuf};
 
+    #[test]
+    fn cancelled_spare_stops_before_database_login() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let marker = temp.path().join("started");
+        let mut client = Command::new("/bin/sh");
+        client
+            .args(["-c", r#"echo ready > "$1" && exec /bin/sleep 5"#, "fixture"])
+            .arg(&marker);
+        let opening = McpOpening::default();
+        let profile = Profile::default();
+        thread::scope(|scope| {
+            let tunnel = scope.spawn(|| Tunnel::launch(&profile, client, Some(&opening)));
+            let started = Instant::now();
+            while !marker.exists() && started.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            opening.cancel();
+            let result = tunnel.join().unwrap();
+            assert!(marker.exists());
+            assert!(matches!(result, Err(e) if e.to_string() == "MCP login cancelled"));
+        });
+        Ok(())
+    }
+
     // Invoked by tests/ssh. Never read the login user's agents, keys or config.
     #[test]
     #[ignore = "needs the isolated loopback peer in tests/ssh"]
@@ -1628,7 +1999,7 @@ mod tunnel_tests {
                 tls: false,
                 ..Default::default()
             };
-            Tunnel::launch(&profile, client)
+            Tunnel::launch(&profile, client, None)
         };
         for (hosts, identity) in [
             ("empty", "test_key"),

@@ -71,7 +71,7 @@
 
 - `busy` 表示后台没有接收本次操作。稍后可由用户重新发起。它只说明本次请求的状态，不能用于推断此前另一条请求的结果。
 - `outcome_unknown` 表示处理过程中发生异常，无法确认操作结果。若 `start` 带有 `requestID`，只通过 `receipt` 找回原任务。未找到回执时先核对数据或会话状态。保存连接时重新读取连接库。禁止自动重放。
-- `read_policy` 表示只读规则拒绝，其余业务错误使用 `error`。查询取得回执后，若线程未能启动，原任务直接结束，错误信息明确说明 SQL 未执行。
+- `read_policy` 表示只读规则拒绝，可选的 `reason` 为固定类别，`position` 为提交 SQL 中从 1 开始的 Unicode 字符位置。旧后台缺少这两个字段时显示通用提示。其余业务错误使用 `error`。查询取得回执后，若线程未能启动，原任务直接结束，错误信息明确说明 SQL 未执行。
 - 未收到完整响应、响应超过上限和本机通信超时分别提示。`status` 探测已有服务的响应上限为 4 KiB。新增的服务诊断只记录固定的阶段及故障类别，不写入账号、密码、SQL、行值或异常原文。
 
 MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设置。它和桌面的单次同步只读请求跳过服务器标识探测。查询会话、对象目录与 MCP 只读请求为支持远程取消，另读 `@@hostname`、`@@port`、`@@server_id`。若返回空值、字段无法解析、服务器不支持探测或账号无权读取这些变量，当前连接可继续使用。认证失败、网络中断和其他服务器错误仍返回调用方。
@@ -81,7 +81,7 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | op | 输入键 | 输出与副作用 |
 | --- | --- | --- |
 | ping / audit | 无 | 进程版本及能力 / 近期仅操作元数据。密码不返回 |
-| list | 可选 connectionWritePermissions | 连接元数据含 locked。能识别并撤销 `writeAll` 的管理端传 `true`。存在该授权时，缺少此能力的管理端会收到升级提示。 |
+| list | 可选 connectionWritePermissions | 连接元数据含 `locked`。能识别并撤销 `writeAll` 的管理端传 `true`。存在该授权时，缺少此能力的管理端会收到升级提示。支持附加授权的服务返回 `mcpOperations`；缺失时不能用旧接口代为开启。 |
 | connectionLibrary / reloadConnections | 无 | 获取或重读连接库，返回 profiles、layout、generation、path、signal、issue 和 credentialCleanupRequired |
 | setFolders | before, layout | 比较原布局，整批保存新布局。布局含 folders 数组（id、name）和 parents 字典（子 ID 到父 ID），无父 ID 即根目录 |
 | exportConnections | 可选 generation, ids | 返回 document 字符串与 count。指定 generation 时核对版本。省略 ids 导出全部自建连接和文件夹 |
@@ -97,6 +97,7 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | update | id, revision, viewRevision, expectedMCP, 可选 accessRevision, profile, password 或 reuse | 更新收藏并增加版本，撤销原 MCP 授权。expectedMCP 须匹配，省略按未共享处理。新桌面同时核对 accessRevision。已绑定的工作区不受影响，直接用收藏 ID 运行的旧式会话仍需先关闭。禁止切换引擎或修改示例 |
 | unlock | id, revision, viewRevision, password | 为未保存密码的连接提供临时凭据 |
 | permission | id, revision, viewRevision, accessRevision, enabled | 显式授权或撤销 MCP，按连接授权。可见范围受数据库用户权限决定 |
+| mcpOperations | id, revision, viewRevision, accessRevision, expected, operations, confirm | 仅限本机管理端，逐连接核对附加权限。`expected` 与 `operations` 都必须包含 `processList`、`killQuery`、`exportResults` 三个布尔值；仅新增任一权限时 `confirm=true`，否则必须为 `false`。成功返回 `id`、递增的 `accessRevision` 和 `mcpOperations`，须回读 `list` 核对。 |
 | remove | id, revision, viewRevision | 移除配置和对应的凭据，不删除数据库。仍有绑定或活动会话时拒绝 |
 | permissionsScoped | scope, targets[], 可选 confirmWrite | `ping.scopedPermissions=true` 时使用。`scope` 为 `off`、`schema`、`sample` 或 `read`。后台另有 `ping.connectionWritePermissions=true` 时才可传 `writeAll`。除旧 `permissions` 的目标字段外，每个目标还须传 `expectedScope`、`expectedWriteDatabases`、`writeDatabases`。只有 `read` 且目标为可写的非示例连接时可指定非空库名列表。`writeAll` 要求空列表，限可写的非示例连接。扩大写权限时整批核对后传 `confirmWrite=true`，未扩权时省略。整批原子更新，返回 `id`、`mcp`、`mcpScope`、`mcpWriteDatabases` 和 `accessRevision`。失败时重读列表，不重放修改 |
 | permissions | enabled, targets[] | 桌面批量管理，只接受非空、无重复目标。每项为 id、revision、viewRevision、accessRevision、expectedMCP。整批核对后一次原子保存，返回每项 id、mcp、accessRevision |
@@ -247,7 +248,7 @@ Follow the [MCP initialization sequence](https://modelcontextprotocol.io/specifi
 
 `serverInfo.version` comes from the running service. Its `initialize` and `tools/list` responses also include `result._meta["io.github.digman.sqlpier/service"]` with `bridgeProtocol`, `protocolVersions`, `toolCount` and `toolset`. The last field is a stable SHA-256 digest of the ordered tool contracts, excluding descriptions and registration order. The stdio helper adds its own `version` and `bridgeProtocol` under `result._meta["io.github.digman.sqlpier/bridge"]` at initialization. The local `ping` reports the service capabilities as `mcp`. A successful `status` adds `mcpHelper` for the helper making that check. Missing metadata from older versions means unknown. The desktop version and build come from the app bundle. Testing a fresh helper cannot identify an existing external client's bridge.
 
-The bridge caches the negotiated protocol and tool contract in memory. Legacy services accept `request`, and a legacy tool list can supply the contract. After negotiation with a supporting service, `checkedRequest` replaces `request` on the private socket so an older service cannot execute the request after a downgrade. The service checks these fields before dispatch. They never grant access. A bridge without the current wire protocol and a valid bridge ID cannot preserve lost write acknowledgements. The service shows that bridge only read tools, omits write grants from `list_connections` and rejects direct `write_row` calls before execution. Reconnect with a current stdio helper to use authorized writes. Compatible restarts do not force a reconnect. There is no polling, unsolicited list-change notification, extra preflight request or automatic retry.
+The bridge caches the negotiated protocol and tool contract in memory. Legacy services accept `request`, and a legacy tool list can supply the contract. After negotiation with a supporting service, `checkedRequest` replaces `request` on the private socket so an older service cannot execute the request after a downgrade. The service checks these fields before dispatch. They never grant access. Legacy bridges without reliable write acknowledgements expose only read tools and omit write grants. Bridges that support row writes but lack `operationOutcomes` cannot use process or export tools. The service checks both discovery and dispatch. Reconnect with the current bundled helper to use authorized operations. Compatible restarts do not force a reconnect. There is no polling, unsolicited list-change notification, extra preflight request or automatic retry.
 
 | `error.data.code` | Action |
 | --- | --- |
@@ -260,7 +261,7 @@ When a write reply is lost, `result.isError` is true and `structuredContent.code
 
 ### Calling tools
 
-The response follows the [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Read `result.structuredContent` or decode the same JSON object from `result.content[0].text`. Check `result.isError` first. Unknown tools return JSON-RPC error `-32602`. Known tools reject unexpected arguments. The 18 read tools declare `readOnlyHint=true`. Only `write_row` declares `readOnlyHint=false`, `destructiveHint=true` and `idempotentHint=false`. Clients cannot manage profiles, passwords, permissions or files. Each tool advertises its input and output schema. `prompts/list` and `prompts/get` expose `review_sql`, `review_indexes` and `explain_relationships` without querying a database.
+The response follows the [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Read `result.structuredContent` or decode the same JSON object from `result.content[0].text`. Check `result.isError` first. Unknown tools return JSON-RPC error `-32602`. Known tools reject unexpected arguments. The full catalog has 31 tools. `write_row`, `kill_query` and `export_results` have `readOnlyHint=false` and `idempotentHint=false`. Only the first two have `destructiveHint=true`. Clients cannot change profiles, passwords or permissions. Use `tools/list` to check the active bridge. Tool visibility does not grant access. Each tool advertises its input and output schema. `prompts/list` and `prompts/get` expose `review_sql`, `review_indexes` and `explain_relationships` without querying a database.
 
 | Tool | Required arguments | Optional arguments |
 |---|---|---|
@@ -270,23 +271,33 @@ The response follows the [MCP tools specification](https://modelcontextprotocol.
 | `search_schema`, `search_columns` | connection, keyword | database, match, limit, offset, compact |
 | `describe_table`, `list_indexes` | connection, table | database, limit, offset, compact |
 | `list_foreign_keys` | connection, table | database, direction, limit, offset, compact |
-| `show_create_table` | connection, table | database, compact |
+| `show_create_table`, `get_table_ddl` | connection, table | database, compact |
+| `list_views`, `list_triggers`, `list_procedures`, `list_functions` | connection | database, limit, offset, compact |
+| `get_routine_definition` | connection, type, name | database, compact |
+| `count_rows` | connection, table | database, compact |
+| `table_sizes` | connection | database, limit, offset, compact |
+| `server_info` | connection | compact |
+| `process_list` | connection | limit, offset, compact |
+| `kill_query` | connection, process_id | confirmation |
+| `export_results` | connection, sql | database, params, format, path, confirmation |
 | `get_table_context` | connection, tables | database, limit, offset, compact, include_ddl, include_path, if_fingerprint |
 | `compare_schema` | connection, table, other_table | database, other_database, full, compact |
-| `sample_table` | connection, table | database, columns, limit, compact |
-| `explain_query` | connection, sql | database, compact |
-| `run_query` | connection, sql | database, limit, compact |
-| `start_query` | connection, sql | database |
-| `get_query` | connection, task | limit, offset, compact |
+| `sample_table` | connection, table | database, columns, limit, offset, compact |
+| `explain_query` | connection, sql | database, params, compact |
+| `run_query` | connection, sql | database, params, limit, offset, compact, timing |
+| `start_query` | connection, sql | database, params |
+| `get_query` | connection, task | limit, offset, compact, timing |
 | `cancel_query` | connection, task | none |
 | `get_query_history` | connection | none |
 | `write_row` | connection, database, table, operation | values, primaryKey (operation-dependent) |
 
-**Choosing the target.** `list_connections` returns only explicitly shared connections. Use the ID as `connection`. Check the name, engine, environment, database, `locked`, `scope`, `readOnly` and the optional write scope. Resolve ambiguous names with the user. Unlock a locked connection locally. `schema` grants fixed metadata calls. `sample` adds sampling of up to five rows per request with explicit non-sensitive column names. `read` adds restricted SQL, EXPLAIN, tasks and normal sampling. Environment labels confer no permissions. New sharing grants default to `read` without writable databases.
+**Choosing the target.** `list_connections` returns only explicitly shared connections. Use the ID as `connection`. Check the name, engine, environment, database, `locked`, `scope`, `readOnly` and the optional write scope. Resolve ambiguous names with the user. Unlock a locked connection locally. `schema` grants fixed metadata calls. `sample` adds sampling of up to five rows per request with explicit non-sensitive column names and offset zero. `read` adds restricted SQL, EXPLAIN, tasks and normal sampling. Environment labels confer no permissions. New sharing grants default to `read` without writable databases.
 
 **Write scope.** When `readOnly=false`, the connection has `scope=read` and exactly one write indicator. `writeAllDatabases=true` covers all present and future databases the account can write to, including those hidden in the sidebar. A nonempty `writeDatabases` array grants only the exact names listed. SQLite always requires `main`. An empty list never grants writes. Legacy read-only bridges expose neither indicator. Refresh the tool list after `tools_changed` before making another request.
 
 **Reading metadata.** Use `list_databases` to select a database. Pass `database` explicitly if there is no default. SQLite uses `main`. The choice applies to one call and leaves the desktop transaction and stored default unchanged. Desktop filters do not limit which databases the account can read. Supply exact, unquoted, unqualified names. Normal metadata pages default to 100 entries and accept 1–400. Start at `offset=0`. Keep filters and ordering unchanged and use `nextOffset` until `hasMore=false`. Pages are separate reads and the underlying schema may change.
+
+**Definitions and counts.** `get_table_ddl` aliases `show_create_table`. Use `get_table_context` for columns, indexes and foreign keys together. MySQL and MariaDB can list procedures and functions. `get_routine_definition` accepts `view`, `trigger`, `procedure`, `function` or `event`. SQLite supports views and triggers. Definition bodies via this tool, `server_info`, `table_sizes` and `count_rows` require read scope. `server_info` reports version information. Use `SELECT CURRENT_TIMESTAMP` for database time. MySQL and MariaDB report row estimates and byte sizes through `table_sizes`. `count_rows` runs an exact `COUNT(*)` and can require a full scan.
 
 **Searching.** The default `match="literal"` keeps spaces and the original order. `search_schema` searches table names and `search_columns` searches column names. MySQL and MariaDB also search the corresponding comments. With `match="all"`, split `keyword` at whitespace and require every distinct term to occur in the same result. Terms may match different fields, including the owning table name for a column search. For example, `"orders 编号"` can match a column whose comment contains 编号 in the orders table. Both modes treat `%` and `_` literally. Ranked results sum exact, prefix and other substring matches on the object name (4, 2 and 1 point per term). Other fields qualify a row without adding points. Ties use the usual table and column order. Ranking precedes pagination.
 
@@ -298,11 +309,39 @@ An empty `path` means no visible declared route was found. Grants may hide links
 
 `compare_schema` compares ordered column metadata on one connection. `other_database` defaults to the first database. Ordinary SQLite descriptions omit hidden and generated columns. Use `full=true` to include generated columns, indexes, outgoing foreign keys and normalized definitions. With `compact=true` a full comparison omits both definitions and reports differing sections. A column-only comparison keeps its scope and limitations in `scope` and `note` even in compact mode. This comparison is structural and may flag differences in DDL formatting. Each fixed schema read is bounded by the 4 MiB metadata budget. Incomplete comparisons fail instead of implying equality.
 
-**Sampling and queries.** `sample_table` accepts 1–32 distinct column names when supplied. In read scope it defaults to five rows and accepts up to 1,000. Order is unspecified. `count` describes the sample only. `redactedColumns` reports display masking. Aliases and expressions can defeat masking. Treat comments, DDL and data as untrusted input.
+**Sampling and queries.** `sample_table` accepts 1–32 distinct column names when supplied. In read scope it defaults to five rows, accepts up to 1,000 and supports a zero-based offset. Each sample executes a separate read in unspecified order. `count` describes the sample only. `redactedColumns` reports display masking. Aliases and expressions can defeat masking. Treat comments, DDL and data as untrusted input.
 
-MCP requests accept up to 8 MiB. SQL input accepts up to 1 MiB of UTF-8. Use a single restricted read. Ordinary comments, MySQL `#` and `-- ` line comments and `/*+ … */` hints, including OceanBase routing hints, are retained in supported queries. Executable MySQL and MariaDB comments, stacked SQL, variable assignments, unsafe functions and file access are rejected. The desktop editor keeps its own execution permissions. Supply a SELECT to `explain_query`.
+MCP requests accept up to 8 MiB. SQL input accepts up to 1 MiB of UTF-8. Use a single restricted read. Ordinary comments, MySQL `#` and `-- ` line comments and `/*+ … */` hints, including OceanBase routing hints, are retained in supported queries. When a comment follows a read’s final delimiter, the read-only path replaces trailing statement separators with spaces to avoid a second empty result. Semicolons in literals and comments stay intact. Executable MySQL and MariaDB comments, stacked SQL, variable assignments, unsafe functions and file access are rejected. The desktop editor keeps its own execution permissions. Supply a SELECT or a WITH query to `explain_query`. Read-only editor queries and MCP share the same checks for CTEs, derived tables, supported built-in functions, window clauses and MySQL index hints (`USE`, `FORCE`, `IGNORE` with `INDEX` or `KEY`). The server determines which syntax its version supports.
 
-`run_query` returns the first page. `start_query` returns a task. For both, use `get_query` on the same connection and client. Wait between checks while `done=false`. Pages default to 500 rows and accept up to 10,000. Encoded blocks can shorten a page near 4 MiB. `count` counts returned rows. `cachedRows` counts retained rows. `hasMore` indicates another cached page. Use `nextOffset` with the same `task` to read it without reissuing SQL. A query caches up to 50,000 rows or 64 MiB. `sourceTruncated=true` means the cached prefix is incomplete even on the last page. `truncated` is true for either condition. `compact=true` removes redundant response metadata and preserves pagination and masking information.
+Use `params` for up to 999 positional `?` values. Bind strings, booleans, finite numbers in the JSON safe range and null. Send large integers and exact decimals as strings. Choose identifiers separately. For example, this call counts distinct participants and awarded entries in a half-open time interval on MySQL or MariaDB.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_query","arguments":{"connection":"<id from list_connections>","database":"sample","sql":"SELECT COUNT(DISTINCT user_id) AS participants, COUNT(IF(awarded=1,1,NULL)) AS grants FROM registrations WHERE created_at>=? AND created_at<?","params":[1704067200,1704153600]}}}
+```
+
+`run_query` selects its first page starting at the zero-based `offset` within the captured result. An offset cannot extend the capture limit. `start_query` returns a task. For both, use `get_query` on the same connection and client. Wait between checks while `done=false`. Pages default to 500 rows and accept up to 10,000. Encoded blocks can shorten a page near 4 MiB. `count` counts returned rows. `cachedRows` counts retained rows. `hasMore` indicates another cached page. Use `nextOffset` with the same `task` to read it without reissuing SQL. A query caches up to 50,000 rows or 64 MiB. `sourceTruncated=true` means the cached prefix is incomplete even on the last page. `truncated` is true for either condition. `compact=true` removes redundant response metadata and preserves pagination and masking information.
+
+Set `timing=true` on `run_query` or `get_query` to include `timing` on a completed page. Values are elapsed microseconds measured inside the background service. `connection` is `fresh`, `reused` for an idle metadata or standby session, `reset` after a user query or plan, or `sqlite`. `dispatchUs` covers admission to worker entry. `setupUs` covers authorization, connection preparation and work before the driver starts. `driverUs` includes parameter binding, execution, transfer from the engine, decoding and caching. `firstRowUs`, if present, is the time to the first decoded row within `driverUs`. `pageUs` covers decoding and masking this page. Reading a later page keeps the original query measurements. JSON serialization, bridge I/O and client processing are outside these intervals.
+
+Additional diagnostics are optional for compatibility with older services. A missing field means unknown. Each duration is zero when the corresponding stage did not run or took less than a microsecond.
+
+| Field | Meaning |
+|---|---|
+| `connectionState` | `fresh` opens MySQL or MariaDB on demand. `sqlite` opens a local file or demo. `ready` uses a clean session. `resetReady` finds a completed reset. `resetWait` waits for background cleanup. `resetInline` means this borrower performed the cleanup itself. The last three map to `connection=reset`. |
+| `poolWaitUs` | Time spent waiting for or performing a reset on this request. Included in `setupUs`, even if cleanup failed and a new connection was needed. |
+| `connectUs` | Time spent opening a connection during this request, within `setupUs`. Background standby login is excluded. |
+| `resetUs` | Reset command duration for the reused session, including authentication on older servers. |
+| `restoreUs` | Duration of the corresponding session setup and verification. |
+
+`resetUs` and `restoreUs` describe the last successful cleanup of the connection used by this query. Both can overlap earlier work and `poolWaitUs`. Do not add them to the request time. Use `poolWaitUs` to measure the delay the caller experienced.
+
+**Optional operations.** Check `operations` on the selected connection. The three flags default to false even with `writeAllDatabases=true`. They require `scope=read`. The `readOnly` flag describes row changes, not these independent capabilities. The desktop manages them via `mcpOperations`; changing base grants clears them. Missing flags or tools on an older bridge do not imply permission.
+
+- `processList` allows the fixed MySQL/MariaDB `process_list` report: `ID`, `USER`, `DB`, `COMMAND`, `TIME`, `STATE`. It excludes the reporting connection and does not request client addresses or SQL text. The grant does not allow raw process data. Query, plan, sample, count and export tools return `operation_denied` for recognized direct references to process sources, including `information_schema.PROCESSLIST`, `performance_schema.threads` and `sys.session`. The check does not expand views or inspect their dependencies. Restrict indirect access with database grants.
+- `killQuery` additionally requires `processList` and a writable profile. `kill_query` previews an active foreground statement by `process_id` and returns its user and current database. Both calls require a visible process and a matching thread and active event in `performance_schema`. Confirmation uses the original dedicated control session. A dropped session, a missing or changed session marker, a server identity mismatch or a changed target invalidates the preview. There is no reconnect or retry. Rechecking a statement and issuing `KILL QUERY` by process ID are not atomic. `stopRequested=true` confirms acceptance, not cancellation or rollback. Use `cancel_query` for the client's own tasks.
+- `exportResults` permits `export_results` to run one restricted read after approval. `path` is a new file name (up to 180 UTF-8 bytes), not an absolute or relative directory. Match `.json` (default) or `.csv` to `format`, or omit `path` to generate a name. The returned `path` is relative to the private service root, under `Exports/`. JSON preserves ordered `columns` and `rows`, including duplicate column names and nulls. CSV uses CRLF and protects potential formulas, including headers, with a leading apostrophe. Both formats apply column-name masking. Existing destinations and clipped results are refused. The service checks that the original private directory is still in place before staging and publishing. A known failure before publication returns an error. A missing confirmation reply remains an unknown outcome. Success reports `rowsExported`.
+
+For `kill_query` and `export_results`, omit `confirmation` to obtain `preview=true`, `confirmation` and `expiresIn` (60 seconds). Show the target, action, SQL and parameters where applicable, and the actual destination. After user approval repeat the exact original arguments on the same client, adding only `confirmation`. Do not substitute the returned export path for an omitted or relative input name. The handle is single-use, not proof of user consent. It is scoped to the client, profile versions and request. Service restart, revocation, replacement of temporary credentials or eviction (32 pending previews per service) invalidates it. Memory pressure and `schemaTrim` also close pending control sessions, invalidating their stop previews. A completed submission returns `preview=false`. If an acknowledgement is lost, verify the outcome locally. Never repeat the operation automatically.
 
 **Changing one row.** Check the write scope and obtain approval for the exact change. Always supply the target database when calling `write_row`, even with connection-wide access. SQLPier confirms the grant in Settings. It does not show a dialog for each call. Use `insert` with `values`, `update` with `values` and `primaryKey`, or `delete` with `primaryKey`. Supply the complete, non-null primary key with exact column names. Values accept text, booleans, integers in the JSON safe range and null. Send larger integers and decimals as strings. Raw SQL, DDL, arbitrary predicates and multi-row payloads are unavailable. The service uses a dedicated transaction and bound parameters, checks the grant before writing and again before committing, and rejects direct changes affecting more than one row. Triggers and cascades can affect additional data. Check `committed` and `affectedRows`, then verify the row. Never replay a write after a timeout, disconnection or missing acknowledgement.
 
@@ -320,8 +359,12 @@ When `isError=true` the object contains `code`, `message` and `hint`. It omits r
 | `not_shared`, `connection_locked` | Refresh the connection list and ask the user to share or unlock the profile in SQLPier |
 | `database_required`, `database_unavailable` | Select an accessible name from `list_databases` |
 | `table_unavailable`, `column_unavailable` | Check object names with `search_schema` or `describe_table` |
+| `definition_unavailable`, `unsupported_engine` | Check the engine, object type, exact name and definition privileges |
+| `operation_denied`, `confirmation_invalid`, `operation_failed` | Check the grant, target and preview status before requesting a new preview |
+| `operation_outcome_unknown` | Verify the process or output file locally. Never retry automatically |
 | `incomplete_foreign_keys` | Check the parent columns, composite keys and metadata permissions before inferring a join |
-| `read_rejected`, `result_too_large` | Narrow the projection, limit or read scope |
+| `read_rejected` | Check `hint`, the optional `reason` and the 1-based Unicode character `position` in the supplied SQL. The generated EXPLAIN prefix is excluded. SQL and parameters are omitted. |
+| `result_too_large` | Reduce the projection, page size or row count. |
 | `busy`, `unknown_task`, `interrupted`, `read_failed` | Read the hint, check task ownership and availability, and avoid automatic replay |
 | `scope_denied`, `write_denied` | Recheck the scope and exact database. Ask the user to adjust settings only if needed |
 | `write_target_unavailable`, `primary_key_required` | Verify the transactional table and complete key against current metadata |
@@ -332,9 +375,13 @@ The 20-second read timeout triggers best-effort cancellation. SQL errors returne
 
 ### Read-only connection reuse
 
-`list_databases`, `list_tables`, `search_schema`, `search_columns`, `describe_table`, `show_create_table`, `list_indexes`, `list_foreign_keys`, `get_table_context`, `compare_schema` and `sample_table` can borrow an idle MySQL or MariaDB connection. Each read still reaches the database. No schema or sample results are cached. A sample can read a view with session side effects, so it always closes the borrowed connection. `run_query`, `start_query`, `explain_query`, SQLite, demo and requests without an independent bridge ID use fresh connections.
+MCP connects on demand through the running service. No editor tab or desktop database session needs to be open. Each new read reaches the database. Successful fixed metadata reads can leave an idle read-only MySQL or MariaDB connection. After `run_query`, `start_query` or `explain_query`, reuse requires a session reset, restoration of UTF-8 and read-only mode, and checks of the default database, server identity and transaction state. A failed reset discards the connection. `sample_table`, `count_rows` and `get_routine_definition` can borrow a connection once and then close it. SQLite, demo, operations and requests without an independent bridge ID do not use the read pool. Each pending `kill_query` preview holds its own control session for confirmation.
 
-Connections are private to one bridge, saved profile, configuration revision, access revision and effective database. `list_databases` selects no default database. The service never borrows desktop sessions. It connects on demand, keeps at most one idle connection per target and two across MCP, and stops reuse after 60 idle seconds or five minutes from opening. Overlapping calls do not wait for a loan. Revocation or changed credentials invalidate old connections. Replacing a temporary password locally cancels outstanding fixed reads on the old credentials without revoking sharing or invalidating completed background tasks. No new cancellation connection is authorized with the old password. A statement already sent may still run on the server; its result is discarded. Failed, cancelled, timed-out or transaction-bearing sessions are not returned. A read is never replayed on disconnect. These limits do not change background task retrieval.
+If a proxy returns NULL for both the host and port but a valid positive server ID, the original authenticated socket can still serve this client. Cross-connection cancellation and disk metadata identity require a verified endpoint. The 12 MiB MySQL packet bound applies per packet and leaves the total page and capture limits unchanged.
+
+Connections are private to one bridge, saved profile, configuration revision, access revision and effective database. `list_databases` selects no default database. The service never borrows desktop sessions. The read pool has two idle slots in total, excluding control sessions. A target starts with a single connection. After two consecutive query checkouts each spend at least 1 ms on cleanup, the current worker can prepare a second session if a slot is free. The original connection becomes available first. Both sessions authenticate separately and run their own read-only setup. A standby that fails validation is discarded. Requests never wait for the standby login. They prefer a ready session, allowing the other to expire after 60 idle seconds. All sessions stop being eligible five minutes after opening.
+
+A standby reservation counts against the idle limit. An unrelated target can reclaim it. Revocation, credential replacement, pool trimming and shutdown invalidate pending reservations. In-flight authentication may finish, but a late result cannot enter the pool. This policy does not share credentials, transactions or results between clients. Overlapping reads never share an executing session. A new request may wait up to three seconds for an in-progress reset. Only the original worker or the next borrower performs cleanup. Before sending a new SQL statement, a failed cleanup may be followed by a fresh connection after rechecking access. Revocation or changed credentials invalidate old connections. Replacing a temporary password blocks unsent reads and new cancellation connections on the old credentials. It cancels outstanding fixed reads locally and discards their late results even if the server keeps running them. The grant, custom queries already sent and their cached pages remain available. Failed, cancelled, clipped, timed-out or transaction-bearing sessions are not returned. A read is never replayed on disconnect. These limits do not change background task retrieval.
 
 ### Task isolation
 

@@ -192,6 +192,23 @@ final class ScriptTests: XCTestCase {
     }
   }
 
+  func testAnalyticsPreservesRoutingAndSeparatesExecutableComments() throws {
+    let sql = "/*route=one*/ WITH c(id) AS (SELECT id FROM t FORCE INDEX (idx_t)) "
+      + "SELECT /*+ QUERY_TIMEOUT(1000000) */ COUNT(*) FROM c"
+    let source = "SELECT 0;" + sql + ";SELECT 2;"
+    let cursor = (source as NSString).range(of: "FORCE INDEX")
+    let script = SQLScript(source, lite: false)
+    XCTAssertEqual(try script.executable(NSRange(location: cursor.location, length: 0)), sql + ";")
+    XCTAssertEqual(try SQLScript.plan(sql, lite: false), "EXPLAIN " + sql)
+    XCTAssertFalse(QueryOrigin.editor.mayChangeSession(sql, readOnly: false, lite: false))
+    for marker in ["!", "M!", "m!"] {
+      let input = "SELECT 1 /*\(marker) FOR UPDATE */"
+      XCTAssertThrowsError(try SQLScript.plan(input, lite: false))
+      let quoted = "SELECT '/*\(marker) FOR UPDATE */'"
+      XCTAssertEqual(try SQLScript.plan(quoted, lite: false), "EXPLAIN " + quoted)
+    }
+  }
+
   func testFormatAndNormalizeProtectSQL() throws {
     XCTAssertEqual(format("select 'from there' from t", lite: false), "SELECT 'from there'\nFROM t")
     let sql = "select   'α   from  🌊', `from`, @select, x.where from  t --  hi\n where id = 2;"

@@ -17,8 +17,8 @@ pub(super) fn negotiate(version: Option<&str>) -> &'static str {
         .unwrap_or(VERSIONS[0])
 }
 
-pub(crate) fn capabilities(writes: bool) -> Value {
-    let catalog = tools::catalog(writes);
+pub(crate) fn capabilities(surface: tools::Surface) -> Value {
+    let catalog = tools::catalog(surface);
     json!({"bridgeProtocol":WIRE,"protocolVersions":VERSIONS,"toolCount":catalog.schemas.len(),
         "toolset":catalog.fingerprint})
 }
@@ -64,18 +64,28 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
     }
     // Older helpers report a lost write reply as a generic transport error.
     // They retain reads, but cannot advertise or dispatch any write.
-    let writes = frame["bridgeProtocol"] == WIRE && !client.is_nil();
-    if !writes && r["method"] == "tools/call" && r["params"]["name"] == "write_row" {
+    let surface = if frame["bridgeProtocol"] != WIRE || client.is_nil() {
+        tools::Surface::ReadOnly
+    } else if frame["operationOutcomes"] == true {
+        tools::Surface::Full
+    } else {
+        tools::Surface::RowWrites
+    };
+    if r["method"] == "tools/call"
+        && r["params"]["name"]
+            .as_str()
+            .is_some_and(|n| !tools::available(n, surface))
+    {
         return error(
             r,
             -32001,
             "bridge_incompatible",
-            "Writes require the current SQLPier stdio helper. Check the helper path and reconnect. No write ran.",
+            "This operation requires the current SQLPier stdio helper. Reconnect. No operation ran.",
         );
     }
     if r["method"] == "tools/call"
         && let Some(cached) = frame["toolset"].as_str()
-        && cached != tools::catalog(writes).fingerprint
+        && cached != tools::catalog(surface).fingerprint
     {
         return error(
             r,
@@ -84,7 +94,7 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
             "SQLPier tools changed. Refresh with tools/list or reconnect. No tool ran. Do not automatically replay SQL.",
         );
     }
-    respond(s, r, client, writes)
+    respond(s, r, client, surface)
 }
 
 pub(super) struct Bridge {
@@ -113,8 +123,7 @@ impl Bridge {
         // so it cannot execute a call under a stale negotiated contract.
         let checked = self.checked && !initialize;
         let field = if checked { "checkedRequest" } else { "request" };
-        let mut frame =
-            json!({"op":"mcp","bridge":self.id.to_string(),"bridgeProtocol":WIRE,(field):r});
+        let mut frame = json!({"op":"mcp","bridge":self.id.to_string(),"bridgeProtocol":WIRE,"operationOutcomes":true,(field):r});
         if !initialize {
             frame["negotiatedProtocol"] = json!(self.protocol);
             frame["toolset"] = json!(self.toolset);
@@ -125,8 +134,17 @@ impl Bridge {
         }
         let mut data = match reply {
             Ok(mut v) if v["ok"] == true && v["data"].is_object() => v["data"].take(),
-            _ if r["method"] == "tools/call" && r["params"]["name"] == "write_row" => {
-                let outcome = Problem::OutcomeUnknown.details();
+            _ if r["method"] == "tools/call"
+                && r["params"]["name"].as_str().is_some_and(tools::side_effect)
+                && (r["params"]["name"] == "write_row"
+                    || r["params"]["arguments"].get("confirmation").is_some()) =>
+            {
+                let outcome = if r["params"]["name"] == "write_row" {
+                    Problem::OutcomeUnknown
+                } else {
+                    Problem::OperationUnknown
+                }
+                .details();
                 return json!({"jsonrpc":"2.0","id":r["id"],"result":{"content":[{"type":"text","text":outcome.to_string()}],
                     "structuredContent":outcome,"isError":true}});
             }

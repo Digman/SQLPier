@@ -1,4 +1,5 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
+use std::borrow::Cow;
 
 const SQL_LIMIT: usize = 8 << 20;
 
@@ -10,34 +11,137 @@ pub(crate) fn check_sql_size(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// 原文交给驱动。校验副本把注释替换成等长空格，避免注释两侧的词合并，
+/// 只返回固定原因和从 1 开始的字符位置，不向客户端回显 SQL、对象名或参数。
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    Statement,
+    MultipleStatements,
+    QuotedText,
+    Escaping,
+    UnclosedComment,
+    ExecutableComment,
+    Variable,
+    Symbol,
+    Metadata,
+    Plan,
+    SideEffect,
+    QualifiedFunction,
+    Function,
+    IndexHint,
+    Cte,
+    ProcessData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReadIssue {
+    pub reason: Reason,
+    pub position: usize,
+}
+
+impl ReadIssue {
+    fn at(sql: &str, byte: usize, reason: Reason) -> Self {
+        Self {
+            reason,
+            position: sql[..byte].chars().count() + 1,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self.reason {
+            Reason::Statement => {
+                "Use one SELECT, WITH … SELECT, supported SHOW, DESCRIBE or EXPLAIN statement."
+            }
+            Reason::MultipleStatements => "Run one read statement at a time.",
+            Reason::QuotedText => "Close the quoted string or identifier.",
+            Reason::Escaping => {
+                "Use doubled quotes or bound values to avoid ambiguous MySQL backslash escapes."
+            }
+            Reason::UnclosedComment => "Close the block comment with */.",
+            Reason::ExecutableComment => {
+                "Executable comments are not allowed. Ordinary comments and optimizer hints are supported."
+            }
+            Reason::Variable => {
+                "Session and system variables are restricted. Use server_info for version details or SELECT CURRENT_TIMESTAMP for time."
+            }
+            Reason::Symbol => "Check this character and quote special identifiers.",
+            Reason::ProcessData => {
+                "Use the authorized process_list report instead of reading raw process data."
+            }
+            Reason::Metadata => {
+                "Use the supported metadata tools or a fixed SHOW statement without comments."
+            }
+            Reason::Plan => "Explain a read without ANALYZE or other executing modifiers.",
+            Reason::SideEffect => {
+                "Remove writes, locking clauses, session changes, file access and other side effects."
+            }
+            Reason::QualifiedFunction => {
+                "Only unqualified, approved built-in functions are allowed."
+            }
+            Reason::Function => {
+                "Check the function at the indicated position. Only supported built-in functions are allowed."
+            }
+            Reason::IndexHint => "Check the MySQL index hint and its list of index names.",
+            Reason::Cte => {
+                "Check the common table expression name, optional column list and AS clause."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ReadIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "At character {}. {}", self.position, self.hint())
+    }
+}
+impl std::error::Error for ReadIssue {}
+
+type Checked<T> = std::result::Result<T, ReadIssue>;
+
+/// 校验副本把注释替换成等长空格，避免注释两侧的词合并，
 /// 同时保留 OceanBase 路由、优化器提示和跟踪信息。
-fn read_statement(input: &str, sqlite: bool) -> Result<(&str, Vec<u8>, bool)> {
-    ensure!(!input.contains('\0'), "只读语句含不支持的符号");
+fn read_statement(input: &str, sqlite: bool) -> Checked<(Cow<'_, str>, Vec<u8>, bool)> {
+    if let Some(i) = input.find('\0') {
+        return Err(ReadIssue::at(input, i, Reason::Symbol));
+    }
     let mut upper = input.as_bytes().to_ascii_uppercase();
     let mut chars = input.char_indices().chain([(input.len(), ';')]).peekable();
     let mut start = 0;
     let mut statement = None;
-    let mut comments = false;
+    let mut last_comment = 0;
     while let Some((i, c)) = chars.next() {
         let tail = &input[i..];
+        let issue = |reason| ReadIssue::at(input, i, reason);
         match c {
-            '\'' | '"' | '`' => loop {
-                let (_, ch) = chars
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("未闭合的引号"))?;
-                ensure!(ch != '\\', "只读模式不允许反斜杠转义");
-                if ch == c && chars.next_if(|&(_, next)| next == c).is_none() {
-                    break;
+            '\'' | '"' | '`' | '[' if c != '[' || sqlite => {
+                let close = if c == '[' { ']' } else { c };
+                loop {
+                    let (pos, ch) = chars.next().ok_or_else(|| issue(Reason::QuotedText))?;
+                    if ch == '\\' && !sqlite {
+                        return Err(ReadIssue::at(input, pos, Reason::Escaping));
+                    }
+                    if ch == close && (c == '[' || chars.next_if(|&(_, next)| next == c).is_none())
+                    {
+                        // 保留起始标记，分词时无需再次解析转义和结束引号。
+                        upper[i + 1..=pos].fill(b' ');
+                        break;
+                    }
                 }
-            },
+            }
             ';' => {
                 if !upper[start..i].trim_ascii().is_empty() {
-                    ensure!(statement.is_none(), "只读请求只接受一条语句");
+                    if statement.is_some() {
+                        let offset = upper[start..i]
+                            .iter()
+                            .position(|b| !b.is_ascii_whitespace())
+                            .unwrap_or(0);
+                        return Err(ReadIssue::at(
+                            input,
+                            start + offset,
+                            Reason::MultipleStatements,
+                        ));
+                    }
                     statement = Some(start..i);
-                }
-                if i < upper.len() {
-                    upper[i] = b' ';
                 }
                 start = i + 1;
             }
@@ -47,77 +151,154 @@ fn read_statement(input: &str, sqlite: bool) -> Result<(&str, Vec<u8>, bool)> {
                     && (sqlite || tail.as_bytes().get(2).is_none_or(u8::is_ascii_whitespace))) =>
             {
                 let end = if let Some(body) = tail.strip_prefix("/*") {
-                    ensure!(
-                        !body.starts_with('!')
-                            && !body.starts_with("M!")
-                            && !body.starts_with("m!"),
-                        "只读模式不允许可执行注释"
-                    );
+                    if body.starts_with('!') || body.starts_with("M!") || body.starts_with("m!") {
+                        return Err(issue(Reason::ExecutableComment));
+                    }
                     i + 4
                         + body
                             .find("*/")
-                            .ok_or_else(|| anyhow::anyhow!("未闭合的注释"))?
+                            .ok_or_else(|| issue(Reason::UnclosedComment))?
                 } else {
                     i + tail.find('\n').unwrap_or(tail.len())
                 };
                 while chars.next_if(|&(pos, _)| pos < end).is_some() {}
                 upper[i..end].fill(b' ');
-                comments = true;
+                last_comment = end;
             }
-            _ => ensure!(
-                c.is_ascii_alphanumeric() || c.is_whitespace() || "_.,()*/+-%><=!?|&".contains(c),
-                "只读语句含不支持的符号"
-            ),
+            '@' => return Err(issue(Reason::Variable)),
+            _ if c.is_alphanumeric()
+                || c.is_ascii_whitespace()
+                || "_.,()*/+-%><=!?|&".contains(c) => {}
+            _ => return Err(issue(Reason::Symbol)),
         }
     }
-    let range = statement.ok_or_else(|| anyhow::anyhow!("需要 1 至 128 条语句"))?;
-    // 结尾分隔符后可能还有代理追踪注释。仅有空分隔符时沿用原有单语句规范化。
-    let sql = if comments
-        && !input[range.end..]
-            .trim_matches(|c: char| c == ';' || c.is_whitespace())
-            .is_empty()
-    {
-        &input[range.start..]
+    let range = statement.ok_or_else(|| ReadIssue::at(input, 0, Reason::Statement))?;
+    // MySQL 的多语句连接会把分号后的注释作为第二个空结果。只抹去真正的
+    // 末尾分隔符，保留原始路由、提示、换行和注释内的分号。
+    let sql = if last_comment > range.end {
+        let mut query = String::with_capacity(last_comment - range.start);
+        query.push_str(input[range.clone()].trim_start());
+        for (i, c) in input[range.end..last_comment].char_indices() {
+            query.push(if upper[range.end + i] == b';' { ' ' } else { c });
+        }
+        Cow::Owned(query)
     } else {
-        &input[range]
+        Cow::Borrowed(input[range].trim())
     };
-    Ok((sql.trim(), upper, comments))
+    Ok((sql, upper, last_comment > 0))
 }
 
-/// Borrow words and punctuation from a single uppercase copy. Quotes have
-/// already been checked and their contents are never treated as SQL keywords.
-fn read_tokens(upper: &str) -> impl Iterator<Item = &str> {
+type Token<'a> = (usize, &'a str);
+
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 标识符、字符串和注释不参与关键字匹配。位置始终指向原始 SQL 的字节边界。
+fn read_tokens(upper: &str, sqlite: bool) -> impl Iterator<Item = Token<'_>> + Clone {
     let mut chars = upper.char_indices().peekable();
     std::iter::from_fn(move || {
         loop {
             let (start, c) = chars.next()?;
-            if c.is_whitespace() {
+            if c.is_ascii_whitespace() || c == ';' {
                 continue;
             }
-            if matches!(c, '\'' | '"' | '`') {
-                while let Some((_, ch)) = chars.next() {
-                    if ch == c && chars.next_if(|&(_, next)| next == c).is_none() {
-                        break;
-                    }
-                }
-                return Some(if c == '`' { "QUOTED ID" } else { "QUOTED" });
+            if matches!(c, '\'' | '"' | '`' | '[') {
+                let id = c == '`' || (sqlite && matches!(c, '"' | '['));
+                return Some((start, if id { "QUOTED ID" } else { "QUOTED TEXT" }));
             }
-            if c.is_ascii_alphanumeric() || c == '_' {
-                while chars
-                    .next_if(|&(_, ch)| ch.is_ascii_alphanumeric() || ch == '_')
-                    .is_some()
-                {}
+            if word(c) {
+                while chars.next_if(|&(_, ch)| word(ch)).is_some() {}
             }
             let end = chars.peek().map_or(upper.len(), |&(i, _)| i);
-            return Some(&upper[start..end]);
+            return Some((start, &upper[start..end]));
         }
     })
 }
 
 /// Supplements database grants. Use a dedicated SELECT-only account.
 /// Only unqualified, explicitly recognized functions are accepted.
-pub fn read(sql: &str) -> Result<&str> {
-    checked_read(sql, false, false)
+pub fn read(sql: &str) -> Checked<Cow<'_, str>> {
+    checked_read(sql, false, false, None)
+}
+
+/// MCP 只能通过固定报表查看进程。即使开启报表，也不能借通用入口读取地址或 SQL 正文。
+/// 检查直接引用，不展开视图；间接访问仍须由数据库权限限制。
+pub(crate) fn mcp_read<'a>(sql: &'a str, database: &str) -> Checked<Cow<'a, str>> {
+    checked_read(sql, false, false, Some(database))
+}
+
+fn process_source(db: &str, table: &str) -> bool {
+    if db.eq_ignore_ascii_case("information_schema") {
+        return table.eq_ignore_ascii_case("processlist")
+            || table.eq_ignore_ascii_case("innodb_trx");
+    }
+    if db.eq_ignore_ascii_case("performance_schema") {
+        const STATEMENTS: &str = "events_statements_";
+        return [
+            "processlist",
+            "threads",
+            "user_variables_by_thread",
+            "prepared_statements_instances",
+            "session_connect_attrs",
+            "session_account_connect_attrs",
+        ]
+        .iter()
+        .any(|name| table.eq_ignore_ascii_case(name))
+            || table
+                .get(..STATEMENTS.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(STATEMENTS));
+    }
+    if db.eq_ignore_ascii_case("sys") {
+        let view = table
+            .strip_prefix("x$")
+            .or_else(|| table.strip_prefix("X$"))
+            .unwrap_or(table);
+        return [
+            "session",
+            "processlist",
+            "innodb_lock_waits",
+            "schema_table_lock_waits",
+        ]
+        .iter()
+        .any(|name| view.eq_ignore_ascii_case(name));
+    }
+    false
+}
+
+// 分词副本已抹去注释和引号内容。仅恢复数据库/表名候选，不能将字符串内容当 SQL 解析。
+// 双引号在 ANSI_QUOTES 下也可引用标识符，单引号始终是文本。
+fn mysql_name<'a>(sql: &'a str, (pos, t): Token<'a>) -> &'a str {
+    if t != "QUOTED ID" && t != "QUOTED TEXT" {
+        return t;
+    }
+    let quote = sql.as_bytes()[pos];
+    if quote == b'\'' {
+        return "";
+    }
+    let rest = &sql[pos + 1..];
+    match rest.split_once(quote as char) {
+        Some((name, after)) if !after.starts_with(quote as char) => name,
+        _ => "",
+    }
+}
+
+// 只在表来源位置检查。MySQL 的 `.表` 与未限定表名一样使用默认库。
+// 点号必须是实际分隔符，不能把引号里的 `.` 或列别名当成库名。
+fn process_reference<'a>(
+    sql: &'a str,
+    database: &str,
+    first: Token<'a>,
+    mut rest: impl Iterator<Item = Token<'a>>,
+) -> bool {
+    let (db, table) = if first.1 == "." {
+        (database, rest.next())
+    } else if matches!(rest.next(), Some((_, "."))) {
+        (mysql_name(sql, first), rest.next())
+    } else {
+        (database, Some(first))
+    };
+    table.is_some_and(|token| process_source(db, mysql_name(sql, token)))
 }
 
 /// 只接受不带参数、注释或附加语句的内置诊断。调用方仍须验证租约和目标库。
@@ -174,30 +355,145 @@ pub(crate) fn desktop_report(sql: &str, sqlite: bool) -> bool {
 }
 
 /// SQLite 的 -- 无须后接空格，# 不是行注释。仅固定结构工具允许内省生成列。
-pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Result<&str> {
-    checked_read(sql, true, schema)
+pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Checked<Cow<'_, str>> {
+    checked_read(sql, true, schema, None)
 }
 
 /// Desktop metadata extensions are engine-specific. SQLite can inspect
 /// generated columns and index terms. MySQL can inspect a fully qualified stored object or
 /// the process list, variables and status visible to the connected account.
 /// User-supplied MCP statements first pass the narrower engine-specific check.
-pub fn desktop_read(sql: &str, sqlite: bool) -> Result<&str> {
-    checked_read(sql, sqlite, true)
+pub fn desktop_read(sql: &str, sqlite: bool) -> Checked<Cow<'_, str>> {
+    checked_read(sql, sqlite, true, None)
 }
 
-fn checked_read(sql: &str, sqlite: bool, extended: bool) -> Result<&str> {
+// 只有内置函数可跨越只读边界。函数与方言匹配，避免把未知存储函数视为内置函数。
+fn builtin(name: &str, sqlite: bool, extended: bool) -> bool {
+    match name {
+        "COUNT" | "MIN" | "MAX" | "AVG" | "SUM" | "GROUP_CONCAT" | "IFNULL" | "NULLIF"
+        | "COALESCE" | "CONCAT" | "CONCAT_WS" | "SUBSTR" | "SUBSTRING" | "UPPER" | "LOWER"
+        | "LENGTH" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "INSTR" | "CHAR" | "ROUND"
+        | "ABS" | "DATE" | "TIME" | "CURRENT_TIMESTAMP" | "HEX" | "CAST" | "JSON_EXTRACT"
+        | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_VALID" | "JSON_TYPE" | "ROW_NUMBER" | "RANK"
+        | "DENSE_RANK" | "NTILE" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+        | "PERCENT_RANK" | "CUME_DIST" => true,
+        "SQLITE_VERSION"
+        | "DATETIME"
+        | "STRFTIME"
+        | "JULIANDAY"
+        | "UNIXEPOCH"
+        | "IIF"
+        | "TOTAL"
+        | "PRINTF"
+        | "TYPEOF"
+        | "UNICODE"
+        | "JSON"
+        | "JSON_ARRAY_LENGTH"
+        | "JSON_GROUP_ARRAY"
+        | "JSON_GROUP_OBJECT"
+        | "PRAGMA_TABLE_INFO"
+        | "PRAGMA_INDEX_LIST"
+        | "PRAGMA_FOREIGN_KEY_LIST"
+        | "PRAGMA_INDEX_INFO" => sqlite,
+        "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO" => sqlite && extended,
+        "DATE_FORMAT" | "NOW" | "VERSION" | "DATABASE" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
+        | "JSON_UNQUOTE" | "JSON_LENGTH" | "JSON_KEYS" | "JSON_CONTAINS" | "JSON_ARRAYAGG"
+        | "JSON_OBJECTAGG" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "UTC_TIMESTAMP" | "UTC_DATE"
+        | "UTC_TIME" | "CURDATE" | "CURTIME" | "CURRENT_DATE" | "CURRENT_TIME" | "CONVERT_TZ"
+        | "DATEDIFF" | "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMP"
+        | "TIMESTAMPDIFF" | "TIMESTAMPADD" | "TIMEDIFF" | "LAST_DAY" | "YEAR" | "QUARTER"
+        | "MONTH" | "WEEK" | "WEEKDAY" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
+        | "YEARWEEK" | "WEEKOFYEAR" | "STR_TO_DATE" | "TIME_FORMAT" | "TIME_TO_SEC"
+        | "SEC_TO_TIME" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "EXTRACT" | "IF"
+        | "FLOOR" | "CEIL" | "CEILING" | "GREATEST" | "LEAST" | "MOD" | "POWER" | "SQRT"
+        | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+        | "SUBSTRING_INDEX" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "LOCATE" | "FIELD"
+        | "FIND_IN_SET" | "FORMAT" | "OCTET_LENGTH" | "CONVERT" => !sqlite,
+        _ => false,
+    }
+}
+
+fn identifier(t: &str) -> bool {
+    t == "QUOTED ID" || t.chars().all(word)
+}
+
+// 只消费逗号分隔的标识符。列表内不允许表达式、函数、子查询或限定名。
+fn identifiers<'a>(tokens: &mut impl Iterator<Item = Token<'a>>, empty: bool) -> bool {
+    if !matches!(tokens.next(), Some((_, "("))) {
+        return false;
+    }
+    let mut allow_close = empty;
+    loop {
+        match tokens.next() {
+            Some((_, ")")) if allow_close => return true,
+            Some((_, name)) if identifier(name) => {}
+            _ => return false,
+        }
+        match tokens.next() {
+            Some((_, ")")) => return true,
+            Some((_, ",")) => allow_close = false,
+            _ => return false,
+        }
+    }
+}
+
+fn index_hint<'a>(
+    tokens: &mut std::iter::Peekable<impl Iterator<Item = Token<'a>>>,
+    empty: bool,
+) -> bool {
+    tokens.next(); // INDEX / KEY
+    if tokens.next_if(|&(_, t)| t == "FOR").is_some() {
+        match tokens.next() {
+            Some((_, "JOIN")) => {}
+            Some((_, "GROUP" | "ORDER")) if matches!(tokens.next(), Some((_, "BY"))) => {}
+            _ => return false,
+        }
+    }
+    identifiers(tokens, empty)
+}
+
+fn cte_header<'a>(
+    tokens: &mut std::iter::Peekable<impl Iterator<Item = Token<'a>>>,
+    sqlite: bool,
+) -> bool {
+    if !matches!(tokens.next(), Some((_, t)) if identifier(t)) {
+        return false;
+    }
+    if matches!(tokens.peek(), Some((_, "("))) && !identifiers(tokens, false) {
+        return false;
+    }
+    if !matches!(tokens.next(), Some((_, "AS"))) {
+        return false;
+    }
+    if sqlite {
+        if tokens.next_if(|&(_, t)| t == "NOT").is_some() {
+            return matches!(tokens.next(), Some((_, "MATERIALIZED")))
+                && matches!(tokens.peek(), Some((_, "(")));
+        }
+        tokens.next_if(|&(_, t)| t == "MATERIALIZED");
+    }
+    matches!(tokens.peek(), Some((_, "(")))
+}
+
+fn checked_read<'s>(
+    sql: &'s str,
+    sqlite: bool,
+    extended: bool,
+    mcp_database: Option<&str>,
+) -> Checked<Cow<'s, str>> {
     let desktop_mysql = extended && !sqlite;
     let (s, upper, comments) = read_statement(sql, sqlite)?;
-    let mut rest = read_tokens(std::str::from_utf8(&upper)?);
-    // The longest exact SHOW form has six tokens. Keep one more to detect a suffix.
-    let tokens: Vec<_> = rest.by_ref().take(7).collect();
-    let first = tokens.first().copied().unwrap_or("");
-    ensure!(
-        !comments || matches!(first, "SELECT" | "WITH" | "EXPLAIN"),
-        "仅查询语句支持注释"
-    );
-    match tokens.as_slice() {
+    let text = std::str::from_utf8(&upper).map_err(|_| ReadIssue::at(sql, 0, Reason::Symbol))?;
+    let mut words = read_tokens(text, sqlite).peekable();
+    let first_byte = words.peek().map_or(0, |t| t.0);
+    let invalid = |reason| ReadIssue::at(sql, first_byte, reason);
+    // 只查看语句前缀。精确 SHOW 形式最多六个词，额外查看一词可发现后缀。
+    let head: Vec<_> = words.clone().take(7).map(|t| t.1).collect();
+    let first = head.first().copied().unwrap_or("");
+    if comments && !matches!(first, "SELECT" | "WITH" | "EXPLAIN") {
+        return Err(invalid(Reason::Metadata));
+    }
+    match head.as_slice() {
         ["SHOW", "PROCESSLIST" | "STATUS" | "VARIABLES"] | ["SHOW", "FULL", "PROCESSLIST"]
             if desktop_mysql =>
         {
@@ -207,22 +503,27 @@ fn checked_read(sql: &str, sqlite: bool, extended: bool) -> Result<&str> {
             "SHOW",
             "CREATE",
             "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT",
-            name @ ..,
-        ] if desktop_mysql => {
-            // A bare word cannot match QUOTED ID, which contains a space.
-            ensure!(name == ["QUOTED ID", ".", "QUOTED ID"], "只允许查看元数据");
-            return Ok(s);
-        }
+            "QUOTED ID",
+            ".",
+            "QUOTED ID",
+        ] if desktop_mysql => return Ok(s),
         ["SHOW", "CREATE", "TABLE" | "VIEW", ..] => {}
-        ["SHOW", "CREATE", ..] => bail!("只允许查看表或视图定义"),
         [
             "SHOW",
             "DATABASES" | "TABLES" | "FULL" | "COLUMNS" | "INDEX" | "INDEXES" | "KEYS" | "FIELDS",
             ..,
         ] => {}
-        ["SHOW", ..] => bail!("只允许查看元数据"),
+        ["SHOW", ..] => return Err(invalid(Reason::Metadata)),
         ["EXPLAIN", "QUERY", "PLAN", "SELECT" | "WITH", ..]
         | ["EXPLAIN", "SELECT" | "WITH", ..] => {}
+        [
+            "EXPLAIN",
+            "FORMAT",
+            "=",
+            "JSON" | "TREE" | "TRADITIONAL",
+            "SELECT" | "WITH",
+            ..,
+        ] if !sqlite => {}
         [
             "EXPLAIN" | "DESC" | "DESCRIBE",
             "EXTENDED",
@@ -230,94 +531,138 @@ fn checked_read(sql: &str, sqlite: bool, extended: bool) -> Result<&str> {
             ..,
         ] if desktop_mysql => {}
         ["EXPLAIN", ..] | ["DESC" | "DESCRIBE", "EXTENDED", "SELECT" | "WITH", ..] => {
-            bail!("只允许 EXPLAIN SELECT")
+            let skip = match head.as_slice() {
+                ["EXPLAIN", "QUERY", "PLAN", ..] if sqlite => 3,
+                _ => 1,
+            };
+            let pos = words.nth(skip).map_or(first_byte, |t| t.0);
+            return Err(ReadIssue::at(sql, pos, Reason::Plan));
         }
         ["SELECT" | "DESCRIBE" | "DESC" | "WITH", ..] => {}
-        _ => bail!("只读模式仅允许 SELECT、SHOW、DESCRIBE、EXPLAIN"),
+        _ => return Err(invalid(Reason::Statement)),
     }
     let mut previous = ["", ""];
-    for (i, t) in tokens.into_iter().chain(rest).enumerate() {
+    let mut last_byte = first_byte;
+    let mut aliases = Vec::new();
+    let mut in_keys = false;
+    let mut in_from = false;
+    let mut before_select = true;
+    let mut frames = Vec::new();
+    while let Some((pos, t)) = words.next() {
+        let [qualifier, last] = previous;
+        let alias_position = in_keys && matches!(last, "BY" | "," | "HAVING" | "AND" | "OR" | "(");
+        let issue = |reason| ReadIssue::at(sql, pos, reason);
+        // 子查询、逗号连接与 TABLE 查询也能直接读取表。列、别名、注释不是表来源。
+        let source = matches!(last, "FROM" | "JOIN" | "STRAIGHT_JOIN" | "TABLE")
+            || (in_from && matches!(last, "," | "("));
+        if let Some(database) = mcp_database
+            && source
+            && process_reference(sql, database, (pos, t), words.clone())
+        {
+            return Err(issue(Reason::ProcessData));
+        }
         match t {
+            "FORCE" | "USE" | "IGNORE"
+                if !sqlite && matches!(words.peek(), Some((_, "INDEX" | "KEY"))) =>
+            {
+                if last == "." || !index_hint(&mut words, t == "USE") {
+                    return Err(issue(Reason::IndexHint));
+                }
+                previous = ["", ")"];
+                continue;
+            }
+            // WITH ROLLUP 也可能紧跟名为 plan、tree 等的字段。
+            _ if (t == "WITH" && (before_select || last == "("))
+                || (t == "," && last == "CTE END") =>
+            {
+                if t == "WITH" {
+                    words.next_if(|&(_, w)| w == "RECURSIVE");
+                }
+                if !cte_header(&mut words, sqlite) {
+                    return Err(issue(Reason::Cte));
+                }
+                previous = ["CTE", "AS"];
+                continue;
+            }
+            "FROM" | "JOIN" | "STRAIGHT_JOIN" => in_from = true,
+            "WHERE" | "GROUP" | "ORDER" if last != "." => in_from = false,
+            "BY" if matches!(last, "GROUP" | "ORDER") => in_keys = true,
+            "HAVING" if last != "." => {
+                in_keys = true;
+                in_from = false;
+            }
+            "SELECT" | "LIMIT" | "UNION" if last != "." => {
+                if t == "SELECT" {
+                    before_select = false;
+                }
+                in_keys = false;
+                in_from = false;
+            }
+            ")" => {
+                let (outer_keys, outer_from, cte) = frames.pop().unwrap_or_default();
+                in_keys = outer_keys;
+                in_from = outer_from;
+                if cte {
+                    previous = ["", "CTE END"];
+                    continue;
+                }
+            }
+            "GRANTS" | "EVENTS" | "LOGS" | "VARIABLES"
+                if matches!(first, "SELECT" | "WITH" | "EXPLAIN") && last == "AS" =>
+            {
+                if !aliases.contains(&t) {
+                    aliases.push(t);
+                }
+            }
+            _ if alias_position && aliases.contains(&t) => {}
+            "REPLACE" if matches!(words.peek(), Some((_, "("))) => {}
             "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER"
             | "TRUNCATE" | "HANDLER" | "CALL" | "DO" | "PREPARE" | "EXECUTE" | "DEALLOCATE"
             | "ATTACH" | "DETACH" | "PRAGMA" | "GRANT" | "REVOKE" | "INTO" | "OUTFILE"
             | "DUMPFILE" | "FOR" | "LOCK" | "PROCEDURE" | "UNLOCK" | "LOAD" | "ANALYZE" | "SET"
             | "SLEEP" | "BENCHMARK" | "NEXTVAL" | "NEXT" | "SETVAL" | "PASSWORD" | "GLOBAL"
             | "PROCESSLIST" | "LOGS" | "EVENTS" | "VARIABLES" | "GRANTS" | "MASTER" | "REPLICA"
-            | "SLAVE" | "PLUGIN"
-                if !(first == "SHOW" && i == 1 && t == "CREATE") =>
+            | "SLAVE" | "PLUGIN" | "LOAD_FILE" | "GET_LOCK" | "RELEASE_LOCK"
+                if !(first == "SHOW" && previous == ["", "SHOW"] && t == "CREATE") =>
             {
-                bail!("只读模式禁止此操作")
+                return Err(issue(Reason::SideEffect));
             }
-            "(" if i > 0 => {
-                let [qualifier, f] = previous;
-                ensure!(qualifier != ".", "禁止调用限定名称函数");
-                if f.chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            "(" => {
+                frames.push((in_keys, in_from, previous == ["CTE", "AS"]));
+                // HAVING (alias > 0) 与 ORDER BY (alias) 仍在同一分组或排序表达式内。
+                in_keys = alias_position;
+                in_from = source;
+                if qualifier == "." {
+                    return Err(ReadIssue::at(sql, last_byte, Reason::QualifiedFunction));
+                }
+                let syntax = match last {
+                    "FROM" | "JOIN" => matches!(words.peek(), Some((_, "SELECT" | "WITH"))),
+                    "IN" | "WHERE" | "AND" | "OR" | "NOT" | "SELECT" | "AS" | "EXISTS" | "ON"
+                    | "OVER" | "BY" | "HAVING" | "VALUES" | "DISTINCT" | "USING" | "WHEN"
+                    | "THEN" | "ELSE" | "BETWEEN" | "XOR" => true,
+                    "FILTER" => sqlite && matches!(words.peek(), Some((_, "WHERE"))),
+                    "DECIMAL" | "CHAR" | "NUMERIC" | "TIME" | "DATETIME" | "BINARY"
+                        if qualifier == "AS" =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if last.chars().next().is_some_and(word)
+                    && !syntax
+                    && !builtin(last, sqlite, extended)
                 {
-                    ensure!(
-                        matches!(
-                            f,
-                            "IN" | "WHERE"
-                                | "AND"
-                                | "OR"
-                                | "NOT"
-                                | "SELECT"
-                                | "AS"
-                                | "EXISTS"
-                                | "ON"
-                                | "OVER"
-                                | "BY"
-                                | "HAVING"
-                                | "VALUES"
-                                | "DISTINCT"
-                                | "COUNT"
-                                | "MIN"
-                                | "MAX"
-                                | "AVG"
-                                | "SUM"
-                                | "IFNULL"
-                                | "NULLIF"
-                                | "COALESCE"
-                                | "CONCAT"
-                                | "SUBSTR"
-                                | "SUBSTRING"
-                                | "UPPER"
-                                | "LOWER"
-                                | "LENGTH"
-                                | "CHAR_LENGTH"
-                                | "ROUND"
-                                | "ABS"
-                                | "DATE"
-                                | "DATE_FORMAT"
-                                | "NOW"
-                                | "CURRENT_TIMESTAMP"
-                                | "VERSION"
-                                | "SQLITE_VERSION"
-                                | "DATABASE"
-                                | "HEX"
-                                | "CAST"
-                                | "JSON_EXTRACT"
-                                | "JSON_UNQUOTE"
-                                | "ROW_NUMBER"
-                                | "PRAGMA_TABLE_INFO"
-                                | "PRAGMA_INDEX_LIST"
-                                | "PRAGMA_FOREIGN_KEY_LIST"
-                                | "PRAGMA_INDEX_INFO"
-                        ) || (sqlite
-                            && extended
-                            && matches!(f, "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO")),
-                        "此函数不在只读允许列表中"
-                    );
+                    return Err(ReadIssue::at(sql, last_byte, Reason::Function));
                 }
             }
             _ => (),
         }
-        previous = [previous[1], t];
+        last_byte = pos;
+        previous = [last, t];
     }
     Ok(s)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +740,14 @@ mod tests {
             // Preserve both pre-existing scopes. A normal SQLite version
             // SELECT was already permitted in the standard read policy.
             let version = sql == "SELECT sqlite_version() AS version";
-            assert_eq!(read(sql).is_ok(), version, "{sql}");
+            let standard = |sql: &str| {
+                if sqlite {
+                    sqlite_read(sql, false).is_ok()
+                } else {
+                    read(sql).is_ok()
+                }
+            };
+            assert_eq!(standard(sql), version, "{sql}");
             assert_eq!(
                 desktop_read(sql, sqlite).is_ok(),
                 version || sql == "SHOW FULL PROCESSLIST",
@@ -412,7 +764,7 @@ mod tests {
                 assert!(!desktop_report(&extended, sqlite));
                 let plain_version = version && matches!(suffix, " /* note */" | " -- comment");
                 assert_eq!(desktop_read(&extended, sqlite).is_ok(), plain_version);
-                assert_eq!(read(&extended).is_ok(), plain_version);
+                assert_eq!(standard(&extended), plain_version);
             }
         }
         for sql in [
@@ -486,6 +838,88 @@ mod tests {
     }
 
     #[test]
+    fn mcp_restricts_direct_process_sources_not_column_names() {
+        for (db, sql) in [
+            (
+                "",
+                "SELECT * FROM `InFoRmAtIoN_ScHeMa` /* source */ . `ProcessList`",
+            ),
+            ("", r#"SELECT * FROM "performance_schema"."threads""#),
+            ("information_schema", "SELECT id FROM .`PROCESSLIST`"),
+            ("PERFORMANCE_SCHEMA", "SELECT * FROM .threads"),
+            (
+                "performance_schema",
+                "SELECT * FROM events_statements_history_long",
+            ),
+            (
+                "performance_schema",
+                "SELECT * FROM user_variables_by_thread",
+            ),
+            ("sys", "SELECT * FROM `x$session`"),
+            (
+                "app",
+                "WITH q AS (SELECT * FROM sys.session) SELECT * FROM q",
+            ),
+            (
+                "app",
+                "EXPLAIN SELECT a.id FROM a JOIN performance_schema.threads t ON a.id=t.thread_id",
+            ),
+            (
+                "app",
+                "SELECT * FROM a STRAIGHT_JOIN information_schema.innodb_trx",
+            ),
+            (
+                "app",
+                "SELECT * FROM a JOIN b ON a.n=b.n, (sys.`x$processlist`)",
+            ),
+            ("sys", "SELECT * FROM (SELECT 1) a, session"),
+            (
+                "app",
+                "SELECT * FROM a USE INDEX FOR ORDER BY (k), performance_schema.threads",
+            ),
+            ("app", "SELECT 1 UNION TABLE performance_schema.threads"),
+            (
+                "app",
+                "SELECT * FROM (SELECT * FROM sys.innodb_lock_waits) t",
+            ),
+        ] {
+            assert_eq!(
+                mcp_read(sql, db).unwrap_err().reason,
+                Reason::ProcessData,
+                "{sql}"
+            );
+        }
+        for (db, sql) in [
+            ("app", "SELECT * FROM `PROCESSLIST`"),
+            (
+                "sys",
+                "SELECT 'sys.session', 1 AS session /* FROM sys.session */",
+            ),
+            (
+                "sys",
+                "SELECT session, t.session FROM app.session t ORDER BY t.id, session",
+            ),
+            (
+                "performance_schema",
+                "SELECT `threads`, 1 AS threads FROM app.threads",
+            ),
+            (
+                "performance_schema",
+                "SELECT 'threads', \"threads\" FROM app.`a``b`",
+            ),
+            ("app", "WITH threads AS (SELECT 1) SELECT * FROM threads"),
+            ("app", "SELECT sys.session FROM app.t sys"),
+            ("app", "SELECT * FROM `sys.session`"),
+            ("app", "SELECT * FROM information_schema.TABLES"),
+        ] {
+            assert_eq!(mcp_read(sql, db).unwrap(), sql, "{sql}");
+        }
+        assert!(desktop_read("SELECT * FROM performance_schema.threads", false).is_ok());
+        assert!(sqlite_read("SELECT * FROM sys.session", false).is_ok());
+        assert!(mcp_read("SHOW FULL PROCESSLIST", "app").is_err());
+    }
+
+    #[test]
     fn allowed() {
         for q in [
             "SELECT id,status FROM orders",
@@ -506,12 +940,149 @@ mod tests {
         assert!(desktop_read("SHOW CREATE PROCEDURE `a`.`b` extra", false).is_err());
     }
     #[test]
+    fn analytics_keep_engine_and_statement_boundaries() {
+        for sql in [
+            "SELECT UNIX_TIMESTAMP(), FROM_UNIXTIME(1700000000, '%Y-%m-%d %H:%i')",
+            "SELECT HOUR(FROM_UNIXTIME(t)), COUNT(DISTINCT IF(ok=1,uid,NULL)) AS grants FROM t GROUP BY 1",
+            "SELECT FLOOR(100*SUM(v)/COUNT(*)), GROUP_CONCAT(v ORDER BY v) AS events FROM t",
+            "SELECT SUM(IF(v=1,1,0)) AS grants FROM (SELECT 1 AS v UNION ALL SELECT 0) a ORDER BY grants",
+            "SELECT a.id FROM a JOIN (/* scope */ SELECT id FROM b) b ON b.id=a.id",
+            "SELECT n AS day, COUNT(*) AS grants FROM seq GROUP BY n ORDER BY day, grants DESC",
+            "SELECT n AS events, v FROM seq GROUP BY v, events ORDER BY SUM(v), events",
+            "SELECT COUNT(*) AS grants FROM t ORDER BY (SELECT 0), grants DESC",
+            "SELECT COUNT(*) AS events FROM t HAVING events > 0 ORDER BY (events)",
+            "SELECT SUM(ok) AS grants, COUNT(*) AS events FROM t HAVING (events > 0 AND grants > 1)",
+            "SELECT TIMESTAMPDIFF(DAY,DATE_SUB(CURDATE(),INTERVAL 1 DAY),NOW())",
+            "EXPLAIN SELECT 1 AS /* comment */ grants",
+        ] {
+            assert_eq!(read(sql).unwrap(), sql);
+            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+        }
+        let lite = "SELECT strftime('%Y-%m-%d',datetime(?, 'unixepoch'))";
+        assert!(sqlite_read(lite, false).is_ok());
+        assert!(read(lite).is_err());
+        assert!(sqlite_read("SELECT FROM_UNIXTIME(1)", false).is_err());
+        for sql in [
+            "SHOW GRANTS",
+            "SHOW FULL PROCESSLIST",
+            "SELECT * FROM information_schema.EVENTS",
+            "SELECT app.UNIX_TIMESTAMP()",
+            "SELECT db./* note */IF(1,2,3)",
+            "SELECT 1 AS grants; SHOW GRANTS",
+            "SELECT 1 AS grants INTO OUTFILE 'f'",
+            "SELECT 1 AS grants FOR UPDATE",
+            "SELECT IF(1,GET_LOCK('a',1),0)",
+            "SELECT 1 AS grants()",
+            "SELECT 1 AS grants, @@hostname",
+            "SELECT * FROM (SELECT GET_LOCK('a', 1)) a",
+            "SELECT * FROM t JOIN (SELECT 1 INTO OUTFILE 'f') a ON 1=1",
+            "SELECT db.FROM(SELECT 1)",
+            "SELECT * FROM t ORDER BY grants()",
+            "SELECT n AS grants FROM t ORDER BY day, grants()",
+            "SELECT n AS grants FROM t, grants",
+            "SELECT n AS grants FROM t ORDER BY day, t.grants",
+            "SELECT n AS grants FROM t ORDER BY COALESCE(day, grants)",
+            "SELECT n AS grants FROM t, (SELECT n AS grants FROM u ORDER BY grants) a, grants",
+            "SELECT n AS grants FROM t ORDER BY day, events",
+            "SELECT COUNT(*) AS events FROM t HAVING logs > 1",
+            "SELECT COUNT(*) AS events FROM t HAVING events() > 1",
+            "SELECT COUNT(*) AS events FROM t HAVING (t.events > 1)",
+            "SELECT COUNT(*) AS events FROM t HAVING (events > 1) FOR UPDATE",
+        ] {
+            assert!(read(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn editor_and_mcp_read_the_same_analytics_without_rewriting() {
+        for sql in [
+            "SELECT DATABASE() AS db_name, NOW() AS db_time, UNIX_TIMESTAMP() AS db_epoch",
+            "/*route=a*/ SELECT /*+ QUERY_TIMEOUT(1000000) */ DATE_FORMAT(FROM_UNIXTIME(p.ts),'%H') AS 小时, COUNT(DISTINCT p.uid) FROM periods AS p FORCE INDEX (idx_ts, `PRIMARY`) JOIN (SELECT id FROM awards USE KEY FOR JOIN (idx_id)) w ON w.id=p.id GROUP BY 小时",
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<8), p(a,b) AS (SELECT n, n*n FROM seq) SELECT a,SUM(b) OVER (ORDER BY a) FROM p",
+            "SELECT * FROM orders USE INDEX () IGNORE KEY FOR ORDER BY (i1) FORCE INDEX FOR GROUP BY (i2) GROUP BY id",
+            "EXPLAIN FORMAT=JSON WITH t(x) AS (SELECT COUNT(*) FROM a FORCE INDEX FOR JOIN (ix)) SELECT x FROM t",
+            "SELECT ROW_NUMBER() OVER (PARTITION BY uid ORDER BY created), REPLACE(label, 'x','y'), TRIM(CAST(v AS CHAR(24))) FROM t",
+            "SELECT DATE_ADD(?, INTERVAL 1 HOUR), TIME_FORMAT(TIMEDIFF(NOW(), ?), '%H:%i')",
+            "SELECT t.plan, COUNT(*) FROM t GROUP BY t.plan WITH ROLLUP",
+            "EXPLAIN FORMAT=TREE SELECT t.tree, SUM(n) FROM t GROUP BY t.tree WITH ROLLUP",
+            "WITH quoted(quoted) AS (SELECT 42) SELECT quoted FROM quoted",
+        ] {
+            assert_eq!(read(sql).unwrap(), sql);
+            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+        }
+        for sql in [
+            r#"WITH "recent" AS (SELECT 1 AS n) SELECT n FROM "recent""#,
+            r#"WITH "x"("n") AS (SELECT 1) SELECT "n" FROM "x""#,
+            "WITH [with]([group]) AS (SELECT 42) SELECT [group] FROM [with]",
+            "SELECT [a;-- DELETE] FROM [测试]",
+            "WITH x(v) AS NOT MATERIALIZED (SELECT 1) SELECT sum(v) FILTER (WHERE v>0) FROM x",
+            "SELECT 'C:\\files\\data', sqlite_version(), printf('%d', 1), typeof(1)",
+        ] {
+            assert_eq!(sqlite_read(sql, false).unwrap(), sql);
+            assert_eq!(desktop_read(sql, true).unwrap(), sql);
+            assert!(read(sql).is_err());
+        }
+    }
+
+    #[test]
+    fn hints_and_cte_lists_never_hide_other_expressions() {
+        for (sql, reason) in [
+            ("SELECT * FROM t FORCE INDEX ()", Reason::IndexHint),
+            ("SELECT * FROM t USE KEY FOR UPDATE (i)", Reason::IndexHint),
+            ("SELECT * FROM t IGNORE INDEX (x,)", Reason::IndexHint),
+            ("SELECT * FROM t FORCE INDEX (db.i)", Reason::IndexHint),
+            ("SELECT * FROM t FORCE INDEX (other(x))", Reason::IndexHint),
+            (
+                "SELECT * FROM t FORCE INDEX (x) FOR UPDATE",
+                Reason::SideEffect,
+            ),
+            ("WITH x(f()) AS (SELECT 1) SELECT * FROM x", Reason::Cte),
+            (
+                "WITH x(a) AS (SELECT 1), y(b) AS (SELECT other()) SELECT * FROM y",
+                Reason::Function,
+            ),
+            ("WITH x(a) AS (SELECT 1) DELETE FROM t", Reason::SideEffect),
+            ("WITH 'x' AS (SELECT 1) SELECT * FROM x", Reason::Cte),
+            (
+                "SELECT * FROM (WITH x AS (SELECT 1) DELETE FROM t) y",
+                Reason::SideEffect,
+            ),
+            ("SELECT 1 INTO OUTFILE 'a'", Reason::SideEffect),
+            (
+                "EXPLAIN FORMAT=JSON SELECT s.COUNT(1)",
+                Reason::QualifiedFunction,
+            ),
+            ("SELECT `other`(1)", Reason::Function),
+            ("SELECT FILTER(1)", Reason::Function),
+            ("SELECT sqlite_version()", Reason::Function),
+            ("SELECT @a:=1", Reason::Variable),
+            ("EXPLAIN ANALYZE SELECT 1", Reason::Plan),
+            ("SELECT 1; DROP TABLE x", Reason::MultipleStatements),
+        ] {
+            let issue = read(sql).unwrap_err();
+            assert_eq!(issue.reason, reason, "{sql}");
+            assert_eq!(desktop_read(sql, false), Err(issue), "{sql}");
+        }
+        for sql in [
+            "SELECT [unknown](1)",
+            "SELECT [x]] FROM t",
+            "SELECT [x]; DELETE FROM t",
+            "SELECT [unfinished",
+        ] {
+            assert!(sqlite_read(sql, false).is_err(), "{sql}");
+        }
+        let issue = read("/* 测试 */ SELECT 未知('secret')").unwrap_err();
+        assert_eq!(issue.reason, Reason::Function);
+        assert_eq!(issue.position, "/* 测试 */ SELECT ".chars().count() + 1);
+        assert!(!issue.to_string().contains("未知") && !issue.to_string().contains("secret"));
+    }
+
+    #[test]
     fn query_comments_and_hints_reach_the_driver_intact() {
         for sql in [
             "/*trace_id=abc*/ SELECT /*+ QUERY_TIMEOUT(1000000) READ_CONSISTENCY(WEAK) */ 1",
             "SELECT /*+ MAX_EXECUTION_TIME(1000) */ DATABASE()",
             "-- 说明：' ; DELETE FROM a\r\nWITH t AS (SELECT 1) SELECT * FROM t",
-            "EXPLAIN /* 路由 */ SELECT 1; -- 末尾",
             "SELECT 1 # 笔记 ; ' /* */\n + 2",
             "SELECT '/* not a hint */', 'a;--b', '/*! text */', `#` /* note */",
             "SELECT 1 /* ordinary */ + 2 -- OK",
@@ -519,6 +1090,21 @@ mod tests {
         ] {
             assert_eq!(read(sql).unwrap(), sql);
             assert_eq!(desktop_read(sql, false).unwrap(), sql);
+        }
+        for (sql, expected) in [
+            (
+                "EXPLAIN /* 路由 */ SELECT 1; -- 末尾",
+                "EXPLAIN /* 路由 */ SELECT 1  -- 末尾",
+            ),
+            (
+                "SELECT ';';/* x;y */; -- 追踪;\n",
+                "SELECT ';' /* x;y */  -- 追踪;",
+            ),
+            ("SELECT 1 -- a;\n;# b;", "SELECT 1 -- a;\n # b;"),
+        ] {
+            assert_eq!(read(sql).unwrap(), expected);
+            assert_eq!(desktop_read(sql, false).unwrap(), expected);
+            assert_eq!(read(expected).unwrap(), expected);
         }
         assert!(sqlite_read("SELECT 1--note ;\n + 2", false).is_ok());
         assert!(sqlite_read("SELECT 1 # note", false).is_err());

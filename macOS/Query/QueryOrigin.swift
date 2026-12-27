@@ -27,6 +27,7 @@ enum QueryOrigin {
 extension SQLScript {
   /// 判断 CTE 写入和实际执行的 EXPLAIN 时，跳过引号内文本和普通注释。
   fileprivate var ordinaryQueryBatch: Bool {
+    guard !hasExecutableComment else { return false }
     var index = 0
     for statement in statements {
       let end = NSMaxRange(statement)
@@ -37,11 +38,6 @@ extension SQLScript {
         while index < spans.count, NSMaxRange(spans[index].range) <= offset { index += 1 }
         if index < spans.count, spans[index].range.location <= offset {
           let span = spans[index]
-          if span.kind == .comment {
-            let prefix = text.substring(
-              with: NSRange(location: offset, length: min(4, span.range.length)))
-            if prefix.hasPrefix("/*!") || prefix.hasPrefix("/*M!") { return false }
-          }
           offset = NSMaxRange(span.range)
           continue
         }

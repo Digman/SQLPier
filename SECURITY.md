@@ -5,8 +5,11 @@
 - 收藏、工作区、SQL 文件、导出、截图和剪贴板可能包含敏感内容。分享前检查 SQL 中的字面量、注释、主机、库名和表名。服务报错可能含驱动或服务器返回的原文。
 - MCP 需要单独授权。只读和读写模式下，客户端可以读取该账号能访问的数据。「仅看结构」也能看到可能包含业务信息的定义和注释。「结构与样例」按列名启发式检查，无法识别所有敏感值。优先使用专用只读账号与 stdio。请勿将本地管理 socket 或管理 CLI 交给不受信任的工具。修改连接参数会撤销之前的 MCP 授权。只改名称、分组或加载方式会保留授权。文件校验失败时保留有效状态，包括原有授权。需要撤权请在设置中操作。
 - 开启 MCP 写入前，核对连接、账号和写入范围。「读写」覆盖账号当前及未来可写的库，包括侧栏隐藏的库。只开放指定库时，选「读写（指定数据库）」。SQLite 仅限 `main`。所有接入该后台的 MCP 客户端共用授权。`write_row` 仅参数化修改指定事务表的一行，更新与删除要求完整主键。触发器、级联和并发修改仍可能影响结果。客户端应在每次变更前获得用户同意。提交结果不明时禁止自动重试，撤权无法撤销已提交的数据。
+- 附加权限默认关闭，按连接授予。`process_list` 会显示账号和库名，不返回主机和 SQL 正文。通用工具拒绝直接读取已识别的进程系统表，但不会展开用户视图。请用最小权限账号限制间接读取、日志和其他监控数据。
+- `kill_query` 仅在预览的原控制会话上复核会话标记、服务端身份、进程可见性和活动语句。原会话丢失时拒绝提交，不重连。只对能保持会话绑定的数据库端点授权。复核和 MySQL 按进程号执行 `KILL QUERY` 并非原子操作，目标仍可能在此期间切换语句。
+- 导出使用私有 `Exports` 目录，不覆盖文件；按列名遮盖不等于脱敏保证。预览令牌只能核对请求和客户端，不能证明用户同意。只向可信客户端授权，并要求客户端每次先确认。撤权不会撤回已发送的命令或已生成的文件。
 - 复制 AI 上下文前检查预览，尤其是标识符与别名。剪贴板可能跨设备同步。来自 AI 的 SQL 草稿需要人工审查，导入不执行。
-- MCP 的固定读取可复用独立的 MySQL / MariaDB 只读连接，不共享桌面事务，不缓存结构或样本。采样后关闭连接。空闲连接可能保留 SSH 隧道，空闲 60 秒或连接满 5 分钟后不再复用。在 SQLPier 撤权立即禁止复用并请求取消在途任务。直接在数据库服务器更改权限或密码，已登录的会话未必立即感知；需要立即中止时，请同时在服务器端断开相关会话。
+- MCP 的 MySQL / MariaDB 只读连接按客户端、连接配置、授权版本和数据库隔离。每次查询都访问数据库，不共用编辑器连接或事务。用户查询和执行计划完成后，后台须重置会话、恢复只读模式并核对默认库、实例与事务状态，才能再次使用该连接。重置失败、结果截断或状态不明时关闭连接。采样、精确计数与例程定义读取后也会关闭连接。代理隐藏主机和端口时，只能复用原连接，不能凭服务器编号另开连接终止查询。空闲连接可能保留 SSH 隧道，空闲 60 秒或连接满 5 分钟后不再复用。在 SQLPier 撤权立即禁止复用并请求取消在途任务。直接在数据库服务器更改权限或密码，已登录的会话未必立即感知；需要立即中止时，请同时在服务器端断开相关会话。
 - IP 归属地预览默认关闭。仅在设置中手动检查或确认下载时，应用才向 `api.github.com` 请求 ip2region 公开目录或文件。GitHub 能看到请求来源 IP，不会收到待查询的地址、SQL 或结果。首次通过开关安装的固定版本使用内置 SHA-256。手动更新信任官方仓库的 HTTPS 目录，核对两个 Git 对象 ID、文件长度和 XDB 格式；本机保存的 SHA-256 用于检测文件损坏，不是发布者签名，不能防止上游仓库被篡改。查询只使用本地文件和内存缓存，不自动检查或更新。
 - 应用无法确认写入结果时，先通过独立查询核实结果。停止请求或断开连接都无法证明已执行的写入回滚。
 - 发现安全问题，请通过 [GitHub 私密漏洞报告](https://github.com/Digman/SQLPier/security/advisories/new) 联系维护者。请附上 SQLPier 和 macOS 版本、使用合成数据的复现步骤及脱敏结果。请勿公开凭据、令牌、证书、私钥、连接配置、数据库或未经审查的日志。
@@ -21,8 +24,14 @@ New ordinary profiles allow writes and start with TLS disabled. Use a verified t
 
 Review the connection, account and write scope. **Read and write** covers current and future writable databases, including hidden ones. Choose **Read and write (selected)** for named databases only. SQLite writes are limited to `main`. All clients of the service share these grants. `write_row` uses bound parameters on a transactional base table, with the complete primary key required for updates and deletes. Triggers, cascades and concurrent changes can affect the outcome. Clients should obtain approval for each change. Never automatically retry an uncertain commit. Revoking access does not undo committed changes.
 
+Extra permissions default to off per connection. `process_list` shows accounts and database names, not hosts or SQL text. General tools block direct reads of recognized process tables but do not expand user views. Use least-privilege accounts to restrict indirect access, logs and other monitoring data.
+
+`kill_query` rechecks the session marker, server identity, visibility and active statement on the original control session only. Losing that session invalidates the preview; the service does not reconnect. Grant access only on endpoints that preserve session affinity. Verification and MySQL’s process-ID-based `KILL QUERY` are not atomic: the target could start a different statement between them.
+
+Exports cannot replace files and stay in the private `Exports` directory. Column-name masking does not guarantee privacy. A preview handle verifies the request and client, not human consent. Grant access only to trusted clients and require approval per operation. Revocation cannot undo sent commands or remove exported files.
+
 Check the context preview for names and aliases before copying. The clipboard may sync across devices. Treat AI drafts as untrusted SQL. Importing a draft does not execute it.
 
-Fixed MCP reads may reuse a dedicated read-only MySQL or MariaDB connection, never a desktop transaction or cached schema or sample. Sampling closes the connection. Idle connections can retain SSH tunnels. Reuse stops after 60 seconds idle or five minutes of connection age. Revoking access in SQLPier immediately blocks reuse and requests cancellation of ongoing work. Server-side grant or password changes may not affect existing sessions immediately. Disconnect those sessions on the server if an immediate cutoff is required.
+Read-only MySQL and MariaDB connections are private to each MCP client, profile, authorization revision and database. Each query reaches the database. Desktop sessions and transactions stay separate. Reuse after a user query or plan requires a successful reset, restored read-only mode and verification of the database, server and transaction status. Failed resets, clipped results and uncertain session state close the connection. Sampling, exact counts and routine definitions also close it after use. When a proxy hides the host and port, reuse is limited to the original socket. A server ID alone cannot authorize cancellation over another connection. Idle connections can retain SSH tunnels. Reuse stops after 60 seconds idle or five minutes of connection age. Revoking access in SQLPier immediately blocks reuse and requests cancellation of ongoing work. Server-side grant or password changes may not affect existing sessions immediately. Disconnect those sessions on the server if an immediate cutoff is required.
 
 [Report a vulnerability privately on GitHub](https://github.com/Digman/SQLPier/security/advisories/new). Include the SQLPier and macOS versions, steps to reproduce with synthetic data and redacted results. Keep credentials, connection files, databases and private logs out of reports and public issues.

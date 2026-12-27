@@ -119,12 +119,11 @@ pub(super) fn exchange(
 }
 
 pub(super) fn failure(err: anyhow::Error) -> Value {
-    let code = if err.to_string() == "read_policy" {
-        "read_policy"
-    } else {
-        "error"
-    };
-    json!({"ok":false,"code":code,"error":format!("{err:#}")})
+    if let Some(issue) = err.downcast_ref::<crate::policy::ReadIssue>() {
+        return json!({"ok":false,"code":"read_policy","error":issue.to_string(),
+            "reason":issue.reason,"position":issue.position});
+    }
+    json!({"ok":false,"code":"error","error":format!("{err:#}")})
 }
 
 fn reply(work: impl FnOnce() -> Result<Value>) -> Value {
@@ -203,6 +202,7 @@ fn write_reply(mut socket: &UnixStream, reply: &Value) -> bool {
 fn run(mut worker: Worker, mut socket: UnixStream) {
     let mut channel = None;
     let mut lifetime = None;
+    let mut mcp = false;
     let timeout = Some(Duration::from_secs(15));
     let out = reply(|| {
         socket.set_nonblocking(false)?;
@@ -227,9 +227,15 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             ensure!(channel.is_some(), "后台仍在处理请求，请稍后再试");
             return Ok(json!({"channel":1}));
         }
+        mcp = request["op"] == "mcp";
         worker.0.handle(request, &socket)
     });
-    if !write_reply(&socket, &out) {
+    let delivered = write_reply(&socket, &out);
+    if mcp {
+        worker.0.prepare_mcp_session();
+        return;
+    }
+    if !delivered {
         return;
     }
     drop(worker);
@@ -266,6 +272,7 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             break;
         };
         slot.received();
+        let mcp = packet["request"]["op"] == "mcp";
         let mut out = reply(|| {
             ensure!(
                 !matches!(
@@ -277,7 +284,11 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             slot.0.handle(packet["request"].take(), &socket)
         });
         out["seq"] = json!(seq);
-        if !write_reply(&socket, &out) {
+        let delivered = write_reply(&socket, &out);
+        if mcp {
+            slot.0.prepare_mcp_session();
+        }
+        if !delivered {
             break;
         }
     }

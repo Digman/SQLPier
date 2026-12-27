@@ -92,7 +92,7 @@ impl<'a> RowChange<'a> {
     }
 }
 
-fn sqlite_value(v: &Value) -> rusqlite::types::Value {
+pub(super) fn sqlite_value(v: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match v {
         Value::Null => Sql::Null,
@@ -103,7 +103,7 @@ fn sqlite_value(v: &Value) -> rusqlite::types::Value {
     }
 }
 
-fn mysql_value(v: &Value) -> mysql::Value {
+pub(super) fn mysql_value(v: &Value) -> mysql::Value {
     match v {
         Value::Null => mysql::Value::NULL,
         Value::Bool(b) => u8::from(*b).to_string().into(),
