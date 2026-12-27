@@ -55,6 +55,7 @@ struct Set {
 /// 只发布完整数据块。普通结果按每块首行定位，不建立逐行索引。
 pub struct Store {
     cache: cache::Cache,
+    mcp_pages: bool,
     typed_pages: bool,
     defer_cells: bool,
     pending_cells: Vec<DeferredCell>,
@@ -85,6 +86,7 @@ impl Store {
     pub fn new(limit: usize) -> Result<Self> {
         Ok(Self {
             cache: cache::Cache::default(),
+            mcp_pages: false,
             typed_pages: true,
             defer_cells: false,
             pending_cells: Vec::new(),
@@ -127,6 +129,27 @@ impl Store {
         self.typed_pages = false;
         Ok(())
     }
+
+    /// 仅已授权的 MCP 自定义查询使用分页缓存。桌面任务和同步元数据沿用自己的预算。
+    pub(crate) fn enable_mcp_pages(&mut self) -> Result<()> {
+        self.rows_only()?;
+        self.mcp_pages = true;
+        Ok(())
+    }
+
+    pub(crate) fn full_mcp_page_cache(&self) -> bool {
+        self.mcp_pages && self.clipped
+    }
+
+    fn byte_limit(&self) -> u64 {
+        if self.mcp_pages {
+            64 << 20
+        } else if self.limit <= 50_000 {
+            4 << 20
+        } else {
+            512 << 20
+        }
+    }
     /// Only regular desktop jobs can opt into deferred cells before execution.
     pub(crate) fn enable_deferred(&mut self) -> Result<()> {
         ensure!(
@@ -146,11 +169,7 @@ impl Store {
     }
 
     fn append(&mut self, data: Cow<'_, [u8]>) -> Result<u64> {
-        let budget: u64 = if self.limit <= 50_000 {
-            4 << 20
-        } else {
-            512 << 20
-        };
+        let budget = self.byte_limit();
         let position = self.bytes;
         ensure!(
             data.len() as u64 <= budget - position,
@@ -274,7 +293,7 @@ impl Store {
         mut sqlite_types: Vec<String>,
     ) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending_cells);
-        if rows.is_empty() {
+        if rows.is_empty() || self.full_mcp_page_cache() {
             return Ok(());
         }
         if self.total + rows.len() > self.limit {
@@ -284,13 +303,32 @@ impl Store {
         if rows.is_empty() {
             return Ok(());
         }
-        let block = if self.typed_pages {
+        let mut block = if self.typed_pages {
             binary.retain(|(row, _, _)| *row < rows.len());
             sqlite_types.truncate(rows.len());
             serde_json::to_vec(&(&rows, binary, sqlite_types))?
         } else {
             serde_json::to_vec(&rows)?
         };
+        if self.mcp_pages && block.len() as u64 > self.byte_limit() - self.bytes {
+            // 仅最后一个块需要计算精确的 JSON 行边界。截断后不再追加后面更小的行。
+            self.clipped = true;
+            let available = self.byte_limit() - self.bytes;
+            let mut used = 2;
+            let mut keep = 0;
+            for row in &rows {
+                used += serde_json::to_vec(row)?.len() as u64 + u64::from(keep > 0);
+                if used > available {
+                    break;
+                }
+                keep += 1;
+            }
+            if keep == 0 {
+                return Ok(());
+            }
+            rows.truncate(keep);
+            block = serde_json::to_vec(&rows)?;
+        }
         let len = block.len();
         let position = self.append(Cow::Owned(block))?;
         let s = self.sets.last_mut().context("Missing result set")?;
@@ -470,6 +508,38 @@ impl Store {
             }
         }
         Ok(r)
+    }
+
+    /// MCP 分页复用已完成的结果。只解码和请求范围相交的数据块，不重新执行 SQL。
+    pub(crate) fn mcp_page(&mut self, offset: usize, take: usize) -> Result<Value> {
+        let mut result = self.header(0, 0, false)?;
+        let set = self.sets.first().context("Missing query result")?;
+        let mut index = set
+            .chunks
+            .partition_point(|c| c.first <= offset)
+            .saturating_sub(1);
+        let end = offset.saturating_add(take).min(set.count);
+        let mut row = offset;
+        let mut bytes = 0;
+        while row < end {
+            let Chunk { first, len, .. } = self.sets[0].chunks[index];
+            // 单个宽块独立交付。其余页以编码字节和行数中先到者为准。
+            if bytes != 0 && bytes + len > 4 << 20 {
+                break;
+            }
+            bytes += len;
+            let mut block = self.page(0, index)?;
+            let rows = block["rows"].as_array_mut().context("Invalid row data")?;
+            let size = (end - row).min(rows.len() - (row - first));
+            ensure!(size > 0, "Invalid row count");
+            result["rows"]
+                .as_array_mut()
+                .unwrap()
+                .extend(rows.drain(row - first..row - first + size));
+            row += size;
+            index += 1;
+        }
+        Ok(result)
     }
 }
 #[cfg(test)]

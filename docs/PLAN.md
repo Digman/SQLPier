@@ -28,7 +28,7 @@
 | B10 | 连接时兼容缺失或异常的服务器标识，核对取消目标和目录缓存，后台异常及并发上限后可恢复 | B01,B09 | 通过 | src/service.rs | [验收记录](VERIFICATION.md#b10) |
 | C01 | CLI 启停、列表、管道查询、版本及异常路径，独立服务与应用服务分开管理 | B01 | 通过 | tests/lifecycle.py | [验收记录](VERIFICATION.md#c01) |
 | C02 | stdio 初始化、工具列表、查询、撤销与多个客户端，消息不串流 | C01 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c02) |
-| C03 | 可选 HTTP POST、回环、鉴权、Origin 校验、拒绝不合法请求 | C01 | 通过 | src/mcp.rs | [验收记录](VERIFICATION.md#c03) |
+| C03 | stdio 升级兼容、工具刷新、后台重连、旧命令退出及写入回执丢失 | C01 | 通过 | tests/mcp_compat.py | [验收记录](VERIFICATION.md#c03) |
 | C04 | MCP 默认拒绝、授权范围与撤销、专用只读会话、限制和审计脱敏 | B09 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c04) |
 | C05 | MCP 元数据、采样、解释、搜索、历史、结构比较与自身任务管理 | C02 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c05) |
 | C06 | 批量开启、撤销和持久化，版本冲突整批拒绝，撤权取消，重启后区分授权与解锁 | C01,C02 | 通过 | src/service.rs | [验收记录](VERIFICATION.md#c06) |

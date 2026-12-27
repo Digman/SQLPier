@@ -67,7 +67,7 @@ enum WorkbenchCommand {
   static let editorOnly: Set<String> = [
     "ui.run_selection_or_current", "ui.run_all_2", "ui.explain_2", "menu.explainExtended",
     "menu.formatSelection", "menu.copyNormalized", "menu.upper", "menu.lower", "menu.comment",
-    "menu.uncomment", "menu.formatAll", "menu.formatCurrent", "ui.format", "menu.addFavorite",
+    "menu.uncomment", "menu.formatAll", "menu.formatCurrent", "ui.format", "menu.addFavorite", "ai.copy",
     "ui.complete", "menu.goto", "menu.replace", "menu.insertfile", "menu.pickFavorite",
     "menu.saveAs", "menu.queryReport", "menu.autoProfile", "ui.editor", "ui.results_2",
     "editor.assist", "focus.editor", "ctx.insert",
@@ -204,7 +204,7 @@ extension MainWindow {
     case "menu.prevTab", "menu.nextTab": return ws.pageCount > 1
     case "menu.formatSelection", "menu.copyNormalized": return tab.editor.selectedRange().length > 0
     case "menu.upper", "menu.lower", "menu.comment", "menu.uncomment", "menu.formatAll",
-      "menu.formatCurrent", "ui.format", "menu.addFavorite":
+      "menu.formatCurrent", "ui.format", "menu.addFavorite", "ai.copy":
       return tab.editor.textStorage?.length != 0
     case "work.pin": return ws.pageCount > 0
     case "work.detach": return ws.canDetachPage

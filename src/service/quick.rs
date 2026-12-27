@@ -81,7 +81,7 @@ impl State {
             current: AtomicBool::new(true),
         });
         profile.id.clone_from(&id);
-        profile.mcp = false;
+        profile.mcp = Default::default();
         profile.remember = false;
         store.live.insert(
             id.clone(),
@@ -171,7 +171,7 @@ impl State {
                 p
             };
             p.remember = false;
-            p.mcp = false;
+            p.mcp = Default::default();
             let pass = if p.sqlite.is_empty() {
                 ensure!(r["reuse"] == true || r["password"].is_string(), "缺少密码");
                 Self::edit_password(&store, r, &p)?

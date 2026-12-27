@@ -328,6 +328,17 @@ extension Structure {
     menu.entry(
       hasInlineChanges ? "inline.originalDDL" : "structure.copy", "doc.on.doc", !ddl.isEmpty
     ) { [weak self] in self?.copyDDL() }
+    menu.entry("ai.copySchema", "doc.on.doc", !analysisSections.isEmpty && !hasInlineChanges) { [weak self] in
+      guard let self, let ws = self.workspace, let tab = destination.tab,
+        !hasInlineChanges, !analysisSections.isEmpty else { return }
+      let source = EditorCatalog.Scope(ws, tab)
+      let dialect = SQLDialect(lite: shape.lite, serverVersion: ws.profile.str("serverVersion"))
+      let schema = AIContext.schema(shape, sections: analysisSections)
+      AIContext(dialect: dialect, database: shape.database, tables: [schema]).preview {
+        self.attached && self.revision == version && !self.hasInlineChanges
+          && ws.current === tab && ws.owner?.active === ws && EditorCatalog.Scope(ws, tab) == source
+      }
+    }
     menu.entry(Shortcuts.refreshView, "arrow.clockwise", canRefreshView) { [weak self] in self?.refreshView() }
     let selected = grid.table.selectedRow
     menu.requireTarget { [weak self] in

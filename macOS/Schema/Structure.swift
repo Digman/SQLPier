@@ -566,6 +566,9 @@ final class Structure: NSObject, NSTextFieldDelegate {
   }
   private var rendered = [Int: Object]()
   private var verified = Set<Int>()
+  var analysisSections: [Int: Object] {
+    rendered.filter { $0.key <= 2 && verified.contains($0.key) }
+  }
   var savedInline: InlineColumns?
 
   private func savePosition() {

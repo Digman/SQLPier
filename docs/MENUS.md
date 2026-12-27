@@ -108,6 +108,8 @@
 | 查询 › 执行计划 | Query › Explain | ⌥⌘E |
 | 查询 › 查询性能分析 | Query › Query Profiler | — |
 | 查询 › 自动采集当前标签的查询性能 | Query › Auto Profile This Tab | — |
+| 查询 › 复制 AI 上下文… | Query › Copy Context for AI… | — |
+| 查询 › 从剪贴板导入 SQL 草稿… | Query › Import SQL Draft from Clipboard… | — |
 | 查询 › 格式化 | Query › Format | ⇧⌘F |
 | 查询 › 对象搜索 | Query › Find Object | ⌘P |
 | 查询 › 查找数据库… | Query › Find Database… | ⌥⌘P |
@@ -210,6 +212,8 @@
 | SQL 编辑器 | 执行选区或当前语句 | Run Selection or Current Statement |
 | SQL 编辑器 | 运行全部 | Run All |
 | SQL 编辑器 | 执行计划 | Explain |
+| SQL 编辑器 | 复制 AI 上下文… | Copy Context for AI… |
+| SQL 编辑器 | 从剪贴板导入 SQL 草稿… | Import SQL Draft from Clipboard… |
 | SQL 编辑器 | 格式化 | Format |
 | SQL 编辑器 | 补全 | Complete |
 | SQL 编辑器 | 收藏夹 › 添加到收藏… | Favorites › Add to Favorites… |

@@ -269,6 +269,127 @@
       print("QA: \(registered.count) commands, \(all.count) menu actions, \(idle)/\(busy) disabled at rest/running, Command-R, Shift-Command-R/P OK")
     }
 
+    func checkAIReviews(_ ws: Workspace, _ tab: QueryPane, _ folder: String) {
+      let view = TableShape(database: ws.database, table: "cached_view", lite: true, view: true)
+      let key = ws.schemaKey(view, tab: tab)
+      let columns: Object = ["columns": ["name", "type", "null", "key", "default", "extra"],
+        "rows": [["id", "INTEGER", "NO", "", NSNull(), ""] as [Any]]]
+      SchemaStore.shared.read(key, .fields, serialized: false, cache: true, valid: { true },
+        start: { $0(.success(columns)) }) { if case .failure = $0 { preconditionFailure() } }
+      let schema = tab.relatedSchema("SELECT * FROM cached_view a JOIN cached_view b ON a.id=b.id", in: ws)
+      precondition(schema.count == 1 && schema[0].flag("view") && schema[0].str("table") == view.table)
+      precondition(tab.relatedSchema("SELECT * FROM no_cache", in: ws).isEmpty)
+      let before = (tab.editor.string, tab.changed, tab.job, ws.pageCount)
+      let sql = "/*+ route(1) */ UPDATE t SET v = '测试';\n"
+      let input = "```sql\nSELECT 2;\n```\n~~~sqlite\n" + sql + "~~~"
+      func views(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(views) }
+      func respond(_ accept: Bool, draft: Bool) {
+        RunLoop.main.perform(inModes: [.modalPanel]) {
+          guard let view = NSApp.modalWindow?.contentView?.superview,
+            let preview = views(view).compactMap({ $0 as? SQLPreview }).first
+          else { preconditionFailure() }
+          precondition(!preview.isEditable)
+          if draft {
+            guard let picker = views(view).compactMap({ $0 as? NSComboBox }).first else { preconditionFailure() }
+            precondition(picker.numberOfItems == 2 && preview.string == "SELECT 2;\n")
+            picker.selectItem(at: 1)
+            precondition(preview.string == sql)
+            if accept { self.snapshot(view, "ai-draft", folder) }
+          } else {
+            precondition(preview.string.contains("SELECT ?") && !preview.string.contains("SELECT 1"))
+            let buttons = views(view).compactMap { $0 as? NSButton }
+            guard let sql = buttons.first(where: { $0.title == L("ai.part.sql") }),
+              let dialect = buttons.first(where: { $0.title == L("ai.part.dialect") }),
+              let apply = buttons.first(where: { $0.title == L("ui.copy") })
+            else { preconditionFailure() }
+            precondition(sql.state == .on && dialect.state == .on && apply.isEnabled)
+            sql.performClick(nil)
+            precondition(!preview.string.contains("SELECT ?"))
+            dialect.performClick(nil)
+            precondition(preview.string.isEmpty && !apply.isEnabled)
+            dialect.performClick(nil)
+            sql.performClick(nil)
+            precondition(apply.isEnabled && preview.string.contains("SELECT ?"))
+            self.snapshot(view, "ai-context", folder)
+          }
+          NSApp.stopModal(withCode: accept ? .OK : .cancel)
+        }
+      }
+      tab.editor.setSelectedRange(NSRange(location: 0, length: 0))
+      respond(false, draft: false)
+      tab.copyAIContext()
+      let sample = AIContext(dialect: SQLDialect(lite: true), database: "fixture_db", query: "SELECT ?",
+        tables: [AIContext.schema(view, sections: [0: columns,
+          1: ["columns": ["name"], "rows": [["idx_view"]]],
+          2: ["columns": ["table", "from", "to"], "rows": [["items", "id", "item_id"]]]])],
+        issue: AIContext.Issue("no such column: hidden_value", lite: true))
+      var expected = ""
+      RunLoop.main.perform(inModes: [.modalPanel]) {
+        guard let view = NSApp.modalWindow?.contentView?.superview,
+          let preview = views(view).compactMap({ $0 as? SQLPreview }).first else { preconditionFailure() }
+        let buttons = views(view).compactMap { $0 as? NSButton }
+        let checks = sample.available.map { part -> NSButton in
+          guard let button = buttons.first(where: { $0.title == part.title }) else { preconditionFailure() }
+          precondition(button.intrinsicContentSize.width <= button.frame.width)
+          precondition((button.state == .on) == sample.defaults.contains(part))
+          return button
+        }
+        for (i, button) in checks.enumerated() {
+          precondition(!checks.prefix(i).contains { $0.frame.intersects(button.frame) })
+        }
+        precondition(!preview.string.contains("fixture_db") && !preview.string.contains("hidden_value"))
+        self.snapshot(view, "ai-context-sections", folder)
+        buttons.first { $0.title == L("ai.part.database") }?.performClick(nil)
+        buttons.first { $0.title == L("ai.part.indexes") }?.performClick(nil)
+        expected = preview.string
+        precondition(expected.contains("fixture_db") && !expected.contains("idx_view"))
+        NSApp.stopModal(withCode: .OK)
+      }
+      let reviewed = AIReview(context: sample).run()
+      precondition(reviewed == expected && !expected.isEmpty)
+      respond(false, draft: true)
+      ws.importAIDraft(from: input)
+      precondition(ws.current === tab && ws.pageCount == before.3)
+      respond(true, draft: true)
+      ws.importAIDraft(from: input)
+      guard let draft = ws.current, draft !== tab else { preconditionFailure() }
+      precondition(ws.pageCount == before.3 + 1 && draft.editor.string == sql && draft.changed)
+      precondition(draft.job.isEmpty && !draft.running && !draft.pendingStart && draft.lastSQL.isEmpty)
+      precondition(tab.editor.string == before.0 && tab.changed == before.1 && tab.job == before.2)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      draft.job = "completed-fixture"
+      draft.lastSQL = "SELECT 42"
+      for drift in [true, false] {
+        QueryPane.publishText("unchanged", to: board)
+        RunLoop.main.perform(inModes: [.modalPanel]) {
+          guard let view = NSApp.modalWindow?.contentView?.superview,
+            let preview = views(view).compactMap({ $0 as? SQLPreview }).first
+          else { preconditionFailure() }
+          expected = preview.string
+          precondition(expected.contains("SELECT ?") && expected.contains("serverMs"))
+          if drift { draft.requestNumber += 1 }
+          NSApp.stopModal(withCode: .OK)
+        }
+        draft.copyAIContext(report: true, to: board)
+        precondition(board.string(forType: .string) == (drift ? "unchanged" : expected))
+      }
+      // A later stopped job must never inherit a diagnostic from the preceding one.
+      draft.job = "failed-fixture"
+      draft.showPage(["done": true, "error": "no such table: hidden_value", "rows": [], "columns": []])
+      precondition(draft.queryIssue?.summary == "no such table")
+      draft.job = "stopped-fixture"
+      draft.stopRequest = QueryStop()
+      draft.stopRequest?.job = draft.job
+      draft.showPage(["done": true, "error": "已停止", "rows": [], "columns": []])
+      precondition(draft.queryIssue == nil)
+      draft.job = ""
+      draft.changed = false
+      ws.closeCurrent()
+      precondition(ws.current === tab && ws.pageCount == before.3)
+      print("QA: AI section selection, preview parity, stopped job, canceled and imported drafts OK")
+    }
+
     func checkContextDispatch(_ menus: [NSMenu], owner: MainWindow, workspace: Workspace) {
       let commands = menus.flatMap(commandLeaves)
       let disabled = verifyDispatch(commands)

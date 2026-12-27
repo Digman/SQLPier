@@ -145,7 +145,7 @@ impl State {
             None => Link::open(&profile, password, LinkUse::Metadata)?,
         };
         // 与 query 一样限制行数、列数和结果大小。失败、取消及非自动提交连接不归还。
-        let value = Self::read_rows(&mut link, &job, &sql)?;
+        let value = Self::read_rows(&mut link, &job, &sql, false)?;
         let reusable = {
             let s = job.store.lock().unwrap();
             s.auto_commit == Some(true) && s.transaction_active == Some(false)

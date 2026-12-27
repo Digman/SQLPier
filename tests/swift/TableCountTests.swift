@@ -33,7 +33,7 @@ final class TableCountTests: XCTestCase {
     XCTAssertEqual(TableCount.query(shape, exact: true), "SELECT COUNT(*) FROM `d'b`.`or``ders`")
     XCTAssertEqual(
       TableCount.query(shape, exact: false),
-      "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd''b' AND TABLE_NAME = 'or`ders' AND TABLE_TYPE = 'BASE TABLE'"
+      "SELECT TABLE_ROWS, DATA_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd''b' AND TABLE_NAME = 'or`ders' AND TABLE_TYPE = 'BASE TABLE'"
     )
     for (lite, view) in [(false, true), (true, false), (true, true)] {
       let other = TableShape(database: "main", table: "v;--", lite: lite, view: view)
@@ -41,6 +41,35 @@ final class TableCountTests: XCTestCase {
       XCTAssertEqual(TableCount.query(other, exact: true), "SELECT COUNT(*) FROM `main`.`v;--`")
     }
   }
+  func testBackgroundCountsAreBoundedAndNeverCountViews() {
+    let sqlite = TableShape(database: "main", table: "t", lite: true, view: false)
+    let view = TableShape(database: "db", table: "v", lite: false, view: true)
+    for mode in TableCountMode.allCases {
+      XCTAssertNil(mode.automaticRead(for: view, current: .minimum(1)))
+      XCTAssertNil(mode.automaticRead(for: shape, current: .exact(0)))
+    }
+    XCTAssertNil(TableCountMode.manual.automaticRead(for: shape, current: .minimum(1)))
+    XCTAssertNil(TableCountMode.smart.automaticRead(for: sqlite, current: .minimum(1)))
+    XCTAssertNil(TableCountMode.smart.automaticRead(for: shape, current: .estimate(120)))
+    XCTAssertEqual(TableCountMode.smart.automaticRead(for: shape, current: .minimum(1)), .statistics)
+    XCTAssertEqual(TableCountMode.exact.automaticRead(for: shape, current: .estimate(120)), .exact)
+    XCTAssertEqual(TableCountMode.exact.automaticRead(for: sqlite, current: .minimum(1)), .exact)
+  }
+
+  func testUnknownOrLargeTableSizeNeverTriggersSmartCount() {
+    let small = TableCount.statistics([["304964", "5242879"]], reported: 1)
+    XCTAssertEqual(small.estimate, .estimate(304964))
+    XCTAssertTrue(small.small)
+    for bytes: Any in ["5242880", "9000000", NSNull(), "-1", "1.2", "18446744073709551616"] {
+      let stats = TableCount.statistics([["1", bytes]], reported: 1)
+      XCTAssertFalse(stats.small)
+      XCTAssertEqual(stats.estimate, .estimate(1))
+    }
+    XCTAssertFalse(TableCount.statistics([["1", "1"]], reported: 2).small)
+    XCTAssertFalse(TableCount.statistics([["1"]], reported: 1).small)
+    XCTAssertNil(TableCount.statistics([[NSNull(), "0"]], reported: 1).estimate)
+  }
+
   func testStrictUnsignedCount() throws {
     XCTAssertEqual(try TableCount.scalar([["18446744073709551615"]], reported: 1), UInt64.max)
     XCTAssertEqual(try TableCount.scalar([["0"]], reported: 1), 0)

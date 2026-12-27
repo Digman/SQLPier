@@ -165,15 +165,31 @@ final class ScriptTests: XCTestCase {
       }
     }
     XCTAssertEqual(
-      try SQLScript.plan("-- header\n /* comment */\n SELECT 1", lite: false), "EXPLAIN SELECT 1")
+      try SQLScript.plan("-- header\n /* comment */\n SELECT 1", lite: false),
+      "EXPLAIN -- header\n /* comment */\n SELECT 1")
     XCTAssertThrowsError(try SQLScript.plan("/*! DELETE FROM t; */ SELECT 1", lite: false))
-    XCTAssertThrowsError(try SQLScript.plan("/*+ hint */ SELECT 1", lite: false))
+    XCTAssertEqual(try SQLScript.plan("/*+ hint */ SELECT 1", lite: false), "EXPLAIN /*+ hint */ SELECT 1")
+    XCTAssertThrowsError(try SQLScript.plan("/*m! SELECT 1 */ SELECT 1", lite: false))
     XCTAssertEqual(try SQLScript.plan("SELECT ';';", lite: true), "EXPLAIN QUERY PLAN SELECT ';';")
     XCTAssertEqual(
       try SQLScript.plan("select 1;", lite: false, extended: true), "EXPLAIN EXTENDED select 1;")
     XCTAssertEqual(
       format("update sum set avg = min where count = 2", lite: false),
       "UPDATE sum\nSET avg = min\nWHERE count = 2")
+  }
+
+  func testCommentsArePreservedInCurrentSelectionScriptAndPlan() throws {
+    for lite in [false, true] {
+      let query = "/*route=main*/ SELECT /*+ QUERY_TIMEOUT(2000000) */ '文字; --' -- 说明\n;"
+      let prefix = "SELECT 0;"
+      let source = prefix + query + "\nSELECT 2;"
+      let script = SQLScript(source, lite: lite)
+      let caret = (source as NSString).range(of: "SELECT /*+").location + 2
+      XCTAssertEqual(try script.executable(.init(location: caret, length: 0)), query)
+      XCTAssertEqual(try script.executable((source as NSString).range(of: query)), query)
+      XCTAssertEqual(try script.executable(zero, all: true), source)
+      XCTAssertEqual(try SQLScript.plan(query, lite: lite), (lite ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + query)
+    }
   }
 
   func testFormatAndNormalizeProtectSQL() throws {

@@ -410,6 +410,9 @@ extension App {
       }
     }
     sql.divide()
+    bind(sql, "ai.copy") { self.current?.tab?.copyAIContext() }
+    bind(sql, "ai.import") { self.current?.active?.importAIDraft() }
+    sql.divide()
     bind(sql, "ui.format", "f", [.command, .shift]) { self.current?.formatSQL() }
     add(sql, "menu.formatCurrent") { $0.formatSQL(.current) }
     add(sql, "menu.formatSelection") { $0.formatSQL(.selection) }

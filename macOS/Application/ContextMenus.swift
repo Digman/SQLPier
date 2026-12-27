@@ -478,6 +478,9 @@ extension QueryPane {
     }
     if canStop { m.entry("ui.stop", "stop.fill") { [weak self] in self?.stop() } }
     m.divide()
+    m.entry("ai.copy", "doc.on.doc", !editor.string.isEmpty) { [weak self] in self?.copyAIContext() }
+    m.entry("ai.import", "doc.badge.plus") { [weak self] in self?.workspace?.importAIDraft() }
+    m.divide()
     m.entry("ui.format", "text.alignleft") { [weak self] in self?.workspace?.owner?.formatSQL() }
     m.entry("ui.complete") { [weak self] in self?.editor.complete(nil) }
     let assist = m.group("editor.assist")

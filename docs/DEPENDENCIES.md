@@ -8,7 +8,7 @@
 
 ## Rust 与系统组件
 
-以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 122 个包，含构建期依赖。Swift 使用系统框架。`libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
+以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 117 个包，含构建期依赖。Swift 使用系统框架。`libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
 
 | 依赖 | 版本 | 许可表达式 |
 | --- | --- | --- |
@@ -16,7 +16,6 @@
 | [aho-corasick](https://crates.io/crates/aho-corasick/1.1.5) | 1.1.5 | Unlicense OR MIT |
 | [anyhow](https://crates.io/crates/anyhow/1.0.105) | 1.0.105 | MIT OR Apache-2.0 |
 | [arc-swap](https://crates.io/crates/arc-swap/1.9.5) | 1.9.5 | MIT OR Apache-2.0 |
-| [ascii](https://crates.io/crates/ascii/1.1.0) | 1.1.0 | Apache-2.0 OR MIT |
 | [autocfg](https://crates.io/crates/autocfg/1.5.2) | 1.5.2 | Apache-2.0 OR MIT |
 | [base64](https://crates.io/crates/base64/0.22.1) | 0.22.1 | MIT OR Apache-2.0 |
 | [base64](https://crates.io/crates/base64/0.23.1) | 0.23.1 | MIT OR Apache-2.0 |
@@ -28,7 +27,6 @@
 | [bytes](https://crates.io/crates/bytes/1.12.2) | 1.12.2 | MIT |
 | [cc](https://crates.io/crates/cc/1.15.0) | 1.15.0 | MIT OR Apache-2.0 |
 | [cfg-if](https://crates.io/crates/cfg-if/1.0.5) | 1.0.5 | MIT OR Apache-2.0 |
-| [chunked_transfer](https://crates.io/crates/chunked_transfer/1.5.0) | 1.5.0 | MIT OR Apache-2.0 |
 | [core-foundation](https://crates.io/crates/core-foundation/0.10.1) | 0.10.1 | MIT OR Apache-2.0 |
 | [core-foundation-sys](https://crates.io/crates/core-foundation-sys/0.8.7) | 0.8.7 | MIT OR Apache-2.0 |
 | [cpufeatures](https://crates.io/crates/cpufeatures/0.2.17) | 0.2.17 | MIT OR Apache-2.0 |
@@ -53,7 +51,6 @@
 | [getrandom](https://crates.io/crates/getrandom/0.4.4) | 0.4.4 | MIT OR Apache-2.0 |
 | [hashbrown](https://crates.io/crates/hashbrown/0.17.2) | 0.17.2 | MIT OR Apache-2.0 |
 | [hashlink](https://crates.io/crates/hashlink/0.12.3) | 0.12.3 | MIT OR Apache-2.0 |
-| [httpdate](https://crates.io/crates/httpdate/1.0.4) | 1.0.4 | MIT OR Apache-2.0 |
 | [icu_collections](https://crates.io/crates/icu_collections/2.4.0) | 2.4.0 | Unicode-3.0 |
 | [icu_locale_core](https://crates.io/crates/icu_locale_core/2.4.0) | 2.4.0 | Unicode-3.0 |
 | [icu_normalizer](https://crates.io/crates/icu_normalizer/2.4.0) | 2.4.0 | Unicode-3.0 |
@@ -68,7 +65,6 @@
 | [libc](https://crates.io/crates/libc/0.2.192) | 0.2.192 | MIT OR Apache-2.0 |
 | [libsqlite3-sys](https://crates.io/crates/libsqlite3-sys/0.40.0) | 0.40.0 | MIT |
 | [litemap](https://crates.io/crates/litemap/0.8.3) | 0.8.3 | Unicode-3.0 |
-| [log](https://crates.io/crates/log/0.4.35) | 0.4.35 | MIT OR Apache-2.0 |
 | [lru](https://crates.io/crates/lru/0.18.5) | 0.18.5 | MIT |
 | [memchr](https://crates.io/crates/memchr/2.8.4) | 2.8.4 | Unlicense OR MIT |
 | [miniz_oxide](https://crates.io/crates/miniz_oxide/0.9.1) | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
@@ -113,7 +109,6 @@
 | [tempfile](https://crates.io/crates/tempfile/3.27.0) | 3.27.0 | MIT OR Apache-2.0 |
 | [thiserror](https://crates.io/crates/thiserror/2.0.21) | 2.0.21 | MIT OR Apache-2.0 |
 | [thiserror-impl](https://crates.io/crates/thiserror-impl/2.0.21) | 2.0.21 | MIT OR Apache-2.0 |
-| [tiny_http](https://crates.io/crates/tiny_http/0.12.0) | 0.12.0 | MIT OR Apache-2.0 |
 | [tinystr](https://crates.io/crates/tinystr/0.8.5) | 0.8.5 | Unicode-3.0 |
 | [twox-hash](https://crates.io/crates/twox-hash/2.1.5) | 2.1.5 | MIT |
 | [typenum](https://crates.io/crates/typenum/1.20.1) | 1.20.1 | MIT OR Apache-2.0 |

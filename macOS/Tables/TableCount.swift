@@ -1,6 +1,30 @@
 import AppKit
 
+enum TableCountMode: String, CaseIterable {
+  case smart, exact, manual
+
+  static let smallTableBytes: UInt64 = 5 * 1024 * 1024
+  var title: String {
+    switch self {
+    case .smart: return L("counts.smart")
+    case .exact: return L("counts.always")
+    case .manual: return L("counts.manual")
+    }
+  }
+
+  /// 视图没有可靠的扫描成本，SQLite 也没有低成本的逐表大小估算。
+  func automaticRead(for shape: TableShape, current: TableCount?) -> TableCount.Read? {
+    guard !shape.view, let current else { return nil }
+    switch (self, current) {
+    case (.exact, .minimum), (.exact, .estimate): return .exact
+    case (.smart, .minimum) where !shape.lite: return .statistics
+    default: return nil
+    }
+  }
+}
+
 enum TableCount: Equatable {
+  enum Read { case statistics, exact }
   case exact(UInt64)
   case estimate(UInt64)
   case minimum(UInt64)
@@ -38,12 +62,22 @@ enum TableCount: Equatable {
     return .exact(reached)
   }
 
+  private static func unsigned(_ cell: Any) -> UInt64? {
+    guard let text = cell as? String, !text.isEmpty,
+      text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return UInt64(text)
+  }
+
   static func scalar(_ rows: Cells, reported: Int?) throws -> UInt64 {
-    guard reported == 1, rows.count == 1, rows[0].count == 1,
-      let text = rows[0][0] as? String, !text.isEmpty,
-      text.utf8.allSatisfy({ (48...57).contains($0) }), let n = UInt64(text)
+    guard reported == 1, rows.count == 1, rows[0].count == 1, let n = unsigned(rows[0][0])
     else { throw PierError(L("counts.invalid")) }
     return n
+  }
+
+  static func statistics(_ rows: Cells, reported: Int?) -> (estimate: TableCount?, small: Bool) {
+    guard reported == 1, rows.count == 1, rows[0].count == 2 else { return (nil, false) }
+    let bytes = unsigned(rows[0][1])
+    return (unsigned(rows[0][0]).map(Self.estimate), bytes.map { $0 < TableCountMode.smallTableBytes } ?? false)
   }
 
   func replacing(_ previous: TableCount?) -> TableCount {
@@ -65,7 +99,7 @@ enum TableCount: Equatable {
   static func query(_ shape: TableShape, exact: Bool) -> String? {
     if exact { return "SELECT COUNT(*) FROM " + shape.target }
     guard !shape.lite, !shape.view else { return nil }
-    return "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = "
+    return "SELECT TABLE_ROWS, DATA_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = "
       + SQL.literal(shape.database, lite: false) + " AND TABLE_NAME = "
       + SQL.literal(shape.table, lite: false) + " AND TABLE_TYPE = 'BASE TABLE'"
   }
@@ -96,11 +130,16 @@ final class TableCounter {
     let shape: TableShape
     let generation, revision: Int
     let exact, browser: Bool
+    let automatic: TableCountMode?
+    let snapshot: UUID?
     let lease: String?
     let isolated: Bool
     let sql: String
+    // A manual count can span page changes. Only observations made after
+    // it started constrain its result, as earlier rows may have been deleted.
+    var newerMinimum: UInt64 = 0
 
-    init?(_ ws: Workspace, exact: Bool, browser: Bool) {
+    init?(_ ws: Workspace, exact: Bool, browser: Bool, automatic: TableCountMode?) {
       guard let node = browser ? ws.browserNode : ws.tableNode,
         let shape = browser ? ws.browserShape : ws.shape, let tab = ws.current,
         !tab.closedSession, let sql = TableCount.query(shape, exact: exact)
@@ -111,6 +150,8 @@ final class TableCounter {
       self.sql = sql
       self.exact = exact
       self.browser = browser
+      self.automatic = automatic
+      snapshot = tab.tableSnapshot?.snapshotID
       isolated = tab.isolatesCount
       lease = isolated && !tab.lease.isEmpty ? tab.lease : nil
       generation = ws.refreshID
@@ -124,12 +165,16 @@ final class TableCounter {
         isolated == tab.isolatesCount, lease == nil || lease == tab.lease,
         SQL.sameName(browser ? ws.browserShape?.database : ws.database, shape.database)
       else { return false }
-      return exact || (tab.mode == "classic.table_data" && ws.loadMode == "Auto")
+      guard let automatic else { return true }
+      return automatic == Preferences.countMode && !isolated && ws.loadMode == "Auto"
+        && tab.mode == "classic.table_data" && tab.tableSnapshot?.snapshotID == snapshot
+        && tab.tableSnapshot?.request.filter.isEmpty == true
     }
   }
 
   private weak var workspace: Workspace?
   private var wanted: Request?
+  private var scheduled: Timer?
   private var reader: CatalogReader?
   private weak var failedNode: Node?
   private var failure: String?
@@ -150,9 +195,10 @@ final class TableCounter {
   }
   func counting(_ node: Node) -> Bool { wanted?.node === node && wanted?.exact == true }
   func summary(_ node: Node, besideMatches: Bool = false) -> String {
-    if counting(node) { return L("counts.busy") }
-    if failedNode === node { return L("counts.failed") }
-    guard let count = measurement(node)?.count else { return L("counts.now") }
+    guard let count = measurement(node)?.count else {
+      if counting(node) { return L("counts.busy") }
+      return L(failedNode === node ? "counts.failed" : "counts.now")
+    }
     return besideMatches ? L("tableFilter.whole", ["n": count.compact]) : count.title
   }
   func tooltip(_ node: Node) -> String {
@@ -162,13 +208,8 @@ final class TableCounter {
   }
 
   func label(_ node: Node, in cell: SchemaCell) {
-    if counting(node) {
-      cell.detail.stringValue = "…"
-    } else if failedNode === node {
-      cell.detail.stringValue = L("counts.failed")
-    } else {
-      cell.detail.stringValue = measurement(node)?.count.compact ?? ""
-    }
+    cell.detail.stringValue = measurement(node)?.count.compact
+      ?? (counting(node) ? "…" : failedNode === node ? L("counts.failed") : "")
     if cell.detail.stringValue.isEmpty {
       cell.toolTip = node.title
       cell.detail.toolTip = nil
@@ -194,6 +235,7 @@ final class TableCounter {
   }
 
   func resetPage(_ node: Node) {
+    scheduled?.invalidate()
     if wanted?.node === node { cancel() }
     if failedNode === node {
       failedNode = nil
@@ -204,33 +246,43 @@ final class TableCounter {
   }
 
   func observe(_ page: TablePreview) {
+    scheduled?.invalidate()
+    cancelIfStale()
     guard page.request.filter.isEmpty, let ws = workspace, let node = ws.browserNode,
       let shape = ws.browserShape,
       page.request.sameObject(shape, revision: ws.profile.num("revision"), refresh: ws.refreshID)
     else { return }
     if page.request.navigation?.predicate != nil { refresh(node); return }
     if let actual = TableCount.observed(page) {
+      if let request = wanted, request.node === node {
+        if case .exact = actual { cancel() }
+        else { request.newerMinimum = max(request.newerMinimum, actual.value) }
+      }
       let result = actual.replacing(measurement(node)?.count)
       if result == actual { set(TableMeasurement(result), on: node) }
     } else if page.request.offset > 0 {
       // An empty later page rules out any older observation beyond its offset.
-      if wanted?.node === node && wanted?.exact == false { cancel() }
+      if wanted?.node === node { cancel() }
       if let old = measurement(node), old.count.value > UInt64(page.request.offset) {
         set(nil, on: node)
       }
     }
     refresh(node)
-    guard ws.current?.isolatesCount == false, ws.loadMode == "Auto", !shape.lite, !shape.view, page.more,
-      !counting(node), case .minimum = node.measurement?.count
+    let mode = Preferences.countMode
+    guard page.request.offset == 0, page.more, ws.current?.isolatesCount == false,
+      ws.loadMode == "Auto", wanted == nil,
+      let read = mode.automaticRead(for: shape, current: node.measurement?.count)
     else { return }
+    let snapshot = page.snapshotID
     let generation = ws.refreshID
-    let sequence = ws.current?.requestNumber
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self, weak ws, weak node] in
-      guard let self, let ws, let node, ws.refreshID == generation, ws.browserNode === node,
-        ws.current?.requestNumber == sequence, ws.current?.isolatesCount == false, ws.loadMode == "Auto", self.wanted == nil,
-        case .minimum = node.measurement?.count
+    let revision = page.request.revision
+    scheduled = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self, weak ws, weak node] _ in
+      guard let self, let ws, let node, ws.browserNode === node, self.wanted == nil,
+        ws.refreshID == generation, ws.profile.num("revision") == revision,
+        ws.current?.tableSnapshot?.snapshotID == snapshot, ws.current?.previewLoading == false,
+        mode.automaticRead(for: shape, current: node.measurement?.count) == read
       else { return }
-      self.start(exact: false, browser: true)
+      self.start(exact: read == .exact, browser: true, automatic: mode)
     }
   }
 
@@ -242,16 +294,20 @@ final class TableCounter {
   }
 
   func cancel() {
+    scheduled?.invalidate()
     let old = wanted
     wanted = nil
     reader?.cancel()
     if let old { refresh(old.node) }
   }
 
-  private func start(exact: Bool, browser: Bool) {
-    guard let ws = workspace, let request = Request(ws, exact: exact, browser: browser), request.matches(ws) else {
+  private func start(exact: Bool, browser: Bool, automatic: TableCountMode? = nil) {
+    guard let ws = workspace,
+      let request = Request(ws, exact: exact, browser: browser, automatic: automatic), request.matches(ws)
+    else {
       return
     }
+    scheduled?.invalidate()
     if wanted?.node === request.node && wanted?.exact == exact { return }
     let old = wanted?.node
     let error = failedNode
@@ -314,10 +370,19 @@ final class TableCounter {
       guard request.matches(ws) else { return }
       do {
         if let error { throw error }
-        let result = try TableCount.scalar(values, reported: reported)
-        let measured: TableCount = request.exact ? .exact(result) : .estimate(result)
-        let chosen = measured.replacing(self.measurement(request.node)?.count)
-        if chosen == measured { self.set(TableMeasurement(chosen), on: request.node) }
+        if request.exact {
+          let result = try TableCount.scalar(values, reported: reported)
+          guard result >= request.newerMinimum else { return }
+          self.set(TableMeasurement(.exact(result)), on: request.node)
+        } else {
+          let stats = TableCount.statistics(values, reported: reported)
+          let current = self.measurement(request.node)?.count
+          if case .exact = current { return }
+          if let estimate = stats.estimate, estimate.replacing(current) == estimate {
+            self.set(TableMeasurement(estimate), on: request.node)
+          }
+          if stats.small { self.start(exact: true, browser: true, automatic: .smart) }
+        }
       } catch {
         if request.exact {
           self.failedNode = request.node

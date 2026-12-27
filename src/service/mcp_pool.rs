@@ -1,5 +1,24 @@
 //! MCP 只保留已授权的固定读取连接。借出即从池中移除，失败和异常展开都直接关闭。
 use super::*;
+use crate::db::{RowChange, WriteError};
+use mcp::Problem;
+
+/// 没有超时保护时不执行。返回前确保定时器和可能的取消请求均已结束。
+fn timed<T>(job: &Job, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    thread::scope(|scope| {
+        let (_complete, rx) = std::sync::mpsc::channel::<()>();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            if matches!(
+                rx.recv_timeout(Duration::from_secs(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) && !job.cancel.swap(true, Ordering::AcqRel)
+            {
+                let _ = job.stop();
+            }
+        })?;
+        work()
+    })
+}
 
 const IDLE: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(300);
@@ -16,7 +35,7 @@ struct Key {
 
 impl Key {
     fn for_read(t: &mcp::Ticket, p: &Profile) -> Option<Self> {
-        if !p.sqlite.is_empty() || p.id == "demo" {
+        if p.is_sqlite() {
             return None;
         }
         Some(Self {
@@ -29,7 +48,10 @@ impl Key {
     }
 
     fn authorized(&self, p: &Profile) -> bool {
-        p.id == self.id && p.mcp && p.revision == self.revision && p.access_revision == self.access
+        p.id == self.id
+            && p.mcp.enabled()
+            && p.revision == self.revision
+            && p.access_revision == self.access
     }
 }
 
@@ -66,6 +88,68 @@ impl Pool {
 }
 
 impl State {
+    /// 按精确库名核对写权限，同时登记任务。撤销、重连和换密会使旧任务失效。
+    /// 只有确认提交成功的回执才能返回成功，提交期间撤权不能证明事务已回滚。
+    pub(crate) fn write_mcp(
+        &self,
+        client: Uuid,
+        id: &str,
+        change: &RowChange<'_>,
+    ) -> Result<u64, Problem> {
+        let (ticket, mut profile, pass) = {
+            let store = self.profiles.lock().unwrap();
+            let p = store
+                .items
+                .iter()
+                .find(|p| p.id == id && p.mcp.enabled())
+                .ok_or(Problem::NotShared)?;
+            if !p.mcp_writable(change.database) {
+                return Err(Problem::WriteDenied);
+            }
+            let pass = keypass(p, &store).map_err(|_| Problem::Locked)?;
+            let ticket = self
+                .activity
+                .register(client, id, "write_row")
+                .map_err(|_| Problem::Busy)?;
+            (ticket, p.clone(), pass)
+        };
+        let job = &ticket.job;
+        if profile.sqlite.is_empty() {
+            profile.database = change.database.to_owned();
+            profile.databases.clear();
+        }
+        let authorized = || {
+            let store = self.profiles.lock().unwrap();
+            !job.cancel.load(Ordering::Acquire)
+                && store.items.iter().any(|p| {
+                    p.id == id
+                        && p.revision == profile.revision
+                        && p.access_revision == profile.access_revision
+                        && p.mcp_writable(change.database)
+                })
+        };
+        let result = run_background(|| {
+            timed(job, || {
+                let Ok(mut link) = Link::open(&profile, pass, LinkUse::McpWrite) else {
+                    return Ok(Err(Problem::WriteFailed));
+                };
+                Ok(link
+                    .write_row(change, job, authorized)
+                    .map_err(|err| match err {
+                        WriteError::Target => Problem::WriteTarget,
+                        WriteError::Key => Problem::PrimaryKey,
+                        WriteError::Failed => Problem::WriteFailed,
+                        WriteError::Warning => Problem::WriteWarning,
+                        WriteError::Revoked => Problem::WriteDenied,
+                        WriteError::Unknown => Problem::OutcomeUnknown,
+                    }))
+            })
+        })
+        .unwrap_or(Err(Problem::OutcomeUnknown));
+        job.done(result.is_err().then(|| "Write failed".into()));
+        result
+    }
+
     /// 修改收藏时已持有 profiles。调用方必须在解锁后再销毁取出的连接及其 SSH 子进程。
     pub(super) fn forget_mcp(&self, id: &str, closing: &mut Vec<Link>) {
         // 单个收藏的在途请求由授权版本和任务取消标记失效，不影响其他收藏。
@@ -101,11 +185,12 @@ impl State {
                 snapshot.id == p.id
                     && snapshot.revision == p.revision
                     && snapshot.access_revision == p.access_revision
+                    && p.mcp == snapshot.mcp
                     && !job.cancel.load(Ordering::Acquire),
                 "Access revoked"
             );
             // 收藏中的数据库列表只约束 GUI。MCP 的默认库只对本次请求生效。
-            if p.sqlite.is_empty() && p.id != "demo" {
+            if !p.is_sqlite() {
                 p.database.clone_from(&snapshot.database);
                 p.databases.clear();
             }
@@ -127,22 +212,24 @@ impl State {
             Some(slot) => (slot.link, slot.born),
             None => {
                 let born = Instant::now();
-                (Link::open(&p, pass, LinkUse::Mcp)?, born)
+                let usage = if t.detailed_schema() && p.is_sqlite() {
+                    LinkUse::McpSchema
+                } else {
+                    LinkUse::Mcp
+                };
+                (Link::open(&p, pass, usage)?, born)
             }
         };
-        let value = thread::scope(|scope| -> Result<Value> {
-            // 没有超时保护时不发出读取；归还前确保定时器和可能的取消请求均已结束。
-            let (_complete, rx) = std::sync::mpsc::channel::<()>();
-            thread::Builder::new().spawn_scoped(scope, move || {
-                if matches!(
-                    rx.recv_timeout(Duration::from_secs(20)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) && !job.cancel.swap(true, Ordering::AcqRel)
-                {
-                    let _ = job.stop();
-                }
-            })?;
-            Self::read_rows(&mut link, job, sql)
+        let value = timed(job, || {
+            if t.query() {
+                job.store.lock().unwrap().enable_mcp_pages()?;
+                link.execute(sql, true, job, false)?;
+                job.done(None);
+                // 首屏与后续分页共用同一读取路径，避免在工作线程展开完整结果。
+                Ok(Value::Null)
+            } else {
+                Self::read_rows(&mut link, job, sql, t.detailed_schema())
+            }
         })?;
         if let Some(key) = key
             && t.reusable_result(&value)

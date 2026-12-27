@@ -28,7 +28,7 @@ nice -n 12 xcrun swiftc -typecheck -swift-version 5 -D SQLPIER_UI_TESTS "${swift
 nice -n 12 swift test -c release --jobs 3
 suites=(
     integration lifecycle transport interruptions connection_library
-    mcp_tools mcp_pool desktop_channel logical_pages catalog schema_metadata
+    mcp_tools mcp_compat mcp_pool desktop_channel logical_pages catalog schema_metadata
     quick_connections workspace_connections
 )
 for suite in "${suites[@]}"; do

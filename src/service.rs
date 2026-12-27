@@ -9,7 +9,7 @@ pub(crate) use transport::diagnostic;
 
 use crate::{
     catalog::Catalogs,
-    db::{Job, Link, LinkUse, Profile},
+    db::{Job, Link, LinkUse, McpScope, Profile},
     mcp,
     store::{logical, projection},
 };
@@ -101,12 +101,15 @@ impl Profiles {
     fn locked(&self, profile: &Profile) -> bool {
         !profile.remember
             && !profile.is_live()
-            && profile.id != "demo"
-            && profile.sqlite.is_empty()
+            && !profile.is_sqlite()
             && !self.volatile.contains_key(&profile.id)
     }
     fn describe(&self, profile: &Profile) -> Value {
         let mut value = json!(profile);
+        value.as_object_mut().unwrap().remove("mcpWriteAll");
+        value["mcp"] = json!(profile.mcp.enabled());
+        value["mcpScope"] = json!(profile.mcp.scope());
+        value["mcpWriteDatabases"] = json!(profile.mcp.write_databases);
         value["locked"] = json!(self.locked(profile));
         value
     }
@@ -121,14 +124,17 @@ struct AccessTarget {
     access_revision: u64,
     #[serde(rename = "expectedMCP")]
     expected_mcp: bool,
+    expected_scope: Option<McpScope>,
+    expected_write_databases: Option<Vec<String>>,
+    write_databases: Option<Vec<String>>,
 }
 
-fn set_access(profile: &mut Profile, enabled: bool) -> Result<()> {
+fn set_access(profile: &mut Profile, scope: McpScope) -> Result<()> {
     profile.access_revision = profile
         .access_revision
         .checked_add(1)
         .context("Invalid revision")?;
-    profile.mcp = enabled;
+    profile.mcp = scope.into();
     Ok(())
 }
 
@@ -210,7 +216,7 @@ fn keypass(p: &Profile, store: &Profiles) -> Result<String> {
         Ok(String::from_utf8(
             get_generic_password(SERVICE, &key(p)).context("无法读取钥匙串，请重新保存连接")?,
         )?)
-    } else if p.id == "demo" || !p.sqlite.is_empty() {
+    } else if p.is_sqlite() {
         Ok(String::new())
     } else {
         store
@@ -227,7 +233,7 @@ fn new_profile(value: &Value) -> Result<Profile> {
     }
     profile.view_revision = 0;
     profile.access_revision = 0;
-    profile.mcp = false;
+    profile.mcp = Default::default();
     Ok(profile)
 }
 
@@ -256,7 +262,13 @@ fn edited_profile(old: &Profile, r: &Value) -> Result<Profile> {
     for (name, value) in patch {
         if !matches!(
             name.as_str(),
-            "id" | "revision" | "viewRevision" | "accessRevision" | "mcp"
+            "id" | "revision"
+                | "viewRevision"
+                | "accessRevision"
+                | "mcp"
+                | "mcpScope"
+                | "mcpWriteAll"
+                | "mcpWriteDatabases"
         ) {
             values[name] = value.clone();
         }
@@ -296,18 +308,51 @@ impl State {
             channels: AtomicUsize::new(0),
         }))
     }
-    pub fn list(&self, for_mcp: bool) -> Value {
+    fn list(&self, connection_writes: bool) -> Result<Value> {
         let store = self.profiles.lock().unwrap();
-        let profiles: Vec<Value> = store.items.iter().filter(|p| !for_mcp || p.mcp).map(|p|{
-            if for_mcp {
-                json!({"id":p.id,"name":p.name,"database":if p.id=="demo"||!p.sqlite.is_empty(){"main"}else{&p.database},
-                    "environment":p.environment,"locked":store.locked(p),
-                    "engine":if p.id=="demo"||!p.sqlite.is_empty(){"sqlite"}else{"mysql"},"readOnly":true})
-            } else {
-                store.describe(p)
-            }
-        }).collect();
-        json!(profiles)
+        // Older settings windows cannot interpret writeAll or submit its revocation.
+        // Give them an actionable error instead of displaying an unmanageable grant.
+        ensure!(
+            connection_writes
+                || !store
+                    .items
+                    .iter()
+                    .any(|p| p.mcp.scope() == McpScope::WriteAll),
+            "请升级 SQLPier 以管理或撤销全库写入。Update SQLPier to manage or revoke connection-wide writes."
+        );
+        Ok(Value::Array(
+            store.items.iter().map(|p| store.describe(p)).collect(),
+        ))
+    }
+
+    /// A legacy bridge can only display and use the read portion of a grant.
+    pub(crate) fn mcp_connections(&self, writes: bool) -> Value {
+        let store = self.profiles.lock().unwrap();
+        let profiles = store
+            .items
+            .iter()
+            .filter(|p| p.mcp.enabled())
+            .map(|p| {
+                let sqlite = p.is_sqlite();
+                let all = p.mcp.scope() == McpScope::WriteAll;
+                let writable = writes
+                    && p.allows_mcp_writes()
+                    && p.mcp.read_scope() == McpScope::Read
+                    && (all || !p.mcp.write_databases.is_empty());
+                let mut row = json!({
+                    "id":p.id, "name":p.name, "database":if sqlite {"main"} else {&p.database},
+                    "environment":p.environment, "locked":store.locked(p), "scope":p.mcp.read_scope(),
+                    "engine":if sqlite {"sqlite"} else {"mysql"}, "readOnly":!writable
+                });
+                if writable && all {
+                    row["writeAllDatabases"] = json!(true);
+                } else if writable {
+                    row["writeDatabases"] = json!(p.mcp.write_databases);
+                }
+                row
+            })
+            .collect();
+        Value::Array(profiles)
     }
     pub(crate) fn shared_profile(&self, id: &str) -> Result<Profile> {
         self.profiles
@@ -315,7 +360,7 @@ impl State {
             .unwrap()
             .items
             .iter()
-            .find(|p| p.id == id && p.mcp)
+            .find(|p| p.id == id && p.mcp.enabled())
             .cloned()
             .context("Connection is not shared")
     }
@@ -331,7 +376,8 @@ impl State {
         let profiles = self.profiles.lock().unwrap();
         ensure!(
             profiles.items.iter().any(|p| p.id == snapshot.id
-                && p.mcp
+                && p.mcp.enabled()
+                && p.mcp == snapshot.mcp
                 && p.revision == snapshot.revision
                 && p.access_revision == snapshot.access_revision),
             "Access revoked"
@@ -345,7 +391,7 @@ impl State {
 
     fn resolve(store: &Profiles, id: &str, is_mcp: bool) -> Result<(Profile, String)> {
         let mut p = if is_mcp {
-            store.items.iter().find(|p| p.id == id && p.mcp)
+            store.items.iter().find(|p| p.id == id && p.mcp.enabled())
         } else {
             store.desktop(id)
         }
@@ -415,8 +461,20 @@ impl State {
     /// Commit one reviewed set only. Revocations make all prior task handles
     /// unavailable before another caller can observe the new profile snapshot.
     fn permissions(&self, r: &Value) -> Result<Value> {
-        ensure!(r.as_object().is_some_and(|o| o.len() == 3), "授权请求无效");
-        let enabled = r["enabled"].as_bool().context("需要 enabled")?;
+        // 独立操作名让旧服务拒绝分级授权，不能把未知的范围当作完整只读。
+        let scoped = r["op"] == "permissionsScoped";
+        let confirmed = scoped && r["confirmWrite"] == true;
+        ensure!(
+            r.as_object()
+                .is_some_and(|o| o.len() == 3 + usize::from(confirmed)),
+            "授权请求无效"
+        );
+        let scope: McpScope = if scoped {
+            serde_json::from_value(r["scope"].clone()).context("授权请求无效")?
+        } else {
+            McpScope::legacy(r["enabled"].as_bool().context("需要 enabled")?)
+        };
+        let enabled = scope != McpScope::Off;
         let mut closing = Vec::new();
         let mut store = self.profiles.lock().unwrap();
         let targets = r["targets"].as_array().context("授权请求无效")?;
@@ -434,43 +492,97 @@ impl State {
         let mut items = store.items.clone();
         let mut receipt = Vec::with_capacity(targets.len());
         let mut changes = Vec::with_capacity(targets.len());
+        let mut adds_write = false;
+        let mut grants_access = false;
         for value in targets {
-            ensure!(value.is_object(), "授权请求无效");
+            ensure!(
+                value
+                    .as_object()
+                    .is_some_and(|o| o.len() == if scoped { 8 } else { 5 }),
+                "授权请求无效"
+            );
             let t: AccessTarget = serde_json::from_value(value.clone())
                 .map_err(|_| anyhow::anyhow!("授权请求无效"))?;
             let idx = *positions
                 .get(t.id.as_str())
                 .context("授权列表已变更，请刷新")?;
-            ensure!(
-                unique.insert(idx) && enabled != t.expected_mcp,
-                "授权请求无效"
-            );
+            ensure!(unique.insert(idx), "授权请求无效");
             let p = &mut items[idx];
+            let databases = if scoped {
+                t.write_databases.context("授权请求无效")?
+            } else {
+                Vec::new()
+            };
             ensure!(
                 p.revision == t.revision
                     && p.view_revision == t.view_revision
                     && p.access_revision == t.access_revision
-                    && p.mcp == t.expected_mcp,
+                    && p.mcp.enabled() == t.expected_mcp
+                    && if scoped {
+                        t.expected_scope == Some(p.mcp.scope())
+                            && t.expected_write_databases.as_ref() == Some(&p.mcp.write_databases)
+                            && (scope != p.mcp.scope() || p.mcp.write_databases != databases)
+                    } else {
+                        enabled != t.expected_mcp
+                    },
                 "授权列表已变更，请刷新"
             );
-            set_access(p, enabled)?;
+            if scope == McpScope::WriteAll {
+                ensure!(
+                    databases.is_empty() && p.allows_mcp_writes(),
+                    "授权请求无效"
+                );
+                adds_write = true;
+            } else if !databases.is_empty() {
+                ensure!(
+                    scope == McpScope::Read && p.allows_mcp_writes(),
+                    "授权请求无效"
+                );
+                let mut seen = HashSet::new();
+                ensure!(
+                    databases.iter().all(|db| {
+                        (p.sqlite.is_empty() || db == "main")
+                            && mcp::valid_name(db)
+                            && seen.insert(db)
+                    }),
+                    "授权请求无效"
+                );
+                if p.mcp.scope() != McpScope::WriteAll {
+                    let prior: HashSet<_> = p.mcp.write_databases.iter().collect();
+                    adds_write |= !seen.is_subset(&prior);
+                }
+            }
+            grants_access |= scope > p.mcp.scope();
+            set_access(p, scope)?;
+            p.mcp.write_databases = databases;
             changes.push(idx);
-            receipt.push(json!({"id":p.id,"mcp":enabled,"accessRevision":p.access_revision}));
+            let mut row = json!({"id":p.id,"mcp":enabled,"accessRevision":p.access_revision});
+            if scoped {
+                row["mcpScope"] = json!(scope);
+                row["mcpWriteDatabases"] = json!(p.mcp.write_databases);
+            }
+            receipt.push(row);
         }
-        store.file.save_access(&self.root, &items, enabled)?;
+        ensure!(confirmed == adds_write, "授权请求无效");
+        store
+            .file
+            .save_access(&self.root, &items, grants_access || adds_write)?;
         store.items = items;
         for idx in changes {
             let id = &store.items[idx].id;
-            if !enabled {
-                self.forget_mcp(id, &mut closing);
-                self.activity.revoke(id);
-            }
+            self.forget_mcp(id, &mut closing);
+            self.activity.revoke(id);
             self.log(
                 id,
-                if enabled {
-                    "share_read_only"
-                } else {
-                    "revoke_access"
+                match scope {
+                    McpScope::Off => "revoke_access",
+                    McpScope::WriteAll => "share_connection_write",
+                    McpScope::Read if !store.items[idx].mcp.write_databases.is_empty() => {
+                        "share_row_write"
+                    }
+                    McpScope::Read => "share_read_only",
+                    McpScope::Schema => "share_schema",
+                    McpScope::Sample => "share_sample",
                 },
                 true,
             );
@@ -481,7 +593,7 @@ impl State {
     // also the admission lock for start(), even on a previously leased tab.
     fn review_reconnect(&self, old: &Profile, r: &Value) -> Result<()> {
         ensure!(
-            r["expectedMCP"].as_bool() == Some(old.mcp)
+            r["expectedMCP"].as_bool() == Some(old.mcp.enabled())
                 && r["accessRevision"].as_u64() == Some(old.access_revision)
                 && r["viewRevision"].as_u64() == Some(old.view_revision),
             "配置已更新，请重新打开连接管理"
@@ -574,7 +686,10 @@ impl State {
                     None => false,
                     Some(v) => v.as_bool().context("Invalid profile")?,
                 };
-                ensure!(old.mcp == expected, "配置已更新，请重新打开连接管理");
+                ensure!(
+                    old.mcp.enabled() == expected,
+                    "配置已更新，请重新打开连接管理"
+                );
                 p = edited_profile(&old, r)?;
                 if op == "reconnect" {
                     ensure!(!store.bound_to(id), "Connection sessions changed");
@@ -618,8 +733,8 @@ impl State {
                         && r.get("password").is_none()),
                 "Invalid profile"
             );
-            if p.mcp {
-                set_access(&mut p, false)?;
+            if p.mcp.enabled() {
+                set_access(&mut p, McpScope::Off)?;
             }
             if !p.sqlite.is_empty() {
                 p.sqlite = fs::canonicalize(&p.sqlite)?
@@ -671,10 +786,7 @@ impl State {
                 store.volatile.insert(p.id.clone(), pass);
             }
             store.items = items;
-            let mut reply = json!(p);
-            if deferred {
-                reply["locked"] = json!(true);
-            }
+            let mut reply = store.describe(&p);
             if let Some((_, old)) = previous
                 && old.remember
                 && delete_generic_password(SERVICE, &key(&old)).is_err()
@@ -744,11 +856,21 @@ impl State {
             }
             "permission" => {
                 ensure!(
+                    r.get("scope").is_none() && r.get("mcpScope").is_none(),
+                    "授权请求无效"
+                );
+                ensure!(
                     r["enabled"] != true
                         || items[pos].revision == r["revision"].as_u64().unwrap_or_default(),
                     "配置已更新，请重新打开连接管理"
                 );
                 if r["enabled"] == true {
+                    ensure!(
+                        !items[pos].mcp.enabled()
+                            || (items[pos].mcp.scope() == McpScope::Read
+                                && items[pos].mcp.write_databases.is_empty()),
+                        "授权列表已变更，请刷新"
+                    );
                     check_view_revision(&items[pos], r)?;
                     let access = match r.get("accessRevision") {
                         None => 0,
@@ -761,7 +883,7 @@ impl State {
                 }
                 set_access(
                     &mut items[pos],
-                    r["enabled"].as_bool().context("需要 enabled")?,
+                    McpScope::legacy(r["enabled"].as_bool().context("需要 enabled")?),
                 )?;
             }
             "remove" => {
@@ -785,9 +907,7 @@ impl State {
                 .save_access(&self.root, &items, r["enabled"] == true)?;
         }
         self.forget_mcp(id, &mut closing);
-        if op == "remove" || (op == "permission" && r["enabled"] != true) {
-            self.activity.revoke(id);
-        }
+        self.activity.revoke(id);
         let previous = std::mem::replace(&mut store.items, items);
         if op == "remove" {
             self.catalogs.forget(&self.root, id);
@@ -821,15 +941,17 @@ impl State {
         ensure!(!j.cancel.load(Ordering::Acquire), "Access revoked");
         p.readonly = true;
         let mut link = Link::open(&p, pass, LinkUse::OneShot)?;
-        Self::read_rows(&mut link, &j, sql)
+        Self::read_rows(&mut link, &j, sql, false)
     }
 
-    fn read_rows(link: &mut Link, j: &Job, sql: &str) -> Result<Value> {
+    fn read_rows(link: &mut Link, j: &Job, sql: &str, detailed_schema: bool) -> Result<Value> {
         j.store.lock().unwrap().rows_only()?;
         link.execute(sql, true, j, false)?;
         j.done(None);
         let mut s = j.store.lock().unwrap();
-        if s.total > 1000 {
+        // Fixed schema queries include index attributes beyond the first eight columns.
+        // They still use the same encoded byte budget as other metadata calls.
+        if s.total > 1000 && !detailed_schema {
             ensure!(
                 s.page(0, 0)?["columns"]
                     .as_array()
@@ -946,8 +1068,7 @@ impl State {
             self.profile(&id, false)?
         };
         if let Some(db) = r["database"].as_str().filter(|s| !s.is_empty())
-            && p.id != "demo"
-            && p.sqlite.is_empty()
+            && !p.is_sqlite()
         {
             p.database = db.to_string();
             // The browser filter is checked on save. Query tabs can select
@@ -965,7 +1086,7 @@ impl State {
         let collect = !transient
             && r["profileQuery"] == true
             && (r["confirmed"] != true || r["editorRun"] == true);
-        let sqlite = p.id == "demo" || !p.sqlite.is_empty();
+        let sqlite = p.is_sqlite();
         let report = transient && crate::policy::desktop_report(&sql, sqlite);
         let editor = !transient && r["editorRun"] == true;
         if ro && !report {
@@ -1249,14 +1370,15 @@ impl State {
         match op {
             "ping" => {
                 let store = self.profiles.lock().unwrap();
-                let shared = store.items.iter().filter(|p| p.mcp);
+                let shared = store.items.iter().filter(|p| p.mcp.enabled());
                 let locked = shared.clone().filter(|p| store.locked(p)).count();
                 Ok(json!({
                     "connectionLibrary":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
-                    "desktopOwner":self.desktop_owner,
+                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(true),
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
-                    "batchPermissions":true, "deferredCells":true, "startReceipt":true, "queryProfiler":true, "editorProfiler":true, "sharedCount":shared.count(), "lockedSharedCount":locked
+                    "batchPermissions":true,"scopedPermissions":true,"connectionWritePermissions":true,
+                    "deferredCells":true, "startReceipt":true, "queryProfiler":true, "editorProfiler":true, "sharedCount":shared.count(), "lockedSharedCount":locked
                 }))
             }
             "connectionLibrary" | "setFolders" | "previewConnections" | "importConnections"
@@ -1267,8 +1389,8 @@ impl State {
                 self.catalog_request(r)
             }
             "catalogCancel" | "catalogRelease" => self.catalogs.close(&r, op == "catalogRelease"),
-            "permissions" => self.permissions(&r),
-            "list" => Ok(self.list(false)),
+            "permissions" | "permissionsScoped" => self.permissions(&r),
+            "list" => self.list(r["connectionWritePermissions"] == true),
             "test" => {
                 let (p, pass, _probe) = {
                     let store = self.profiles.lock().unwrap();
@@ -1331,7 +1453,7 @@ impl State {
                     .as_str()
                     .and_then(|v| Uuid::parse_str(v).ok())
                     .unwrap_or_else(Uuid::nil);
-                Ok(mcp::respond(self, &r["request"], client))
+                Ok(mcp::route(self, &r, client))
             }
             "schemaTrim" => {
                 self.trim_mcp(true);
@@ -1743,6 +1865,7 @@ fn send_request(req: Value, allow_start: bool) -> Result<Value> {
                 "Invalid service response"
             );
             response["data"]["running"] = json!(true);
+            response["data"]["mcpHelper"] = mcp::helper_info();
         }
         return Ok(response);
     }
@@ -1887,7 +2010,6 @@ pub fn run() -> Result<()> {
             return serve(&dir, owner);
         }
         "mcp" => return mcp::stdio(),
-        "http" => return mcp::http(a.get(2).map(|s| s.parse()).transpose()?.unwrap_or(8769)),
         "page-batch" => {
             let reply = cached_pages(io::stdin())?;
             serde_json::to_writer(io::stdout().lock(), &reply)?;
@@ -1898,14 +2020,16 @@ pub fn run() -> Result<()> {
             let sql = String::from_utf8(cli_input()?)?;
             json!({"op":"query","id":a.get(2).context("需要连接 ID")?,"sql":sql})
         }
-        "ping" | "status" | "list" | "audit" | "stop" => json!({"op":arg}),
-        _ => {
+        "list" => json!({"op":arg,"connectionWritePermissions":true}),
+        "ping" | "status" | "audit" | "stop" => json!({"op":arg}),
+        "help" | "-h" | "--help" | "-V" | "--version" => {
             println!(
-                "SQLPier {} • serve | status | ping | list | connections | query ID < query.sql | audit | mcp | http [port] | stop | rpc",
+                "SQLPier {} • serve | status | ping | list | connections | query ID < query.sql | audit | mcp | stop | rpc",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
         }
+        _ => bail!("未知命令，请查看 sqlpier --help"),
     };
     let res = send_request(req, arg != "desktop-rpc")?;
     if matches!(arg, "rpc" | "desktop-rpc") {
@@ -1922,6 +2046,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_writes_are_explicit_and_survive_only_the_private_snapshot() -> Result<()> {
+        let mut profile = new_profile(&json!({"name":"test", "user":"fixture",
+            "mcp":true, "mcpScope":"writeAll", "mcpWriteAll":true}))?;
+        profile.id = "test".into();
+        assert!(!profile.mcp.enabled());
+        set_access(&mut profile, McpScope::Read)?;
+        let edit = json!({"revision":0,"profile":{"mcpWriteAll":true,"mcpScope":"writeAll"}});
+        assert!(!edited_profile(&profile, &edit)?.mcp_writable("db"));
+        let legacy = json!(profile);
+        assert!(legacy.get("mcpWriteAll").is_none());
+        profile.mcp.write_databases.push("*".into());
+        assert!(profile.mcp_writable("*") && !profile.mcp_writable("future"));
+        set_access(&mut profile, McpScope::WriteAll)?;
+        let mut stored = json!(profile);
+        assert_eq!(stored["mcpWriteAll"], true);
+        assert!(stored.get("mcpScope").is_none() && stored.get("mcpWriteDatabases").is_none());
+        let mut loaded: Profile = serde_json::from_value(stored.clone())?;
+        assert!(loaded.mcp_writable("future") && loaded.mcp_writable("other"));
+        assert_eq!(loaded.mcp.read_scope(), McpScope::Read);
+        loaded.sqlite = "fixture.sqlite".into();
+        assert!(loaded.mcp_writable("main") && !loaded.mcp_writable("attached"));
+        loaded.readonly = true;
+        assert!(!loaded.mcp_writable("main"));
+        stored.as_object_mut().unwrap().remove("mcpWriteAll");
+        let old: Profile = serde_json::from_value(stored)?;
+        assert!(old.mcp.enabled() && !old.mcp_writable("future"));
+        Ok(())
+    }
+
+    #[test]
     fn batch_budget_counts_encoded_bytes() -> Result<()> {
         let item = json!({"done":true,"error":null,"page":1,"pages":2,
             "rows":[["中文🌊", "\"\\\n\u{0000}", null, 17], ["x".repeat(BATCH_BYTES)]]});
@@ -1935,17 +2089,17 @@ mod tests {
     fn production_defaults_to_readonly_but_preserves_explicit_access() -> Result<()> {
         let mut raw = json!({"name":"fixture","user":"test","environment":"Production"});
         let default = new_profile(&raw)?;
-        assert!(default.readonly && !default.mcp);
+        assert!(default.readonly && !default.mcp.enabled());
         raw["readonly"] = json!(false);
         let writable = new_profile(&raw)?;
         writable.check_settings()?;
-        assert!(!writable.readonly && !writable.mcp);
+        assert!(!writable.readonly && !writable.mcp.enabled());
         let edit = json!({"revision":0,"profile":{"name":"renamed"}});
         assert!(edited_profile(&default, &edit)?.readonly);
         assert!(!edited_profile(&writable, &edit)?.readonly);
         let sample = Profile {
             id: "sample".into(),
-            mcp: true,
+            mcp: McpScope::Read.into(),
             ..writable
         };
         let dir = tempfile::tempdir()?;
@@ -2038,10 +2192,10 @@ mod tests {
         fs::create_dir(dir.path().join("connection-state.json"))?;
         let request = json!({"op":"permissions","enabled":true,"targets":[
             {"id":"demo","expectedMCP":false,"revision":0,"viewRevision":0,"accessRevision":0}]});
-        let before = state.list(false);
+        let before = state.list(false)?;
         assert!(state.permissions(&request).is_err());
-        assert_eq!(state.list(false), before);
-        assert_eq!(state.list(true), json!([]));
+        assert_eq!(state.list(false)?, before);
+        assert_eq!(state.mcp_connections(true), json!([]));
         assert!(state.audit.lock().unwrap().is_empty());
         Ok(())
     }

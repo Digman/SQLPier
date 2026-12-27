@@ -26,6 +26,21 @@ enum Preferences {
   ]
   private static var previewTheme: String?
   private static var previewRows: Int?
+  private static var previewCountMode: TableCountMode = .smart
+  static var countMode: TableCountMode {
+    get {
+      if previewFolder != nil { return previewCountMode }
+      return storage.string(forKey: "tableCountMode").flatMap(TableCountMode.init(rawValue:)) ?? .smart
+    }
+    set {
+      guard newValue != countMode else { return }
+      if previewFolder == nil { storage.set(newValue.rawValue, forKey: "tableCountMode") }
+      else { previewCountMode = newValue }
+      for window in (NSApp.delegate as? App)?.windows ?? [] {
+        for ws in window.workspaces { ws.counts.cancelIfStale() }
+      }
+    }
+  }
   private static var regularRowSize = 21
   static var theme: String {
     let value = previewTheme ?? storage.string(forKey: "theme")
@@ -72,31 +87,50 @@ enum Preferences {
   }
 }
 
+extension NSTableView {
+  func configureResultGrid() {
+    style = .plain
+    rowSizeStyle = .custom
+    usesAutomaticRowHeights = false
+    intercellSpacing = NSSize(width: 1, height: 1)
+  }
+
+  fileprivate func applyGridPreferences() {
+    applyResultFont()
+    usesAlternatingRowBackgroundColors = Preferences.striped
+    gridStyleMask =
+      Preferences.vertical
+      ? [.solidHorizontalGridLineMask, .solidVerticalGridLineMask] : [.solidHorizontalGridLineMask]
+  }
+}
+
 extension QueryPane {
   func applyPreferences() {
     editor.applyEditorLayout()
     detail.applyResultFont()
     fieldSheet?.applyFont()
-    preview.table.applyResultFont()
+    preview.table.applyGridPreferences()
     exportSheet?.preview.table.applyResultFont()
     editor.needsDisplay = true
-    grid.applyResultFont()
-    grid.usesAlternatingRowBackgroundColors = Preferences.striped
-    grid.gridStyleMask =
-      Preferences.vertical
-      ? [.solidHorizontalGridLineMask, .solidVerticalGridLineMask] : [.solidHorizontalGridLineMask]
-    preview.table.usesAlternatingRowBackgroundColors = grid.usesAlternatingRowBackgroundColors
-    preview.table.gridStyleMask = grid.gridStyleMask
+    grid.applyGridPreferences()
     infoPane?.applyPreferences()
     marks.needsDisplay = true
     layoutRegions()
   }
 }
 
+/// The sample is fully visible in its document. Keep wheel and trackpad
+/// scrolling on the settings page even when the pointer is over the grid.
+private final class SettingsSampleScroll: NSScrollView {
+  override func scrollWheel(with event: NSEvent) { enclosingScrollView?.scrollWheel(with: event) }
+}
+
 final class Settings: NSWindowController, NSWindowDelegate {
   let root = Panel(.windowBackgroundColor)
   private let side = Panel(Design.surface), pane = Panel(.windowBackgroundColor),
     body = Panel(.clear)
+  private lazy var pageScroll = scrollPane(body, horizontal: false)
+  private var minimumHeight: CGFloat = 0
   private let heading = label("", InterfaceType.pageTitle, .semibold)
   let sections = [
     "settings.general", "settings.editor", "settings.table", "settings.mcp", "settings.shortcuts",
@@ -144,7 +178,9 @@ final class Settings: NSWindowController, NSWindowDelegate {
     w.center()
     side.edges = .maxXEdge
     root.add(side, pane)
-    pane.add(heading, body)
+    pageScroll.drawsBackground = false
+    pageScroll.scrollerStyle = .overlay
+    pane.add(heading, pageScroll)
     let image = NSImageView(image: NSApp.applicationIconImage)
     image.imageScaling = .scaleProportionallyUpOrDown
     image.box(11, root.bounds.height - 64, 49, 49)
@@ -203,6 +239,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
     heading.stringValue = L(sections[index])
     body.subviews.forEach { $0.removeFromSuperview() }
+    minimumHeight = 0
     preview = nil
     previewScroll = nil
     fontControls.removeAll()
@@ -235,11 +272,19 @@ final class Settings: NSWindowController, NSWindowDelegate {
     pane.box(sideWidth, 0, w - sideWidth, h)
     let padding: CGFloat = page == 4 || page == 3 ? 20 : 28
     heading.box(padding, h - 44, pane.bounds.width - padding * 2, 27)
-    if page == 3 && subpage != 0 {
-      body.box(floor((pane.bounds.width - 656) / 2), h - 480, 656, 426)
-    } else {
-      body.box(padding, 14, pane.bounds.width - padding * 2, h - 72)
+    // The document uses AppKit's bottom-left origin. Keep its top anchored
+    // when resizing, including when the sample's row height changes.
+    let top = max(0, body.bounds.height - pageScroll.documentVisibleRect.maxY)
+    pageScroll.box(padding, 14, pane.bounds.width - padding * 2, h - 72)
+    if let table = preview?.table, table.numberOfRows > 0 {
+      let rows = table.rect(ofRow: table.numberOfRows - 1).maxY
+      minimumHeight = previewTop + (table.headerView?.frame.height ?? 0) + rows + 8
     }
+    let size = pageScroll.contentSize
+    body.box(0, 0, size.width, max(size.height, minimumHeight))
+    let origin = NSPoint(x: 0, y: max(0, body.bounds.height - size.height - top))
+    pageScroll.contentView.scroll(to: origin)
+    pageScroll.reflectScrolledClipView(pageScroll.contentView)
     if page == 4 {
       keyboard.root.frame = body.bounds
       keyboard.layout()
@@ -255,10 +300,13 @@ final class Settings: NSWindowController, NSWindowDelegate {
       if let text = box.documentView as? Editor, !text.isHorizontallyResizable {
         text.frame.size.width = box.contentView.bounds.width
       }
-      if let view = preview {
-        let available = box.contentView.bounds.width - 22
-        for (idx, col) in view.table.tableColumns.enumerated() {
-          col.width = floor(available * [0.14, 0.25, 0.22, 0.19, 0.20][idx])
+      if let table = preview?.table {
+        let available = box.contentSize.width
+        var left: CGFloat = 0
+        for (column, fraction) in zip(table.tableColumns, [0.14, 0.39, 0.61, 0.80, 1.0]) {
+          let right = floor(available * fraction)
+          column.width = right - left - table.intercellSpacing.width
+          left = right
         }
       }
     }
@@ -347,6 +395,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
     reset.box(body.bounds.width - 180, samples.frame.minY - 46, 181, 34)
     reset.autoresizingMask = [.minXMargin, .minYMargin]
     body.add(note, reset)
+    minimumHeight = body.bounds.height - note.frame.minY + 6
     ready = true
   }
 
@@ -393,6 +442,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
       footer.box(3, body.bounds.height - bottom - 36, body.bounds.width - 8, 28)
       footer.autoresizingMask = [.width, .minYMargin]
       body.add(footer)
+      minimumHeight = body.bounds.height - footer.frame.minY + 6
     case 1:
       let layout = Preferences.editorLayout
       let end = group(top: 4) { card in
@@ -427,6 +477,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
       reset.autoresizingMask = [.minXMargin, .minYMargin]
       body.add(reset)
       previewTop = end + 36
+      minimumHeight = previewTop + 126
       let text = Editor()
       text.isRichText = false
       text.isEditable = false
@@ -455,6 +506,10 @@ final class Settings: NSWindowController, NSWindowDelegate {
         card.row("settings.grid", toggle("showGrid", Preferences.vertical), width: 40)
         card.row("settings.stripe", toggle("stripe", Preferences.striped), width: 40)
         card.row("settings.pretty", toggle("prettyJSON", Preferences.prettyJSON), width: 40)
+        let modes = TableCountMode.allCases
+        let counts = option(modes.map(\.title), modes.map(\.rawValue), "tableCountMode", Preferences.countMode.rawValue)
+        counts.toolTip = L("counts.strategyHelp")
+        card.row("counts.strategy", counts, width: choiceWidth)
         card.row("settings.timestampZone", timestampZonePicker(), width: choiceWidth)
         let region = toggle("ip.region", IPRegionSettings.current != nil)
         region.action = #selector(changeIPRegion(_:))
@@ -465,9 +520,16 @@ final class Settings: NSWindowController, NSWindowDelegate {
         card.row("ip.library", manage, width: 166)
       }
       let sample = PreviewGrid()
+      sample.table.configureResultGrid()
+      sample.table.allowsColumnResizing = false
+      sample.table.allowsColumnReordering = false
+      let box = SettingsSampleScroll()
+      box.borderType = .lineBorder
+      box.documentView = sample.table
+      sample.boxView = box
       preview = sample
       sample.table.setAccessibilityLabel(L("settings.sample"))
-      refreshTableSample()
+      sample.table.applyGridPreferences()
       sample.set([
         "columns": ["id", "customer", "region", "amount", "status"],
         "rows": [
@@ -479,10 +541,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
           ["1029", "Yuki", "Tokyo", "52.90", "Pending"],
         ],
       ])
-      sample.boxView.borderType = .lineBorder
-      sample.boxView.hasHorizontalScroller = false
-      previewScroll = sample.boxView
-      body.add(sample.boxView)
+      previewScroll = box
+      body.add(box)
     }
     ready = true
   }
@@ -501,15 +561,6 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
   }
 
-  private func refreshTableSample() {
-    guard let table = preview?.table else { return }
-    table.rowHeight = Preferences.gridHeight
-    table.gridStyleMask =
-      Preferences.vertical
-      ? [.solidHorizontalGridLineMask, .solidVerticalGridLineMask] : [.solidHorizontalGridLineMask]
-    table.usesAlternatingRowBackgroundColors = Preferences.striped
-    table.needsDisplay = true
-  }
   private func timestampZonePicker() -> NSPopUpButton {
     let local = TimeZone.current
     let system = L("settings.systemZone") + " · " + CellTimestamp.offset(local.secondsFromGMT())
@@ -567,7 +618,12 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
     if key == "rowSize", let size = Int(value) {
       Preferences.chooseRows(size)
-      refreshTableSample()
+      preview?.table.applyGridPreferences()
+      layout()
+      return
+    }
+    if key == "tableCountMode", let mode = TableCountMode(rawValue: value) {
+      Preferences.countMode = mode
       return
     }
     guard previewFolder == nil else { return }
@@ -597,92 +653,94 @@ final class Settings: NSWindowController, NSWindowDelegate {
     case "showHints": Preferences.refresh()
     case "showGrid", "stripe":
       Preferences.refresh()
-      refreshTableSample()
+      preview?.table.applyGridPreferences()
     default: break
     }
   }
-  func note(_ message: String, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) {
-    let n = NSTextField(wrappingLabelWithString: message)
-    n.textColor = .secondaryLabelColor
-    n.font = .systemFont(ofSize: 12)
-    n.box(x, y, w, h)
-    body.add(n)
-  }
-  func mcp() {
+  private func mcp() {
+    let token = epoch
+    let w = body.bounds.width, h = body.bounds.height
     let version = label(L("settings.service"), InterfaceType.panelTitle, .semibold)
     let refresh = Button(L("ui.refresh"), "arrow.clockwise") { [weak self] in self?.display(3) }
-    refresh.box(536, 377, 106, 28)
     let restart = Button(L("profiles.relaunch")) { [weak self] in self?.restart() }
     restart.isEnabled = false
-    restart.box(refresh.frame.minX - DialogActions.gap - 168, 377, 168, 28)
-    body.add(restart)
-    version.box(28, 380, 333, 22)
+    refresh.box(w - 104, h - 30, 104, 29)
+    restart.box(refresh.frame.minX - DialogActions.gap - 168, h - 30, 168, 29)
+    version.box(2, h - 27, restart.frame.minX - 12, 23)
+    version.autoresizingMask = [.width, .minYMargin]
+    restart.autoresizingMask = [.minXMargin, .minYMargin]
+    refresh.autoresizingMask = [.minXMargin, .minYMargin]
     let nav = NSSegmentedControl(
       labels: [L("settings.scope"), L("settings.access"), L("settings.task")],
       trackingMode: .selectOne, target: self, action: #selector(onSubpage(_:)))
     nav.selectedSegment = subpage
-    nav.box(25, 332, 606, 30)
     nav.segmentDistribution = .fillEqually
-    body.add(version, refresh, nav)
-    let token = epoch
-    RPC.send(["op": "ping"]) { [weak self, weak version, weak restart] response in
-      guard let self, self.epoch == token else { return }
-      switch response {
-      case .success(let v):
-        guard let r = v as? Object, ProfileAvailability(r) != .unknown else {
-          let error = L("perf.checkFailed")
-          version?.stringValue = error
-          version?.toolTip = error
-          version?.textColor = .systemRed
-          if self.subpage == 0 { self.access.unavailable(error) }
-          return
-        }
-        let owned = r.num("desktopOwner") == Int(getpid())
-        restart?.isEnabled = owned && !self.restarting
-        if !owned { restart?.showTip(L("status.externalHelp")) }
-        version?.stringValue =
-          "●  " + L(owned ? "settings.active" : "status.external") + " · SQLPier " + r.str("version") + " · PID "
-          + String(r.num("pid"))
-        version?.textColor = Design.positive
-        version?.toolTip = owned ? version?.stringValue : L("status.externalHelp")
-        let status = ProfileAvailability(r, writableEditor: true)
-        if case .unsupported = status, let warning = status.warning {
-          version?.stringValue = "SQLPier " + r.str("version") + " · " + L("perf.legacyBadge")
-          version?.textColor = .systemOrange
-          version?.toolTip = warning + "\n" + L(owned ? "perf.needRestart" : "status.externalHelp")
-        }
-        if self.subpage == 0 {
-          self.access.load()
-        }
-      case .failure(let e):
-        if self.subpage == 0 { self.access.unavailable(e.localizedDescription) }
-        version?.stringValue = e.localizedDescription
-        version?.textColor = .systemRed
-      }
-    }
+    nav.setAccessibilityLabel(L("settings.mcp"))
+    nav.box(0, h - 67, w, 29)
+    nav.autoresizingMask = [.width, .minYMargin]
+    let content = subpage == 0 ? access.root : Panel(.clear)
+    content.box(0, 0, w, nav.frame.minY - 3)
+    content.autoresizingMask = [.width, .height]
+    body.add(version, restart, refresh, nav, content)
+
     if subpage == 0 {
-      let w = body.bounds.width
-      let h = body.bounds.height
-      version.box(2, h - 27, w - 292, 23)
-      version.autoresizingMask = [.width, .minYMargin]
-      refresh.box(w - 104, h - 30, 104, 29)
-      restart.box(refresh.frame.minX - DialogActions.gap - 168, h - 30, 168, 29)
-      restart.autoresizingMask = [.minXMargin, .minYMargin]
-      refresh.autoresizingMask = [.minXMargin, .minYMargin]
-      nav.box(0, h - 67, w, 29)
-      nav.autoresizingMask = [.width, .minYMargin]
       access.prepare()
       access.onReady = { [weak self] in
         guard let self, self.epoch == token else { return }
         self.ready = true
       }
-      body.add(access.root)
-      access.root.box(0, 0, w, h - 70)
-      access.root.autoresizingMask = [.width, .height]
-    } else if subpage == 1 {
-      configuration()
-    } else {
-      audit(token)
+    }
+    let showStatus = subpage == 1 ? configuration(in: content) : nil
+    let pending = subpage == 2 ? NSTextField(wrappingLabelWithString: L("ui.loading_2")) : nil
+    if let pending {
+      pending.font = InterfaceType.actionFont
+      pending.textColor = .secondaryLabelColor
+      pending.box(0, content.bounds.height - 62, w, 54)
+      pending.autoresizingMask = [.width, .minYMargin]
+      content.add(pending)
+    }
+    access.sender(["op": "status"]) { [weak self, weak version, weak restart, weak content, weak pending] response in
+      guard let self, self.epoch == token, let content else { return }
+      let state = (try? response.get()) as? Object
+      guard let r = state, r.strictFlag("running") == true,
+        let release = MCPProbe.Components.version(r.str("version")), let pid = r.strictInt("pid")
+      else {
+        let offline = state?.strictFlag("running") == false
+        let message = L(offline ? "mcpTest.offline" : "status.unavailable")
+        version?.stringValue = L(offline ? "status.off" : "status.unavailable")
+        version?.toolTip = message
+        version?.textColor = Design.muted
+        showStatus?(.init(), nil, message)
+        if self.subpage == 0 { self.access.unavailable(message) }
+        pending?.stringValue = message
+        self.ready = true
+        return
+      }
+      let owned = MCPProbe.owned(r)
+      restart?.isEnabled = owned == true && !self.restarting
+      if owned == false { restart?.showTip(L("status.externalHelp")) }
+      let origin = L(owned == true ? "settings.active" : owned == false ? "status.external" : "settings.service")
+      version?.stringValue = "●  " + origin
+        + " · SQLPier \(release) · PID \(pid)"
+      version?.textColor = Design.positive
+      version?.toolTip = owned == false ? L("status.externalHelp") : version?.stringValue
+      let issue = MCPProbe.upgradeHint(r, owned: owned)
+      if let issue {
+        version?.stringValue = origin + " · " + L("perf.legacyBadge")
+        version?.textColor = Design.text
+        version?.toolTip = issue
+      }
+      showStatus?(.init(helper: r["mcpHelper"] as? Object, service: r), owned,
+        issue ?? MCPProbe.accessHint(shared: r.strictInt("sharedCount"), locked: r.strictInt("lockedSharedCount")))
+      switch self.subpage {
+      case 0:
+        self.access.load(scoped: r.strictFlag("scopedPermissions") == true,
+          connectionWrites: r.strictFlag("connectionWritePermissions") == true)
+      case 2:
+        pending?.removeFromSuperview()
+        self.audit(in: content, token: token)
+      default: self.ready = true
+      }
     }
   }
   @objc func onSubpage(_ sender: NSSegmentedControl) {
@@ -719,30 +777,39 @@ final class Settings: NSWindowController, NSWindowDelegate {
       if case .failure(let e) = result { notice(L("ui.request_failed"), e.localizedDescription) }
     }
   }
-  func report(_ text: String, _ y: CGFloat, _ height: CGFloat) -> NSTextView {
+  private func report(_ title: String) -> (scroll: NSScrollView, text: NSTextView) {
     let field = NSTextView()
     field.isEditable = false
     field.isSelectable = true
-    field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+    field.isRichText = false
+    field.font = .monospacedSystemFont(ofSize: InterfaceType.body, weight: .regular)
     field.textContainerInset = NSSize(width: 8, height: 6)
-    let container = scrollPane(field, horizontal: false)
-    container.box(29, y, 598, height)
-    container.borderType = .bezelBorder
-    field.frame = container.contentView.bounds
+    field.textContainer?.widthTracksTextView = true
+    field.isVerticallyResizable = true
     field.autoresizingMask = [.width]
-    field.string = text
-    body.add(container)
-    return field
+    field.setAccessibilityLabel(title)
+    let scroll = scrollPane(field, horizontal: false)
+    scroll.borderType = .bezelBorder
+    return (scroll, field)
   }
-  func configuration() {
+
+  private func configuration(in content: Panel) -> (MCPProbe.Components, Bool?, String?) -> Void {
+    let w = content.bounds.width, h = content.bounds.height
+    let actionWidth: CGFloat = 213
+    let actionsX = w - actionWidth
     let mode = NSSegmentedControl(
       labels: ["JSON", L("mcpTest.entry"), L("mcpTest.command")],
       trackingMode: .selectOne, target: self, action: #selector(changeConfiguration(_:)))
     mode.segmentDistribution = .fillEqually
-    mode.box(27, 280, 294, 28)
+    mode.box(0, h - 37, 294, 28)
+    mode.autoresizingMask = [.minYMargin]
     mode.selectedSegment = 0
     mode.setAccessibilityLabel(L("settings.access"))
-    configurationText = report(MCPConfiguration.json.text(for: RPC.engine), 137, 133)
+    let preview = report(L("settings.access"))
+    preview.scroll.box(0, 136, w, h - 184)
+    preview.scroll.autoresizingMask = [.width, .height]
+    preview.text.string = MCPConfiguration.json.text(for: RPC.engine)
+    configurationText = preview.text
     let copy = Button(L("settings.copy"), "doc.on.doc") {}
     copyConfiguration = copy
     copy.block = { [weak self, weak copy] in
@@ -751,7 +818,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
       copy?.title = L("settings.copied")
     }
     copy.style = .primary
-    copy.box(414, 278, 213, 30)
+    copy.box(actionsX, h - 38, actionWidth, 30)
+    copy.autoresizingMask = [.minXMargin, .minYMargin]
     let example = Button(L("settings.copyExample"), "text.bubble") {}
     let prompt = L("settings.example")
     example.toolTip = prompt
@@ -759,15 +827,26 @@ final class Settings: NSWindowController, NSWindowDelegate {
       clipboard(prompt)
       example?.title = L("settings.copiedExample")
     }
-    example.box(414, 83, 213, 30)
-    note(L("settings.usage"), x: 29, y: 73, w: 372, h: 52)
-    let result = NSTextField(wrappingLabelWithString: L("mcpTest.help"))
+    example.box(actionsX, 48, actionWidth, 30)
+    example.autoresizingMask = [.minXMargin]
+    let identity = NSTextField(wrappingLabelWithString: MCPProbe.Components().label)
+    identity.identifier = .init("mcp.components")
+    identity.font = .systemFont(ofSize: InterfaceType.body)
+    identity.box(0, 84, w, 42)
+    identity.autoresizingMask = [.width]
+    let result = NSTextField(wrappingLabelWithString: L("settings.usage"))
+    result.identifier = .init("mcp.diagnosis")
     result.textColor = Design.muted
-    result.font = .systemFont(ofSize: 11.5)
-    result.box(29, 13, 372, 45)
+    result.font = .systemFont(ofSize: InterfaceType.body)
+    result.box(0, 2, actionsX - 12, 76)
+    result.autoresizingMask = [.width]
     let check = Button(L("mcpTest.startCheck"), "checkmark.circle") {}
-    check.box(414, 22, 213, 30)
-    check.block = { [weak self, weak result, weak check] in
+    check.box(actionsX, 8, actionWidth, 30)
+    check.autoresizingMask = [.minXMargin]
+    check.showTip(L("mcpTest.help"))
+    check.isEnabled = false
+    var owned: Bool?
+    check.block = { [weak self, weak result, weak check, weak identity] in
       guard let self, let check, let result else { return }
       if let task = self.probe {
         task.cancel()
@@ -775,31 +854,45 @@ final class Settings: NSWindowController, NSWindowDelegate {
       }
       let token = Progress(totalUnitCount: -1)
       self.probe = token
+      let previous = (result.stringValue, result.textColor)
       check.title = L("ui.cancel")
       result.textColor = Design.muted
       result.stringValue = L("mcpTest.running")
+      result.toolTip = nil
       DispatchQueue.global(qos: .userInitiated).async { [weak self, weak result, weak check] in
         let outcome = Result { try MCPProbe.run(progress: token) }
         DispatchQueue.main.async { [weak self, weak result, weak check] in
           guard let self, self.probe === token, let result, let check else { return }
           self.probe = nil
           check.title = L("mcpTest.startCheck")
-          if token.isCancelled { result.stringValue = L("mcpTest.help"); return }
+          defer { result.toolTip = result.stringValue }
+          if token.isCancelled {
+            (result.stringValue, result.textColor) = previous
+            return
+          }
           do {
             let status = try outcome.get()
-            result.stringValue = L("mcpTest.summary", ["tools": String(status.tools),
-              "shared": String(status.shared), "ready": String(status.ready), "locked": String(status.locked)])
-            result.textColor = status.ready > 0 ? Design.positive : .systemOrange
+            identity?.stringValue = status.components.label
+            identity?.toolTip = identity?.stringValue
+            result.stringValue = status.guidance(owned: owned)
+            result.textColor = status.ready > 0 && !status.limited ? Design.positive : Design.text
           } catch {
-            result.stringValue = error.localizedDescription
+            result.stringValue = (error as? PierError)?.localizedDescription ?? L("mcpTest.protocol")
             result.textColor = .systemRed
           }
-          result.toolTip = result.stringValue
         }
       }
     }
-    body.add(mode, copy, example, check, result)
-    ready = true
+    content.add(mode, copy, preview.scroll, identity, result, example, check)
+    return { [weak identity, weak result, weak check] components, owner, hint in
+      guard let identity, let result else { return }
+      owned = owner
+      check?.isEnabled = true
+      identity.stringValue = components.label
+      identity.toolTip = identity.stringValue
+      if let hint { result.stringValue = hint }
+      result.toolTip = result.stringValue
+    }
   }
 
   @objc private func changeConfiguration(_ sender: NSSegmentedControl) {
@@ -807,41 +900,52 @@ final class Settings: NSWindowController, NSWindowDelegate {
     configurationText?.string = mode.text(for: RPC.engine)
     copyConfiguration?.title = L("settings.copy")
   }
-  func audit(_ token: Int) {
-    let live = report(L("ui.loading_2"), 202, 100)
-    let recent = label(L("settings.recent"), 12, .semibold)
-    recent.box(30, 170, 420, 20)
-    body.add(recent)
-    let field = report(L("ui.loading_2"), 21, 140)
-    RPC.send(["op": "activity"]) { [weak self] res in
-      guard let self, self.epoch == token else { return }
-      do {
-        let rows = try res.get() as? [Object] ?? []
-        live.string =
-          rows.isEmpty
-          ? L("settings.no")
-          : rows.map { r in
-            let mark = r.flag("error") ? "×" : r.flag("done") ? "✓" : "…"
-            return
-              "\(mark)  \(r.str("client"))   \(r.str("action"))   \(r.num("age"))s   \(r.str("connection"))"
-          }.joined(separator: "\n")
-      } catch { live.string = error.localizedDescription }
+  private func audit(in content: Panel, token: Int) {
+    let tasks = label(L("settings.tasks"), InterfaceType.body, .semibold)
+    let history = label(L("settings.audit"), InterfaceType.body, .semibold)
+    let live = report(tasks.stringValue), log = report(history.stringValue)
+    content.add(tasks, live.scroll, history, log.scroll)
+    content.onResize = { [weak content] in
+      guard let size = content?.bounds.size else { return }
+      let gap: CGFloat = 12
+      let header: CGFloat = 28
+      let top = size.height - 8
+      let height = floor((top - 2 * header - gap) / 2)
+      let middle = top - header - height - gap
+      tasks.box(0, top - 20, size.width, 20)
+      live.scroll.box(0, middle + gap, size.width, height)
+      history.box(0, middle - 20, size.width, 20)
+      log.scroll.box(0, 0, size.width, middle - header)
     }
-    RPC.send(["op": "audit"]) { [weak self] res in
-      guard let self, self.epoch == token else { return }
-      do {
-        let rows = try res.get() as? [Object] ?? []
-        field.string =
-          rows.isEmpty
-          ? L("settings.no")
-          : rows.map { r in
-            let time = Date(timeIntervalSince1970: Double(r.num("time"))).formatted(
-              date: .abbreviated, time: .standard)
-            return
-              "\(time)   \(r.flag("ok") ? "✓":"×")   \(r.str("action"))   \(r.str("connection"))"
-          }.joined(separator: "\n")
-        self.ready = true
-      } catch { field.string = error.localizedDescription }
+    content.onResize?()
+    window?.recalculateKeyViewLoop()
+
+    // Both requests complete on the main thread, in either order.
+    var remaining = 2
+    func load(_ op: String, into field: NSTextView, empty: String, line: @escaping (Object) -> String) {
+      field.string = L("ui.loading_2")
+      field.textColor = .secondaryLabelColor
+      access.sender(["op": op]) { [weak self, weak field] reply in
+        guard let self, self.epoch == token, let field else { return }
+        do {
+          guard let rows = try reply.get() as? [Object] else { throw PierError(L("ui.invalid_result")) }
+          field.string = rows.isEmpty ? empty : rows.map(line).joined(separator: "\n")
+          field.textColor = rows.isEmpty ? .secondaryLabelColor : .textColor
+        } catch {
+          field.string = error.localizedDescription
+          field.textColor = .systemRed
+        }
+        remaining -= 1
+        self.ready = remaining == 0
+      }
+    }
+    load("activity", into: live.text, empty: L("settings.noTasks")) { row in
+      let mark = row.flag("error") ? "×" : row.flag("done") ? "✓" : "…"
+      return "\(mark)  \(row.str("client"))   \(row.str("action"))   \(row.num("age"))s   \(row.str("connection"))"
+    }
+    load("audit", into: log.text, empty: L("settings.noAudit")) { row in
+      let time = Date(timeIntervalSince1970: Double(row.num("time"))).formatted(date: .abbreviated, time: .standard)
+      return "\(time)   \(row.flag("ok") ? "✓" : "×")   \(row.str("action"))   \(row.str("connection"))"
     }
   }
 }

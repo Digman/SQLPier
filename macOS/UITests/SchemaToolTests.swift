@@ -83,6 +83,7 @@
 
       checkCloseRequests(owner, ws, tab, folder)
       checkCommandMatrix(owner, ws: ws, tab: tab)
+      checkAIReviews(ws, tab, folder)
       verifyViewChoices(owner, ws: ws, tab: tab)
       ObjectDraftPage(ws, kind: .view, table: nil).present()
       guard let draft = ws.activeTool, draft.workKind == .object,

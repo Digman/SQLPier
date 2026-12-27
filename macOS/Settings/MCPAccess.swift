@@ -1,46 +1,166 @@
 import AppKit
 
-/// Snapshot exactly the rows shown in the confirmation. Never infer success
-/// from the reply alone or retry a write after losing the reply.
-struct MCPChange {
-  let profiles: [Object]
-  let enable: Bool
-  init?(_ selected: [Object], enable: Bool) {
-    let diff = selected.filter { $0.flag("mcp") != enable }
-    let ids = Set(diff.map { $0.str("id") })
-    guard !diff.isEmpty, ids.count == diff.count, !ids.contains(""),
-      diff.allSatisfy({ p in
-        p["mcp"] is Bool
-          && ["revision", "viewRevision", "accessRevision"].allSatisfy {
-            p[$0] is Int && p.num($0) >= 0 && p.num($0) < Int.max
-          }
-      })
-    else { return nil }
-    self.profiles = diff
-    self.enable = enable
+enum MCPLevel: String {
+  case read, schema, sample, write, writeAll, off
+
+  static let choices: [Self] = [.read, .writeAll, .write, .schema, .sample]
+  var isWrite: Bool { self == .writeAll || self == .write }
+  var title: String {
+    switch self {
+    case .off: return L("access.off")
+    case .schema: return L("access.schema")
+    case .sample: return L("access.sample")
+    case .read: return L("access.readOnly")
+    case .writeAll: return L("access.allDatabases")
+    case .write: return L("access.namedDatabases")
+    }
   }
+
+  func status(locked: Bool) -> String {
+    locked && self != .off ? title + " · " + L("access.lockedOn") : title
+  }
+
+  var menuTitle: String {
+    switch self {
+    case .writeAll: return L("access.write")
+    case .write: return L("access.namedMenu")
+    case .schema: return L("access.schemaMenu")
+    case .sample: return L("access.sampleMenu")
+    default: return title
+    }
+  }
+
+  var help: String {
+    switch self {
+    case .schema: return L("access.schemaBody")
+    case .sample: return L("access.sampleBody")
+    case .read: return L("access.readHelp")
+    case .writeAll: return L("access.writeAllHelp")
+    case .write: return L("access.writeHelp")
+    case .off: return L("access.revokeBody")
+    }
+  }
+
+  static func current(_ p: Object) -> Self? {
+    guard let on = p.strictFlag("mcp") else { return nil }
+    if p["mcpScope"] == nil && p["mcpWriteDatabases"] == nil { return on ? .read : .off }
+    guard let scope = Self(rawValue: p.str("mcpScope")), scope != .write, on == (scope != .off),
+      let names = p["mcpWriteDatabases"] as? [String] else { return nil }
+    if names.isEmpty { return scope }
+    return scope == .read ? .write : nil
+  }
+
+  static func allowsWrite(_ p: Object) -> Bool {
+    p.str("id") != "demo" && p.strictFlag("readonly") == false
+  }
+}
+
+/// The same per-connection snapshot drives the preview, request and readback.
+/// Database names are compared by original UTF-8, even across equivalent Unicode forms.
+struct MCPChange {
+  struct Target {
+    let profile: Object
+    let databases: [String]
+
+    var prior: [String] { MCPChange.names(profile) }
+    var previouslyAll: Bool { MCPLevel.current(profile) == .writeAll }
+    var expandsWrite: Bool {
+      guard !previouslyAll, !databases.isEmpty else { return false }
+      let old = Set(prior.map { Data($0.utf8) })
+      return databases.contains { !old.contains(Data($0.utf8)) }
+    }
+  }
+
+  let targets: [Target]
+  let scope: MCPLevel
+  let scoped: Bool
+  var enable: Bool { scope != .off }
+  var expandsWrite: Bool { scope == .writeAll || targets.contains(where: \.expandsWrite) }
+  var removesWriteOnly: Bool {
+    scope == .read && targets.allSatisfy { $0.databases.isEmpty && ($0.previouslyAll || !$0.prior.isEmpty) }
+  }
+
+  static func names(_ row: Object) -> [String] { row["mcpWriteDatabases"] as? [String] ?? [] }
+
+  init?(_ selected: [Object], level: MCPLevel, scoped: Bool = true) {
+    guard level != .write, scoped || level == .off,
+      level != .writeAll || selected.allSatisfy(MCPWriteSelection.canEdit) else { return nil }
+    self.init(selected.map { Target(profile: $0, databases: []) }, scope: level, scoped: scoped)
+  }
+
+  /// An empty choice may remove an existing grant. Never turn an untouched
+  /// off, schema or sample profile into a read grant.
+  init?(writes: [Target]) {
+    guard writes.allSatisfy({ target in
+      let names = target.databases
+      return MCPWriteSelection.canEdit(target.profile)
+        && (!target.profile.lite || names.isEmpty || names == ["main"])
+        && names.allSatisfy(MCPWriteSelection.valid)
+        && Set(names.map { Data($0.utf8) }).count == names.count
+    }) else { return nil }
+    self.init(writes.filter { !$0.databases.isEmpty || !$0.prior.isEmpty }, scope: .read, scoped: true)
+  }
+
+  private init?(_ selected: [Target], scope: MCPLevel, scoped: Bool) {
+    var ids = Set<String>()
+    var changes = [Target]()
+    for target in selected {
+      let p = target.profile
+      let id = p.str("id")
+      guard !id.isEmpty, ids.insert(id).inserted, let current = MCPLevel.current(p),
+        !scoped || p["mcpScope"] != nil,
+        ["revision", "viewRevision", "accessRevision"].allSatisfy({
+          guard let version = p.strictInt($0) else { return false }
+          return (0..<Int.max).contains(version)
+        })
+      else { return nil }
+      let next: MCPLevel = target.databases.isEmpty ? scope : .write
+      if current != next || !target.prior.elementsEqual(target.databases, by: SQL.sameName) {
+        changes.append(target)
+      }
+    }
+    guard !changes.isEmpty else { return nil }
+    self.targets = changes
+    self.scope = scope
+    self.scoped = scoped
+  }
+
   var request: Object {
-    let targets: [Object] = profiles.map { p in
-      [
+    let rows: [Object] = targets.map { target in
+      let p = target.profile
+      var row: Object = [
         "id": p.str("id"), "revision": p.num("revision"), "viewRevision": p.num("viewRevision"),
         "accessRevision": p.num("accessRevision"), "expectedMCP": p.flag("mcp"),
       ]
+      if scoped {
+        row["expectedScope"] = p.str("mcpScope")
+        row["expectedWriteDatabases"] = target.prior
+        row["writeDatabases"] = target.databases
+      }
+      return row
     }
-    return ["op": "permissions", "enabled": enable, "targets": targets]
+    if !scoped { return ["op": "permissions", "enabled": false, "targets": rows] }
+    var result: Object = ["op": "permissionsScoped", "scope": scope.rawValue, "targets": rows]
+    if expandsWrite { result["confirmWrite"] = true }
+    return result
   }
+
   func verified(_ receipt: Any, _ fresh: [Object]) -> Bool {
-    guard let changes = receipt as? [Object], changes.count == profiles.count else { return false }
+    guard let changes = receipt as? [Object], changes.count == targets.count else { return false }
     let grouped = Dictionary(grouping: fresh, by: { $0.str("id") })
-    return profiles.enumerated().allSatisfy { i, p in
+    return targets.enumerated().allSatisfy { i, target in
+      let p = target.profile
       let id = p.str("id")
       guard let rows = grouped[id], rows.count == 1, let now = rows.first,
-        now["mcp"] as? Bool == enable, now.num("revision") == p.num("revision"),
-        now.num("viewRevision") == p.num("viewRevision")
+        now.strictInt("revision") == p.num("revision"), now.strictInt("viewRevision") == p.num("viewRevision")
       else { return false }
-      guard now["revision"] is Int, now["viewRevision"] is Int else { return false }
-      let next = p.num("accessRevision") + 1
-      return changes[i].str("id") == id && changes[i]["mcp"] as? Bool == enable
-        && changes[i].num("accessRevision") == next && now.num("accessRevision") == next
+      return [changes[i], now].allSatisfy { row in
+        guard row.str("id") == id, row.strictFlag("mcp") == enable,
+          row.strictInt("accessRevision") == p.num("accessRevision") + 1 else { return false }
+        guard scoped else { return MCPLevel.current(row) == .off }
+        return row.str("mcpScope") == scope.rawValue && row["mcpWriteDatabases"] is [String]
+          && Self.names(row).elementsEqual(target.databases, by: SQL.sameName)
+      }
     }
   }
 }
@@ -71,9 +191,28 @@ final class AccessTable: NSTableView {
 final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSSearchFieldDelegate {
   let root = Panel(.clear), list = AccessTable(), search = NSSearchField()
   let filter = popup(["access.all", "access.on", "access.off", "access.locked"].map { L($0) })
-  private let hint = NSTextField(wrappingLabelWithString: L("access.hint"))
+  let environment = NSButton()
+  let allEnvironments = NSButton(checkboxWithTitle: L("access.allEnvironments"), target: nil, action: nil)
+  let environmentOptions = environmentNames.map {
+    NSButton(checkboxWithTitle: profileLabel($0), target: nil, action: nil)
+  }
+  private let environmentPicker = NSPopover()
+  let level = popup(MCPLevel.choices.map(\.menuTitle))
+  private var scoped = false, connectionWrites = false
+  private var explicitChoice = false
+  private var choice: MCPLevel? { level.selectedItem?.representedObject as? MCPLevel }
+  let hint = NSTextField(wrappingLabelWithString: "")
   private let message = label("", 11, .medium), totals = label("", 11)
   private let empty = label("", 12)
+  private static let stateFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+  private let stateWidth: CGFloat = {
+    let field = NSTextField(labelWithString: "")
+    field.font = MCPAccess.stateFont
+    return MCPLevel.choices.reduce(CGFloat.zero) { width, level in
+      field.stringValue = level.status(locked: true)
+      return max(width, ceil(field.intrinsicContentSize.width) + 14)
+    }
+  }()
   lazy var select = NSButton(
     checkboxWithTitle: L("access.select"), target: self, action: #selector(toggleAll))
   lazy var grant = Button("", "checkmark.circle") { [weak self] in self?.confirm(true) }
@@ -94,6 +233,29 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     filter.target = self
     filter.action = #selector(filterChanged)
     filter.setAccessibilityLabel(L("access.filter"))
+    environment.bezelStyle = .rounded
+    environment.font = filter.font
+    environment.title = allEnvironments.title
+    environment.alignment = .left
+    environment.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
+    environment.imagePosition = .imageTrailing
+    environment.setAccessibilityLabel(L("access.environmentFilter"))
+    environment.target = self
+    environment.action = #selector(showEnvironments)
+    allEnvironments.state = .on
+    for button in [allEnvironments] + environmentOptions {
+      button.target = self
+      button.action = #selector(environmentChanged(_:))
+    }
+    level.setAccessibilityLabel(L("access.state"))
+    level.autoenablesItems = false
+    for (item, scope) in zip(level.itemArray, MCPLevel.choices) {
+      item.representedObject = scope
+      item.toolTip = scope.help
+    }
+    level.menu?.insertItem(.separator(), at: 3)
+    level.target = self
+    level.action = #selector(chooseLevel)
     select.allowsMixedState = true
     select.font = .systemFont(ofSize: 12)
     totals.alignment = .right
@@ -114,7 +276,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     list.rowHeight = 30
     list.headerView = GridHeader(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
     list.setAccessibilityLabel(L("settings.scope"))
-    for (i, title) in ["", L("access.name"), L("access.target"), L("access.state")].enumerated() {
+    for (i, title) in ["", L("access.name"), L("access.target"), L("access.state"), L("access.writeColumn")].enumerated() {
       let col = NSTableColumn(identifier: .init(String(i)))
       col.headerCell = ColumnTitle(textCell: title)
       col.title = title
@@ -126,7 +288,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     list.delegate = self
     list.toggle = { [weak self] i in self?.toggle(i) }
     scroll.borderType = .bezelBorder
-    root.add(hint, search, filter, select, totals, scroll, empty, message, grant, revoke)
+    root.add(hint, search, environment, filter, select, totals, scroll, empty, message, level, grant, revoke)
     root.onResize = { [weak self] in self?.layout() }
     update()
   }
@@ -135,21 +297,25 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     let w = root.bounds.width
     let h = root.bounds.height
     guard w >= 400, h >= 270 else { return }
-    hint.box(1, h - 35, w - 2, 34)
-    search.box(0, h - 70, w - 168, 27)
-    filter.box(w - 161, h - 71, 162, 29)
+    hint.box(1, h - 42, w - 2, 34)
+    let statusWidth = ceil(filter.intrinsicContentSize.width) + 8
+    filter.box(w - statusWidth + 1, h - 71, statusWidth, 29)
+    environment.box(filter.frame.minX - 182, h - 71, 176, 29)
+    search.box(0, h - 70, environment.frame.minX - 7, 27)
     select.box(0, h - 98, 193, 23)
     totals.box(194, h - 97, w - 196, 21)
-    scroll.box(0, 43, w, h - 146)
+    scroll.box(0, 64, w, h - 167)
     let available = floor(scroll.contentSize.width)
-    let left = floor(available * 0.31)
-    for (column, width) in zip(list.tableColumns, [34, left, available - left - 165, 130]) {
+    let left = floor(available * 0.25)
+    let targetWidth = available - 34 - left - stateWidth - 66
+    for (column, width) in zip(list.tableColumns, [34, left, targetWidth, stateWidth, 66]) {
       column.width = width
     }
     empty.box(8, scroll.frame.midY - 20, w - 16, 24)
-    message.box(0, 5, w - 298, 26)
-    revoke.box(w - 294, 2, 142, 31)
-    grant.box(w - 146, 2, 146, 31)
+    message.box(1, 36, w - 2, 23)
+    revoke.box(0, 2, 126, 31)
+    level.box(w - 366, 2, 202, 30)
+    grant.box(w - 158, 2, 158, 31)
   }
 
   static func name(_ p: Object) -> String {
@@ -169,8 +335,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       .joined(separator: "\n")
   }
   static func state(_ p: Object) -> String {
-    if !p.flag("mcp") { return L("access.off") }
-    return p.flag("locked") ? L("access.lockedOn") : L("access.readOnly")
+    MCPLevel.current(p)?.status(locked: p.flag("locked")) ?? L("access.invalid")
   }
 
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -181,6 +346,21 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     guard visible.indices.contains(row), let column else { return nil }
     let p = visible[row]
     let key = column.identifier
+    if key.rawValue == "4" {
+      let cell = list.makeView(withIdentifier: key, owner: self) as? NSTableCellView ?? NSTableCellView()
+      cell.identifier = key
+      let write = cell.subviews.first as? NSButton
+        ?? NSButton(checkboxWithTitle: "", target: self, action: #selector(writeChanged(_:)))
+      if write.superview == nil { cell.addSubview(write) }
+      write.box(9, 5, 21, 20)
+      write.setAccessibilityLabel(Self.name(p) + " · " + L("access.writeColumn"))
+      write.state = MCPLevel.current(p)?.isWrite == true ? .on : .off
+      write.isEnabled = !busy && scoped && MCPLevel.allowsWrite(p)
+      write.toolTip = !scoped ? L("access.oldService") : !MCPLevel.allowsWrite(p)
+        ? L("access.readOnlyProfile") : write.state == .on ? L("access.removeWrite")
+        : L(connectionWrites ? "access.allowAll" : "access.allowWrite")
+      return cell
+    }
     if key.rawValue == "0" {
       let check =
         list.makeView(withIdentifier: key, owner: self) as? NSButton
@@ -202,7 +382,8 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       field.box(6, 5, column.width - 10, 19)
       field.autoresizingMask = [.width]
     }
-    cell.toolTip = Self.identity(p)
+    let names = MCPChange.names(p)
+    cell.toolTip = Self.identity(p) + (names.isEmpty ? "" : "\n" + L("access.writableDB") + "  " + DatabaseScope.input(names))
     switch key.rawValue {
     case "1":
       field.stringValue = Self.name(p)
@@ -214,13 +395,37 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       field.textColor = .secondaryLabelColor
     default:
       field.stringValue = Self.state(p)
-      field.font = .systemFont(ofSize: 11.5, weight: .medium)
+      field.font = Self.stateFont
       field.textColor =
-        !p.flag("mcp") ? Design.muted : p.flag("locked") ? .systemOrange : Design.positive
+        !p.flag("mcp") ? Design.muted : MCPLevel.current(p)?.isWrite == true ? .systemRed
+        : p.flag("locked") ? .systemOrange : Design.positive
     }
     return cell
   }
   @objc private func checked(_ sender: NSButton) { toggle(list.row(for: sender)) }
+  @objc private func writeChanged(_ sender: NSButton) {
+    let row = list.row(for: sender)
+    guard visible.indices.contains(row) else { return }
+    let profile = visible[row]
+    // A check mark describes the last verified grant, even while the confirmation is open.
+    let enabled = MCPLevel.current(profile)?.isWrite == true
+    sender.state = enabled ? .on : .off
+    guard loaded, !busy, scoped, MCPLevel.allowsWrite(profile) else { return }
+    let token = generation
+    let change: MCPChange?
+    if enabled || connectionWrites {
+      change = MCPChange([profile], level: enabled ? .read : .writeAll)
+    } else {
+      let known = DatabaseScope.names(profile)
+      if known.count == 1 && MCPWriteSelection.valid(known[0]) {
+        change = MCPChange(writes: [.init(profile: profile, databases: known)])
+      } else {
+        change = MCPWriteSelection([profile]).run()
+      }
+    }
+    guard let change, token == generation else { return }
+    review(change, token: token)
+  }
   func toggle(_ row: Int) {
     guard !busy, loaded, visible.indices.contains(row) else { return }
     if list.isRowSelected(row) {
@@ -238,13 +443,72 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     }
     update()
   }
-  func tableViewSelectionDidChange(_ notification: Notification) { update() }
+  func tableViewSelectionDidChange(_ notification: Notification) {
+    let rows = selected
+    if rows.count < 2 {
+      explicitChoice = false
+      let current = rows.first.flatMap(MCPLevel.current)
+      level.selectItem(withTitle: (current == .off ? MCPLevel.read : current ?? .read).menuTitle)
+    } else if !explicitChoice || (choice?.isWrite == true && !rows.contains(where: MCPWriteSelection.canEdit)) {
+      // The first row's existing grant is not a choice for the whole batch.
+      explicitChoice = false
+      level.selectItem(withTitle: MCPLevel.read.menuTitle)
+    }
+    update()
+  }
+  @objc private func chooseLevel() {
+    explicitChoice = true
+    update()
+  }
+  @objc private func showEnvironments() {
+    if environmentPicker.isShown {
+      environmentPicker.performClose(nil)
+      return
+    }
+    if environmentPicker.contentViewController == nil {
+      let stack = NSStackView(views: [allEnvironments] + environmentOptions)
+      stack.orientation = .vertical
+      stack.alignment = .leading
+      stack.spacing = 8
+      stack.edgeInsets = .init(top: 12, left: 14, bottom: 12, right: 14)
+      let width = stack.arrangedSubviews.map { $0.intrinsicContentSize.width }.max() ?? 0
+      stack.setFrameSize(.init(width: ceil(width) + stack.edgeInsets.left + stack.edgeInsets.right,
+                               height: stack.fittingSize.height))
+      let controller = NSViewController()
+      controller.view = stack
+      environmentPicker.contentViewController = controller
+      environmentPicker.behavior = .transient
+    }
+    environmentPicker.show(relativeTo: environment.bounds, of: environment, preferredEdge: .minY)
+  }
+
+  @objc private func environmentChanged(_ sender: NSButton) {
+    if sender === allEnvironments {
+      for option in environmentOptions { option.state = .off }
+    }
+    filterChanged()
+  }
+
   func controlTextDidChange(_ obj: Notification) { filterChanged() }
   @objc func filterChanged() {
     guard !busy else { return }
     list.deselectAll(nil)
+    explicitChoice = false
+    level.selectItem(at: 0)
+    let environments = zip(environmentNames, environmentOptions).compactMap { name, option in
+      option.state == .on ? name : nil
+    }
+    allEnvironments.state = environments.isEmpty ? .on : .off
+    let title = environments.isEmpty ? allEnvironments.title : environments.map(profileLabel).joined(separator: " · ")
+    environment.title = title
+    if environments.count > 1 && environment.intrinsicContentSize.width > environment.frame.width {
+      environment.title = L("access.environmentCount", ["n": String(environments.count)])
+    }
+    environment.toolTip = L("access.environmentFilter") + "\n" + title
+    environment.setAccessibilityValue(title)
     let term = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     visible = records.filter { p in
+      guard environments.isEmpty || environments.contains(p.str("environment")) else { return false }
       let on = p.flag("mcp")
       switch filter.indexOfSelectedItem {
       case 1: if !on { return false }
@@ -256,6 +520,11 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     }
     list.reloadData()
     list.scroll(.zero)
+    let shared = visible.lazy.filter { $0.flag("mcp") }
+    totals.stringValue = loaded ? L("access.count", [
+      "on": String(shared.count), "locked": String(shared.filter { $0.flag("locked") }.count),
+      "all": String(records.count), "shown": String(visible.count),
+    ]) : ""
     update()
   }
   var selected: [Object] {
@@ -265,41 +534,54 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
   private var feedback = "", failed = false
   private func update() {
     let active = loaded && !busy
-    for control in [list, search, filter] as [NSControl] { control.isEnabled = active }
+    for control in [list, search, environment, filter] as [NSControl] { control.isEnabled = active }
+    if !active && environmentPicker.isShown { environmentPicker.performClose(nil) }
     select.isEnabled = active && !visible.isEmpty
     let rows = selected
-    let on = rows.filter { $0.flag("mcp") }.count
+    let on = rows.lazy.filter { $0.flag("mcp") }.count
+    level.isEnabled = active && scoped && !rows.isEmpty
+    let eligible = rows.filter(MCPWriteSelection.canEdit)
+    let writable = eligible.count
+    level.item(withTitle: MCPLevel.write.menuTitle)?.isEnabled = scoped && writable > 0
+    level.item(withTitle: MCPLevel.writeAll.menuTitle)?.isEnabled = connectionWrites && writable > 0
+    guard let target = choice else { return }
+    hint.stringValue = level.isEnabled ? target.help : L("access.hint")
+    level.setAccessibilityHelp(target.help)
+    let changes = (target == .writeAll ? eligible : rows).lazy.filter { MCPLevel.current($0) != target }.count
     select.state = rows.isEmpty ? .off : rows.count == visible.count ? .on : .mixed
     list.enumerateAvailableRowViews { view, index in
+      if let check = (view.view(atColumn: 4) as? NSView)?.subviews.first as? NSButton, self.visible.indices.contains(index) {
+        check.isEnabled = active && self.scoped && MCPLevel.allowsWrite(self.visible[index])
+      }
       if let check = view.view(atColumn: 0) as? NSButton {
         check.state = self.list.isRowSelected(index) ? .on : .off
         check.isEnabled = active
       }
     }
-    let count = records.filter { $0.flag("mcp") }.count
-    let locked = records.filter { $0.flag("mcp") && $0.flag("locked") }.count
-    totals.stringValue =
-      loaded
-      ? L(
-        "access.count",
-        [
-          "on": String(count), "locked": String(locked),
-          "all": String(records.count), "shown": String(visible.count),
-        ]) : ""
     empty.isHidden = !visible.isEmpty
     empty.stringValue = loaded ? L("access.none") : L(busy ? "access.saving" : "access.wait")
-    for (button, n, key) in [
-      (grant, rows.count - on, "access.enable"), (revoke, on, "access.disable"),
-    ] {
-      button.title = L(key, ["n": String(n)])
-      button.setAccessibilityLabel(button.title)
-      button.isEnabled = active && n > 0
-    }
+    grant.title = target == .write ? L("access.pick") : L("access.enable", ["n": String(changes)])
+    revoke.title = L("access.disable", ["n": String(on)])
+    for button in [grant, revoke] { button.setAccessibilityLabel(button.title) }
+    grant.isEnabled = active && scoped && (target != .writeAll || connectionWrites)
+      && (target == .write ? writable > 0 : changes > 0)
+    revoke.isEnabled = active && on > 0
     message.textColor = failed ? .systemRed : .secondaryLabelColor
     if busy {
       message.stringValue = L("access.saving")
     } else if !loaded || (rows.isEmpty && !feedback.isEmpty) {
       message.stringValue = feedback
+    } else if !scoped {
+      message.stringValue = L("access.oldService")
+    } else if !rows.isEmpty && writable == 0 {
+      message.stringValue = L(rows.contains(where: MCPLevel.allowsWrite)
+        ? "access.unlistedGrant" : "access.readOnlyProfile")
+    } else if target.isWrite && writable < rows.count {
+      message.stringValue = L("access.skipWrite", [
+        "count": String(writable), "skipped": String(rows.count - writable),
+      ])
+    } else if !connectionWrites {
+      message.stringValue = L("access.legacyWrite")
     } else {
       message.stringValue =
         rows.isEmpty ? L("access.instructions") : L("access.selected", ["n": String(rows.count)])
@@ -324,16 +606,21 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     update()
     empty.stringValue = L("ui.request_failed")
   }
-  func load() {
+  func load(scoped support: Bool? = nil, connectionWrites: Bool = false) {
     guard !busy else { return }
+    if let support {
+      scoped = support
+      self.connectionWrites = support && connectionWrites
+    }
     prepare()
     readBack(nil)
   }
   private func readBack(_ write: (MCPChange, Result<Any, Error>)?) {
     let token = generation
-    sender(["op": "list"]) { [weak self] response in
+    sender(["op": "list", "connectionWritePermissions": true]) { [weak self] response in
       guard let self, token == self.generation else { return }
       self.busy = false
+      defer { self.onReady?() }
       guard case .success(let payload) = response, let rows = payload as? [Object] else {
         if write != nil {
           self.unavailable(L("access.unknown"))
@@ -353,7 +640,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
         case .success(let receipt) where change.verified(receipt, rows):
           self.feedback = L(
             change.enable ? "access.enabled" : "access.disabled",
-            ["n": String(change.profiles.count)])
+            ["n": String(change.targets.count)])
         case .failure(let e) where (e as? PierError)?.serverReply == true:
           self.failed = true
           self.feedback = e.localizedDescription
@@ -367,15 +654,29 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
         }
       }
       self.filterChanged()
-      self.onReady?()
     }
   }
 
   func confirm(_ enable: Bool) {
-    guard loaded, !busy, let change = MCPChange(selected, enable: enable) else {
-      return
-    }
+    guard loaded, !busy, scoped || !enable else { return }
     let token = generation
+    let rows = selected
+    guard let target = enable ? choice : .off else { return }
+    let change: MCPChange?
+    switch target {
+    case .writeAll:
+      guard connectionWrites else { return }
+      change = MCPChange(rows.filter(MCPWriteSelection.canEdit), level: .writeAll)
+    case .write: change = MCPWriteSelection(rows).run()
+    default: change = MCPChange(rows, level: target, scoped: scoped)
+    }
+    guard let change, token == generation else { return }
+    review(change, token: token)
+  }
+
+  private func review(_ change: MCPChange, token: Int) {
+    let enable = change.enable
+    let warning = change.expandsWrite
     let text = NSTextView()
     text.isEditable = false
     text.isSelectable = true
@@ -386,17 +687,33 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     text.isVerticallyResizable = true
     let box = scrollPane(text, horizontal: false)
     box.borderType = .bezelBorder
-    box.box(0, 0, 550, min(268, CGFloat(change.profiles.count) * 72 + 14))
+    box.box(0, 0, 550, min(268, CGFloat(change.targets.count) * 94 + 44))
     text.frame = box.contentView.bounds
     text.autoresizingMask = [.width]
-    text.string = change.profiles.enumerated().map { i, p in
-      "\(i+1).  " + Self.identity(p) + (p.flag("locked") ? " · " + L("access.locked") : "")
+    text.string = change.targets.enumerated().map { i, target in
+      let p = target.profile
+      let before = target.prior
+      let current = Self.state(p) + (before.isEmpty ? "" : "  " + DatabaseScope.input(before))
+      let next = target.databases.isEmpty ? change.scope.title
+        : L("access.writableDB") + "  " + DatabaseScope.input(target.databases)
+      return "\(i+1).  " + Self.identity(p) + "\n" + current + " → " + next
     }.joined(separator: "\n\n")
     text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+    let body: String
+    if change.scope == .writeAll { body = L("access.writeAllBody") }
+    else if warning { body = L("access.writeBody") }
+    else if change.removesWriteOnly { body = L("access.downgrade") }
+    else if change.targets.contains(where: { !$0.databases.isEmpty }) { body = L("access.grantBody") }
+    else { body = change.scope.help }
     let review = FormDialog(
-      L(enable ? "access.grantTitle" : "access.revokeTitle", ["n": String(change.profiles.count)]),
-      L(enable ? "access.grantBody" : "access.revokeBody"),
-      confirm: L(enable ? "access.confirmOn" : "access.confirmOff"), content: box, symbol: "lock.shield")
+      warning ? L(change.scope == .writeAll ? "access.writeAllTitle" : "access.writeTitle") :
+        L(enable ? "access.grantTitle" : "access.revokeTitle", ["n": String(change.targets.count)]),
+      body, confirm: L(warning ? "access.confirmWrite" : enable ? "access.confirmOn" : "access.confirmOff"),
+      content: box, symbol: warning ? "exclamationmark.triangle.fill" : "lock.shield")
+    if warning {
+      review.apply.markDestructive()
+      review.panel.defaultButtonCell = review.cancel.cell as? NSButtonCell
+    }
     review.panel.initialFirstResponder = review.cancel
     let answer = review.run()
     guard answer, token == generation, !busy else { return }

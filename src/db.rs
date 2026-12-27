@@ -1,3 +1,10 @@
+mod mcp_write;
+pub(crate) use mcp_write::{RowChange, WriteError};
+
+pub(crate) fn ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 use crate::{
     policy,
     profiler::{self, Probe, Report},
@@ -22,6 +29,70 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// 桌面授权按权限递增排序。Read 的指定库写入范围另行比较。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum McpScope {
+    Off,
+    Schema,
+    Sample,
+    Read,
+    WriteAll,
+}
+
+impl McpScope {
+    pub(crate) fn legacy(enabled: bool) -> Self {
+        if enabled { Self::Read } else { Self::Off }
+    }
+}
+
+/// 全连接写入单独持久化。旧后台忽略新字段时只获得读取能力，空库列表永远不代表全库。
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct McpGrant {
+    mcp: bool,
+    #[serde(rename = "mcpScope", skip_serializing_if = "Option::is_none")]
+    restricted: Option<McpScope>,
+    #[serde(rename = "mcpWriteAll", skip_serializing_if = "std::ops::Not::not")]
+    write_all: bool,
+    #[serde(rename = "mcpWriteDatabases", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) write_databases: Vec<String>,
+}
+
+impl McpGrant {
+    pub(crate) fn scope(&self) -> McpScope {
+        match (self.restricted, self.write_all) {
+            (None, true) if self.mcp && self.write_databases.is_empty() => McpScope::WriteAll,
+            (Some(McpScope::WriteAll), _) | (_, true) => McpScope::Off,
+            (Some(scope), false) => scope,
+            (None, false) => McpScope::legacy(self.mcp),
+        }
+    }
+
+    /// MCP 读取工具只关心读取级别，写入始终走独立的逐行授权检查。
+    pub(crate) fn read_scope(&self) -> McpScope {
+        match self.scope() {
+            McpScope::WriteAll => McpScope::Read,
+            scope => scope,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.scope() != McpScope::Off
+    }
+}
+
+impl From<McpScope> for McpGrant {
+    fn from(scope: McpScope) -> Self {
+        Self {
+            mcp: matches!(scope, McpScope::Read | McpScope::WriteAll),
+            restricted: matches!(scope, McpScope::Schema | McpScope::Sample).then_some(scope),
+            write_all: scope == McpScope::WriteAll,
+            write_databases: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,7 +122,8 @@ pub struct Profile {
     pub mode: String,
     pub environment: String,
     pub readonly: bool,
-    pub mcp: bool,
+    #[serde(flatten)]
+    pub(crate) mcp: McpGrant,
     pub remember: bool,
 }
 impl Default for Profile {
@@ -74,12 +146,32 @@ impl Default for Profile {
             mode: "Auto".into(),
             environment: "Development".into(),
             readonly: false,
-            mcp: false,
+            mcp: McpGrant::default(),
             remember: false,
         }
     }
 }
 impl Profile {
+    /// The built-in demo uses an in-memory SQLite database without a file path.
+    pub(crate) fn is_sqlite(&self) -> bool {
+        self.id == "demo" || !self.sqlite.is_empty()
+    }
+
+    pub(crate) fn allows_mcp_writes(&self) -> bool {
+        !self.readonly && self.id != "demo"
+    }
+
+    /// 连接级写入包含以后可写的库。SQLite 始终限定为 main。
+    pub(crate) fn mcp_writable(&self, database: &str) -> bool {
+        self.allows_mcp_writes()
+            && (self.sqlite.is_empty() || database == "main")
+            && match self.mcp.scope() {
+                McpScope::WriteAll => true,
+                McpScope::Read => self.mcp.write_databases.iter().any(|db| db == database),
+                _ => false,
+            }
+    }
+
     // ':' is excluded from persistent connection and folder identifiers.
     pub(crate) fn is_live(&self) -> bool {
         self.id.contains(':')
@@ -323,6 +415,10 @@ pub(crate) enum LinkUse {
     Report,
     /// MCP reads additionally require the restricted SQLite access mode.
     Mcp,
+    /// 只供服务生成的 SQLite 结构查询使用，允许读取生成列与索引列。
+    McpSchema,
+    /// Dedicated, unpooled connection for one parameterized row transaction.
+    McpWrite,
 }
 
 pub struct Job {
@@ -356,9 +452,8 @@ impl Job {
         }))
     }
     /// 旧凭据不再允许新建控制连接。换密时持有收藏锁，不能等待已在执行的网络取消。
-    pub(crate) fn cancel_with_expired_credentials(&self) {
+    pub(crate) fn expire_credentials(&self) {
         self.local_cancel_only.store(true, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -481,6 +576,7 @@ struct Batch<'a> {
     binary: Vec<BinaryMark>,
     sqlite_types: Vec<String>,
     size: usize,
+    clipped: bool,
     inline_limit: usize,
     first_row: Option<Instant>,
 }
@@ -493,6 +589,7 @@ impl<'a> Batch<'a> {
             binary: vec![],
             sqlite_types: vec![],
             size: 0,
+            clipped: false,
             inline_limit: usize::MAX,
             first_row: None,
         }
@@ -535,6 +632,10 @@ impl<'a> Batch<'a> {
         self.begin(names, set.affected_rows())?;
         for row in set {
             let row = row?;
+            if self.clipped {
+                ensure!(!self.job.cancel.load(Ordering::Acquire), "已停止");
+                continue;
+            }
             if let Some(stats) = report.as_mut() {
                 stats.first_row();
             }
@@ -635,6 +736,7 @@ impl<'a> Batch<'a> {
             std::mem::take(&mut self.binary),
             std::mem::take(&mut self.sqlite_types),
         )?;
+        self.clipped = store.full_mcp_page_cache();
         if first && store.total > 0 {
             self.job.published.notify_all();
         }
@@ -794,6 +896,10 @@ impl Link {
     fn protect_sqlite(conn: &mut Connection, usage: LinkUse) -> Result<()> {
         conn.authorizer(Some(move |a: AuthContext<'_>| match a.action {
             AuthAction::Pragma {
+                pragma_name: "table_list",
+                ..
+            } if usage == LinkUse::McpWrite => Authorization::Allow,
+            AuthAction::Pragma {
                 pragma_name: "table_info" | "index_list" | "foreign_key_list" | "index_info",
                 ..
             } => Authorization::Allow,
@@ -807,15 +913,14 @@ impl Link {
             } if usage == LinkUse::Report => Authorization::Allow,
             // Table-valued PRAGMAs can be referenced without parentheses.
             AuthAction::Read { table_name, .. }
-                if usage == LinkUse::Mcp
-                    && [
-                        "pragma_table_xinfo",
-                        "pragma_index_xinfo",
-                        "pragma_database_list",
-                        "pragma_compile_options",
-                    ]
-                    .iter()
-                    .any(|name| table_name.eq_ignore_ascii_case(name)) =>
+                if (usage == LinkUse::Mcp
+                    && ["pragma_table_xinfo", "pragma_index_xinfo"]
+                        .iter()
+                        .any(|name| table_name.eq_ignore_ascii_case(name)))
+                    || (matches!(usage, LinkUse::Mcp | LinkUse::McpSchema)
+                        && ["pragma_database_list", "pragma_compile_options"]
+                            .iter()
+                            .any(|name| table_name.eq_ignore_ascii_case(name))) =>
             {
                 Authorization::Deny
             }
@@ -828,7 +933,7 @@ impl Link {
     }
 
     pub(crate) fn open(p: &Profile, pass: String, usage: LinkUse) -> Result<Self> {
-        let mcp = usage == LinkUse::Mcp;
+        let mcp = matches!(usage, LinkUse::Mcp | LinkUse::McpSchema | LinkUse::McpWrite);
         if !p.sqlite.is_empty() {
             p.check()?;
             use rusqlite::OpenFlags;
@@ -1005,6 +1110,7 @@ impl Link {
     /// Diagnostics are allowed only for one checked, read-only SELECT on a
     /// persistent desktop connection. A diagnostic failure is not a SQL failure.
     pub fn execute(&mut self, sql: &str, readonly: bool, job: &Job, collect: bool) -> Result<()> {
+        ensure!(self.usage != LinkUse::McpWrite, "Row changes only");
         policy::check_sql_size(sql)?;
         let sqlite = matches!(self.backend, Backend::Sample(_));
         let sql = if self.usage == LinkUse::Report {
@@ -1151,6 +1257,9 @@ impl Link {
                         }
                         batch.sqlite_types.push(types);
                         batch.add(values)?;
+                        if batch.clipped {
+                            break;
+                        }
                     }
                     batch.flush()?;
                     drop(result);
@@ -1214,7 +1323,7 @@ mod binary_tests {
             Ok(())
         })?;
         assert_eq!(sent, 1);
-        job.cancel_with_expired_credentials();
+        job.expire_credentials();
         job.stop_with(|_, _, _| {
             sent += 1;
             Ok(())

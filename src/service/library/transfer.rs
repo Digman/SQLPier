@@ -166,7 +166,7 @@ impl Profiles {
             rows[i]["updateViewRevision"] = json!(saved.view_revision);
             rows[i]["updateRevision"] = json!(saved.revision);
             rows[i]["updateAccessRevision"] = json!(saved.access_revision);
-            rows[i]["updateMCP"] = json!(saved.mcp);
+            rows[i]["updateMCP"] = json!(saved.mcp.enabled());
             rows[i]["updateRemember"] = json!(saved.remember);
             rows[i]["updateReadonly"] = json!(saved.readonly);
             rows[i]["updateFields"] = json!(fields);
@@ -274,7 +274,7 @@ impl Profiles {
                     let saved = &self.items[position];
                     row["passwordState"] = json!(if saved.remember {
                         "saved"
-                    } else if saved.mcp {
+                    } else if saved.mcp.enabled() {
                         "shared"
                     } else if !self.locked(saved) {
                         "temporary"
@@ -675,7 +675,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let mut store = saved(root, 3)?;
-        store.items[1].mcp = true;
+        store.items[1].mcp = McpScope::Read.into();
         store.items[1].access_revision = 7;
         store.items[1].revision = 4;
         store.items[1].remember = true;
@@ -820,7 +820,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let mut store = saved(root, 4)?;
-        store.items[1].mcp = true;
+        store.items[1].mcp = McpScope::Read.into();
         store
             .volatile
             .insert(store.items[2].id.clone(), String::new());
@@ -926,7 +926,11 @@ mod tests {
         assert_eq!(result["synced"], 2);
         assert_eq!(result["remembered"], 3);
         assert_eq!(result["folders"], 1);
-        assert!(store.items[1..].iter().all(|p| p.remember && !p.mcp));
+        assert!(
+            store.items[1..]
+                .iter()
+                .all(|p| p.remember && !p.mcp.enabled())
+        );
         assert!(store.items[1].readonly && !store.items[3].readonly);
         assert!(Profiles::load(root)?.items == store.items);
         Ok(())

@@ -1,5 +1,5 @@
 """Isolated SQLPier tests. No existing connections, user data or server mounts."""
-import base64, concurrent.futures, contextlib, http.client, json, os, pathlib, secrets, socket
+import base64, concurrent.futures, contextlib, json, os, pathlib, secrets, socket
 import subprocess, sys, tempfile, time
 
 BIN = str(pathlib.Path(os.environ.get("SQLPIER_BIN", "target/release/sqlpier")).resolve())
@@ -106,10 +106,9 @@ def smoke():
             assert mcp(tool, connection="demo", sql=f"SHOW CREATE {kind} `main`.`test`")["isError"]
     assert json.loads(mcp("run_query",connection="demo",sql="SELECT * FROM orders")["content"][0]["text"])["truncated"]
     extended(responses[1]["tools"])
-    http_check()
     rpc("permission", id="demo", enabled=False)
     assert mcp("list_tables",connection="demo")["isError"]
-    print("MCP / stdio, HTTP, grant, revoke, 17 tools, masking boundary and row cap checked")
+    print("MCP / stdio, grant, revoke, 19 tools, masking boundary and pagination checked")
     started_job=rpc("start", id="demo",session="sets",confirmed=True,sql="SELECT NULL,'';SELECT '甲;乙';")
     testjob=started_job["job"]
     first=page(testjob)
@@ -307,7 +306,7 @@ def synchronous_shutdown():
 
 
 def extended(tools):
-    assert len(tools)==17
+    assert len(tools)==19
     def own(bridge,name,**args):
         r=frame("tools/call",name=name,arguments=dict(connection="demo",**args))
         return rpc("mcp",bridge=bridge,request=r)["result"]
@@ -664,60 +663,6 @@ def local_file():
     print("Local SQLite file / no writes, delete while open, stale lease, BLOB round trip, invalid access and TLS/SSH combinations OK")
 
 
-def http_check(offline=False):
-    secret=secrets.token_urlsafe(36)
-    with socket.socket() as tmp:
-        tmp.bind(("127.0.0.1",0))
-        port=tmp.getsockname()[1]
-    with subprocess.Popen([BIN,"http",str(port)],env=dict(ENV,SQLPIER_HTTP_TOKEN=secret)) as server:
-        try:
-            for _ in range(50):
-                try:
-                    with socket.create_connection(("127.0.0.1",port),timeout=1):break
-                except OSError:time.sleep(0.02)
-            def post(frame,expected=200,sid=None,auth=True,origin=False):
-                headers={"Content-Type":"application/json"}
-                if auth:headers["Authorization"]="Bearer "+secret
-                if sid:headers["Mcp-Session-Id"]=sid
-                if origin:headers["Origin"]="https://example.org"
-                c=http.client.HTTPConnection("127.0.0.1",port,timeout=4)
-                try:
-                    c.request("POST","/mcp",json.dumps(frame),headers)
-                    response=c.getresponse()
-                    assert response.status==expected,(response.status,expected)
-                    raw=response.read()
-                    if offline:
-                        assert not response.getheader("Mcp-Session-Id")
-                        assert json.loads(raw)["error"]["code"] == -32603
-                        return None, {}
-                    return response.getheader("Mcp-Session-Id"),json.loads(raw)["result"] if raw else {}
-                finally:c.close()
-            initialize=frame("initialize",protocolVersion="2025-11-25")
-            if offline:
-                post(initialize)
-                assert json.loads(run(BIN,"status")) == {"running":False}
-                return
-            post(initialize,401,auth=False)
-            post(initialize,403,origin=True)
-            post(frame("tools/list"),400)
-            post(frame("tools/list"),404,sid=secrets.token_hex(16))
-            a=post(initialize)[0]
-            b=post(initialize)[0]
-            assert a and b and a!=b
-            post({"jsonrpc":"2.0","method":"notifications/initialized"},202,sid=a)
-            assert len(post(frame("tools/list"),sid=a)[1]["tools"])==17
-            def call(sid,name,**args):
-                return post(frame("tools/call",name=name,arguments=dict(connection="demo",**args)),sid=sid)[1]
-            task=json.loads(call(a,"start_query",sql="SELECT 33")["content"][0]["text"])["task"]
-            assert call(b,"get_query",task=task)["isError"]
-            assert call(b,"cancel_query",task=task)["isError"]
-            assert not call(a,"get_query",task=task)["isError"]
-            print("MCP HTTP sessions, 400/401/403/404, 202 notification and cross-client rejection OK")
-        finally:
-            server.terminate()
-            server.wait(6)
-
-
 def local_docker():
     # Pin all calls, including cleanup, to the same local socket. A remote
     # daemon's loopback port would address an unrelated service on this Mac.
@@ -973,7 +918,6 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(dir="/tmp",prefix="pier-") as temp:
         ENV["SQLPIER_HOME"]=temp
         check_input_limits()
-        http_check(offline=True)
         server=subprocess.Popen([BIN, "serve"],env=dict(ENV,RUST_BACKTRACE="1"))
         for _ in range(100):
             if pathlib.Path(temp,"pier.sock").exists():break

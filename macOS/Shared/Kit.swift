@@ -11,6 +11,11 @@ extension Dictionary where Key == String, Value == Any {
     guard let n = self[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
     return n.boolValue
   }
+  func strictInt(_ key: String) -> Int? {
+    guard let n = self[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(n) else { return nil }
+    return n as? Int
+  }
   func num(_ k: String) -> Int { self[k] as? Int ?? 0 }
   var rows: Cells { self["rows"] as? Cells ?? [] }
   var columns: [String] { self["columns"] as? [String] ?? [] }

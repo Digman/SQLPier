@@ -1,12 +1,12 @@
 [package]
 name = "sqlpier"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 
 [package.metadata.sqlpier]
-build = 27
+build = 28
 
 [dependencies]
 anyhow = "1"
@@ -19,5 +19,4 @@ rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 tempfile = "3"
-tiny_http = "0.12"
 base64 = "0.22"

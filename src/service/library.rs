@@ -211,6 +211,7 @@ impl Storage {
             items: items.to_owned(),
             layout: self.layout.clone(),
         })?;
+        ensure!(data.len() <= MAX_BYTES * 2, "Connection state too large");
         stage(root, &data)?.persist(root.join(STATE))?;
         self.changed(root);
         Ok(())
@@ -323,7 +324,7 @@ impl Profiles {
                 let visible_changed = shown != *previous;
                 p.revision = previous.revision;
                 p.remember = previous.remember;
-                p.mcp = previous.mcp;
+                p.mcp.clone_from(&previous.mcp);
                 p.access_revision = previous.access_revision;
                 p.view_revision = previous.view_revision;
                 if p != shown {
@@ -334,7 +335,7 @@ impl Profiles {
                     }
                     p.remember = false;
                     p.revision = p.revision.checked_add(1).context("Revision overflow")?;
-                    set_access(&mut p, false)?;
+                    set_access(&mut p, McpScope::Off)?;
                     retired.push(previous.clone());
                 }
                 if visible_changed {

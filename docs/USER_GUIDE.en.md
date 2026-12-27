@@ -15,9 +15,9 @@ SELECT region, COUNT(*) AS n, ROUND(SUM(amount), 2) AS revenue
 FROM orders GROUP BY region ORDER BY revenue DESC;
 ```
 
-- Choose Connect to edit a MySQL or MariaDB profile or select an existing SQLite file. **Test** checks connectivity without saving. **Save** stores settings locally without testing or opening a connection. **Connect** opens the connection without saving changes. Use the arrow next to it to save and connect together. New connections allow reads and writes. Select Read only to restrict them. Choosing Production selects Read only by default. You may clear it. MCP always stays read-only. New profiles start with TLS off. A remote direct connection without encryption shows an inline notice in the connection form. Use direct TLS with certificate verification or an SSH alias with a trusted host and an SSH agent. Combined TLS over SSH is unavailable. Without Keychain, unlock the connection again after a service restart.
+- Choose Connect to edit a MySQL or MariaDB profile or select an existing SQLite file. **Test** checks connectivity without saving. **Save** stores settings locally without testing or opening a connection. **Connect** opens the connection without saving changes. Use the arrow next to it to save and connect together. New connections allow reads and writes. Select Read only to restrict them. Choosing Production selects Read only by default. You may clear it. New connections are private until you grant MCP access separately. New profiles start with TLS off. A remote direct connection without encryption shows an inline notice in the connection form. Use direct TLS with certificate verification or an SSH alias with a trusted host and an SSH agent. Combined TLS over SSH is unavailable. Without Keychain, unlock the connection again after a service restart.
 - **Refresh only the current view:** click inside Table Data, Table Structure, DDL or Info, then press ⌘R or click the circular arrow in that area. Table Data keeps the current page, filters and sort order. The current transaction still determines which changes are visible. Ordinary query results never rerun SQL on ⌘R. Resolve pending edits and uncertain outcomes first. Change or clear **Refresh Current View** in **Settings → Keyboard Shortcuts**. The main toolbar refresh button, ⌥⌘R and F5 refresh the object tree.
-- In the SQL editor on a writable connection, ⌘R and ⇧⌘R execute SQL directly, including writes and batches. The grid lets you inspect a row's SQL before saving. Batch edits and deletions show the target, expected count and statement for review. Read-only connections and MCP keep their access limits.
+- In the SQL editor on a writable connection, ⌘R and ⇧⌘R execute SQL directly, including writes and batches. The grid lets you inspect a row's SQL before saving. Batch edits and deletions show the target, expected count and statement for review. Read-only connections cannot edit data.
 - Double-click a group to expand or collapse it. Double-click a table or view to browse its rows. Table tools show structure, keys, references, triggers and DDL. In the editor, use ⌘R for the selection or current statement and ⇧⌘R for the script. Use ⌥⌘R to refresh the tree. Command Return, F9 and F5 still work. Switch databases via the selector to open a separate tab.
 - Double-click a query result to see text, images, hex or formatted JSON. Use ⌘F to find, ⌘O to open a file and ⌘S to save the value as bytes in the field viewer. The result filter searches all cached pages in the current result set. Sorting applies to the displayed page. Scripts may partially succeed. Check the outcome of a failed or cancelled request before trying again.
 - In the field viewer, choose **… → Unicode Decode** to preview `\u6210\u529f` as “成功” in text or JSON. This view is read-only. **Copy** copies the preview; **Copy Original Value** copies the database value. Switch back to Text or JSON to resume your draft.
@@ -102,6 +102,8 @@ Select a table and press ⌥⌘I for columns, indexes, references, triggers and 
 In Settings → Shortcuts, choose a command and record the new shortcut. Escape cancels. Customize a command to replace its legacy function key as well. Reset individual commands or all shortcuts. Hover over a command or button to see its current binding and any active alternatives. Reassigning a command refreshes the hints immediately. Completion defaults to ⌘J even when automatic suggestions are off. The input source may reserve ⌃Space.
 
 ### Results and Table Data
+
+Open **Settings → Results → Table row counts**. For automatically loaded data, **Smart** shows the available count or an estimate first and runs `COUNT(*)` in the background on MySQL and MariaDB base tables with less than 5 MiB of data. **Always count exactly** includes larger tables and SQLite base tables. In manual mode, click the count to start or cancel. Use manual counts for views, filters and open transactions. Automatic counts use a separate read-only connection. A manual count during a transaction uses that tab’s session and can see its uncommitted changes.
 
 Turn on **Show IP location on hover** in **Settings → Results** (off by default). If no valid local copy is available, confirm the download of the ip2region IPv4 and IPv6 files from GitHub (about 46.2 MiB). You can cancel or turn the switch on again to retry. Turning it off keeps the files for offline reuse.
 
@@ -212,11 +214,76 @@ When there are no unsaved changes or transaction risks, you can close queries, t
 
 Wait for running queries, writes, imports and exports to finish or stop them safely first. Return to the relevant tool to resolve a paused import or a result that needs separate verification.
 
-Open SQLPier → Settings (⌘,) → MCP service → Connection access. Search by name, account, address or environment. Check individual connections or select all visible rows. Enable or disable the selection and review the targets before confirming. The app verifies saved changes. Grants survive closing the window and restarting the app or service. Temporary passwords need unlocking after the service restarts. Changing the account or host clears the grant. Use a dedicated read-only account. The account's grants define what clients may read. Column masking is a convenience and cannot protect aliases, derived values or sensitive records. Copy the stdio configuration into your MCP client. No login item is registered. To run independently, start `sqlpier serve` in a terminal before opening the app. A service labeled **External service** is managed by its original app instance or command line.
+### Migrate from HTTP to stdio
 
-Choose **Client access → Copy Example Prompt** to get started. Ask your assistant to identify the shared connection and database, search for tables or columns, and inspect indexes and foreign keys. Select only the columns you need for a sample. The default sample size is five rows. Use `nextOffset` for larger catalogs. See [all 17 MCP tools and their results](PROTOCOL.md#mcp-clients).
+**Breaking change** — The `sqlpier http [port]` command has been removed. Existing stdio configurations still work. Older bridges retain read access on the new service. Reconnect with the current bundled helper to use authorized writes. If an older listener is running, verify outstanding writes and jobs before stopping it where it was started. Updating the app does not stop existing processes.
 
-Client access can copy a complete configuration, a single service entry or a command. Run the connection check to verify the bundled MCP helper, protocol, tools and paginated list of shared connections. It reports availability and locked counts without executing user SQL or changing grants.
+1. Open SQLPier or run `sqlpier serve` for a standalone service. Both use the same private Unix socket for your account.
+2. Copy the configuration from **Settings → MCP service → Client access**. Replace the previous URL and authorization header with the absolute helper path and arguments. Leave out database passwords and old tokens.
+3. Reconnect this client and refresh its tools. Use `list_connections` to check access. Give each client its own stdio process. Tasks cannot move between processes.
+
+For an app in Applications, the server entry looks like this. Use the path in Settings if the app is elsewhere.
+
+```json
+{"command":"/Applications/SQLPier.app/Contents/Helpers/sqlpier","args":["mcp"]}
+```
+
+### Check access after an upgrade
+
+**Test MCP Connection** starts a fresh bundled helper and checks negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
+
+| Status | Action |
+| --- | --- |
+| Service offline | Open SQLPier or run `sqlpier serve` manually, then refresh. |
+| External service lacks features | Save work and finish transactions. Restart the service with the updated helper where it was started. The app can restart only its own service. |
+| Protocol mismatch | Check the configured helper path and running service. Update the incompatible component and reconnect. |
+| Tools changed | Refresh the client’s tools with `tools/list`. Reconnect if the client cannot refresh them. |
+| No shared connections or locked credentials | Share a connection in **Connection access**, or open it in SQLPier and enter its password. |
+| Service restarted or write outcome unknown | Old tasks expire on restart. Read back the affected data and verify any outstanding writes. Never replay SQL automatically. |
+
+### Work with AI from the desktop
+
+- Right-click in the editor or choose **Query → Copy Context for AI…**. A selection takes priority over the statement at the caret. The preview replaces string and numeric literals, removes comments and includes matching schemas already in the cache. Copying does not query the database.
+- Use the structure menu for loaded schema details or the profiler menu for the last completed query. In the preview, select masked SQL, dialect and version, columns, indexes, foreign keys, metrics, plan or error summary. Only available options appear. Editing the statement so it no longer matches the execution removes its execution details from the editor preview.
+- **Database names** is off by default. It controls separate database fields, including foreign key targets. SQL and plan identifiers can still contain sensitive names. Error summaries use recognized MySQL or MariaDB error numbers and SQLite error categories. The preview excludes raw errors, result rows, raw DDL, credentials and history. **Copy** takes only the preview text. SQLPier never sends it to an assistant automatically.
+- Copy the reply and choose **Query → Import SQL Draft from Clipboard…**. Preview plain SQL or select one complete SQL block from Markdown. Confirming opens an unsaved tab on the current connection. Comments, hints and line endings are preserved. The previous tab stays intact. Review the database and SQL before running the draft.
+
+### Grant and use MCP access
+
+Open **Settings → MCP service → Connection access**. New connections start private. Sharing defaults to read-only.
+
+For a one-off SQL rewrite, preview and copy AI context from the editor and leave MCP off. To work with live data, choose **Read-only queries** to count orders or inspect plans, **Schema only** to inspect relationships, or **Schema + sample** to check a few real status values. Choose **Read and write** when a client needs to change records.
+
+| Access | What clients can do |
+| --- | --- |
+| Schema only | Inspect tables, columns, comments, indexes, keys and DDL. No data rows or custom SQL. Comments and definitions can still contain sensitive information |
+| Schema + sample | Also read up to five real rows per call from named columns. No custom SQL. Recognized sensitive names are blocked, but other columns can contain private data |
+| Read-only queries | Run restricted reads, inspect plans, sample and page data across databases the account can read, including databases hidden in the sidebar |
+| Read and write | Insert a row or update or delete one by full primary key across all databases the account can write to, including future and hidden ones. SQLite is limited to `main` |
+| Read and write (selected) | Allow the same single-row changes only in the named databases |
+
+**Grant access by environment.** Open **All environments** and check one or more environments, such as **Development** and **Testing**. Narrow the list by access status or keyword. Choose **Select all shown**, select **Read-only queries** or **Read and write**, and review the changes. Changing any filter clears the connection selection. Choose **All environments** to reset the environment filter. Adding a connection or changing its environment never grants access automatically.
+
+**Grant writes across a connection.** Select one or more connections, choose **Read and write**, then click **Apply**. Review the accounts, destinations and environments and confirm once. No database list is needed. For one connection, you can also check **Write** on its row. Unchecking it keeps read-only queries. Read-only connections and the demo are skipped.
+
+**Limit writes to named databases.** Choose **Read and write (selected)**, then **Choose Databases…**.
+
+1. Existing named grants start checked. For a connection with full write access, selecting specific databases limits writes to those names. Untouched connections keep their access. The picker skips a connection if it cannot display a previously granted name.
+2. Search by connection or database name. A connection checkbox affects its listed matches. Select All affects the current results across connections. Changing the search keeps existing selections.
+3. Load missing databases for an individual connection or add an exact name. You can set grants while locked. Unlock the connection to load its list or use it. New database names are never added automatically to a named grant.
+4. Click **Review Changes…**, compare the old and new access by connection and confirm once. Clearing the last named database retains read-only queries. A stale revision rejects the entire batch.
+
+Upgrading preserves existing limits. If the service supports only named grants, update and restart that service to allow connection-wide writes. Use the updated desktop app to manage or revoke connection-wide grants. Older settings windows will prompt you to upgrade when such a grant exists, and their connection check may not recognize it. If the client reports a changed tool list, refresh the tools or reconnect.
+
+**Choosing writable databases only limits writes.** To limit reads, use an account that can read only the required databases. **After confirmation, every client with access to this MCP service can write to the authorized databases without further SQLPier prompts.** Triggers and cascades may affect other data. Share only with trusted clients and use least-privilege accounts. Turning off writing preserves reads. Disabling sharing revokes access. Neither action undoes committed changes. Verify uncertain outcomes against the database before taking further action. Never retry automatically.
+
+The app checks saved grants after each change. Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry or a command.
+
+Choose **Client access → Copy Example Prompt** and identify the shared connection and database.
+
+- **Find tables and columns.** The default search keeps the phrase intact. Ask the assistant to use `match="all"` with `search_schema` or `search_columns` for ranked searches. In a column search for `user points change`, all three words must match the same result, but may be spread across the table name, column name and column comment. Stronger name matches rank higher. Comment search applies to MySQL and MariaDB.
+- **Trace joins.** Use `get_table_context` for tables, indexes and foreign keys in both directions. Supply two tables in the same database with `include_path=true` for one shortest path along declared foreign keys. Intermediate tables are discovered automatically. Use every column pair in each composite key. An empty path means no declared route was visible to the account. Incomplete or oversized metadata returns an error.
+- **Continue reading.** For larger results, use `get_query`, the original `task` and `nextOffset`. A result with `sourceTruncated=true` only covers part of the query. Column masking cannot protect aliases, derived values or sensitive records. See [all 19 MCP tools and their results](PROTOCOL.md#mcp-clients).
 
 ```sh
 CLI="dist/SQLPier.app/Contents/Helpers/sqlpier"

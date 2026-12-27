@@ -103,6 +103,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     pager = label("", 11)
   var message = "", lastSQL = ""
   private(set) var reportSource: (job: String, database: String, sql: String)?
+  private(set) var queryIssue: AIContext.Issue?
   var refreshedRows: (text: String, partial: Bool)?
   var pageLoading = false { didSet { if oldValue != pageLoading && !running { updateTabIcon() } } }
   var closedSession = false { didSet { if closedSession { updateTabIcon() } } }
@@ -245,10 +246,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     preview.table.output = self
     preview.table.allowsMultipleSelection = true
     preview.table.allowsColumnReordering = false
-    preview.table.style = .plain
-    preview.table.rowSizeStyle = .custom
-    preview.table.usesAutomaticRowHeights = false
-    preview.table.intercellSpacing = NSSize(width: 1, height: 1)
+    preview.table.configureResultGrid()
     preview.table.target = self
     preview.table.doubleAction = #selector(inspectPreviewClicked)
     preview.boxView.backgroundColor = Design.canvas
@@ -258,10 +256,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     grid.dataSource = self
     grid.backgroundColor = Design.canvas
     grid.gridColor = Design.rule
-    grid.intercellSpacing = NSSize(width: 1, height: 1)
-    grid.style = .plain
-    grid.rowSizeStyle = .custom
-    grid.usesAutomaticRowHeights = false
+    grid.configureResultGrid()
     grid.headerView = GridHeader(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
     gridBox.backgroundColor = Design.canvas
     gridBox.drawsBackground = true
@@ -725,6 +720,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         }
         self.job = j
         self.reportSource = (j, request.str("database"), sql)
+        self.queryIssue = nil
         self.submissionRefused = false
         self.refreshedRows = nil
         self.closeRisk.accepted(job: j, sql: sql, confirmed: mayChange)
@@ -977,6 +973,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     filter.setAccessibilityLabel(filter.placeholderString)
     typedPage = reliable
     let err = r.str("error")
+    queryIssue = ended && failed && disconnect == nil && rowChange == nil && !stopRequested
+      ? AIContext.Issue(err, lite: profile.lite) : nil
     tableResult = queryWasTable && !failed && !running && !tableName.isEmpty && set == 0
     if reuse {
       updateResultNavigation()

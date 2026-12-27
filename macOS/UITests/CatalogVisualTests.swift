@@ -27,6 +27,7 @@
       }
       w.nativeBar.displayMode = previousMode
       checkCatalogOrdering(w)
+      checkSmartCount()
       checkFieldIcons(w, folder)
       if backgroundTests {
         print("QA: background window. Native double-click tracking requires a foreground test.")
@@ -373,6 +374,119 @@
       precondition(ws.hint.stringValue.hasPrefix("0 " + L("ui.objects")))
       ws.useCatalogMode("Manual")
       ws.catalogSender = nil
+    }
+
+    private func checkSmartCount() {
+      let window = MainWindow()
+      let profile: Object = ["id": "count-fixture", "revision": 1, "mode": "Auto", "database": "shop"]
+      let ws = Workspace(profile, owner: window, restore: true)
+      ws.database = "shop"
+      var calls = [String]()
+      var pending: ((Result<Any, Error>) -> Void)?
+      var bytes = "1024"
+      ws.catalogSender = { request, reply in
+        switch request.str("op") {
+        case "start":
+          calls.append(request.str("sql"))
+          reply(.success(["job": "count"]))
+        case "page":
+          if calls.last?.contains("DATA_LENGTH") == true {
+            reply(.success(["rows": [["304964", bytes]], "pages": 1, "count": 1, "done": true]))
+          } else {
+            pending = reply
+          }
+        case "release", "cancel": reply(.success(true))
+        default: preconditionFailure()
+        }
+      }
+      let original = Preferences.countMode
+      defer { Preferences.countMode = original }
+      Preferences.countMode = .smart
+      ws.newTab()
+      window.active = ws
+      let tab = ws.current!
+      let shape = TableShape(database: "shop", table: "orders", lite: false, view: false)
+      tab.bindTable(shape)
+      tab.mode = "classic.table_data"
+      let node = ws.browserNode!
+      let page = TablePreview(
+        request: .init(shape: shape, revision: 1, refresh: ws.refreshID, offset: 0, limit: 100),
+        columns: ["id"], rows: Array(repeating: ["1"], count: 100), more: true)
+      func load() {
+        ws.counts.resetPage(node)
+        tab.tableSnapshot = page
+        ws.counts.observe(page)
+        precondition(ws.counts.measurement(node)?.count == .minimum(101))
+      }
+      func finish(_ total: Int = 308001) {
+        let deliver = pending!
+        pending = nil
+        deliver(.success(["rows": [[String(total)]], "pages": 1, "count": 1, "done": true]))
+      }
+      func settle() { RunLoop.current.run(until: Date().addingTimeInterval(0.42)) }
+      load()
+      precondition(calls.isEmpty)
+      settle()
+      precondition(calls.count == 2 && calls.last == TableCount.query(shape, exact: true))
+      precondition(ws.counts.counting(node) && ws.counts.summary(node) == TableCount.estimate(304964).title)
+      finish()
+      precondition(ws.counts.measurement(node)?.count == .exact(308001))
+      bytes = "5242880"
+      load()
+      settle()
+      precondition(calls.count == 3 && ws.counts.measurement(node)?.count == .estimate(304964))
+      Preferences.countMode = .exact
+      load()
+      settle()
+      precondition(calls.count == 4 && ws.counts.counting(node))
+      ws.counts.cancel()
+      finish()
+      precondition(ws.counts.measurement(node)?.count == .minimum(101))
+      load()
+      tab.tableSnapshot = nil
+      settle()
+      precondition(calls.count == 4)
+      Preferences.countMode = .manual
+      load()
+      settle()
+      precondition(calls.count == 4)
+      ws.counts.exact(browser: true)
+      finish()
+      precondition(calls.count == 5 && ws.counts.measurement(node)?.count == .exact(308001))
+      Preferences.countMode = .exact
+      load()
+      settle()
+      precondition(ws.counts.counting(node))
+      let empty = TablePreview(
+        request: .init(shape: shape, revision: 1, refresh: ws.refreshID, offset: 100, limit: 100),
+        columns: ["id"], rows: [], more: false)
+      tab.tableSnapshot = empty
+      ws.counts.observe(empty)
+      finish()
+      precondition(calls.count == 6 && !ws.counts.counting(node) && ws.counts.measurement(node) == nil)
+      Preferences.countMode = .manual
+      let last = TablePreview(request: empty.request, columns: ["id"], rows: [["101"]], more: false)
+      for current in [empty, last] {
+        load()
+        ws.counts.exact(browser: true)
+        precondition(ws.counts.counting(node))
+        tab.tableSnapshot = current
+        ws.counts.observe(current)
+        finish()
+        precondition(!ws.counts.counting(node))
+        precondition(ws.counts.measurement(node)?.count == TableCount.observed(current))
+      }
+      let middle = TablePreview(request: empty.request, columns: page.columns, rows: page.rows, more: true)
+      for total in [150, 250] {
+        load()
+        ws.counts.exact(browser: true)
+        tab.tableSnapshot = middle
+        ws.counts.observe(middle)
+        finish(total)
+        let expected: TableCount = total < 201 ? .minimum(201) : .exact(250)
+        precondition(ws.counts.measurement(node)?.count == expected)
+      }
+      print("QA: smart, large, always, cancel, late count after paging and manual row counts OK")
     }
 
     func checkCatalogOrdering(_ window: MainWindow) {

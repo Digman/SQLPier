@@ -97,6 +97,9 @@ class Handler(socketserver.BaseRequestHandler):
             if request == b"\x01":
                 return
             assert seq == 0
+            if server.prepared and request[0] in (0x16, 0x17, 0x19):
+                server.prepared(stream, request, readonly)
+                continue
             if request[0] == 0x16:
                 assert readonly and request[1:] == EXACT
                 prepared = True
@@ -204,6 +207,7 @@ class CatalogPeer(socketserver.ThreadingTCPServer):
         self.host = b"local"
         self.logins = 0
         self.metadata: Optional[Callable] = None
+        self.prepared: Optional[Callable] = None
         self.default_database: list[bool] = []
         self.other_database: set[socket.socket] = set()
         self.roundtrip = 0.0

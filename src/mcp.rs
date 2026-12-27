@@ -4,20 +4,47 @@ use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
-use tiny_http::{Header, Method, Response, Server};
 use uuid::Uuid;
 
+mod compat;
+mod context;
 mod dispatch;
 mod metadata;
+mod prompts;
 mod tools;
-use tools::{Problem, TOOLS};
+pub(crate) use compat::{capabilities, helper_info, route};
+use tools::TOOLS;
+pub(crate) use tools::{Problem, valid_name};
+
+const REQUEST_BYTES: u64 = 8 << 20;
+const QUERY_ROWS: usize = 50_000;
+
+fn sensitive(name: &str) -> bool {
+    let lower = name.to_lowercase().replace(['_', '-', ' '], "");
+    [
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "apikey",
+        "privatekey",
+        "credential",
+        "cookie",
+        "accesskey",
+        "密码",
+        "密钥",
+        "令牌",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+}
 
 fn mask(result: &mut Value) {
     // Redaction is advisory. Database grants define access even for aliased columns.
@@ -26,22 +53,7 @@ fn mask(result: &mut Value) {
         .into_iter()
         .flatten()
         .enumerate()
-        .filter_map(|(i, c)| {
-            let lower = c.as_str()?.to_lowercase();
-            [
-                "password",
-                "passwd",
-                "token",
-                "secret",
-                "api_key",
-                "private_key",
-                "credential",
-                "cookie",
-            ]
-            .iter()
-            .any(|x| lower.contains(x))
-            .then_some(i)
-        })
+        .filter_map(|(i, c)| sensitive(c.as_str()?).then_some(i))
         .collect();
     if !sensitive.is_empty() {
         result["redactedColumns"] = json!(
@@ -59,9 +71,13 @@ fn mask(result: &mut Value) {
         }
     }
 }
-/// The bridge identity is assigned by the transport. Only registered read
+fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+/// The bridge identity is assigned by the transport. Only registered
 /// tools may run. Client-supplied IDs cannot address the local management RPC.
-pub fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
+fn respond(s: &Arc<State>, r: &Value, client: Uuid, writes: bool) -> Value {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}});
@@ -71,33 +87,47 @@ pub fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     }
     let result = match r["method"].as_str().unwrap() {
         "initialize" => {
-            let version = r["params"]["protocolVersion"]
-                .as_str()
-                .filter(|v| {
-                    matches!(
-                        *v,
-                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                    )
-                })
-                .unwrap_or("2025-11-25");
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"instructions":tools::INSTRUCTIONS,"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")}})
+            let version = compat::negotiate(r["params"]["protocolVersion"].as_str());
+            json!({"protocolVersion":version,"capabilities":{"tools":{},"prompts":{}},
+                "instructions":tools::instructions(writes),"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
+                "_meta":{(compat::META):capabilities(writes)}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":TOOLS.iter().map(|t|t.schema()).collect::<Vec<_>>()}),
+        "tools/list" => {
+            json!({"tools":tools::catalog(writes).schemas,"_meta":{(compat::META):capabilities(writes)}})
+        }
+        "prompts/list" => prompts::list(),
+        "prompts/get" => match prompts::get(&r["params"]) {
+            Some(prompt) => prompt,
+            None => {
+                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Unknown prompt or unexpected arguments."}});
+            }
+        },
         "tools/call" => {
             let Some(spec) = TOOLS.iter().find(|t| r["params"]["name"] == t.name) else {
                 return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Unknown tool. Use tools/list to discover available tools."}});
             };
             let empty = json!({});
             let a = r["params"].get("arguments").unwrap_or(&empty);
-            let res = dispatch::call(s, spec, a, client);
+            if spec.name == "write_row" && !valid_id(id) {
+                return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"A request ID is required."}});
+            }
+            let res = dispatch::call(s, spec, a, client, writes);
             let profile = a["connection"]
                 .as_str()
                 .filter(|x| *x == "demo" || Uuid::parse_str(x).is_ok())
                 .unwrap_or("mcp");
             s.log(profile, spec.name, res.is_ok());
             let failed = res.is_err();
-            let data = res.unwrap_or_else(|problem| problem.details());
+            let mut data = res.unwrap_or_else(|problem| problem.details());
+            if !failed
+                && a["compact"] == true
+                && let Some(fields) = data.as_object_mut()
+            {
+                for key in ["error", "sets", "page", "pages", "affected", "total", "ms"] {
+                    fields.remove(key);
+                }
+            }
             json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":failed})
         }
         _ => {
@@ -106,124 +136,32 @@ pub fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     };
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
-fn forward(buf: &[u8], client: Uuid) -> Value {
-    let Ok(r) = serde_json::from_slice::<Value>(buf) else {
-        return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
-    };
-    match request(json!({"op":"mcp","request":r,"bridge":client.to_string()})) {
-        Ok(mut v) if v["ok"] == true => v["data"].take(),
-        _ if r.get("id").is_none() && r.get("method").is_some() => Value::Null,
-        _ => json!({"jsonrpc":"2.0","id":r["id"],"error":{"code":-32603,
-            "message":"SQLPier service unavailable. Open SQLPier or start sqlpier serve."}}),
-    }
-}
 pub fn stdio() -> Result<()> {
-    let client = Uuid::new_v4();
+    let mut bridge = compat::Bridge::new();
     let mut input = io::stdin().lock();
     loop {
         let mut line = vec![];
-        if input.by_ref().take(1 << 20).read_until(b'\n', &mut line)? == 0 {
+        if input
+            .by_ref()
+            .take(REQUEST_BYTES + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
             break;
         }
-        ensure!(line.len() < 1 << 20, "MCP frame too large");
-        let res = forward(&line, client);
+        let res = if line.len() as u64 > REQUEST_BYTES {
+            if line.last() != Some(&b'\n') {
+                input.skip_until(b'\n')?;
+            }
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"MCP request exceeds 8 MiB."}})
+        } else {
+            bridge.forward(&line)
+        };
         if !res.is_null() {
             let mut out = io::stdout().lock();
             writeln!(out, "{res}")?;
             out.flush()?
         }
-    }
-    Ok(())
-}
-pub fn http(port: u16) -> Result<()> {
-    let mut sessions: HashMap<Uuid, (Uuid, Instant)> = HashMap::new();
-    let secret = std::env::var("SQLPIER_HTTP_TOKEN")?;
-    ensure!(
-        secret.len() >= 32 && secret.bytes().all(|b| b.is_ascii_graphic()),
-        "Set SQLPIER_HTTP_TOKEN to a random secret, at least 32 bytes"
-    );
-    let auth = format!("Bearer {secret}");
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| anyhow::anyhow!("{e}"))?;
-    for mut r in server.incoming_requests() {
-        let has = |key: &str, expected: &str| {
-            r.headers().iter().any(|h| {
-                h.field.as_str().as_str().eq_ignore_ascii_case(key) && h.value.as_str() == expected
-            })
-        };
-        let status = if r.headers().iter().any(|h| h.field.equiv("Origin"))
-            || !has("Host", &format!("127.0.0.1:{port}"))
-        {
-            403
-        } else if !has("Authorization", &auth) {
-            401
-        } else if r.url() != "/mcp" {
-            404
-        } else if r.method() != &Method::Post {
-            405
-        } else {
-            200
-        };
-        if status != 200 {
-            let _ = r.respond(Response::empty(status));
-            continue;
-        }
-        let mut body = vec![];
-        if r.as_reader().take(1 << 20).read_to_end(&mut body).is_err() || body.len() >= 1 << 20 {
-            let _ = r.respond(Response::empty(413));
-            continue;
-        }
-        let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-            let _ = r.respond(Response::empty(400));
-            continue;
-        };
-        let initialize = message["method"] == "initialize"
-            && message["jsonrpc"] == "2.0"
-            && !message["id"].is_null();
-        sessions.retain(|_, (_, seen)| seen.elapsed().as_secs() < 1800);
-        let sid_headers: Vec<_> = r
-            .headers()
-            .iter()
-            .filter(|h| h.field.equiv("Mcp-Session-Id"))
-            .collect();
-        let (session, client) = if initialize {
-            if !sid_headers.is_empty() {
-                let _ = r.respond(Response::empty(400));
-                continue;
-            }
-            if sessions.len() >= 64 {
-                let _ = r.respond(Response::empty(503));
-                continue;
-            }
-            (Uuid::new_v4(), Uuid::new_v4())
-        } else {
-            if sid_headers.len() != 1 || message["method"] == "initialize" {
-                let _ = r.respond(Response::empty(400));
-                continue;
-            }
-            let Some(id) = Uuid::parse_str(sid_headers[0].value.as_str()).ok() else {
-                let _ = r.respond(Response::empty(404));
-                continue;
-            };
-            let Some((client, seen)) = sessions.get_mut(&id) else {
-                let _ = r.respond(Response::empty(404));
-                continue;
-            };
-            *seen = Instant::now();
-            (id, *client)
-        };
-        let result = forward(&body, client);
-        if result.is_null() {
-            let _ = r.respond(Response::empty(202));
-            continue;
-        }
-        let mut reply = Response::from_string(result.to_string())
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
-        if initialize && result["result"]["serverInfo"].is_object() {
-            sessions.insert(session, (client, Instant::now()));
-            reply = reply
-                .with_header(Header::from_bytes("Mcp-Session-Id", session.to_string()).unwrap());
-        }
-        let _ = r.respond(reply);
     }
     Ok(())
 }
@@ -241,21 +179,58 @@ pub(crate) struct Ticket {
     returned: std::sync::OnceLock<u64>,
 }
 impl Ticket {
+    pub(crate) fn query(&self) -> bool {
+        matches!(self.action.as_str(), "run_query" | "start_query")
+    }
+
+    fn page(&self, page: metadata::Page) -> Result<Value, Problem> {
+        let mut data = self.job.store.lock().unwrap();
+        if self.job.cancel.load(Ordering::Acquire) {
+            return Err(Problem::Interrupted);
+        }
+        if data.error.is_some() {
+            return Err(self.failure.get().copied().unwrap_or(Problem::Failed));
+        }
+        if !data.finished {
+            return Ok(json!({"done":false}));
+        }
+        let (offset, limit) = page.range();
+        let mut rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
+        let cached = data.total;
+        let clipped = data.clipped;
+        drop(data);
+        let count = rows["rows"].as_array().ok_or(Problem::Failed)?.len();
+        let more = offset + count < cached;
+        page.describe(&mut rows, count, more);
+        rows["cachedRows"] = json!(cached);
+        rows["sourceTruncated"] = json!(clipped);
+        rows["truncated"] = json!(clipped || more);
+        if more {
+            rows["task"] = json!(self.id.to_string());
+        }
+        mask(&mut rows);
+        self.check_read()?;
+        Ok(rows)
+    }
+
+    // Revocation also cancels the job. Report the permission change first.
+    fn check_read(&self) -> Result<(), Problem> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(Problem::NotShared);
+        }
+        if self.job.cancel.load(Ordering::Acquire) {
+            return Err(Problem::Interrupted);
+        }
+        Ok(())
+    }
+
     /// 只能按登记的工具分类，不能靠 SQL 前缀或调用方提供的参数推断。
     fn fixed_read(&self) -> bool {
-        matches!(
-            self.action.as_str(),
-            "list_databases"
-                | "list_tables"
-                | "search_schema"
-                | "search_columns"
-                | "describe_table"
-                | "show_create_table"
-                | "list_indexes"
-                | "list_foreign_keys"
-                | "compare_schema"
-                | "sample_table"
-        )
+        tools::is_metadata(&self.action) || self.action == "sample_table"
+    }
+
+    pub(crate) fn detailed_schema(&self) -> bool {
+        tools::is_detailed_schema(&self.action)
     }
 
     pub(crate) fn fixed_client(&self) -> Option<Uuid> {
@@ -293,15 +268,29 @@ impl Activity {
         if items.len() >= 32 {
             let index = items
                 .iter()
-                .rposition(|t| Self::idle(t) && t.action != "start_query")
-                .or_else(|| items.iter().rposition(Self::idle))
+                .rposition(|t| Self::idle(t) && !t.query())
+                .or_else(|| {
+                    // Keep recently paged results ahead of abandoned cursors.
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| Self::idle(t))
+                        .min_by_key(|(_, t)| t.job.store.lock().unwrap().touched)
+                        .map(|(i, _)| i)
+                })
                 .ok_or_else(|| anyhow::anyhow!("Busy"))?;
             items.remove(index);
         }
+        let limit = match action {
+            "run_query" | "start_query" => QUERY_ROWS,
+            "sample_table" => tools::SAMPLE_MAX as usize,
+            _ if tools::is_detailed_schema(action) => tools::QUERY_PAGE_MAX as usize,
+            _ => 500,
+        };
         let t = Arc::new(Ticket {
             id: Uuid::new_v4(),
             client,
-            job: Job::new(id.to_owned(), String::new(), 500)?,
+            job: Job::new(id.to_owned(), String::new(), limit)?,
             action: action.into(),
             created: Instant::now(),
             revoked: false.into(),
@@ -311,7 +300,14 @@ impl Activity {
         items.push_front(t.clone());
         Ok(t)
     }
-    fn access(&self, client: Uuid, id: &str, token: Uuid, stop: bool) -> Result<Value, Problem> {
+    fn access(
+        &self,
+        client: Uuid,
+        id: &str,
+        token: Uuid,
+        stop: bool,
+        page: metadata::Page,
+    ) -> Result<Value, Problem> {
         let ticket = self
             .0
             .lock()
@@ -323,7 +319,7 @@ impl Activity {
                     && !t.revoked.load(Ordering::Acquire)
                     && t.client == client
                     && t.job.profile == id
-                    && t.action == "start_query"
+                    && t.query()
             })
             .cloned()
             .ok_or(Problem::Task)?;
@@ -334,22 +330,7 @@ impl Activity {
             }
             return Ok(json!({"stopRequested":true}));
         }
-        let mut data = ticket.job.store.lock().unwrap();
-        if ticket.job.cancel.load(Ordering::Acquire) {
-            return Err(Problem::Interrupted);
-        }
-        if data.error.is_some() {
-            return Err(ticket.failure.get().copied().unwrap_or(Problem::Failed));
-        }
-        if !data.finished {
-            return Ok(json!({"done":false}));
-        }
-        let mut rows = data.all().map_err(|_| Problem::Failed)?;
-        mask(&mut rows);
-        if ticket.revoked.load(Ordering::Acquire) {
-            return Err(Problem::NotShared);
-        }
-        Ok(rows)
+        ticket.page(page)
     }
     pub fn list(&self, owner: Option<(Uuid, &str)>) -> Value {
         let queue = self.0.lock().unwrap();
@@ -369,7 +350,7 @@ impl Activity {
                     "count": t.returned.get().copied().unwrap_or(data.total as u64),
                     "error": data.error.is_some()
                 });
-                if owner.is_some() && t.action == "start_query" {
+                if owner.is_some() && t.query() {
                     item["task"] = json!(t.id.to_string());
                 }
                 item
@@ -392,12 +373,16 @@ impl Activity {
             .map(|ticket| ticket.job.clone())
             .collect()
     }
-    /// 换临时密码不会改变授权版本。阻止旧凭据对应的固定读取继续发送或返回数据，
-    /// 不撤销共享、不删除已有后台查询，也不使用旧密码另开控制连接。
+    /// 换密后所有任务都不能用旧密码发起远程取消。仅本地停止固定读取和写入，
+    /// 保留已授权的自定义查询及其分页结果。
     pub(crate) fn credentials_changed(&self, id: &str) {
         for ticket in &self.0.lock().unwrap().items {
-            if ticket.job.profile == id && ticket.fixed_read() {
-                ticket.job.cancel_with_expired_credentials();
+            if ticket.job.profile != id {
+                continue;
+            }
+            ticket.job.expire_credentials();
+            if ticket.fixed_read() || ticket.action == "write_row" {
+                ticket.job.cancel.store(true, Ordering::Release);
             }
         }
     }
@@ -417,6 +402,7 @@ impl Activity {
             })
             .cloned()
             .collect();
+        self.reap();
         // Keep a strong reference during cancellation. Shutdown must include
         // driver cleanup, but the profile and activity locks must not wait for I/O.
         for ticket in targets {
@@ -432,8 +418,12 @@ impl Activity {
     }
     pub fn reap(&self) {
         self.0.lock().unwrap().items.retain(|t| {
-            (!t.revoked.load(Ordering::Acquire) && t.created.elapsed().as_secs() < 300)
-                || !Self::idle(t)
+            if Arc::strong_count(t) != 1 {
+                return true;
+            }
+            let data = t.job.store.lock().unwrap();
+            !data.finished
+                || (!t.revoked.load(Ordering::Acquire) && data.touched.elapsed().as_secs() < 300)
         });
     }
 }

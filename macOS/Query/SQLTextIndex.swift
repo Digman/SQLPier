@@ -24,7 +24,8 @@ enum SQLLex {
   @discardableResult
   static func scan(
     _ text: NSString, in range: NSRange, from initial: Mode = .code, lite: Bool,
-    backslashEscapes: Bool = true, visit: ((Kind, NSRange) -> Void)? = nil
+    backslashEscapes: Bool = true, lineCommentsToLF: Bool = false,
+    visit: ((Kind, NSRange) -> Void)? = nil
   ) -> Mode {
     var mode = initial
     var i = range.location
@@ -85,7 +86,13 @@ enum SQLLex {
         }
         visit?(.comment, NSRange(location: start, length: i - start))
       case .line:
-        while i < end && !isBreak(text.character(at: i)) { i += 1 }
+        // A visual line break need not terminate a database comment. Exports
+        // must hide everything through LF, including bare CR and Unicode breaks.
+        while i < end {
+          let c = text.character(at: i)
+          if lineCommentsToLF ? c == 10 : isBreak(c) { break }
+          i += 1
+        }
         visit?(.comment, NSRange(location: start, length: i - start))
         if i < end { mode = .code }
       }

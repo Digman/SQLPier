@@ -242,7 +242,7 @@ struct SQLScript {
           .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else { break }
       let note = text.substring(with: span.range)
-      if note.hasPrefix("/*!") || note.hasPrefix("/*M!") || note.hasPrefix("/*+") { break }
+      if note.hasPrefix("/*!") || note.hasPrefix("/*M!") || note.hasPrefix("/*m!") { break }
       start = NSMaxRange(span.range)
     }
     return text.substring(from: start).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,7 +257,8 @@ struct SQLScript {
     else {
       throw PierError(L("script.oneQuery"))
     }
-    return (lite ? "EXPLAIN QUERY PLAN " : extended ? "EXPLAIN EXTENDED " : "EXPLAIN ") + trimmed
+    // 仅检查起始关键字时跳过注释，代理路由与优化器提示仍需随原文发送。
+    return (lite ? "EXPLAIN QUERY PLAN " : extended ? "EXPLAIN EXTENDED " : "EXPLAIN ") + sql
   }
 }
 

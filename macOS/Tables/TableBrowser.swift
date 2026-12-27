@@ -224,7 +224,8 @@ final class TableBrowseBar: NSView {
     let busy = ws.counts.counting(node)
     total.title = ws.counts.summary(node, besideMatches: !request.filter.isEmpty)
     total.toolTip = ws.counts.tooltip(node)
-    total.setAccessibilityLabel(total.title + " · " + L(busy ? "counts.cancel" : "ctx.count"))
+    let action = busy ? L("counts.busy") + " " + L("counts.cancel") : L("ctx.count")
+    total.setAccessibilityLabel(total.title + " · " + action)
     total.symbol = busy ? "stop.circle.fill" : ""
     total.needsDisplay = true
     needsLayout = true

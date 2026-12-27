@@ -43,6 +43,7 @@ python3 tests/integration.py --performance
 python3 tests/lifecycle.py --bench
 python3 tests/connection_library.py
 python3 tests/mcp_tools.py
+python3 tests/mcp_compat.py
 python3 tests/mcp_pool.py --bench --idle --timeout
 python3 tests/schema_metadata.py --bench --idle
 (cd -P tests/ssh && go test -race -mod=readonly -count=1 -v .)

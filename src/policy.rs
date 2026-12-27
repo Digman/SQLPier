@@ -10,16 +10,17 @@ pub(crate) fn check_sql_size(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return the original statement for execution. Only the read policy uses
-/// this scanner. Writable scripts pass through to their database driver.
-fn read_statement(input: &str) -> Result<&str> {
-    // Treat EOF as the last separator, including for statements without a semicolon.
+/// 原文交给驱动。校验副本把注释替换成等长空格，避免注释两侧的词合并，
+/// 同时保留 OceanBase 路由、优化器提示和跟踪信息。
+fn read_statement(input: &str, sqlite: bool) -> Result<(&str, Vec<u8>, bool)> {
+    ensure!(!input.contains('\0'), "只读语句含不支持的符号");
+    let mut upper = input.as_bytes().to_ascii_uppercase();
     let mut chars = input.char_indices().chain([(input.len(), ';')]).peekable();
     let mut start = 0;
-    let mut statement = "";
-    let mut count = 0;
-    let mut supported = true;
+    let mut statement = None;
+    let mut comments = false;
     while let Some((i, c)) = chars.next() {
+        let tail = &input[i..];
         match c {
             '\'' | '"' | '`' => loop {
                 let (_, ch) = chars
@@ -30,35 +31,57 @@ fn read_statement(input: &str) -> Result<&str> {
                     break;
                 }
             },
-            '#' => bail!("只读模式不接收注释"),
-            '/' if input[i..].starts_with("/*") => bail!("只读模式不接收注释"),
-            '-' if input[i..].starts_with("--")
-                && input
-                    .as_bytes()
-                    .get(i + 2)
-                    .is_none_or(u8::is_ascii_whitespace) =>
-            {
-                bail!("只读模式不接收注释");
-            }
             ';' => {
-                let part = &input[start..i];
-                if !part.trim_ascii().is_empty() {
-                    count += 1;
-                    statement = part;
+                if !upper[start..i].trim_ascii().is_empty() {
+                    ensure!(statement.is_none(), "只读请求只接受一条语句");
+                    statement = Some(start..i);
+                }
+                if i < upper.len() {
+                    upper[i] = b' ';
                 }
                 start = i + 1;
             }
-            _ => {
-                supported &= c.is_ascii_alphanumeric()
-                    || c.is_whitespace()
-                    || "_.,()*/+-%><=!?|&".contains(c)
+            _ if tail.starts_with("/*")
+                || (c == '#' && !sqlite)
+                || (tail.starts_with("--")
+                    && (sqlite || tail.as_bytes().get(2).is_none_or(u8::is_ascii_whitespace))) =>
+            {
+                let end = if let Some(body) = tail.strip_prefix("/*") {
+                    ensure!(
+                        !body.starts_with('!')
+                            && !body.starts_with("M!")
+                            && !body.starts_with("m!"),
+                        "只读模式不允许可执行注释"
+                    );
+                    i + 4
+                        + body
+                            .find("*/")
+                            .ok_or_else(|| anyhow::anyhow!("未闭合的注释"))?
+                } else {
+                    i + tail.find('\n').unwrap_or(tail.len())
+                };
+                while chars.next_if(|&(pos, _)| pos < end).is_some() {}
+                upper[i..end].fill(b' ');
+                comments = true;
             }
+            _ => ensure!(
+                c.is_ascii_alphanumeric() || c.is_whitespace() || "_.,()*/+-%><=!?|&".contains(c),
+                "只读语句含不支持的符号"
+            ),
         }
     }
-    ensure!((1..=128).contains(&count), "需要 1 至 128 条语句");
-    ensure!(count == 1, "只读请求只接受一条语句");
-    ensure!(supported, "只读语句含不支持的符号");
-    Ok(statement.trim())
+    let range = statement.ok_or_else(|| anyhow::anyhow!("需要 1 至 128 条语句"))?;
+    // 结尾分隔符后可能还有代理追踪注释。仅有空分隔符时沿用原有单语句规范化。
+    let sql = if comments
+        && !input[range.end..]
+            .trim_matches(|c: char| c == ';' || c.is_whitespace())
+            .is_empty()
+    {
+        &input[range.start..]
+    } else {
+        &input[range]
+    };
+    Ok((sql.trim(), upper, comments))
 }
 
 /// Borrow words and punctuation from a single uppercase copy. Quotes have
@@ -150,21 +173,30 @@ pub(crate) fn desktop_report(sql: &str, sqlite: bool) -> bool {
     }
 }
 
+/// SQLite 的 -- 无须后接空格，# 不是行注释。仅固定结构工具允许内省生成列。
+pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Result<&str> {
+    checked_read(sql, true, schema)
+}
+
 /// Desktop metadata extensions are engine-specific. SQLite can inspect
 /// generated columns and index terms. MySQL can inspect a fully qualified stored object or
 /// the process list, variables and status visible to the connected account.
-/// MCP always runs the narrower read() check before a query reaches Link.
+/// User-supplied MCP statements first pass the narrower engine-specific check.
 pub fn desktop_read(sql: &str, sqlite: bool) -> Result<&str> {
-    checked_read(sql, sqlite, !sqlite)
+    checked_read(sql, sqlite, true)
 }
 
-fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
-    let s = read_statement(sql)?;
-    let upper = s.to_ascii_uppercase();
-    let mut rest = read_tokens(&upper);
+fn checked_read(sql: &str, sqlite: bool, extended: bool) -> Result<&str> {
+    let desktop_mysql = extended && !sqlite;
+    let (s, upper, comments) = read_statement(sql, sqlite)?;
+    let mut rest = read_tokens(std::str::from_utf8(&upper)?);
     // The longest exact SHOW form has six tokens. Keep one more to detect a suffix.
     let tokens: Vec<_> = rest.by_ref().take(7).collect();
     let first = tokens.first().copied().unwrap_or("");
+    ensure!(
+        !comments || matches!(first, "SELECT" | "WITH" | "EXPLAIN"),
+        "仅查询语句支持注释"
+    );
     match tokens.as_slice() {
         ["SHOW", "PROCESSLIST" | "STATUS" | "VARIABLES"] | ["SHOW", "FULL", "PROCESSLIST"]
             if desktop_mysql =>
@@ -273,7 +305,9 @@ fn checked_read(sql: &str, sqlite: bool, desktop_mysql: bool) -> Result<&str> {
                                 | "PRAGMA_INDEX_LIST"
                                 | "PRAGMA_FOREIGN_KEY_LIST"
                                 | "PRAGMA_INDEX_INFO"
-                        ) || (sqlite && matches!(f, "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO")),
+                        ) || (sqlite
+                            && extended
+                            && matches!(f, "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO")),
                         "此函数不在只读允许列表中"
                     );
                 }
@@ -376,8 +410,9 @@ mod tests {
             ] {
                 let extended = format!("{sql}{suffix}");
                 assert!(!desktop_report(&extended, sqlite));
-                assert!(desktop_read(&extended, sqlite).is_err());
-                assert!(read(&extended).is_err());
+                let plain_version = version && matches!(suffix, " /* note */" | " -- comment");
+                assert_eq!(desktop_read(&extended, sqlite).is_ok(), plain_version);
+                assert_eq!(read(&extended).is_ok(), plain_version);
             }
         }
         for sql in [
@@ -471,9 +506,59 @@ mod tests {
         assert!(desktop_read("SHOW CREATE PROCEDURE `a`.`b` extra", false).is_err());
     }
     #[test]
-    fn generated_columns_are_desktop_sqlite_only() {
+    fn query_comments_and_hints_reach_the_driver_intact() {
+        for sql in [
+            "/*trace_id=abc*/ SELECT /*+ QUERY_TIMEOUT(1000000) READ_CONSISTENCY(WEAK) */ 1",
+            "SELECT /*+ MAX_EXECUTION_TIME(1000) */ DATABASE()",
+            "-- 说明：' ; DELETE FROM a\r\nWITH t AS (SELECT 1) SELECT * FROM t",
+            "EXPLAIN /* 路由 */ SELECT 1; -- 末尾",
+            "SELECT 1 # 笔记 ; ' /* */\n + 2",
+            "SELECT '/* not a hint */', 'a;--b', '/*! text */', `#` /* note */",
+            "SELECT 1 /* ordinary */ + 2 -- OK",
+            "SELECT 1--2",
+        ] {
+            assert_eq!(read(sql).unwrap(), sql);
+            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+        }
+        assert!(sqlite_read("SELECT 1--note ;\n + 2", false).is_ok());
+        assert!(sqlite_read("SELECT 1 # note", false).is_err());
+        assert!(read("SELECT 1--2; SELECT 2").is_err());
+    }
+
+    #[test]
+    fn comments_do_not_hide_unchecked_operations() {
+        for sql in [
+            "/* nothing */",
+            "-- only",
+            "SELECT /* missing",
+            "SELECT 1 /*/",
+            "SELECT 1 /*! + 2 */",
+            "SELECT /*M!100100 1 */ 1",
+            "SELECT /*m! 1 */ 2",
+            "/* trace */ UPDATE t SET v=1",
+            "SELECT 1; /* ; */ DELETE FROM t",
+            "SELECT 1; -- note\n SELECT 2",
+            "SELECT 1 /* note */ FOR UPDATE",
+            "SELECT other/**/(1)",
+            "SELECT db./* note */COUNT(1)",
+            "SELECT 1 /* note */ INTO OUTFILE 'f'",
+            "EXPLAIN /*+ TRACE */ ANALYZE SELECT 1",
+            "SELECT 'unfinished -- x",
+            "SELECT 1 /*\0*/",
+            "SELECT 1 -- ok\n; SELECT 2",
+        ] {
+            assert!(read(sql).is_err(), "{sql}");
+            assert!(desktop_read(sql, false).is_err(), "{sql}");
+            assert!(sqlite_read(sql, false).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn generated_columns_require_fixed_sqlite_metadata_or_desktop() {
         let query = "SELECT name,hidden FROM pragma_table_xinfo('t')";
         assert!(desktop_read(query, true).is_ok());
+        assert!(sqlite_read(query, true).is_ok());
+        assert!(sqlite_read(query, false).is_err());
         assert!(desktop_read(query, false).is_err());
         assert!(read(query).is_err());
         for bad in [

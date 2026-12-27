@@ -8,32 +8,135 @@ enum MCPConfiguration: Int, CaseIterable {
     if self == .command {
       return "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "' mcp"
     }
-    let service: Object = ["command": executable.path, "args": ["mcp"]]
-    let root: Object = self == .service ? service : ["mcpServers": ["sqlpier": service]]
-    guard let data = try? JSONSerialization.data(withJSONObject: root,
-      options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return "" }
-    return String(decoding: data, as: UTF8.self)
+    guard let data = try? JSONSerialization.data(withJSONObject: executable.path,
+      options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return "" }
+    let entry = """
+    {
+      "command": \(String(decoding: data, as: UTF8.self)),
+      "args": ["mcp"]
+    }
+    """
+    if self == .service { return entry }
+    let nested = entry.replacingOccurrences(of: "\n", with: "\n    ")
+    return """
+    {
+      "mcpServers": {
+        "sqlpier": \(nested)
+      }
+    }
+    """
   }
 }
 
 struct MCPProbe {
+  // Only data returned by the bundled helper is known. A client's already
+  // running stdio process cannot be inferred from a new probe or the socket.
+  struct Components: Equatable {
+    var helper: String?
+    var service: String?
+
+    static func version(_ value: String) -> String? {
+      guard (1...24).contains(value.utf8.count), value.first?.isNumber == true,
+        value.allSatisfy({ $0.isASCII && ($0.isNumber || $0.isLetter || ".+-".contains($0)) })
+      else { return nil }
+      return value
+    }
+
+    init(helper: Object? = nil, service: Object? = nil) {
+      self.helper = Self.version(helper?.str("version") ?? "")
+      self.service = Self.version(service?.str("version") ?? "")
+    }
+
+    var label: String {
+      let info = Bundle.main.infoDictionary
+      let desktop = info?["CFBundleShortVersionString"] as? String ?? "—"
+      let build = (info?["CFBundleVersion"] as? String).map { " (\($0))" } ?? ""
+      return L("mcpTest.components", ["app": desktop + build, "helper": helper ?? "—",
+                                     "service": service ?? "—"]) + "\n" + L("mcpTest.external")
+    }
+  }
+
   struct Status: Equatable {
+    enum Missing { case bridge, service }
     let tools: Int
     let shared: Int
     let locked: Int
+    var components = Components()
+    var missing: Missing?
+    var limited: Bool { missing != nil }
     var ready: Int { shared - locked }
+
+    var summary: String {
+      L("mcpTest.summary", ["tools": String(tools), "shared": String(shared),
+                            "ready": String(ready), "locked": String(locked)])
+    }
+
+    func guidance(owned: Bool?) -> String {
+      var lines = [summary]
+      if let missing {
+        lines.append(missing == .bridge ? L("mcpTest.bridge") : MCPProbe.upgrade(owned: owned))
+      }
+      if let hint = MCPProbe.accessHint(shared: shared, locked: locked) { lines.append(hint) }
+      return lines.joined(separator: "\n")
+    }
   }
   typealias Exchange = (_ frame: Object, _ response: Bool) throws -> Object
   static let protocolVersion = "2025-11-25"
+  static let protocols = [protocolVersion, "2025-06-18", "2025-03-26", "2024-11-05"]
+  static let serviceKey = "io.github.digman.sqlpier/service"
+  static let helperKey = "io.github.digman.sqlpier/bridge"
 
-  /// Exercise the same protocol as an external client. Only counters leave this
-  /// function. No query, connection details or raw error body enter the report.
+  static func upgrade(owned: Bool?) -> String {
+    guard let owned else { return L("mcpTest.tools") }
+    return L(owned ? "mcpTest.owned" : "mcpTest.standalone")
+  }
+
+  static func accessHint(shared: Int?, locked: Int?) -> String? {
+    if shared == 0 { return L("mcpTest.share") }
+    return (locked ?? 0) > 0 ? L("mcpTest.unlock") : nil
+  }
+
+  static func owned(_ state: Object) -> Bool? {
+    if state["desktopOwner"] is NSNull { return false }
+    return state.strictInt("desktopOwner").map { $0 == Int(getpid()) }
+  }
+
+  static func upgradeHint(_ state: Object, owned: Bool?) -> String? {
+    let service = state["mcp"] as? Object
+    if !compatible(state["mcpHelper"] as? Object, service) { return L("mcpTest.bridge") }
+    if let supported = service?["protocolVersions"] as? [String],
+      Set(supported).isDisjoint(with: protocols) { return L("mcpTest.version") }
+    return state.strictFlag("scopedPermissions") == true ? nil : upgrade(owned: owned)
+  }
+
+  static func compatible(_ helper: Object?, _ service: Object?) -> Bool {
+    // Old releases omit the metadata. Check observed capabilities instead
+    // of inferring incompatibility from a missing field or a version string.
+    guard let a = helper?.strictInt("bridgeProtocol"),
+      let b = service?.strictInt("bridgeProtocol") else { return true }
+    return a == b
+  }
+
+  /// This is a fresh client. Only counters, capability flags and display
+  /// versions leave the check. It never queries a database or echoes errors.
   static func inspect(_ exchange: Exchange) throws -> Status {
     var serial = 0
     func call(_ method: String, _ arguments: Object = [:]) throws -> Object {
       serial += 1
       let reply = try exchange(["jsonrpc": "2.0", "id": serial, "method": method, "params": arguments], true)
-      guard reply.str("jsonrpc") == "2.0", reply["id"] as? Int == serial, reply["error"] == nil,
+      guard reply.str("jsonrpc") == "2.0", reply.strictInt("id") == serial else {
+        throw PierError(L("mcpTest.protocol"))
+      }
+      if let error = reply["error"] as? Object, let data = error["data"] as? Object {
+        switch data.str("code") {
+        case "service_unavailable": throw PierError(L("mcpTest.unreachable"))
+        case "bridge_incompatible": throw PierError(L("mcpTest.bridge"))
+        case "reinitialize": throw PierError(L("mcpTest.version"))
+        case "tools_changed": throw PierError(L("mcpTest.changed"))
+        default: break
+        }
+      }
+      guard reply["error"] == nil,
         let value = reply["result"] as? Object, !value.flag("isError") else {
         throw PierError(L("mcpTest.protocol"))
       }
@@ -41,10 +144,19 @@ struct MCPProbe {
     }
     let initReply = try call("initialize", ["protocolVersion": protocolVersion,
       "capabilities": Object(), "clientInfo": ["name": "SQLPier", "version": "1"]])
-    guard (initReply["serverInfo"] as? Object)?.str("name") == "sqlpier",
-      initReply.str("protocolVersion") == protocolVersion else { throw PierError(L("mcpTest.version")) }
+    guard let server = initReply["serverInfo"] as? Object, server.str("name") == "sqlpier",
+      protocols.contains(initReply.str("protocolVersion"))
+    else { throw PierError(L("mcpTest.version")) }
+    let meta = initReply["_meta"] as? Object
+    let helper = meta?[helperKey] as? Object
+    let service = meta?[serviceKey] as? Object
+    guard compatible(helper, service) else { throw PierError(L("mcpTest.bridge")) }
     _ = try exchange(["jsonrpc": "2.0", "method": "notifications/initialized"], false)
     let listing = try call("tools/list")
+    let current = (listing["_meta"] as? Object)?[serviceKey] as? Object
+    guard compatible(helper, current) else { throw PierError(L("mcpTest.bridge")) }
+    if let before = service?["toolset"] as? String, let after = current?["toolset"] as? String,
+      before != after { throw PierError(L("mcpTest.changed")) }
     let tools = (listing["tools"] as? [Object] ?? []).map { $0.str("name") }
     guard Set(tools).isSuperset(of: ["list_connections", "describe_table", "search_schema",
       "start_query", "get_query", "cancel_query"]), !tools.contains(""), Set(tools).count == tools.count
@@ -56,22 +168,31 @@ struct MCPProbe {
       let args: Object = ["limit": limit, "offset": seen.count]
       let reply = try call("tools/call", ["name":"list_connections", "arguments":args] as Object)
       guard let data = reply["structuredContent"] as? Object, let rows = data["connections"] as? [Object],
-        let more = data["hasMore"] as? Bool, rows.count <= limit,
-        data["offset"] as? Int == seen.count, data["count"] as? Int == rows.count
+        let more = data.strictFlag("hasMore"), rows.count <= limit,
+        data.strictInt("offset") == seen.count, data.strictInt("count") == rows.count
       else { throw PierError(L("mcpTest.connections")) }
       for row in rows {
-        guard row["readOnly"] as? Bool == true, let isLocked = row["locked"] as? Bool,
+        let all = row.strictFlag("writeAllDatabases") == true
+        guard row["writeAllDatabases"] == nil || all && row["writeDatabases"] == nil,
+          let databases = (row["writeDatabases"] ?? [String]()) as? [String],
+          let readOnly = row.strictFlag("readOnly"), readOnly == (!all && databases.isEmpty),
+          readOnly || (row.str("scope") == "read" && tools.contains("write_row")
+            && databases.allSatisfy(MCPWriteSelection.valid)), let isLocked = row.strictFlag("locked"),
           !row.str("id").isEmpty, seen.insert(row.str("id")).inserted else {
           throw PierError(L("mcpTest.connections"))
         }
         if isLocked { locked += 1 }
       }
       if !more { break }
-      guard !rows.isEmpty, data["nextOffset"] as? Int == seen.count else {
+      guard !rows.isEmpty, data.strictInt("nextOffset") == seen.count else {
         throw PierError(L("mcpTest.connections"))
       }
     }
-    return Status(tools: tools.count, shared: seen.count, locked: locked)
+    let complete = tools.contains("get_table_context") && tools.contains("write_row")
+    let oldBridge = helper == nil && service?.strictInt("bridgeProtocol") != nil
+    return Status(tools: tools.count, shared: seen.count, locked: locked,
+      components: Components(helper: helper, service: server),
+      missing: complete ? nil : oldBridge ? .bridge : .service)
   }
 
   static func run(executable: URL = RPC.engine, progress: Progress) throws -> Status {

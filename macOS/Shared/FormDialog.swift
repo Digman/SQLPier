@@ -202,6 +202,22 @@ func presentModal(_ panel: NSPanel) -> NSApplication.ModalResponse {
   return result
 }
 
+extension NSButton {
+  func markDestructive() {
+    hasDestructiveAction = true
+    let warning = NSColor(name: nil) { appearance in
+      let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+      return dark
+        ? NSColor(srgbRed: 1, green: 0.80, blue: 0.78, alpha: 1)
+        : NSColor(srgbRed: 0.76, green: 0.13, blue: 0.12, alpha: 1)
+    }
+    contentTintColor = warning
+    attributedTitle = NSAttributedString(string: title, attributes: [
+      .foregroundColor: warning, .font: InterfaceType.actionFont,
+    ])
+  }
+}
+
 /// Short notices share one accessible button row. Confirmations always default
 /// to cancellation, including keyboard Return, Escape and window close.
 final class CompactAlert: NSObject, NSWindowDelegate {
@@ -213,28 +229,13 @@ final class CompactAlert: NSObject, NSWindowDelegate {
   let primary = NSButton(), cancel = NSButton()
   init(_ title: String, _ detail: String, confirm: String?, destructive: Bool = false) {
     primary.title = confirm ?? L("ui.ok")
-    primary.hasDestructiveAction = destructive
     cancel.title = L("ui.cancel")
     for button in [primary, cancel] {
       button.bezelStyle = .rounded
       button.controlSize = .regular
       button.font = InterfaceType.actionFont
     }
-    if destructive {
-      let warning = NSColor(name: nil) { appearance in
-        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return dark
-          ? NSColor(srgbRed: 1, green: 0.80, blue: 0.78, alpha: 1)
-          : NSColor(srgbRed: 0.76, green: 0.13, blue: 0.12, alpha: 1)
-      }
-      primary.contentTintColor = warning
-      primary.attributedTitle = NSAttributedString(
-        string: primary.title,
-        attributes: [
-          .foregroundColor: warning,
-          .font: InterfaceType.actionFont,
-        ])
-    }
+    if destructive { primary.markDestructive() }
     let inset = DialogActions.inset
     let iconSize = Design.size("dialog", "noticeIcon", 40)
     let textX = inset + iconSize + 12

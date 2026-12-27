@@ -62,6 +62,9 @@ extension QueryPane {
     }
     menu.divide()
     menu.entry("perf.copy", "doc.on.doc", completedReport) { [weak self] in self?.copyReport() }
+    menu.entry("ai.copyPlan", "doc.on.doc", completedReport) { [weak self] in
+      self?.copyAIContext(report: true)
+    }
     menu.entry("perf.save", "square.and.arrow.up", completedReport && !savingOutput) {
       [weak self] in
       self?.saveReport()
