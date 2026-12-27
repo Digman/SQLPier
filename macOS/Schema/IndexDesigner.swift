@@ -275,9 +275,10 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
     let value = key == "#" ? String(row + 1) : key == "ui.type" ? col.type : col.name
     let text = label(value, 12, key == "ui.column" ? .medium : .regular)
+    let cell = InlineFieldCell(text)
     text.toolTip = key == "#" ? nil : value
     if key != "ui.column" { text.textColor = Design.muted }
-    return text
+    return cell
   }
   func tableViewSelectionDidChange(_ notification: Notification) { buttons() }
   func buttons() {

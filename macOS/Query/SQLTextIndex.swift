@@ -24,7 +24,7 @@ enum SQLLex {
   @discardableResult
   static func scan(
     _ text: NSString, in range: NSRange, from initial: Mode = .code, lite: Bool,
-    visit: ((Kind, NSRange) -> Void)? = nil
+    backslashEscapes: Bool = true, visit: ((Kind, NSRange) -> Void)? = nil
   ) -> Mode {
     var mode = initial
     var i = range.location
@@ -67,7 +67,7 @@ enum SQLLex {
               mode = .code
               break
             }
-          } else if !lite, close != 96, c == 92, i < end {
+          } else if backslashEscapes, !lite, close != 96, c == 92, i < end {
             i += 1
           }
         }
@@ -98,6 +98,7 @@ struct SQLTextIndex {
   private(set) var starts = [0]
   private(set) var length = 0
   private var modes: [SQLLex.Mode] = [.code]
+  private var unescapedModes: [SQLLex.Mode] = [.code]
   private var longLine: [(offset: Int, mode: SQLLex.Mode)] = []
   private var cachedRow = -1
   private(set) var lite = false
@@ -117,6 +118,7 @@ struct SQLTextIndex {
     self.lite = lite
     length = text.length
     modes = [.code]
+    unescapedModes = [.code]
     longLine.removeAll()
     cachedRow = -1
     starts.removeAll(keepingCapacity: true)
@@ -148,7 +150,7 @@ struct SQLTextIndex {
       if delta != 0 {
         for i in (row + 1)..<starts.count { starts[i] += delta }
       }
-      if modes.count > row + 1 { modes.removeLast(modes.count - row - 1) }
+      invalidateModes(after: row)
       length = text.length
       return
     }
@@ -165,8 +167,13 @@ struct SQLTextIndex {
       }
     }
     starts.replaceSubrange((first + 1)..<stop, with: found)
-    if modes.count > first + 1 { modes.removeLast(modes.count - first - 1) }
+    invalidateModes(after: first)
     length = text.length
+  }
+
+  private mutating func invalidateModes(after row: Int) {
+    if modes.count > row + 1 { modes.removeLast(modes.count - row - 1) }
+    if unescapedModes.count > row + 1 { unescapedModes.removeLast(unescapedModes.count - row - 1) }
   }
 
   private static func appendLines(
@@ -179,17 +186,37 @@ struct SQLTextIndex {
     }
   }
 
-  /// Only compute lexical states as far as the viewport or the caret.
-  mutating func mode(in text: NSString, at offset: Int) -> SQLLex.Mode {
-    let row = line(at: offset)
+  private static func lineMode(
+    in text: NSString, row: Int, starts: [Int], modes: inout [SQLLex.Mode],
+    lite: Bool, backslashEscapes: Bool
+  ) -> SQLLex.Mode {
     while modes.count <= row {
       let i = modes.count
       let range = NSRange(location: starts[i - 1], length: starts[i] - starts[i - 1])
-      let result = SQLLex.scan(text, in: range, from: modes[i - 1], lite: lite)
+      let result = SQLLex.scan(
+        text, in: range, from: modes[i - 1], lite: lite, backslashEscapes: backslashEscapes)
       modes.append(result)
     }
+    return modes[row]
+  }
+
+  /// 会话可切换 NO_BACKSLASH_ESCAPES。只在回车续缩进时按另一种规则核对光标位置。
+  mutating func canIndent(in text: NSString, at offset: Int) -> Bool {
+    guard mode(in: text, at: offset) == .code else { return false }
+    if lite { return true }
+    let row = line(at: offset)
+    let initial = Self.lineMode(
+      in: text, row: row, starts: starts, modes: &unescapedModes, lite: false, backslashEscapes: false)
+    let range = NSRange(location: starts[row], length: offset - starts[row])
+    return SQLLex.scan(text, in: range, from: initial, lite: false, backslashEscapes: false) == .code
+  }
+
+  /// Only compute lexical states as far as the viewport or the caret.
+  mutating func mode(in text: NSString, at offset: Int) -> SQLLex.Mode {
+    let row = line(at: offset)
     var start = starts[row]
-    var mode = modes[row]
+    var mode = Self.lineMode(
+      in: text, row: row, starts: starts, modes: &modes, lite: lite, backslashEscapes: true)
     if offset - start > 4096 {
       if cachedRow != row {
         longLine.removeAll(keepingCapacity: true)

@@ -147,10 +147,26 @@
       precondition(keywords.choice?.name == "ORDER BY")
       type("\r", 36)
       precondition(editor.string == "SELECT * FROM users ORDER BY")
+      EditorOptions.current.tabOnly = true
+      text("SELECT * FROM users ord")
+      editor.complete(nil)
+      precondition(editor.assistant.hasChoices)
+      type("\r", 36)
+      precondition(editor.string == "SELECT * FROM users ord\n" && !editor.assistant.visible)
+      EditorOptions.current.autoIndent = true
+      text("\t  SELECT * FROM users ord")
+      editor.complete(nil)
+      precondition(editor.assistant.hasChoices)
+      type("\r", 36)
+      precondition(editor.string == "\t  SELECT * FROM users ord\n\t  " && !editor.assistant.visible)
+      text("  SELECT '中文")
+      type("\r", 36)
+      precondition(editor.string == "  SELECT '中文\n")
       text("SELECT * FROM users ORDER b")
       editor.complete(nil)
       type("\t", 48)
       precondition(editor.string == "SELECT * FROM users ORDER BY")
+      EditorOptions.current = EditorOptions()
       text("WITH totals AS (SELECT SUM(price) AS amount FROM orders) SELECT totals. FROM totals")
       editor.setSelectedRange(NSRange(location: (editor.string as NSString).range(of: "totals.").upperBound, length: 0))
       editor.complete(nil)
@@ -306,6 +322,20 @@
       }
       let marker = layout.glyphIndexForCharacter(at: span.location)
       precondition(!layout.propertyForGlyph(at: marker).contains(.null))
+      let originalLayout = Preferences.editorLayout
+      let editRevision = tab.editRevision
+      let selection = editor.selectedRanges
+      var wide = originalLayout
+      wide.wraps = false
+      wide.spacing = 8
+      wide.tabWidth = 4
+      Preferences.editorLayout = wide
+      editor.applyEditorLayout()
+      precondition(editor.folding.regions == [span] && editor.selectedRanges == selection)
+      precondition(editor.string == source && tab.editRevision == editRevision)
+      precondition(!layout.propertyForGlyph(at: layout.glyphIndexForCharacter(at: span.location)).contains(.null))
+      Preferences.editorLayout = originalLayout
+      editor.applyEditorLayout()
       let originalScript = SQLScript(source, lite: true)
       let actual = SQLScript(editor.string, lite: true)
       let run = try? actual.executable(editor.selectedRange())
@@ -319,6 +349,61 @@
       editor.setSelectedRange(NSRange(location: span.location, length: 0))
       editor.toggleFold()
       precondition(editor.folding.regions.isEmpty && editor.string == source)
+      let long = "SELECT " + String(repeating: "amount + ", count: 3000) + "42;\n\tSELECT 2;"
+      wide.tabWidth = 0
+      Preferences.editorLayout = wide
+      editor.applyEditorLayout()
+      text("SELECT " + String(repeating: "id,\t", count: 50) + "name;")
+      layout.ensureLayout(for: editor.textContainer!)
+      var fragments = 0
+      layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) {
+        _, _, _, _, _ in fragments += 1
+      }
+      precondition(fragments == 1 && editor.frame.width > tab.textBox.contentSize.width)
+      text(long)
+      editor.scrollToBeginningOfDocument(nil)
+      editor.refreshVisibleLayout()
+      let scroll = tab.textBox
+      let last = (long as NSString).range(of: "42;")
+      precondition(scroll.hasHorizontalScroller && scroll.rulersVisible && editor.isHorizontallyResizable)
+      precondition(editor.bounds.width > scroll.contentSize.width && editor.lines.starts.count == 2)
+      precondition(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: last.location, effectiveRange: nil) == nil)
+      editor.setSelectedRange(NSRange(location: last.location, length: 0))
+      editor.scrollRangeToVisible(last)
+      precondition(scroll.contentView.bounds.minX > 0)
+      editor.refreshVisibleLayout()
+      precondition(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: last.location, effectiveRange: nil) != nil)
+      let caret = editor.selectedRange()
+      precondition(editor.caretIsVisible)
+      snapshot(host, "editor-horizontal", folder)
+      Preferences.editorLayout = originalLayout
+      editor.applyEditorLayout()
+      precondition(!scroll.hasHorizontalScroller && !scroll.rulersVisible && !editor.isHorizontallyResizable)
+      precondition(editor.bounds.width <= scroll.contentSize.width && scroll.contentView.bounds.minX == 0)
+      precondition(editor.string == long && editor.selectedRange() == caret && tab.job.isEmpty)
+      precondition(editor.caretIsVisible)
+      editor.scrollToBeginningOfDocument(nil)
+      precondition(!editor.caretIsVisible)
+      Preferences.editorLayout = wide
+      editor.applyEditorLayout()
+      precondition(!editor.caretIsVisible && scroll.contentView.bounds.minX <= 0)
+      Preferences.editorLayout = originalLayout
+      editor.applyEditorLayout()
+      text("  SELECT 1")
+      guard let undo = editor.undoManager else { preconditionFailure("Missing SQL undo manager") }
+      editor.breakUndoCoalescing()
+      EditorOptions.current.autoIndent = true
+      undo.beginUndoGrouping()
+      type("\r", 36)
+      undo.endUndoGrouping()
+      precondition(editor.string == "  SELECT 1\n  ")
+      Preferences.editorLayout = wide
+      editor.applyEditorLayout()
+      undo.undoNestedGroup()
+      precondition(editor.string == "  SELECT 1", "Layout must not add an undo step")
+      Preferences.editorLayout = originalLayout
+      editor.applyEditorLayout()
+      print("QA: SQL spacing, horizontal viewport, input policies, independent folding and original text OK")
       print("QA: timed completion, acceptance, hint, pair deletion, IME, literals, focus, snippet and fold OK")
     }
   }

@@ -1,12 +1,16 @@
 import Foundation
 
-/// Column positions below are the original metadata positions. Display order
-/// can change without mutating SHOW COLUMNS or losing the original name.
+/// Existing IDs address immutable metadata. Draft IDs are never reused,
+/// even when the user removes a new column and adds another one.
 final class InlineColumns {
   enum Field: CaseIterable {
     case name, type, nullable, defaultValue, comment, length, unsigned, zerofill, onUpdate, charset, collation, binary
 
     var toggle: Bool { [.nullable, .unsigned, .zerofill, .onUpdate, .binary].contains(self) }
+
+    // The editor labels this column "Required". SQL metadata reports the inverse, "Null".
+    func checked(_ value: String) -> Bool { value == (self == .nullable ? "NO" : "YES") }
+    func flag(_ checked: Bool) -> String { checked != (self == .nullable) ? "YES" : "NO" }
 
     func index(lite: Bool) -> Int {
       switch self {
@@ -15,7 +19,7 @@ final class InlineColumns {
       case .nullable: return lite ? 2 : 3
       case .defaultValue: return lite ? 4 : 5
       case .comment: return 8
-      case .length: return 9
+      case .length: return lite ? 6 : 9
       case .unsigned: return 10
       case .zerofill: return 11
       case .onUpdate: return 12
@@ -39,9 +43,12 @@ final class InlineColumns {
   let names: [String]
   let baseline: String
   private(set) var order: [Int]
+  private var added = Set<Int>()
+  private var nextID: Int
   private var moved = Set<Int>()
   var catalog: MySQLCatalog?
   var count: Int { moved.isEmpty ? edits.count : moved.union(edits.keys).count }
+  var fieldCount: Int { names.count + added.lazy.filter { self.edits[$0] != nil }.count }
   var hasChanges: Bool { !edits.isEmpty || !moved.isEmpty }
   private(set) var invalidRow: Int?
   private(set) var invalidProperty = Field.name
@@ -62,6 +69,7 @@ final class InlineColumns {
     self.shape = shape
     baseline = ddl
     order = Array(rows.indices)
+    nextID = rows.count
     metadata = rows
     definitions = shape.lite ? [:] : MySQLColumn.definitions(ddl)
     let version = sqliteVersion.split(separator: ".", omittingEmptySubsequences: false)
@@ -74,8 +82,21 @@ final class InlineColumns {
     }
   }
 
+  func isNew(_ row: Int) -> Bool { added.contains(row) }
+
+  /// A pristine insertion row is just a place to type, never a pending ALTER.
+  func appendColumn() -> Int {
+    if let empty = order.last(where: { isNew($0) && edits[$0] == nil }) { return empty }
+    let id = nextID
+    nextID += 1
+    added.insert(id)
+    order.append(id)
+    generation += 1
+    return id
+  }
+
   func changed(_ row: Int, _ field: Field? = nil) -> Bool {
-    guard names.indices.contains(row) else { return false }
+    guard names.indices.contains(row) || isNew(row) else { return false }
     if field == .length { return value(row, .length) != initial(row, .length) }
     if field == nil && moved.contains(row) { return true }
     guard let fields = edits[row] else { return false }
@@ -84,7 +105,8 @@ final class InlineColumns {
 
   private func mysql(_ row: Int) -> MySQLColumn? {
     if let column = parsed[row] { return column }
-    guard let raw = definitions[Data(names[row].utf8)], let column = MySQLColumn(raw) else {
+    guard names.indices.contains(row), let raw = definitions[Data(names[row].utf8)],
+      let column = MySQLColumn(raw) else {
       return nil
     }
     parsed[row] = column
@@ -92,36 +114,53 @@ final class InlineColumns {
   }
 
   func supports(_ row: Int, _ field: Field) -> Bool {
-    guard names.indices.contains(row) else { return false }
-    if field == .name { return true }
-    let record = metadata[row]
-    if field == .nullable {
-      guard cellText(record[shape.lite ? 3 : 4]).uppercased() != "PRI",
-        ["YES", "NO"].contains(cellText(record[shape.lite ? 2 : 3]).uppercased())
-      else { return false }
-      if shape.lite { return sqliteNullability && cellText(record[5]).isEmpty }
+    if isNew(row) {
+      if [.name, .type, .nullable, .defaultValue].contains(field) { return true }
+      if shape.lite {
+        return field == .length && FieldSpec.lengths.contains(FieldSpec(value(row, .type)).base.uppercased())
+      }
+    } else {
+      guard names.indices.contains(row) else { return false }
+      if field == .name { return true }
+      if field == .nullable {
+        let record = metadata[row]
+        guard cellText(record[shape.lite ? 3 : 4]).uppercased() != "PRI",
+          ["YES", "NO"].contains(cellText(record[shape.lite ? 2 : 3]).uppercased())
+        else { return false }
+        if shape.lite { return sqliteNullability && cellText(record[5]).isEmpty }
+      }
+      guard !shape.lite, let attributes = mysql(row)?.attributes else { return false }
+      if field == .nullable || field == .defaultValue {
+        return !attributes.extra.uppercased().contains("AUTO_INCREMENT")
+      }
     }
-    guard !shape.lite, let attributes = mysql(row)?.attributes else { return false }
     let type = value(row, .type)
     let base = FieldSpec(type).base.uppercased()
     if field == .length { return FieldSpec.lengths.contains(base) || FieldSpec.integers.contains(base) }
     if field == .unsigned || field == .zerofill {
-      return ColumnDraft.numericType(type) && (field != .unsigned || value(row, .zerofill) != "YES")
+      return (ColumnDraft.numericType(type) || value(row, field) == "YES")
+        && (field != .unsigned || value(row, .zerofill) != "YES")
     }
     if field == .charset || field == .collation || field == .binary {
-      guard ColumnDraft.characterType(type), let catalog,
+      guard ColumnDraft.characterType(type) || !value(row, .charset).isEmpty || value(row, .binary) == "YES",
+        let catalog,
         mysql(row)?.text != true || mysql(row)?.characterOptions(catalog) != nil else { return false }
       if field == .binary { return value(row, .collation).isEmpty }
       return field != .collation || (!value(row, .charset).isEmpty && value(row, .binary) != "YES")
     }
-    if field == .onUpdate { return FieldSpec.clock(type) != nil }
-    if field == .nullable || field == .defaultValue {
-      return !attributes.extra.uppercased().contains("AUTO_INCREMENT")
-    }
+    if field == .onUpdate { return FieldSpec.clock(type) != nil || value(row, .onUpdate) == "YES" }
     return true
   }
 
   private func initial(_ row: Int, _ field: Field) -> String {
+    if isNew(row) {
+      switch field {
+      case .type: return shape.lite ? "TEXT" : "VARCHAR(255)"
+      case .length: return FieldSpec(initial(row, .type)).length
+      case .nullable: return "YES"
+      default: return field.toggle ? "NO" : ""
+      }
+    }
     switch field {
     case .name: return names[row]
     case .type: return mysql(row)?.type ?? cellText(metadata[row][1])
@@ -162,7 +201,7 @@ final class InlineColumns {
     switch field {
     case .type: return current + numericFlags(row)
     case .defaultValue: return current.isEmpty ? "—" : current
-    case .nullable: return L(current == "YES" ? "structure.yes" : "structure.no")
+    case .nullable: return L(field.checked(current) ? "structure.yes" : "structure.no")
     default: return current
     }
   }
@@ -227,7 +266,8 @@ final class InlineColumns {
     let row = order[row]
     guard let field = Field.forColumn(index, lite: shape.lite) else { return original }
     let flagsChanged = field == .type && (changed(row, .unsigned) || changed(row, .zerofill))
-    guard flagsChanged || changed(row, field) || index >= 9 else { return original }
+    guard isNew(row) || flagsChanged || changed(row, field) || field == .nullable || field == .length || index >= 9
+    else { return original }
     return display(row, field)
   }
 
@@ -256,21 +296,28 @@ final class InlineColumns {
   func revert(_ row: Int? = nil) {
     if let row {
       edits[row] = nil
-      if moved.remove(row) != nil {
+      if added.remove(row) != nil {
         order.removeAll { $0 == row }
-        let next = order.firstIndex { !moved.contains($0) && $0 > row } ?? order.count
+      } else if moved.remove(row) != nil {
+        order.removeAll { $0 == row }
+        let next = order.firstIndex { !isNew($0) && !moved.contains($0) && $0 > row }
+          ?? order.lastIndex(where: { !isNew($0) }).map { $0 + 1 } ?? 0
         order.insert(row, at: next)
       }
     } else {
       edits.removeAll()
       order = Array(names.indices)
+      added.removeAll()
       moved.removeAll()
     }
-    if order.elementsEqual(names.indices) { moved.removeAll() }
+    normalizeMoves()
     generation += 1
   }
 
-  /// order 存原始字段序号；移动、编辑、复制始终指向同一份元数据。
+  private func normalizeMoves() {
+    if !moved.isEmpty && order.filter({ !isNew($0) }).elementsEqual(names.indices) { moved.removeAll() }
+  }
+
   func move(from: Int, to: Int) throws {
     guard order.indices.contains(from), order.indices.contains(to), from != to else {
       throw PierError(L("structure.changed"))
@@ -279,11 +326,11 @@ final class InlineColumns {
     guard !shape.lite, !shape.view, shape.matchesColumns(names, ddl: baseline) else {
       throw PierError(L("structure.noDefinition"))
     }
-    guard mysql(id)?.attributes != nil else { throw PierError(L("inline.advanced")) }
+    guard isNew(id) || mysql(id)?.attributes != nil else { throw PierError(L("inline.advanced")) }
     order.remove(at: from)
     order.insert(id, at: to)
-    moved.insert(id)
-    if order.elementsEqual(names.indices) { moved.removeAll() }
+    if !isNew(id) { moved.insert(id) }
+    normalizeMoves()
     generation += 1
   }
 
@@ -299,6 +346,42 @@ final class InlineColumns {
       {
         throw PierError(L("inline.duplicate", ["name": name]))
       }
+    }
+    if added.contains(where: { $0 != row && value($0, .name).caseInsensitiveCompare(name) == .orderedSame }) {
+      throw PierError(L("inline.duplicate", ["name": name]))
+    }
+  }
+
+  private func addition(_ row: Int) throws -> String {
+    let name = value(row, .name)
+    try checkName(name, row: row)
+    let type = value(row, .type).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    let draft = ColumnDraft(
+      name: name, type: type, required: value(row, .nullable) == "NO", value: value(row, .defaultValue),
+      encoding: CharacterOptions(charset: value(row, .charset), collation: value(row, .collation)),
+      comment: value(row, .comment), unsigned: value(row, .unsigned) == "YES",
+      zerofill: value(row, .zerofill) == "YES", binary: value(row, .binary) == "YES",
+      onUpdate: value(row, .onUpdate) == "YES")
+    invalidProperty = .defaultValue
+    if shape.lite {
+      // SQLite ADD COLUMN needs a constant, non-NULL default for a required field.
+      if draft.required && draft.value.isEmpty { throw PierError(L("column.invalidDefault")) }
+      if case .clock = try FieldDefault(draft.value, type: type, lite: true) {
+        throw PierError(L("column.invalidDefault"))
+      }
+    }
+    invalidProperty = changed(row, .length) && supports(row, .length) ? .length : .type
+    do {
+      return "ADD COLUMN " + (try draft.definition(primaryIDs: [], lite: shape.lite, server: catalog, keys: TableKeys()))
+    } catch {
+      if ColumnDraft.validType(type) {
+        if (try? FieldDefault(draft.value, type: type, lite: shape.lite).clause(required: draft.required, lite: shape.lite)) == nil {
+          invalidProperty = .defaultValue
+        } else if draft.comment.unicodeScalars.count > 1024 || (try? ColumnDraft.literal(draft.comment, lite: false)) == nil {
+          invalidProperty = .comment
+        }
+      }
+      throw error
     }
   }
 
@@ -351,10 +434,20 @@ final class InlineColumns {
     guard hasChanges || (tableComment != nil && !shape.lite) else { throw PierError(L("inline.hint")) }
     var commands: [String] = []
     let alter = "ALTER TABLE " + shape.target
-    let pending = moved.isEmpty ? edits.keys.sorted() : order.filter { changed($0) }
-    for row in pending {
+    let pending = moved.isEmpty && added.isEmpty ? edits.keys.sorted() : order.filter { !isNew($0) || changed($0) }
+    let lastExisting = pending.lastIndex(where: { !isNew($0) }) ?? -1
+    for (i, row) in pending.enumerated() where changed(row) {
       invalidRow = row
       invalidProperty = .name
+      var position = ""
+      if moved.contains(row) || (isNew(row) && i < lastExisting) {
+        position = i == 0 ? " FIRST" : " AFTER " + SQL.ident(value(pending[i - 1], .name))
+      }
+      if isNew(row) {
+        let clause = try addition(row)
+        commands.append(shape.lite ? alter + " " + clause + ";" : clause + position)
+        continue
+      }
       let old = names[row]
       let next = value(row, .name)
       let rename = changed(row, .name)
@@ -369,10 +462,6 @@ final class InlineColumns {
         }
         if rename { commands.append(shape.rename(old, to: next)) }
         continue
-      }
-      var position = ""
-      if moved.contains(row), let i = order.firstIndex(of: row) {
-        position = i == 0 ? " FIRST" : " AFTER " + SQL.ident(value(order[i - 1], .name))
       }
       if moved.contains(row), edits[row] == nil, let raw = definitions[Data(old.utf8)] {
         commands.append("MODIFY COLUMN " + SQL.ident(old) + " " + raw + position)

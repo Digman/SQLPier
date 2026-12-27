@@ -155,6 +155,7 @@ final class SQLFolding: NSObject, NSLayoutManagerDelegate {
       }
     }
     editor.needsDisplay = true
+    editor.invalidateLineRuler()
   }
 }
 

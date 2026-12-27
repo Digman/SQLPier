@@ -1,5 +1,108 @@
 import AppKit
 
+class FieldTable: EditableTable {
+  private var insertingField = false
+  private var fittedWidth: CGFloat = 0
+
+  func configureFieldGrid() {
+    style = .plain
+    rowHeight = max(32, Preferences.gridHeight)
+    headerView = GridHeader(frame: NSRect(x: 0, y: 0, width: 400, height: 25))
+    gridStyleMask = []
+    columnAutoresizingStyle = .noColumnAutoresizing
+    intercellSpacing = NSSize(width: 3, height: 1)
+    usesAlternatingRowBackgroundColors = true
+    allowsColumnReordering = false
+    setAccessibilityLabel(L("ui.columns"))
+  }
+
+  static func numberCell(_ row: Int, invalid: Bool = false) -> InlineFieldCell {
+    let n = label(String(row + 1), 12)
+    n.font = .monospacedDigitSystemFont(ofSize: InterfaceType.body, weight: .regular)
+    n.alignment = .center
+    n.textColor = invalid ? .systemRed : Design.muted
+    return InlineFieldCell(n)
+  }
+
+  // Size only when the viewport changes. A draft edit must not reset user-resized columns.
+  func fitFields(_ basic: [NSTableColumn], flexible: [NSTableColumn], reset: Bool = false) {
+    let width = floor(enclosingScrollView?.contentSize.width ?? 0)
+    guard width > 0, reset || width != fittedWidth, !flexible.isEmpty else { return }
+    fittedWidth = width
+    let total = basic.reduce(CGFloat(0)) { $0 + $1.width + intercellSpacing.width }
+    var remaining = width - total - 4
+    for (index, column) in flexible.enumerated() {
+      let share = index == flexible.count - 1 ? remaining : floor(remaining / CGFloat(flexible.count + 1 - index))
+      let old = column.width
+      column.width = max(column.minWidth, old + share)
+      remaining -= column.width - old
+    }
+  }
+
+  func revealField(row: Int, column: Int, in page: NSView) {
+    enclosingScrollView?.layoutSubtreeIfNeeded()
+    scrollRowToVisible(row)
+    scrollColumnToVisible(column)
+    layoutSubtreeIfNeeded()
+    // A narrow workspace scrolls the whole tool as well as the table inside it.
+    page.scrollToVisible(convert(frameOfCell(atColumn: column, row: row), to: page))
+  }
+
+  // The first click can place a checkbox or picker under the second click.
+  func handleInsertion(_ event: NSEvent, at point: NSPoint, add: () -> Void) -> Bool {
+    if event.clickCount == 1 {
+      insertingField = belowLastRow(point)
+      if insertingField { add() }
+    }
+    return insertingField
+  }
+}
+
+final class DesignerTable: FieldTable {
+  private var designer: TableDesigner? {
+    guard isEnabled, let owner = delegate as? TableDesigner, !owner.panel.submitting,
+      !owner.panel.showingReceipt, owner.activeSection == 0 else { return nil }
+    return owner
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    guard let designer, designer.panel.focus(self) else { return nil }
+    let line = row(at: convert(event.locationInWindow, from: nil))
+    let menu = NSMenu()
+    menu.entry("ui.add_column", "plus") { [weak designer] in designer?.addField() }
+    if designer.fields.indices.contains(line) {
+      designer.select(line)
+      menu.entry("design.duplicate", "plus.square.on.square") { [weak designer] in designer?.duplicateField() }
+      menu.entry("design.paste", "doc.on.clipboard") { [weak designer] in designer?.paste.performAction() }
+      menu.divide()
+      menu.entry("structure.moveUp", "arrow.up", designer.up.isEnabled) { [weak designer] in designer?.move(-1) }
+      menu.entry("structure.moveDown", "arrow.down", designer.down.isEnabled) { [weak designer] in designer?.move(1) }
+      menu.entry("design.remove", "minus", designer.remove.isEnabled) { [weak designer] in designer?.removeField() }
+    }
+    return menu
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    guard let designer,
+      event.modifierFlags.intersection([.control, .command, .shift, .option]).isEmpty
+    else { super.mouseDown(with: event); return }
+    let point = convert(event.locationInWindow, from: nil)
+    if handleInsertion(event, at: point, add: designer.addField) { return }
+    let line = row(at: point), index = column(at: point)
+    guard line >= 0, index >= 0,
+      let cell = view(atColumn: index, row: line, makeIfNecessary: true) as? InlineFieldCell,
+      let input = cell.textField, input.isEnabled, input.isEditable
+    else { super.mouseDown(with: event); return }
+    designer.select(line)
+    // Keep native caret placement, word selection and combo buttons inside the control.
+    if input.bounds.contains(input.convert(event.locationInWindow, from: nil)) {
+      input.mouseDown(with: event)
+    } else if input.currentEditor() == nil && designer.panel.focus(input) {
+      input.currentEditor()?.selectAll(nil)
+    }
+  }
+}
+
 extension TableDesigner {
   enum Property: String, CaseIterable {
     case number = "#", name = "ui.name", type = "ui.type", length = "design.length"
@@ -39,12 +142,10 @@ extension TableDesigner {
   }
 
   func buildFields() {
-    grid.columnAutoresizingStyle = .noColumnAutoresizing
-    grid.intercellSpacing = NSSize(width: 3, height: 1)
     for property in Property.allCases where !lite || !property.mysql {
       let key = property.rawValue
       let column = NSTableColumn(identifier: .init(key))
-      column.headerCell = ColumnTitle(textCell: property == .number ? key : L(key))
+      column.headerCell = ColumnTitle(textCell: property == .number ? key : L(property == .name ? "ui.column" : key))
       let flexible = [.name, .type, .value, .note].contains(property)
       column.width = property.width
       column.minWidth = flexible ? 90 : property.width - 3
@@ -56,23 +157,11 @@ extension TableDesigner {
   }
 
   func fitFieldColumns() {
-    let width = floor(rows.contentSize.width)
-    guard width > 0, fieldWidth != width else { return }
-    fieldWidth = width
     let basic = grid.tableColumns.filter { Property(rawValue: $0.identifier.rawValue)?.advanced == false }
-    let fixed = basic.reduce(CGFloat(0)) { sum, col in
-      guard let property = Property(rawValue: col.identifier.rawValue) else { return sum }
-      return sum + property.width + grid.intercellSpacing.width
+    let flexible = [Property.name, .type, .value, .note].compactMap {
+      grid.tableColumn(withIdentifier: .init($0.rawValue))
     }
-    let extra = width - fixed - 4
-    let flexible: [Property] = lite ? [.name, .type, .value] : [.name, .type, .value, .note]
-    var remaining = extra
-    for column in basic {
-      guard let property = Property(rawValue: column.identifier.rawValue), flexible.contains(property) else { continue }
-      let delta = property == flexible.last ? remaining : floor(extra / CGFloat(flexible.count + 1))
-      column.width = max(column.minWidth, property.width + delta)
-      remaining -= delta
-    }
+    grid.fitFields(basic, flexible: flexible)
   }
 
   func toggleAdvanced() {
@@ -115,13 +204,7 @@ extension TableDesigner {
     guard fields.indices.contains(row), let p = Property(rawValue: column.identifier.rawValue) else { return nil }
     let c = fields[row]
     let title = "\(row + 1) · " + column.title
-    if p == .number {
-      let n = label(String(row + 1), 12)
-      n.font = .monospacedDigitSystemFont(ofSize: InterfaceType.body, weight: .regular)
-      n.alignment = .center
-      n.textColor = invalidField == c.id ? .systemRed : Design.muted
-      return InlineFieldCell(n)
-    }
+    if p == .number { return FieldTable.numberCell(row, invalid: invalidField == c.id) }
     if let key = p.check {
       let b = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
       b.identifier = column.identifier
@@ -281,12 +364,22 @@ extension TableDesigner {
   }
 
   func control(_ control: NSControl, textView: NSTextView, doCommandBy action: Selector) -> Bool {
-    guard !textView.hasMarkedText(), let key = control.identifier?.rawValue,
-      let p = Property(rawValue: key), fields.indices.contains(control.tag) else { return false }
+    guard !textView.hasMarkedText() else { return false }
+    let forward = action == #selector(NSResponder.insertTab(_:))
     let backward = action == #selector(NSResponder.insertBacktab(_:))
+    if !lite, tableNote.isEnabled, !tableNote.isHiddenOrHasHiddenAncestor {
+      if control === tableName && forward { return panel.focus(tableNote) }
+      if control === tableNote && backward { return panel.focus(tableName) }
+    }
+    if forward, control === (lite ? tableName : tableNote), activeSection == 0, !fields.isEmpty {
+      focusField(0, .name)
+      return true
+    }
+    guard let key = control.identifier?.rawValue,
+      let p = Property(rawValue: key), fields.indices.contains(control.tag) else { return false }
     let cancel = action == #selector(NSResponder.cancelOperation(_:))
     let enter = action == #selector(NSResponder.insertNewline(_:))
-    guard cancel || enter || backward || action == #selector(NSResponder.insertTab(_:)) else { return false }
+    guard cancel || enter || backward || forward else { return false }
     let row = control.tag
     if cancel, let original = editing, original.id == fields[row].id {
       editing = nil
@@ -299,6 +392,7 @@ extension TableDesigner {
     guard panel.focus(grid), !cancel && !enter else { return true }
     let order: [Property] = lite ? [.name, .type, .length, .value] : [.name, .type, .length, .value, .note]
     guard let index = order.firstIndex(of: p) else { return true }
+    if backward && row == 0 && index == 0 { return panel.focus(lite ? tableName : tableNote) }
     let step = backward ? -1 : 1
     var offset = row * order.count + index + step
     while offset >= 0 && offset < fields.count * order.count {
@@ -313,9 +407,8 @@ extension TableDesigner {
     let col = grid.column(withIdentifier: .init(property.rawValue))
     guard col >= 0, fields.indices.contains(row) else { return }
     select(row)
-    grid.scrollRowToVisible(row)
-    grid.scrollColumnToVisible(col)
+    grid.revealField(row: row, column: col, in: body)
     if let cell = grid.view(atColumn: col, row: row, makeIfNecessary: true) as? InlineFieldCell,
-      let input = cell.textField, panel.focus(input) { input.selectText(nil) }
+      let input = cell.textField, input.isEnabled, panel.focus(input) { input.currentEditor()?.selectAll(nil) }
   }
 }

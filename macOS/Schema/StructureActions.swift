@@ -112,6 +112,7 @@ extension Structure {
     page == 1 && !shape.lite ? (indexHeaders.firstIndex { $0.lowercased() == "key_name" } ?? -1) : 0
   }
   var selectionName: String? {
+    if page == 0 && inlineColumns?.isNew(sourceRow(grid.table.selectedRow)) == true { return nil }
     guard let selected, selected.indices.contains(metadataKey) else { return nil }
     return selected[metadataKey] as? String
   }
@@ -135,13 +136,15 @@ extension Structure {
     close.refreshLocalHint()
     let canMove = acceptsInlineInput && !shape.lite && draftCheck == nil
     let index = grid.table.selectedRow
+    if page == 0 { add.isEnabled = acceptsInlineInput && draftCheck == nil }
+    let inserted = inlineColumns?.isNew(sourceRow(index)) == true
     moveUp.isEnabled = canMove && index > 0
-    moveDown.isEnabled = canMove && index >= 0 && index + 1 < columns.count
+    moveDown.isEnabled = canMove && index >= 0 && index + 1 < grid.rows.count
     let mutable =
-      ready && !ddl.isEmpty && writable && selected != nil && !loadingFields && (page != 1 || canChangeIndex)
+      ready && !ddl.isEmpty && writable && !inserted && selected != nil && !loadingFields && (page != 1 || canChangeIndex)
     rename.isEnabled = mutable && (page != 0 || acceptsInlineInput)
     drop.isEnabled = mutable && !hasInlineChanges
-    revertColumn.isEnabled = inlineColumns?.changed(sourceRow(index)) == true && draftCheck == nil
+    revertColumn.isEnabled = (inserted || inlineColumns?.changed(sourceRow(index)) == true) && draftCheck == nil
     revertColumns.isEnabled = hasInlineChanges && draftCheck == nil
     saveColumns.isEnabled = hasInlineChanges && inlineSQLValid && draftCheck == nil
     showColumnSQL.isEnabled = hasInlineChanges && draftCheck == nil
@@ -205,10 +208,11 @@ extension Structure {
   }
 
   private func positionMenu(_ menu: NSMenu, source: Int) {
+    guard let batch = inlineColumns else { return }
     let positions = menu.group("structure.moveTo")
-    let choices = [L("column.first")] + columns.indices.filter { $0 != source }.map { line in
-      let id = sourceRow(line)
-      return L("column.after", ["name": inlineColumns?.value(id, .name) ?? columns[id]])
+    let choices = [L("column.first")] + batch.order.indices.filter { $0 != source }.map { line in
+      let name = batch.value(batch.order[line], .name)
+      return L("column.after", ["name": name.isEmpty ? L("ui.add_column") : name])
     }
     for (index, title) in choices.enumerated() {
       let item = CommandItem(title) { [weak self] in
@@ -229,6 +233,10 @@ extension Structure {
     if grid.rows.indices.contains(row) {
       grid.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
       selectionChanged()
+      if let batch = inlineColumns, batch.isNew(sourceRow(row)) {
+        let name = batch.value(sourceRow(row), .name)
+        if !name.isEmpty { menu.entry("ctx.copyName") { clipboard(name) } }
+      }
       if let name = selectionName {
         let displayed = inlineColumns?.value(sourceRow(row), .name) ?? name
         menu.entry("ctx.copyName", "doc.on.doc") { clipboard(displayed) }
@@ -285,7 +293,7 @@ extension Structure {
           }
         }
         if !add.isHidden {
-          menu.entry("structure.new", "plus", add.isEnabled) { [weak self] in self?.addField() }
+          menu.entry(page == 0 ? "ui.add_column" : "structure.new", "plus", add.isEnabled) { [weak self] in self?.addField() }
         }
         if !edit.isHidden {
           menu.entry(page == 1 ? "index.edit" : "structure.modify", "pencil", edit.isEnabled) {
@@ -303,7 +311,7 @@ extension Structure {
           menu.entry("structure.moveDown", "arrow.down", moveDown.isEnabled) { [weak self] in
             self?.moveSelected(1)
           }
-          if draftCheck == nil && columns.count > 1 { positionMenu(menu, source: row) }
+          if draftCheck == nil && grid.rows.count > 1 { positionMenu(menu, source: row) }
         }
         if !drop.isHidden {
           menu.divide()
@@ -311,6 +319,10 @@ extension Structure {
           }
         }
       }
+      menu.divide()
+    }
+    if page == 0, writable, !grid.rows.indices.contains(row) {
+      menu.entry("ui.add_column", "plus", add.isEnabled) { [weak self] in self?.addField() }
       menu.divide()
     }
     menu.entry(

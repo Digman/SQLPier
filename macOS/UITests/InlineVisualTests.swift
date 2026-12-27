@@ -2,6 +2,27 @@
   import AppKit
 
   extension App {
+    // Keep synthetic events inside the isolated test window, including AppKit hit testing.
+    func clickTable(_ table: NSTableView, at point: NSPoint, twice: Bool = false) {
+      let window = table.window!
+      let location = table.convert(point, to: nil)
+      for count in 1...(twice ? 2 : 1) {
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+          NSEvent.mouseEvent(
+            with: type, location: location, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: count, clickCount: count, pressure: 1)!
+        }
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        window.sendEvent(event(.leftMouseDown))
+        // A combo box can return from mouseDown before it consumes the matching mouseUp.
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) {
+          precondition(up.windowNumber == window.windowNumber)
+          window.sendEvent(up)
+        }
+      }
+    }
+
     func checkInlineControl(_ table: NSTableView, _ row: Int, _ column: Int) -> NSTextField {
       let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) as! InlineFieldCell
       guard let input = cell.textField, input.isEditable, !input.isBordered, !input.isBezeled,
@@ -32,6 +53,49 @@
       precondition(parent.makeFirstResponder(nil) && !cell.editing)
     }
 
+    func checkFieldFlag(_ table: NSTableView, _ key: String, row: Int) -> NSButton {
+      let index = table.column(withIdentifier: .init(key))
+      let cell = table.view(atColumn: index, row: row, makeIfNecessary: true) as! FieldCheckCell
+      cell.layoutSubtreeIfNeeded()
+      precondition(table.tableColumns[index].headerCell.alignment == .center)
+      precondition(cell.button.title.isEmpty && cell.button.frame.size == NSSize(width: 18, height: 20))
+      precondition(abs(cell.button.frame.midX - cell.bounds.midX) <= 0.5)
+      precondition(abs(cell.button.frame.midY - cell.bounds.midY) <= 0.5)
+      return cell.button
+    }
+
+    func checkExistingFieldFlags(_ sheet: Structure) {
+      let table = sheet.grid.table
+      let primary = checkFieldFlag(table, "3", row: 0)
+      precondition(!primary.isEnabled && primary.state == .on)
+      primary.performClick(nil)
+      precondition(!sheet.hasInlineChanges && primary.state == .on)
+      let textFlag = checkFieldFlag(table, "10", row: 1)
+      precondition(!textFlag.isEnabled && textFlag.state == .off)
+      let unsigned = checkFieldFlag(table, "10", row: 3)
+      precondition(unsigned.isEnabled && unsigned.state == .off)
+      let required = checkFieldFlag(table, "3", row: 3)
+      precondition(required.isEnabled && required.state == .on)
+      let point = table.convert(NSPoint(x: required.bounds.midX, y: required.bounds.midY), from: required)
+      clickTable(table, at: point)
+      precondition(sheet.inlineColumns?.value(3, .nullable) == "YES")
+      precondition(sheet.saveColumns.isEnabled && !sheet.text.string.contains("NOT NULL"))
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      sheet.grid.copy(.cell, row: 3, column: table.column(withIdentifier: .init("3")), to: board)
+      precondition(board.string(forType: .string) == L("structure.no"))
+      sheet.grid.copy(.cell, row: 3, column: 0, to: board)
+      precondition(board.string(forType: .string) == "4")
+      sheet.grid.copy(.rows(true), column: nil, to: board)
+      precondition(board.string(forType: .string)?.hasPrefix(L("ui.column") + "\t") == true)
+      checkFieldFlag(table, "3", row: 3).performClick(nil)
+      precondition(sheet.inlineColumns?.value(3, .nullable) == "NO" && !sheet.hasInlineChanges)
+      checkFieldFlag(table, "10", row: 3).performClick(nil)
+      precondition(sheet.saveColumns.isEnabled && sheet.text.string.contains("UNSIGNED"))
+      sheet.revertAllColumns()
+      precondition(!sheet.hasInlineChanges && !sheet.saveColumns.isEnabled)
+    }
+
     func checkIndexFocus(_ designer: IndexDesigner) {
       guard backgroundTests else { return }
       let host = NSPanel(
@@ -41,6 +105,21 @@
       host.ignoresMouseEvents = true
       host.contentView = designer.root
       host.orderFront(nil)
+      designer.root.layoutSubtreeIfNeeded()
+      for (table, count) in [(designer.left, 2), (designer.right, 3)] {
+        let visible = table.rows(in: table.visibleRect)
+        precondition(visible.length > 0)
+        for row in visible.location..<NSMaxRange(visible) {
+          for column in 0..<count {
+            let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) as! InlineFieldCell
+            cell.layoutSubtreeIfNeeded()
+            let label = cell.textField!
+            precondition(abs(label.frame.midY - cell.bounds.midY) <= 0.5)
+            precondition(label.frame.height <= ceil(label.intrinsicContentSize.height))
+            precondition(label.isEditable == (table === designer.right && column == 2))
+          }
+        }
+      }
       checkDesignerFocus(checkInlineControl(designer.right, 0, 2))
       host.orderOut(nil)
       host.contentView = nil
@@ -85,8 +164,42 @@
       sheet.panel.alphaValue = 0
       sheet.panel.ignoresMouseEvents = true
       sheet.panel.orderFront(nil)
-      sheet.beginInline(2, .defaultValue)
       let table = sheet.grid.table
+      table.layoutSubtreeIfNeeded()
+      checkExistingFieldFlags(sheet)
+      precondition(sheet.tableNote.frame.midY == sheet.title.frame.midY && !sheet.title.isEditable)
+      precondition(sheet.count.frame.midY == sheet.segment.frame.midY)
+      precondition(sheet.panel.focus(sheet.tableNote))
+      let note = sheet.tableNote.currentEditor() as! NSTextView
+      precondition(sheet.control(sheet.tableNote, textView: note, doCommandBy: #selector(NSResponder.insertTab(_:))))
+      let first = sheet.activeCell!
+      let firstInput = first.textField!
+      let nameEditor = firstInput.currentEditor() as! NSTextView
+      precondition(nameEditor.string == "id")
+      precondition(first.control(firstInput, textView: nameEditor, doCommandBy: #selector(NSResponder.insertBacktab(_:))))
+      precondition(sheet.tableNote.currentEditor() != nil && !sheet.hasInlineChanges)
+      precondition(sheet.add.frame.midY == sheet.advanced.frame.midY && sheet.moveDown.frame.maxX < sheet.advanced.frame.minX)
+      precondition(sheet.segment.frame.minX == sheet.add.frame.minX && sheet.grid.boxView.frame.minX == 20)
+      precondition(sheet.close.frame.maxX < sheet.saveColumns.frame.minX)
+      let originalRows = table.numberOfRows
+      let bottom = table.rect(ofRow: originalRows - 1).maxY
+      let nullColumn = table.column(withIdentifier: .init("3"))
+      let point = NSPoint(x: table.rect(ofColumn: nullColumn).midX, y: bottom + table.rowHeight / 2)
+      precondition(table.belowLastRow(point))
+      clickTable(table, at: point, twice: true)
+      precondition(table.numberOfRows == originalRows + 1 && !sheet.hasInlineChanges)
+      precondition(sheet.activeCell?.textField?.currentEditor() != nil && sheet.columnDesigner == nil)
+      sheet.activeCell?.finish(cancel: false)
+      sheet.moveSelected(-originalRows)
+      precondition(sheet.inlineColumns?.isNew(sheet.sourceRow(0)) == true)
+      table.selectRowIndexes([1], byExtendingSelection: false)
+      precondition(sheet.selectionName == "id" && sheet.mayLeaveColumns() && sheet.selectionName == "id")
+      precondition(table.numberOfRows == originalRows && table.selectedRow == 0)
+      let name = table.frameOfCell(atColumn: table.column(withIdentifier: .init("0")), row: 2)
+      clickTable(table, at: NSPoint(x: name.minX + 2, y: name.minY + 2), twice: true)
+      precondition(sheet.activeCell?.textField?.currentEditor()?.string == "logout_reason")
+      sheet.activeCell?.finish(cancel: true)
+      sheet.beginInline(2, .defaultValue)
       let input = checkInlineControl(table, 2, table.column(withIdentifier: .init("5")))
       guard let active = sheet.activeCell, active.editing, active.textField === input,
         let editor = input.currentEditor() as? NSTextView, editor.string == "''",
@@ -128,14 +241,22 @@
         editor.insertText(value, replacementRange: editor.selectedRange())
       }
       replaceInput("VARCHAR(80)")
+      precondition(!sheet.sqlBox.isHidden && sheet.text.string.contains("VARCHAR(80)") && !sheet.grid.boxView.isHidden)
+      sheet.activeCell?.finish(cancel: false)
       sheet.toggleColumnSQL()
-      precondition(sheet.text.string.contains("VARCHAR(80)") && !sheet.grid.boxView.isHidden)
+      precondition(sheet.sqlBox.isHidden && sheet.copyPreview.isEnabled)
       sheet.beginInline(2, .type)
       replaceInput("VARCHAR(")
-      precondition(sheet.text.string.isEmpty && !sheet.saveColumns.isEnabled && !sheet.sqlBox.isHidden)
+      precondition(sheet.text.string.isEmpty && !sheet.saveColumns.isEnabled && sheet.sqlBox.isHidden)
       precondition(!sheet.locateError.isHidden && !sheet.copyPreview.isEnabled && sheet.inlineColumns?.invalidRow == 2)
       replaceInput("VARCHAR(125)")
-      precondition(sheet.text.string.contains("VARCHAR(125)") && sheet.saveColumns.isEnabled)
+      precondition(sheet.text.string.contains("VARCHAR(125)") && sheet.saveColumns.isEnabled && sheet.copyPreview.isEnabled)
+      precondition(sheet.sqlBox.isHidden && sheet.text.string == (try? sheet.inlineColumns?.sql()))
+      sheet.activeCell?.finish(cancel: true)
+      sheet.toggleColumnSQL()
+      precondition(!sheet.sqlBox.isHidden && sheet.text.string.contains("VARCHAR(80)"))
+      sheet.beginInline(2, .type)
+      replaceInput("VARCHAR(125)")
       precondition(sheet.ddl.contains("varchar(32)") && !sheet.ddl.contains("VARCHAR(125)"))
       precondition(sheet.text.string == (try? sheet.inlineColumns?.sql()))
       for (width, height) in [(1024, 680), (1440, 900)] {
@@ -174,11 +295,11 @@
       sheet.revertInline(row: 2, field: .length)
       precondition(!sheet.hasInlineChanges)
       precondition(batch.set(3, .zerofill, "YES"))
-      let unsigned = sheet.inlineCell(row: 3, index: 10, title: L("options.unsigned"))
+      let unsigned = sheet.inlineCell(row: 3, index: 10, title: L("options.unsigned"), original: "")
       let implied = unsigned?.subviews.compactMap { $0 as? NSButton }.first
       precondition(implied?.state == .on && implied?.isEnabled == false)
       batch.revertCell(3, .zerofill)
-      let restored = sheet.inlineCell(row: 3, index: 10, title: L("options.unsigned"))
+      let restored = sheet.inlineCell(row: 3, index: 10, title: L("options.unsigned"), original: "")
       let editable = restored?.subviews.compactMap { $0 as? NSButton }.first
       precondition(editable?.state == .off && editable?.isEnabled == true && !sheet.hasInlineChanges)
       print(

@@ -32,12 +32,14 @@ final class FieldChoice: NSButton {
 }
 
 extension InlineTypePicker {
-  func configureField(type: String, defaults: Bool, lite: Bool) {
+  func configureField(type: String, defaults: Bool, lite: Bool, adding: Bool = false) {
     isButtonBordered = false
     if defaults {
       addItems(withObjectValues: [L("column.noDefault"), "NULL", "''", "'NULL'"])
-      if let clock = FieldSpec.clock(type), !lite || clock == "CURRENT_TIMESTAMP" { addItem(withObjectValue: clock) }
-      toolTip = L("inline.default")
+      if let clock = FieldSpec.clock(type), !lite || (!adding && clock == "CURRENT_TIMESTAMP") {
+        addItem(withObjectValue: clock)
+      }
+      toolTip = L(lite && adding ? "inline.constantDefault" : "inline.default")
       placeholderString = "—"
     } else {
       completes = true
@@ -47,12 +49,27 @@ extension InlineTypePicker {
   }
 }
 
-final class FieldCheckCell: NSView {
+class DraftFieldCell: InlineFieldCell {
+  var modified = false
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    guard modified && !editing else { return }
+    let color = backgroundStyle == .emphasized ? NSColor.selectedMenuItemTextColor : Design.accent
+    color.withAlphaComponent(0.09).setFill()
+    bounds.fill()
+    color.setFill()
+    NSRect(x: 0, y: 2, width: 2, height: bounds.height - 4).fill()
+  }
+}
+
+final class FieldCheckCell: DraftFieldCell {
   let button: NSButton
   init(_ button: NSButton) {
     self.button = button
-    super.init(frame: .zero)
+    super.init(nil)
     addSubview(button)
+    toolTip = button.toolTip
   }
   required init?(coder: NSCoder) { fatalError() }
   override func layout() {

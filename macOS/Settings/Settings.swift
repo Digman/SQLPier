@@ -8,7 +8,7 @@ enum Preferences {
     set { if previewFolder == nil { storage.set(newValue, forKey: "doubleShift") } }
   }
   static var sample: Bool { storage.object(forKey: "openSample") as? Bool ?? false }
-  static var numbers: Bool { storage.object(forKey: "showNumbers") as? Bool ?? true }
+  static var numbers: Bool { editorLayout.numbers }
   static var menuBar: Bool { storage.object(forKey: "showStatusMenu") as? Bool ?? true }
   static var insertName: Bool { storage.bool(forKey: "insertObjectName") }
   static var prettyJSON: Bool { storage.object(forKey: "prettyJSON") as? Bool ?? true }
@@ -59,7 +59,10 @@ enum Preferences {
     for w in (NSApp.delegate as? App)?.windows ?? [] {
       w.importSheet?.sample.table.applyResultFont()
       for panel in w.toolsOpen {
-        (panel.controller as? Structure)?.grid.table.applyResultFont(minimum: 26)
+        if let sheet = panel.controller as? Structure, sheet.page < 4 {
+          sheet.grid.table.applyResultFont(minimum: sheet.page == 0 ? 32 : 26)
+        }
+        (panel.controller as? TableDesigner)?.grid.applyResultFont(minimum: 32)
       }
       for ws in w.workspaces {
         ws.applyTreeFont()
@@ -71,17 +74,11 @@ enum Preferences {
 
 extension QueryPane {
   func applyPreferences() {
-    let face = TextRole.sql.font
-    if editor.font != face || editor.typingAttributes[.font] as? NSFont != face {
-      editor.font = face
-      editor.typingAttributes[.font] = face
-      editor.highlight()
-    }
+    editor.applyEditorLayout()
     detail.applyResultFont()
     fieldSheet?.applyFont()
     preview.table.applyResultFont()
     exportSheet?.preview.table.applyResultFont()
-    editor.textContainerInset.width = Preferences.numbers ? Design.size("editor", "gutter", 37) : 8
     editor.needsDisplay = true
     grid.applyResultFont()
     grid.usesAlternatingRowBackgroundColors = Preferences.striped
@@ -131,6 +128,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
   private var previewTop: CGFloat = 0
   private(set) var fontControls = [TextRole: FontControl]()
   private var fontSamples = [TextRole: NSTextField]()
+  private weak var spacingPicker: NSPopUpButton?
 
   convenience init() {
     let w = NSWindow(
@@ -254,7 +252,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
     if let box = previewScroll {
       box.box(0, 6, body.bounds.width, body.bounds.height - previewTop - 6)
-      if let text = box.documentView as? Editor {
+      if let text = box.documentView as? Editor, !text.isHorizontallyResizable {
         text.frame.size.width = box.contentView.bounds.width
       }
       if let view = preview {
@@ -297,18 +295,31 @@ final class Settings: NSWindowController, NSWindowDelegate {
     guard let view = fontSamples[role] else { return }
     let center = view.frame.midY
     view.font = role.font
-    let height = min(47, ceil(view.intrinsicContentSize.height))
+    if role == .sql {
+      view.maximumNumberOfLines = 2
+      view.attributedStringValue = NSAttributedString(string: L("fonts.sqlSample"), attributes: [
+        .font: role.font, .foregroundColor: Design.accent,
+        .paragraphStyle: Preferences.editorLayout.paragraph(font: role.font),
+      ])
+    }
+    let height = min(role == .sql ? 82 : 42, ceil(view.intrinsicContentSize.height))
     view.frame.size.height = height
     view.frame.origin.y = center - height / 2
   }
 
   private func typography() {
-    group(top: 4) { card in
+    let end = group(top: 4) { card in
       for role in TextRole.allCases {
-        card.row(role.label, fontControl(role), width: 340, height: 50)
+        card.row(role.label, fontControl(role), width: 340, height: 42)
+        if role == .sql {
+          let picker = option(EditorLayout.spacings.map { "\($0) pt" }, EditorLayout.spacings.map(String.init),
+            "editor.spacing", String(Preferences.editorLayout.spacing))
+          spacingPicker = picker
+          card.row("fonts.spacing", picker, width: 82, height: 38)
+        }
       }
     }
-    section("settings.sample", top: 174)
+    section("settings.sample", top: end + 12)
     let samples = SettingGroup(width: body.bounds.width)
     for role in TextRole.allCases {
       let view = label("")
@@ -321,19 +332,19 @@ final class Settings: NSWindowController, NSWindowDelegate {
       view.textColor = role == .sql ? Design.accent : Design.text
       view.toolTip = view.stringValue
       view.lineBreakMode = .byTruncatingTail
-      samples.row(role.label, view, width: body.bounds.width - 163, height: 49)
+      samples.row(role.label, view, width: body.bounds.width - 163, height: role == .sql ? 86 : 43)
       fontSamples[role] = view
       refreshFontSample(role)
     }
-    samples.frame.origin.y = body.bounds.height - 203 - samples.frame.height
+    samples.frame.origin.y = body.bounds.height - end - 40 - samples.frame.height
     body.add(samples)
     let note = NSTextField(wrappingLabelWithString: L("fonts.caption"))
     note.font = .systemFont(ofSize: 12)
     note.textColor = .secondaryLabelColor
-    note.box(3, body.bounds.height - 403, body.bounds.width - 193, 36)
+    note.box(3, samples.frame.minY - 47, body.bounds.width - 193, 36)
     note.autoresizingMask = [.width, .minYMargin]
     let reset = NSButton(title: L("fonts.reset"), target: self, action: #selector(resetFonts))
-    reset.box(body.bounds.width - 180, body.bounds.height - 399, 181, 34)
+    reset.box(body.bounds.width - 180, samples.frame.minY - 46, 181, 34)
     reset.autoresizingMask = [.minXMargin, .minYMargin]
     body.add(note, reset)
     ready = true
@@ -341,6 +352,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
 
   @objc func resetFonts() {
     Preferences.restoreFonts()
+    spacingPicker?.selectItem(at: Preferences.editorLayout.spacing)
     for (role, control) in fontControls {
       control.synchronize()
       refreshFontSample(role)
@@ -382,25 +394,39 @@ final class Settings: NSWindowController, NSWindowDelegate {
       footer.autoresizingMask = [.width, .minYMargin]
       body.add(footer)
     case 1:
-      previewGroup { card in
-        card.row(
-          "settings.tab",
-          option(
-            [L("settings.tabChar"), L("settings.twoSpaces"), L("settings.fourSpaces")],
-            ["0", "2", "4"], "indent", String(Preferences.indent)))
-        card.row("settings.lines", toggle("showNumbers", Preferences.numbers), width: 40)
-        card.row("settings.tips", toggle("showHints", Preferences.hints), width: 40)
+      let layout = Preferences.editorLayout
+      let end = group(top: 4) { card in
+        let widthLabels = EditorLayout.tabWidths.map {
+          $0 == 0 ? L("ui.system_default") : L("editor.tabSpaces", ["count": String($0)])
+        }
+        card.row("settings.tab", option(
+          [L("settings.tabChar"), L("settings.twoSpaces"), L("settings.fourSpaces")],
+          ["0", "2", "4"], "indent", String(Preferences.indent)), width: 166, height: 35)
+        card.row("editor.tabWidth", option(widthLabels, EditorLayout.tabWidths.map(String.init),
+          "editor.tabWidth", String(layout.tabWidth)), width: 166, height: 35)
+        card.row("editor.wrap", toggle("editor.wrap", layout.wraps), width: 40, height: 32)
+        card.row("settings.lines", toggle("showNumbers", layout.numbers), width: 40, height: 32)
+        card.row("editor.highlightLine", toggle("editor.highlightLine", layout.highlightsLine), width: 40, height: 32)
+        card.row("settings.tips", toggle("showHints", Preferences.hints), width: 40, height: 32)
         let automatic = toggle("editor.automatic", EditorOptions.current.automatic)
         automatic.action = #selector(changeEditorAssist(_:))
-        card.row("editor.automatic", automatic, width: 40)
+        card.row("editor.automatic", automatic, width: 40, height: 32)
         let input = NSButton(
           title: L("editor.configure"), target: self, action: #selector(showEditorPreferences))
-        card.row("editor.input", input, width: 166)
+        card.row("editor.input", input, width: 166, height: 36)
         let history = NSButton(
           title: L(QueryArchive.shared.enabled ? "history.enabled" : "history.disabled"),
           target: self, action: #selector(showQueryHistoryPreferences(_:)))
-        card.row("history.preferences", history, width: 166)
+        card.row("history.preferences", history, width: 166, height: 36)
       }
+      section("settings.sample", top: end + 9)
+      let reset = NSButton(title: L("editor.resetLayout"), target: self, action: #selector(resetEditorLayout))
+      reset.bezelStyle = .inline
+      reset.sizeToFit()
+      reset.frame.origin = NSPoint(x: body.bounds.width - reset.frame.width, y: body.bounds.height - end - 29)
+      reset.autoresizingMask = [.minXMargin, .minYMargin]
+      body.add(reset)
+      previewTop = end + 36
       let text = Editor()
       text.isRichText = false
       text.isEditable = false
@@ -408,17 +434,16 @@ final class Settings: NSWindowController, NSWindowDelegate {
       text.backgroundColor = Design.canvas
       text.textColor = Design.text
       text.string = L("settings.sqlSample")
-      text.textContainerInset = .init(width: Preferences.numbers ? Design.size("editor", "gutter", 37) : 8, height: 12)
+      text.textContainerInset.height = 6
       text.setAccessibilityLabel(L("settings.sample"))
-      text.autoresizingMask = [.width]
       text.isVerticallyResizable = true
-      text.textContainer?.widthTracksTextView = true
       let box = scrollPane(text, horizontal: false)
       box.borderType = .lineBorder
       previewScroll = box
       body.add(box)
-      text.frame = NSRect(x: 0, y: 0, width: body.bounds.width, height: 200)
-      text.highlight()
+      box.box(0, 6, body.bounds.width, body.bounds.height - previewTop - 6)
+      text.frame.size = box.contentSize
+      text.applyEditorLayout()
     default:
       previewGroup { card in
         let choiceWidth: CGFloat = 240
@@ -517,10 +542,29 @@ final class Settings: NSWindowController, NSWindowDelegate {
     control.identifier = .init(id)
     return control
   }
+  @objc func resetEditorLayout() {
+    var defaults = EditorLayout()
+    defaults.spacing = Preferences.editorLayout.spacing
+    Preferences.editorLayout = defaults
+    display(1)
+  }
+
   @objc func onOption(_ control: NSPopUpButton) {
     guard let key = control.identifier?.rawValue,
       let value = control.selectedItem?.representedObject as? String
     else { return }
+    if key == "editor.spacing" {
+      guard let spacing = Int(value), EditorLayout.spacings.contains(spacing) else { return }
+      Preferences.editorLayout.spacing = spacing
+      refreshFontSample(.sql)
+      return
+    }
+    if key == "editor.tabWidth" {
+      guard let width = Int(value), EditorLayout.tabWidths.contains(width) else { return }
+      Preferences.editorLayout.tabWidth = width
+      (previewScroll?.documentView as? Editor)?.applyEditorLayout()
+      return
+    }
     if key == "rowSize", let size = Int(value) {
       Preferences.chooseRows(size)
       refreshTableSample()
@@ -539,14 +583,18 @@ final class Settings: NSWindowController, NSWindowDelegate {
       menu.install(control.state == .on)
       control.state = menu.enabled ? .on : .off
     }
-    if previewFolder == nil { Preferences.storage.set(control.state == .on, forKey: key) }
+    let enabled = control.state == .on
     switch key {
-    case "showNumbers", "showHints":
-      Preferences.refresh()
-      if let text = previewScroll?.documentView as? Editor {
-        text.textContainerInset.width = Preferences.numbers ? Design.size("editor", "gutter", 37) : 8
-        text.needsDisplay = true
-      }
+    case "editor.wrap": Preferences.editorLayout.wraps = enabled
+    case "showNumbers": Preferences.editorLayout.numbers = enabled
+    case "editor.highlightLine": Preferences.editorLayout.highlightsLine = enabled
+    default:
+      if previewFolder == nil { Preferences.storage.set(enabled, forKey: key) }
+    }
+    switch key {
+    case "editor.wrap", "showNumbers", "editor.highlightLine":
+      (previewScroll?.documentView as? Editor)?.applyEditorLayout()
+    case "showHints": Preferences.refresh()
     case "showGrid", "stripe":
       Preferences.refresh()
       refreshTableSample()

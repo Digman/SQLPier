@@ -161,6 +161,26 @@
         precondition(table.row(at: point) == row && table.column(at: point) == column)
         table.mouseDown(with: event)
       }
+      func clickBelowData(_ grid: NSTableView) {
+        grid.enclosingScrollView?.layoutSubtreeIfNeeded()
+        let end = grid.numberOfRows == 0 ? 0 : grid.rect(ofRow: grid.numberOfRows - 1).maxY
+        let point = NSPoint(x: grid.visibleRect.midX, y: end + grid.rowHeight / 2)
+        precondition(grid.belowLastRow(point) && grid.row(at: point) == -1)
+        self.clickTable(grid, at: point)
+      }
+      func checkBlankClickModifiers() {
+        let point = NSPoint(x: table.visibleRect.midX, y: table.visibleRect.maxY - table.rowHeight)
+        precondition(table.belowLastRow(point))
+        let origin = table.convert(point, to: nil)
+        for flags: NSEvent.ModifierFlags in [.shift, .option, .control, .command, []] {
+          let event = NSEvent.mouseEvent(
+            with: flags.isEmpty ? .rightMouseDown : .leftMouseDown, location: origin, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+          precondition(!editing.handleMouseDown(event, in: table, row: -1, column: 0))
+        }
+        precondition(editing.editor != nil && !editing.saving)
+      }
       func checkDeleteSave(inFlight: Bool) {
         let prior = menuTestWindow
         menuTestWindow = w
@@ -467,8 +487,8 @@
             precondition(editing.status.stringValue == L("gridEdit.noKey"))
             doubleClick(table, -1, 0)
             precondition(editing.draft?.row == rows.count && table.numberOfRows == rows.count + 1)
-            editing.discard()
-            precondition(table.numberOfRows == rows.count && writes == 10)
+            clickBelowData(table)
+            precondition(!editing.pending && table.numberOfRows == rows.count && writes == 10)
             select("names")
           case 17:
             guard pane.previewActive && pane.tableSnapshot?.request.shape.view == true else {
@@ -556,10 +576,14 @@
             command(#selector(NSResponder.insertTab(_:)))
             type("7", in: editing)
             skipWritePage = true
-            editing.commit()
+            checkBlankClickModifiers()
+            clickBelowData(table)
+            precondition(editing.saving)
+            clickBelowData(table)
           case 26:
             guard editing.uncertain else { return retry() }
             precondition(writes == 13 && pane.missingReceipt)
+            clickBelowData(table)
             blockedRefresh()
             editing.commit()
             precondition(writes == 13)
@@ -569,7 +593,7 @@
             precondition(writes == 13 && value(0, 0) == "O'Neil" && value(0, 2) == "new")
             precondition(FieldValue(rows[0][3]) == .binary(Data([0, 255])))
             editing.begin(0, 2)
-            type("首行 🧭", in: editing)
+            type("Row one", in: editing)
             command(#selector(NSResponder.insertTab(_:)))
             guard let binary = pane.fieldSheet else { exit(241) }
             binary.replace(.binary(Data([0, 127, 1])))
@@ -577,15 +601,60 @@
           case 28:
             guard pane.fieldSheet == nil, window.attachedSheet == nil else { return retry() }
             precondition(editing.hasEdits)
-            editing.commit()
+            clickBelowData(table)
+            precondition(editing.saving)
           case 29:
             guard pane.previewActive, rows.count == 1, !editing.pending else { return retry() }
-            precondition(writes == 14 && value(0, 2) == "首行 🧭")
+            precondition(writes == 14 && value(0, 2) == "Row one")
             precondition(FieldValue(rows[0][3]) == .binary(Data([0, 127, 1])))
             print(
               "QA: empty table, typed composite key, DEFAULT, BLOB with NUL, Unicode and lost status page OK"
             )
+            doubleClick(table, -1, 0)
+            type("O'Neil", in: editing)
+            command(#selector(NSResponder.insertTab(_:)))
+            type("7", in: editing)
+            clickBelowData(table)
+            return wait(54)
+          case 54:
+            guard editing.needsManualSave && !editing.saving else { return retry() }
+            precondition(writes == 15 && editing.draft?.row == 1)
+            clickBelowData(table)
+            precondition(!editing.saving && editing.hasEdits && editing.needsManualSave && writes == 15)
+            editing.discard()
+            print("QA: blank clicks save inserts and edits once, skip empty rows and never retry a failed write")
+            // Read the failed statement's target and recover the transaction status on this same lease.
+            pane.runSQL("SELECT count(*) FROM composite", origin: .editor)
+            return wait(55)
+          case 55:
+            guard pane.rows.count == 1 && !pane.closeRisk.mayRollback else { return retry() }
+            // The explicit editor SELECT also sends one confirmed start.
+            precondition(cellText(pane.rows[0][0]) == "1" && pane.lease == lease && writes == 16)
+            precondition(ws.selected?.title == "composite")
+            ws.openSelected(separate: true)
+            return wait(56)
+          case 56:
+            guard let separate = w.tab, separate !== pane, separate.previewActive,
+              separate.gridEditing.ready, separate.preview.rows.count == 1, GridSource(separate) != nil
+            else { return retry() }
+            precondition(separate.isTablePage && separate.tableName == "composite")
+            let grid = separate.gridEditing
+            grid.begin(0, 2)
+            type("首行 🧭", in: grid)
+            clickBelowData(grid.table)
+            precondition(grid.saving)
+            return wait(57)
+          case 57:
+            guard let separate = w.tab, separate !== pane, separate.previewActive,
+              separate.gridEditing.ready, !separate.gridEditing.pending, separate.preview.rows.count == 1
+            else { return retry() }
+            precondition(cellText(separate.preview.rows[0][2]) == "首行 🧭")
+            ws.closeCurrent()
+            precondition(!ws.tabs.contains { $0 === separate })
+            ws.select(ws.tabs.firstIndex { $0 === pane }!)
+            print("QA: blank click saved the active editor in a separate table tab")
             select("orders")
+            return wait(30)
           case 30:
             guard pane.previewActive && !editing.pending && rows.count == 100 else {
               return retry()

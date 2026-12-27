@@ -1135,7 +1135,7 @@
         }
         if page == 0 {
           precondition(panel.grid.rows.count == 6 && panel.columns.first == "id")
-          let fields = panel.metadataMenu(row: 2, column: 0)
+          let fields = panel.metadataMenu(row: 2, column: panel.grid.table.column(withIdentifier: .init("0")))
           precondition(panel.grid.table.selectedRow == 2 && panel.selectionName == panel.columns[2])
           precondition(
             fields?.items.contains { $0.identifier?.rawValue == "grid.copyRowsHeader" } == true)
@@ -1159,32 +1159,34 @@
             panel.inlineColumns?.value(2, .name) == "region_next" && panel.hasInlineChanges)
           self.snapshot(panel.root, "inline-column", folder)
           precondition(panel.panel.presented && panel.panel.sheetParent == nil)
-          panel.toggleColumnSQL()
           precondition(!panel.sqlBox.isHidden && panel.text.string.contains("region_next"))
           panel.toggleColumnSQL()
-          precondition(!panel.grid.boxView.isHidden && panel.hasInlineChanges)
+          precondition(panel.sqlBox.isHidden && !panel.grid.boxView.isHidden && panel.hasInlineChanges)
           panel.revertAllColumns()
           precondition(!panel.hasInlineChanges && panel.activeCell == nil)
           panel.grid.table.selectRowIndexes([0], byExtendingSelection: false)
           self.snapshot(panel.root, "structure", folder)
           panel.addField()
-          guard let field = panel.columnDesigner else { exit(71) }
-          precondition(panel.panel.closeState == .clean)
-          field.name.stringValue = "id"
-          field.refresh()
-          precondition(!field.apply.isEnabled && panel.panel.closeState != .clean)
-          field.name.stringValue = "new_name"
-          field.required.state = .on
-          field.refresh()
-          precondition(!field.apply.isEnabled)
-          field.defaults.selectItem(at: 1)
-          field.value.stringValue = "a'b"
-          field.refresh()
+          guard let field = panel.activeCell, let batch = panel.inlineColumns,
+            let editor = field.textField?.currentEditor() as? NSTextView else { exit(71) }
+          precondition(panel.panel.closeState == .clean && panel.panel.toolContent === panel.root)
+          editor.insertText("id", replacementRange: editor.selectedRange())
+          precondition(!panel.saveColumns.isEnabled && panel.panel.closeState != .clean)
+          editor.selectAll(nil)
+          editor.insertText("new_name", replacementRange: editor.selectedRange())
+          field.finish(cancel: false)
+          let id = batch.order.last!
+          precondition(batch.set(id, .nullable, "NO"))
+          panel.inlineChanged()
+          precondition(!panel.saveColumns.isEnabled)
+          precondition(batch.set(id, .defaultValue, "a'b"))
+          panel.inlineChanged()
+          panel.toggleColumnSQL()
           precondition(
-            field.preview.string.contains("`new_name` TEXT NOT NULL DEFAULT 'a''b'")
-              && field.apply.isEnabled)
-          field.back()
-          precondition(panel.columnDesigner == nil && panel.panel.toolContent === panel.root)
+            panel.text.string.contains("`new_name` TEXT NOT NULL DEFAULT 'a''b'")
+              && panel.saveColumns.isEnabled)
+          panel.revertSelectedColumn()
+          precondition(panel.columnDesigner == nil && !panel.hasInlineChanges && panel.grid.rows.count == panel.columns.count)
           print("QA: add field, duplicate validation, SQLite default, escaping and cancel OK")
         }
         if page == 1 {

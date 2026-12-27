@@ -131,6 +131,11 @@ extension Workspace {
         && SQL.sameName(other.shape.target, shape.target)
     }), let inspector = existing.controller as? Structure {
       if activeTool !== existing { existing.displayTool() }
+      if adding, page == 0, inspector.page == 0, inspector.acceptsInlineInput,
+        inspector.fresh || inspector.hasInlineChanges {
+        inspector.addField()
+        return
+      }
       if inspector.page == page && !adding && preselect == nil && !renameColumn,
         inspector.fresh && (inspector.ready || inspector.reading) { return }
       if existing.toolContent === inspector.root, !existing.submitting, !inspector.hasInlineChanges,
@@ -227,10 +232,15 @@ final class Structure: NSObject, NSTextFieldDelegate {
     grid.table.structure = self
     grid.table.target = self
     grid.table.doubleAction = #selector(doubleClick)
-    grid.table.style = .plain
-    grid.table.intercellSpacing = NSSize(width: 3, height: 2)
-    grid.table.applyResultFont(minimum: 26)
-    grid.table.usesAlternatingRowBackgroundColors = true
+    if section == 0 {
+      grid.table.configureFieldGrid()
+    } else {
+      grid.table.style = .plain
+      grid.table.intercellSpacing = NSSize(width: 3, height: 2)
+      grid.table.applyResultFont(minimum: 26)
+      grid.table.usesAlternatingRowBackgroundColors = true
+    }
+    grid.boxView.borderType = .bezelBorder
     grid.table.setAccessibilityLabel(L("structure.open"))
     grid.boxView.isHidden = page >= 4
     if sqlBox.superview === root { root.addSubview(grid.boxView, positioned: .below, relativeTo: sqlBox) }
@@ -247,14 +257,15 @@ final class Structure: NSObject, NSTextFieldDelegate {
   }
   let grip = PreviewGrip(), fieldReader = OptionReader()
   var sqlHeight: CGFloat?
+  var previewCollapsed = false
   lazy var advanced = Button(L("design.advanced"), "slider.horizontal.3") { [weak self] in self?.toggleAdvanced() }
   lazy var copyPreview = Button(icon: "doc.on.doc", tip: L("ctx.copySQL")) { [weak self] in
     guard let self, self.inlineSQLValid, !self.text.string.isEmpty else { return }
     clipboard(self.text.string)
   }
   lazy var sqlBox = scrollPane(text, horizontal: false)
-  let title = label("", InterfaceType.panelTitle, .semibold),
-    subtitle = label("", InterfaceType.caption), status = label("", 12)
+  let heading = label("", InterfaceType.panelTitle, .semibold), title = field()
+  let subtitle = label("", 12, .medium), status = label("", 12), count = label("", 12, .semibold)
   lazy var segment = TableSections.control(options: hasOptions)
   var page: Int, revision = 0, ddl = "", ready = false, columns = [String]()
   private var ddlTarget: InfoTarget?
@@ -302,13 +313,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
   var sqliteVersion = ""
   var renameWhenReady: String?
   var activeCell: InlineColumnCell?
-  lazy var revertColumn = NSButton(
-    title: L("inline.revert"), target: self, action: #selector(revertSelectedColumn))
-  lazy var revertColumns = NSButton(
-    title: L("inline.revertAll"), target: self, action: #selector(revertAllColumns))
+  lazy var revertColumn = Button(L("inline.revert"), "arrow.uturn.backward") { [weak self] in self?.revertSelectedColumn() }
+  lazy var revertColumns = Button(L("inline.revertAll"), "arrow.counterclockwise") { [weak self] in self?.revertAllColumns() }
   lazy var saveColumns = NSButton(
     title: L("tableChange.saveChanges"), target: self, action: #selector(saveColumnEdits))
-  lazy var showColumnSQL = NSButton(title: L("index.preview"), target: self, action: #selector(toggleColumnSQL))
+  lazy var showColumnSQL = Button(L("index.preview"), "chevron.down") { [weak self] in self?.toggleColumnSQL() }
   let profileRevision: Int
   var indexHeaders = [String]()
   var loadingFields = false
@@ -325,11 +334,10 @@ final class Structure: NSObject, NSTextFieldDelegate {
   var tableOptions: AlterTableEditor?
   var hasOptions: Bool { !shape.lite && !shape.view }
   var writable: Bool { !shape.view && workspace?.profile.flag("readonly") == false }
-  lazy var add = NSButton(title: L("structure.new"), target: self, action: #selector(addField))
-  lazy var rename = NSButton(
-    title: L("structure.rename"), target: self, action: #selector(renameField))
-  lazy var edit = NSButton(title: L("structure.modify"), target: self, action: #selector(editField))
-  lazy var drop = NSButton(title: L("structure.remove"), target: self, action: #selector(dropField))
+  lazy var add = Button(L("ui.add_column"), "plus") { [weak self] in self?.addField() }
+  lazy var rename = Button(L("structure.rename"), "character.cursor.ibeam") { [weak self] in self?.renameField() }
+  lazy var edit = Button(L("structure.modify"), "pencil") { [weak self] in self?.editField() }
+  lazy var drop = Button(L("structure.remove"), "minus") { [weak self] in self?.dropField() }
   lazy var copySQL = NSButton(title: L("structure.copy"), target: self, action: #selector(copyDDL))
   lazy var close = NSButton(title: L("ui.close"), target: self, action: #selector(dismiss))
   lazy var reload = Button(icon: "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
@@ -345,18 +353,26 @@ final class Structure: NSObject, NSTextFieldDelegate {
     panel.title = L("structure.open") + " · " + ws.profile.str("name") + " / " + shape.database
     panel.toolContent = root
     panel.isReleasedWhenClosed = false
-    panel.contentMinSize = NSSize(width: 820, height: 470)
+    panel.contentMinSize = NSSize(width: 840, height: 494)
+    heading.stringValue = L(shape.view ? "ui.view" : "ui.table")
     title.stringValue = shape.table
+    title.isEditable = false
+    title.isSelectable = true
+    title.setAccessibilityLabel(heading.stringValue)
+    title.toolTip = shape.table
     title.lineBreakMode = .byTruncatingMiddle
     subtitle.stringValue =
       ws.profile.str("name") + "   /   " + shape.database + " · "
       + (writable ? L("ui.read_write") : L("structure.viewOnly"))
     subtitle.textColor = Design.muted
+    subtitle.lineBreakMode = .byTruncatingMiddle
+    subtitle.toolTip = subtitle.stringValue
+    count.isHidden = self.page != 0
     segment.target = self
     segment.action = #selector(selectSection)
     if hasOptions {
-      panel.contentMinSize = NSSize(width: 864, height: 558)
-      panel.setContentSize(NSSize(width: 960, height: 616))
+      panel.contentMinSize = NSSize(width: 876, height: 565)
+      panel.setContentSize(NSSize(width: 986, height: 628))
     }
     segment.selectedSegment = self.page
     text.isRichText = false
@@ -364,14 +380,15 @@ final class Structure: NSObject, NSTextFieldDelegate {
     text.font = TextRole.sql.font
     text.textContainerInset = NSSize(width: 14, height: 14)
     text.backgroundColor = Design.canvas
+    sqlBox.borderType = .bezelBorder
     text.autoresizingMask = [.width, .height]
     status.textColor = Design.muted
     status.lineBreakMode = .byTruncatingTail
     status.isSelectable = true
     close.useLocalKey("\u{1b}")
-    root.add(title, subtitle, segment, sqlBox, copySQL, close, status, reload)
+    root.add(heading, title, subtitle, segment, count, sqlBox, copySQL, close, status, reload)
     saveColumns.isHidden = true
-    saveColumns.bezelColor = Design.accent
+    saveColumns.bezelColor = Design.primary
     saveColumns.useLocalKey("s", .command)
     if self.page != 4 { installMetadataControls() }
     root.onResize = { [weak self] in self?.layout() }
@@ -401,65 +418,45 @@ final class Structure: NSObject, NSTextFieldDelegate {
   }
   func layout() {
     guard !suspended else { return }
-    let w = root.bounds.width
-    let h = root.bounds.height
-    let width = TableSections.width(options: hasOptions)
-    title.box(20, h - 34, w - width - 80, 23)
-    subtitle.box(20, h - 54, w - width - 78, 18)
-    title.toolTip = title.stringValue
-    subtitle.toolTip = subtitle.stringValue
-    segment.box(w - width - 58, h - 46, width, 31)
-    reload.iconBox(segment.frame.maxX + DialogActions.gap, h - 45)
-    status.box(20, 53, w - 72, 20)
-    if saveColumns.superview == nil {
-      sqlBox.box(0, 83, w, max(0, h - 150))
+    let positions = TableDesignLayout(root)
+    let fields = page == 0
+    let options = page == TableSections.optionsPage
+    count.isHidden = !fields
+    for view: NSView in [noteLabel, tableNote, advanced] { view.isHidden = !fields || !hasOptions }
+    positions.header(heading, name: title, noteLabel: noteLabel, note: tableNote, target: subtitle,
+                     tabs: segment, count: count, reload: reload)
+    let hasControls = saveColumns.superview != nil
+    let draft = fields && hasInlineChanges
+    var actions: [(NSButton, CGFloat)] = []
+    if !copySQL.isHidden { actions.append((copySQL, 190)) }
+    actions.append((close, 96))
+    if hasControls && !saveColumns.isHidden { actions.append((saveColumns, 136)) }
+    positions.footer(actions, status: status, locate: hasControls ? locateError : nil)
+    text.textContainerInset = draft ? NSSize(width: 9, height: 6) : NSSize(width: 14, height: 14)
+    if hasControls {
+      positions.toolbar([add, rename, edit, drop, revertColumn, revertColumns, moveUp, moveDown],
+                        advanced: advanced.isHidden ? nil : advanced)
+      grip.isHidden = true
+      copyPreview.isHidden = !draft
+    }
+    if page == 4 {
+      sqlBox.frame = positions.gridFrame(bottom: 61, toolbar: false)
       text.frame.size.width = sqlBox.contentSize.width
-      DialogActions(width: w, centerY: 27).trailing([(copySQL, 206), (close, 106)])
       return
     }
-    let fieldsVisible = hasOptions && page == 0
-    for view: NSView in [noteLabel, tableNote, advanced] { view.isHidden = !fieldsVisible }
-    if fieldsVisible {
-      let left = DialogActions.inset
-      let labelHeight = ceil(noteLabel.intrinsicContentSize.height)
-      noteLabel.box(left, h - 80 - labelHeight / 2, ceil(noteLabel.intrinsicContentSize.width) + 6, labelHeight)
-      advanced.box(w - left - advanced.intrinsicContentSize.width, h - 94, advanced.intrinsicContentSize.width, 28)
-      let x = noteLabel.frame.maxX + DialogActions.gap
-      tableNote.box(x, h - 94, advanced.frame.minX - x - DialogActions.gap, 28)
+    if options {
+      status.box(20, 53, positions.width - 40, 20)
+      tableOptions?.area.box(0, 83, positions.width, positions.contentTop - 83)
+      return
     }
-    let height = max(0, h - (fieldsVisible ? 188 : 150))
-    let split = page == 0 && !sqlBox.isHidden && hasInlineChanges
-    let previewHeight = split ? min(max(64, sqlHeight ?? floor(height * 0.32)), max(64, height - 134)) : 0
-    let offset = split ? previewHeight + DialogActions.gap : 0
-    grip.isHidden = !split
-    grip.box(0, 83 + previewHeight, w, DialogActions.gap)
-    copyPreview.isHidden = !split
-    copyPreview.iconBox(w - 42, 83 + previewHeight - 30)
-    text.textContainerInset = NSSize(width: split ? 38 : 14, height: 14)
-    grid.boxView.box(0, 83 + offset, w, max(0, height - offset))
-    sqlBox.box(0, 83, w, split ? previewHeight : height)
-    text.frame.size.width = sqlBox.contentSize.width
-    tableOptions?.area.frame = grid.boxView.frame
-    locateError.iconBox(w - 44, 49)
-    layoutActions()
-  }
-
-  func layoutActions() {
-    panel.refreshSaveHint()
-    let w = root.bounds.width
-    let row = DialogActions(width: w, centerY: 27)
-    let editing: [(NSButton, CGFloat)] = [(add, page == 3 ? 142 : 91), (rename, 107), (drop, 94), (edit, 135)]
-    let end = row.leading(editing.filter { !$0.0.isHidden })
-    let undoEnd = row.leading([(revertColumn, 130), (revertColumns, 116)])
-    moveUp.iconBox((revertColumns.isHidden ? end : undoEnd) + DialogActions.gap, 13)
-    moveDown.iconBox(moveUp.frame.maxX + DialogActions.iconGap, 13)
-    let available = w - DialogActions.inset - 106 - DialogActions.gap
-    let occupied = moveDown.isHidden ? end : moveDown.frame.maxX
-    let copyWidth = min(206, available - occupied - DialogActions.gap)
-    row.trailing([(copySQL, copyWidth), (close, 106)])
-    if !saveColumns.isHidden {
-      row.trailing([(showColumnSQL, 133), (saveColumns, 146), (close, 98)])
-    }
+    let bottom = draft
+      ? positions.preview(sqlBox, title: showColumnSQL, grip: grip, copy: copyPreview,
+                          collapsed: previewCollapsed, preferred: sqlHeight)
+      : 61
+    if !draft { sqlBox.isHidden = true }
+    let hasToolbar = !add.isHidden || !edit.isHidden || !advanced.isHidden
+    grid.boxView.frame = positions.gridFrame(bottom: bottom, toolbar: hasToolbar)
+    if fields { fitFieldColumns() }
   }
   @objc func dismiss() {
     guard !panel.submitting else { return }
@@ -609,8 +606,8 @@ final class Structure: NSObject, NSTextFieldDelegate {
   }
 
   func resumeMetadata() {
-    guard suspended else { return }
-    loadSection()
+    if suspended { loadSection() }
+    else if addWhenReady && page == 0 { appendInlineColumn() }
   }
 
   func loadSection() {
@@ -678,8 +675,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
     if page != 0 || rendered[0] == nil { tableNote.stringValue = "" }
     tableNote.isEnabled = false
     locateError.isHidden = true
-    for button in [revertColumn, revertColumns, saveColumns, showColumnSQL] { button.isHidden = true }
-    showColumnSQL.title = L("index.preview")
+    for button in [revertColumn, revertColumns, showColumnSQL] { button.isHidden = true }
+    saveColumns.isHidden = !writable || page != 0
+    saveColumns.isEnabled = false
+    panel.refreshSaveHint()
+    count.stringValue = ""
     copySQL.isHidden = false
     reload.isEnabled = true
     if page < 4 { grid.table.isEnabled = false }
@@ -691,7 +691,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
     edit.isHidden = page == 3 ? false : !writable || page > 1 || shape.lite
     edit.title = L(page == 3 ? "object.show" : page == 1 ? "index.edit" : "structure.modify")
     if page == 3 { add.isHidden = !writable }
-    add.title = L(page == 3 ? "object.addTrigger" : "structure.new")
+    add.title = L(page == 0 ? "ui.add_column" : page == 3 ? "object.addTrigger" : "structure.new")
+    for button in [add, edit] {
+      button.toolTip = button.title
+      button.setAccessibilityLabel(button.title)
+    }
     for button in [moveUp, moveDown] {
       button.isHidden = !writable || shape.lite || page != 0
       button.isEnabled = false
@@ -735,8 +739,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
         self.grid.table.isEnabled = true
         let fields = self.grid.table.tableColumns.filter { !$0.isHidden }
         let width = fields.reduce(0) { $0 + $1.width + 3 }
-        if !fields.isEmpty, width < self.root.bounds.width - 15 {
-          let extra = (self.root.bounds.width - 15 - width) / CGFloat(fields.count)
+        let space = self.grid.boxView.contentSize.width - 4
+        if section == 0 {
+          self.updateFieldCount()
+        } else if !fields.isEmpty, width < space {
+          let extra = (space - width) / CGFloat(fields.count)
           fields.forEach { $0.width += extra }
         }
         self.ready = true
@@ -761,7 +768,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
               ? L("structure.empty") : self.writable ? L("structure.preview") : self.shape.target)
         }
         self.prepareInline()
-        if self.addWhenReady && self.writable {
+        if section != 0 && self.addWhenReady && self.writable {
           self.addWhenReady = false
           self.addField()
         }
@@ -798,26 +805,29 @@ final class Structure: NSObject, NSTextFieldDelegate {
       let labels =
         lite
         ? [
-          "structure.column", "ui.type", "structure.null", "structure.key", "structure.default",
-          "structure.extra",
+          "ui.column", "ui.type", "design.required", "structure.key", "structure.default",
+          "structure.extra", "design.length",
         ]
         : [
-          "structure.column", "ui.type", "structure.collation", "structure.null", "structure.key",
+          "ui.column", "ui.type", "structure.collation", "design.required", "structure.key",
           "structure.default", "structure.extra", "structure.privileges", "structure.comment",
         ]
       let expanded = hasOptions && writable
       let extra = ["design.length", "options.unsigned", "design.zero", "design.update", "options.charset",
                    "options.collation", "design.binary"]
       data["columns"] = (labels + (expanded ? extra : [])).map { L($0) }
-      if expanded { data["rows"] = result.rows.map(fieldRow) }
-      let order = lite ? [0, 1, 3, 2, 4, 5] : expanded
-        ? [0, 1, 9, 10, 4, 3, 5, 8, 6, 13, 14, 12, 11, 15, 2, 7] : [0, 1, 4, 3, 5, 8, 6, 2, 7]
-      let widths: [CGFloat] = expanded
-        ? [126, 110, 65, 72, 67, 80, 110, 135, 130, 128, 178, 94, 66, 70, 183, 196]
-        : [152, 142, 85, 92, 92, 147, 122, 195, 245]
+      if expanded || lite { data["rows"] = result.rows.map(fieldRow) }
+      let order = lite ? [0, 1, 6, 2, 3, 4, 5] : expanded
+        ? [0, 1, 9, 10, 3, 4, 5, 8, 6, 13, 14, 12, 11, 15, 2, 7] : [0, 1, 3, 4, 5, 8, 6, 2, 7]
+      typealias P = TableDesigner.Property
+      let widths: [CGFloat] = lite
+        ? [P.name.width, P.type.width, P.length.width, P.required.width, 66, P.value.width, 117]
+        : expanded
+        ? [P.name.width, P.type.width, P.length.width, P.unsigned.width, P.required.width, 66, P.value.width,
+           P.note.width, 118, P.charset.width, P.collation.width, P.update.width, P.zerofill.width, P.binary.width, 183, 196]
+        : [152, 142, P.required.width, 66, 110, 147, 122, 195, 245]
       grid.set(data, order: order, widths: widths) { row, i in
         let text = cellText(row[i])
-        if i == (lite ? 2 : 3) { return yesNo(text) }
         if i == (lite ? 3 : 4) {
           switch text {
           case "PRI": return L("design.primary")
@@ -829,7 +839,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
         if i == (lite ? 4 : 5), row[i] is NSNull { return "—" }
         return text
       }
-      if hasOptions { applyFieldVisibility() }
+      configureFieldColumns()
       return
     }
     if page == 1 && lite && titles.count == 6 {
@@ -959,6 +969,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
       guard let self else { return }
       if !self.destination.matches { self.panel.finishTool(.OK); return }
       self.finishEditor(nil)
+      if self.hasInlineChanges { self.rendered[0] = nil }
       self.inlineColumns = nil
       self.originalComment = nil
       self.tableOptions?.invalidate()
@@ -1023,7 +1034,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     }
     definition(name, existing)
   }
-  func definition(_ existing: String?, _ initial: String) {
+  func definition(_ existing: String, _ initial: String) {
     let designer = ColumnDesigner(
       shape: shape, columns: columns, existing: existing, initial: initial)
     columnDesigner = designer
@@ -1038,9 +1049,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
         designer.load(ws)
       }
     }
-    if existing == nil {
-      panel.focus(designer.name)
-    } else if designer.full {
+    if designer.full {
       panel.focus(designer.raw)
     } else {
       panel.focus(designer.type)
@@ -1071,13 +1080,13 @@ final class Structure: NSObject, NSTextFieldDelegate {
     panel.focus(grid.table)
   }
   @objc func addField() {
+    if page == 0 {
+      appendInlineColumn()
+      return
+    }
     guard mayLeaveColumns(), writable, ready, !loadingFields, indexDesigner == nil,
       columnDesigner == nil
     else {
-      return
-    }
-    if page == 0 {
-      definition(nil, "")
       return
     }
     if page == 3, let ws = workspace, destination.matches {

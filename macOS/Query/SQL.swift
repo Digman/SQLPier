@@ -111,9 +111,10 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   }
   var options = [String]()
   var lines = SQLTextIndex()
+  var queryLayout: EditorLayout?
   let folding = SQLFolding()
   lazy var assistant = EditorAssist(self)
-  private var painted: NSRange?
+  private var painted = [NSRange]()
   private var pendingPaint = false
   private var matching = [NSRange]()
   private var keyboardEdit = false
@@ -173,6 +174,7 @@ final class Editor: NSTextView, NSTextStorageDelegate {
 
   private func editorScrolled() {
     if assistant.visible { assistant.dismiss() }
+    invalidateLineRuler()
     queuePaint()
   }
   override func resignFirstResponder() -> Bool {
@@ -195,7 +197,8 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   ) {
     guard editedMask.contains(.editedCharacters) else { return }
     lines.update(textStorage.mutableString, edited: editedRange, delta: delta)
-    painted = nil
+    invalidateLineRuler()
+    painted.removeAll(keepingCapacity: true)
     queuePaint()
   }
 
@@ -203,7 +206,12 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     isAutomaticTextCompletionEnabled = false
     textStorage?.delegate = self
     lines.reset(sqlSource, lite: vocabulary.dialect.lite)
-    painted = nil
+    refreshVisibleLayout()
+  }
+
+  func refreshVisibleLayout() {
+    invalidateLineRuler()
+    painted.removeAll(keepingCapacity: true)
     renderVisibleSQL()
   }
 
@@ -238,9 +246,13 @@ final class Editor: NSTextView, NSTextStorageDelegate {
       let viewport = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
       let glyphs = lm.glyphRange(forBoundingRect: viewport, in: container)
       let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+      if isHorizontallyResizable, chars.length > 8192 {
+        paintHorizontalLines(glyphs, viewport: viewport, layout: lm, container: container)
+        return
+      }
       if chars.location != NSNotFound, chars.length > 0 { visible = chars }
     }
-    if let painted, NSIntersectionRange(painted, visible) == visible { return }
+    if painted.count == 1, NSIntersectionRange(painted[0], visible) == visible { return }
     let startLine = max(0, lines.line(at: visible.location) - 12)
     let endLine = lines.line(at: NSMaxRange(visible)) + 13
     let start = max(lines.starts[startLine], visible.location - 8192)
@@ -249,8 +261,49 @@ final class Editor: NSTextView, NSTextStorageDelegate {
       NSMaxRange(visible) + 8192)
     guard end > start else { return }
     let area = NSRange(location: start, length: end - start)
-    painted = area
+    painted = [area]
     SQLLex.color(source, in: area, from: lines.mode(in: source, at: start), words: words, layout: lm)
+  }
+
+  // TextKit 在不换行时返回整段字形。按各行的左右边界着色，避免将离屏长行一并扫描。
+  private func paintHorizontalLines(_ glyphs: NSRange, viewport: NSRect,
+                                    layout lm: NSLayoutManager, container: NSTextContainer) {
+    let source = sqlSource, words = vocabulary
+    var next = [NSRange]()
+    lm.enumerateLineFragments(forGlyphRange: glyphs) { frame, used, _, line, _ in
+      guard used.maxX >= viewport.minX, line.length > 0 else { return }
+      let last = NSMaxRange(line) - 1
+      func edge(_ x: CGFloat) -> Int {
+        if x <= used.minX { return line.location }
+        if x >= used.maxX { return last }
+        // 原生命中测试会遍历整条长行。仅为着色估计位置，实测偏差大时仍交给 TextKit。
+        let fraction = (x - used.minX) / used.width
+        let guess = min(last, line.location + Int(fraction * CGFloat(line.length)))
+        let offset = frame.minX + lm.location(forGlyphAt: guess).x
+        if abs(offset - x) <= 16 { return guess }
+        return lm.glyphIndex(for: NSPoint(x: x, y: frame.midY), in: container)
+      }
+      let left = edge(viewport.minX), right = edge(viewport.maxX)
+      let span = NSRange(location: min(left, right), length: abs(right - left) + 1)
+      let visible = NSIntersectionRange(span, line)
+      guard visible.length > 0 else { return }
+      let chars = lm.characterRange(forGlyphRange: visible, actualGlyphRange: nil)
+      if self.painted.indices.contains(next.count) {
+        let cached = self.painted[next.count]
+        if NSIntersectionRange(cached, chars) == chars {
+          next.append(cached)
+          return
+        }
+      }
+      let row = self.lines.line(at: chars.location)
+      let start = SQLTextIndex.safeStart(in: source, before: max(self.lines.starts[row], chars.location - 1024))
+      let rowEnd = row + 1 < self.lines.starts.count ? self.lines.starts[row + 1] : source.length
+      let end = min(rowEnd, NSMaxRange(chars) + 256)
+      let area = NSRange(location: start, length: end - start)
+      SQLLex.color(source, in: area, from: self.lines.mode(in: source, at: start), words: words, layout: lm)
+      next.append(area)
+    }
+    painted = next
   }
 
   private func clearPairHighlight() {
@@ -280,48 +333,58 @@ final class Editor: NSTextView, NSTextStorageDelegate {
 
   override func drawBackground(in rect: NSRect) {
     super.drawBackground(in: rect)
-    guard Preferences.numbers else { return }
-    guard let lm = layoutManager, let container = textContainer else { return }
-    let starts = lines.starts
-    let origin = textContainerOrigin
-    let gutter = origin.x - 6
-    Design.chrome.setFill()
-    NSRect(x: 0, y: rect.minY, width: gutter, height: rect.height).fill()
-    Design.rule.setFill()
-    NSRect(x: gutter, y: rect.minY, width: 1, height: rect.height).fill()
-    let range = lm.glyphRange(
-      forBoundingRect: rect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+    drawLines(in: rect)
+  }
+
+  func drawLines(in rect: NSRect, ruler: EditorLineRuler? = nil) {
+    let numbers = ruler != nil || ((queryLayout?.numbers ?? Preferences.numbers) && queryLayout?.wraps != false)
+    let selection = selectedRange()
+    let highlight = ruler == nil && selection.length == 0 && (queryLayout?.highlightsLine ?? numbers)
+    guard numbers || highlight, let lm = layoutManager, let container = textContainer else { return }
+    let origin = ruler?.convert(textContainerOrigin, from: self) ?? textContainerOrigin
+    let gutter = numbers ? (ruler.map { $0.bounds.width - 1 } ?? (origin.x - 6)) : -1
+    if numbers {
+      Design.chrome.setFill()
+      NSRect(x: 0, y: rect.minY, width: gutter, height: rect.height).fill()
+      Design.rule.setFill()
+      NSRect(x: gutter, y: rect.minY, width: 1, height: rect.height).fill()
+    }
     let lineFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-    let selected = selectedRange().location
-    func drawLine(_ y: CGFloat, _ number: Int, _ current: Bool) {
-      if current && selectedRange().length == 0 {
+    let offset = queryLayout == nil ? 2
+      : lm.defaultBaselineOffset(for: font ?? lineFont) - lm.defaultBaselineOffset(for: lineFont)
+    let current = lines.line(at: selection.location)
+    func drawLine(_ frame: NSRect, row: Int, first: Bool, caret: Bool) {
+      let y = frame.minY + origin.y
+      if highlight && caret {
         Design.chrome.setFill()
-        let height = ceil(font.map { $0.ascender - $0.descender + $0.leading } ?? 16) + 2
-        NSRect(
-          x: gutter + 1, y: round(y + origin.y), width: bounds.width - gutter - 1,
-          height: height
-        ).fill()
+        NSRect(x: gutter + 1, y: y, width: bounds.width - gutter - 1, height: frame.height).fill()
       }
-      let hidden = !folding.regions.isEmpty && folding.collapsed(on: number - 1, in: self) != nil
-      let value = (hidden ? "▸" + String(number) : String(number)) as NSString
+      guard numbers && first else { return }
+      let hidden = !folding.regions.isEmpty && folding.collapsed(on: row, in: self) != nil
+      let value = ((hidden ? "▸" : "") + String(row + 1)) as NSString
       let attrs: [NSAttributedString.Key: Any] = [
         .font: lineFont,
-        .foregroundColor: current ? Design.accent : Design.muted.withAlphaComponent(0.75),
+        .foregroundColor: row == current ? Design.accent : Design.muted.withAlphaComponent(0.75),
       ]
-      value.draw(
-        at: NSPoint(
-          x: round(gutter - value.size(withAttributes: attrs).width - 7), y: round(y + origin.y + 2)
-        ), withAttributes: attrs)
+      value.draw(at: NSPoint(x: round(gutter - value.size(withAttributes: attrs).width - 7),
+        y: round(y + offset)), withAttributes: attrs)
     }
+    let viewport = NSRect(x: 0, y: rect.minY - origin.y, width: rect.width, height: rect.height)
+    let range = lm.glyphRange(forBoundingRect: viewport, in: container)
     lm.enumerateLineFragments(forGlyphRange: range) { frame, _, _, glyph, _ in
       let idx = lm.characterIndexForGlyph(at: glyph.location)
       let row = self.lines.line(at: idx)
-      if starts[row] == idx {
-        drawLine(frame.minY, row + 1, self.lines.line(at: selected) == row)
+      let first = self.lines.starts[row] == idx
+      var caret = false
+      if highlight && current == row {
+        let end = NSMaxRange(lm.characterRange(forGlyphRange: glyph, actualGlyphRange: nil))
+        caret = selection.location >= idx && (selection.location < end || end == self.lines.length)
       }
+      drawLine(frame, row: row, first: first, caret: caret)
     }
     if lm.extraLineFragmentTextContainer != nil {
-      drawLine(lm.extraLineFragmentRect.minY, starts.count, selected == starts.last)
+      drawLine(lm.extraLineFragmentRect, row: lines.starts.count - 1, first: true,
+        caret: selection.location == lines.starts.last)
     }
   }
   override func complete(_ sender: Any?) {
@@ -346,15 +409,26 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   override func mouseDown(with event: NSEvent) {
     assistant.dismiss()
     let point = convert(event.locationInWindow, from: nil)
-    if Preferences.numbers, point.x < textContainerOrigin.x, !folding.regions.isEmpty {
-      let offset = characterIndexForInsertion(at: point)
-      let row = lines.line(at: offset)
-      if let region = folding.collapsed(on: row, in: self) {
-        folding.expand(region, in: self)
-        return
-      }
-    }
+    if Preferences.numbers, point.x < textContainerOrigin.x, expandFold(at: point) { return }
     super.mouseDown(with: event)
+  }
+
+  @discardableResult
+  func expandFold(at point: NSPoint) -> Bool {
+    guard !folding.regions.isEmpty else { return false }
+    let row = lines.line(at: characterIndexForInsertion(at: point))
+    guard let region = folding.collapsed(on: row, in: self) else { return false }
+    folding.expand(region, in: self)
+    return true
+  }
+
+  override func insertNewline(_ sender: Any?) {
+    let caret = selectedRange()
+    guard isEditable, delegate is QueryPane, EditorOptions.current.autoIndent == true,
+      !hasMarkedText(), !markedDuringKeystroke, caret.length == 0, selectedRanges.count == 1,
+      let pad = SQLIndent.continuation(sqlSource, at: caret.location, lines: &lines)
+    else { super.insertNewline(sender); return }
+    super.insertText("\n" + pad, replacementRange: caret)
   }
 
   override func insertTab(_ sender: Any?) {
@@ -445,7 +519,9 @@ final class Editor: NSTextView, NSTextStorageDelegate {
         switch event.keyCode {
         case 125: assistant.move(1); return
         case 126: assistant.move(-1); return
-        case 36, 48, 76: assistant.acceptSelected(); return
+        case 48: assistant.acceptSelected(); return
+        case 36, 76:
+          if EditorOptions.current.tabOnly != true { assistant.acceptSelected(); return }
         default: break
         }
       }
@@ -466,7 +542,7 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     super.keyDown(with: event)
     keyboardEdit = false
     guard !markedDuringKeystroke, !hasMarkedText(), EditorOptions.current.automatic else { return }
-    if let c = userInput, (SQLLex.isName(c) || [40, 41, 44, 46].contains(c) || wasOpen) {
+    if let c = userInput, !SQLLex.isBreak(c), (SQLLex.isName(c) || [40, 41, 44, 46].contains(c) || wasOpen) {
       assistant.schedule(immediate: wasOpen || [40, 41, 44, 46].contains(c))
     } else if wasOpen && key == 51 {
       assistant.schedule(immediate: true)
@@ -475,6 +551,20 @@ final class Editor: NSTextView, NSTextStorageDelegate {
 }
 
 enum SQLIndent {
+  /// 仅复制光标前已有的前导空白，不能向多行字符串或带引号的标识符写入空格。
+  static func continuation(_ text: NSString, at caret: Int, lines: inout SQLTextIndex) -> String? {
+    guard lines.length == text.length, (0...text.length).contains(caret) else { return nil }
+    let start = lines.starts[lines.line(at: caret)]
+    var end = start
+    while end < caret {
+      let c = text.character(at: end)
+      guard c == 32 || c == 9 else { break }
+      end += 1
+    }
+    guard end > start, lines.canIndent(in: text, at: caret) else { return nil }
+    return text.substring(with: NSRange(location: start, length: end - start))
+  }
+
   static func shift(_ source: String, spaces: Int, reverse: Bool) -> String {
     let pad = spaces > 0 ? String(repeating: " ", count: spaces) : "\t"
     let text = source as NSString

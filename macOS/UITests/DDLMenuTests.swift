@@ -147,6 +147,40 @@
       page.dismiss()
       replies[7](result(sql))
       precondition(!page.ready && !page.panel.presented)
+
+      // The first-level menu must wait for both reads, even if the user switches tabs.
+      for fieldsFirst in [true, false] {
+        SchemaStore.shared.invalidate(in: ws, tab: tab, shape: shape)
+        var reads = [String: PreviewReadQueue.Completion]()
+        ws.schemaSender = { frame, reply in
+          precondition(frame.str("op") == "query")
+          reads[frame.str("sql")] = reply
+        }
+        let add = ws.objectMenu(node).items.first { $0.identifier?.rawValue == "ui.add_column" } as! CommandItem
+        precondition(add.validateMenuItem(add))
+        add.invoke()
+        let fields = ws.inspector!
+        let metadata: Object = [
+          "columns": ["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"],
+          "rows": [["id", "bigint", NSNull(), "NO", "PRI", NSNull(), "", "", ""]] as Cells,
+        ]
+        precondition(reads.count == 2 && fields.addWhenReady && fields.activeCell == nil)
+        for index in fieldsFirst ? [0, 4] : [4, 0] {
+          if fieldsFirst && index == 4 { ws.select(0) }
+          reads.removeValue(forKey: shape.query(index))!(index == 0 ? .success(metadata) : result(sql))
+        }
+        if fieldsFirst {
+          precondition(fields.activeCell == nil && fields.addWhenReady)
+          fields.panel.displayTool()
+        }
+        precondition(fields.panel.toolContent === fields.root && !fields.addWhenReady)
+        precondition(fields.grid.rows.count == 2 && fields.grid.table.selectedRow == 1)
+        precondition(fields.activeCell?.textField?.currentEditor() != nil && !fields.hasInlineChanges)
+        fields.activeCell?.finish(cancel: true)
+        fields.dismiss()
+        precondition(!fields.panel.presented && reads.isEmpty)
+      }
+      print("QA: Add Column from the object menu waits for metadata and restores focus after a tab switch")
     }
   }
 #endif

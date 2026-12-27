@@ -111,6 +111,20 @@ final class TableChangeTests: XCTestCase {
       "BEGIN IMMEDIATE;\n" + lite.rename("a", to: "aa") + "\n"
       + lite.rename("b", to: "bb") + "\nCOMMIT;"
     XCTAssertEqual(try TableChange.alter(lite, sql: alter).statements, 4)
+    let insert = "ALTER TABLE " + lite.target + " ADD COLUMN `email` TEXT;"
+    let mixed = alter.replacingOccurrences(of: lite.rename("b", to: "bb"), with: insert)
+    XCTAssertEqual(try TableChange.alter(lite, sql: mixed).statements, 4)
+    let accent = TableShape(database: "main", table: "é", lite: true, view: false)
+    let different = mixed.replacingOccurrences(of: lite.target, with: SQL.qualified("main", "e\u{301}"))
+    XCTAssertThrowsError(try TableChange.alter(accent, sql: different))
+    for invalid in [
+      insert.replacingOccurrences(of: lite.target, with: "`main`.`other`"),
+      insert.replacingOccurrences(of: "ADD COLUMN", with: "DROP COLUMN"),
+      insert.replacingOccurrences(of: "TEXT;", with: "TEXT, DROP COLUMN id;"),
+      insert + " DELETE FROM orders;",
+    ] {
+      XCTAssertThrowsError(try TableChange.alter(lite, sql: mixed.replacingOccurrences(of: insert, with: invalid)))
+    }
     XCTAssertThrowsError(
       try TableChange.alter(
         lite,

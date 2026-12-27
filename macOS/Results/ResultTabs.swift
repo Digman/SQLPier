@@ -299,12 +299,13 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     }
     formatCell = format
     let names = data.columns
+    let dataColumns = table.tableColumns.drop(while: { $0.identifier.rawValue == "#" })
     let preserve =
       (target.map { SQL.sameName(displayedTarget, $0) } == true
         || (target == nil && displayedTarget == nil && (table.structure != nil || table.info != nil
           || table.output?.mode == "classic.info")))
-      && table.numberOfColumns == names.count
-      && table.tableColumns.allSatisfy { column in
+      && dataColumns.count == names.count
+      && dataColumns.allSatisfy { column in
         guard let i = Int(column.identifier.rawValue), names.indices.contains(i) else { return false }
         return SQL.sameName(column.title, names[i])
       }
@@ -366,12 +367,13 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     table.output?.gridEditing.rowCount(in: tableView, data: rows.count) ?? rows.count
   }
   func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
+    if column?.identifier.rawValue == "#" { return FieldTable.numberCell(row) }
     guard let column, let i = Int(column.identifier.rawValue) else { return nil }
     if let input = table.output?.gridEditing.cell(tableView, row: row, column: i) { return input }
     guard rows.indices.contains(row),
       rows[row].indices.contains(i)
     else { return nil }
-    if let view = table.structure?.inlineCell(row: row, index: i, title: column.title) {
+    if let view = table.structure?.inlineCell(row: row, index: i, title: column.title, original: rows[row][i]) {
       return view
     }
     if i == 1, let info = table.info, info.isIndexTable(table), info.data.indexes.indices.contains(row) {

@@ -57,6 +57,11 @@ extension Structure {
       if !selected.isEmpty { grid.table.selectRowIndexes(selected, byExtendingSelection: false) }
     }
     selectionChanged()
+    // The column list and the baseline DDL can arrive in either order.
+    if addWhenReady {
+      appendInlineColumn()
+      return
+    }
     if hasInlineChanges { inlineChanged(); return }
     if columns.isEmpty || grid.table.selectedRow < 0 { return }
     describe(L(shape.lite ? "inline.lite" : "inline.hint"))
@@ -79,20 +84,82 @@ extension Structure {
     inlineChanged()
   }
 
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy action: Selector) -> Bool {
+    guard control === tableNote, !textView.hasMarkedText(), acceptsInlineInput, draftCheck == nil,
+      action == #selector(NSResponder.insertTab(_:)), !grid.rows.isEmpty else { return false }
+    beginInline(0, .name)
+    return true
+  }
+
+  func updateFieldCount() {
+    let n = inlineColumns?.fieldCount ?? grid.rows.count
+    count.stringValue = L("design.count", ["n": String(n)])
+  }
+
+  func appendInlineColumn() {
+    guard acceptsInlineInput, draftCheck == nil, let batch = inlineColumns else { return }
+    addWhenReady = false
+    activeCell?.finish(cancel: false)
+    let id = batch.appendColumn()
+    guard let line = batch.order.firstIndex(of: id) else { return }
+    if line == grid.rows.count {
+      grid.rows.append(Array(repeating: "", count: grid.rows.first?.count ?? 0))
+      grid.table.insertRows(at: [line], withAnimation: [])
+    }
+    beginInline(line, .name)
+  }
+
   func refreshFieldOrder(select line: Int?) {
     guard let batch = inlineColumns else { return }
-    grid.rows = batch.order.map { fieldRow(columnDetails[$0]) }
+    let empty: [Any] = Array(repeating: "", count: grid.rows.first?.count ?? 0)
+    grid.rows = batch.order.map { batch.isNew($0) ? empty : fieldRow(columnDetails[$0]) }
     grid.table.reloadData()
     if let line, batch.order.indices.contains(line) {
       grid.table.selectRowIndexes([line], byExtendingSelection: false)
       grid.table.scrollRowToVisible(line)
-    }
+    } else { grid.table.deselectAll(nil) }
   }
 
   func fieldRow(_ values: [Any]) -> [Any] {
+    if shape.lite { return values + [FieldSpec(cellText(values[1])).length] }
     guard hasOptions, writable, values.count == 9 else { return values }
     // 保留 SHOW FULL COLUMNS 的原始九列；扩展列不参与元数据和 SQL 身份判断。
     return values + Array(repeating: "", count: 7)
+  }
+
+  func configureFieldColumns() {
+    let table = grid.table
+    if table.column(withIdentifier: .init("#")) < 0 {
+      let number = NSTableColumn(identifier: .init("#"))
+      number.headerCell = ColumnTitle(textCell: "#")
+      number.headerCell.alignment = .center
+      number.width = TableDesigner.Property.number.width
+      number.minWidth = number.width
+      table.addTableColumn(number)
+      table.moveColumn(table.numberOfColumns - 1, toColumn: 0)
+    }
+    for (index, column) in table.tableColumns.enumerated() {
+      guard let field = fieldAt(index) else { continue }
+      if field.toggle { column.headerCell.alignment = .center }
+      if [.name, .type, .defaultValue, .comment].contains(field) { column.minWidth = 90 }
+    }
+    if hasOptions { applyFieldVisibility() }
+    updateFieldCount()
+    fitFieldColumns(reset: true)
+  }
+
+  func fitFieldColumns(reset: Bool = false) {
+    let table = grid.table
+    let basic = table.tableColumns.filter { column in
+      guard hasOptions, let index = Int(column.identifier.rawValue) else { return true }
+      return index != 2 && index != 7 && index < 11
+    }
+    let flexible = basic.filter { column in
+      guard let i = Int(column.identifier.rawValue), let field = InlineColumns.Field.forColumn(i, lite: shape.lite)
+      else { return false }
+      return [.name, .type, .defaultValue, .comment].contains(field)
+    }
+    table.fitFields(basic, flexible: flexible, reset: reset)
   }
 
   func toggleAdvanced() {
@@ -126,9 +193,22 @@ extension Structure {
     }
   }
 
-  func inlineCell(row: Int, index: Int, title: String) -> NSView? {
-    guard page == 0, let batch = inlineColumns, batch.order.indices.contains(row),
-      let field = InlineColumns.Field.forColumn(index, lite: shape.lite) else { return nil }
+  func inlineCell(row: Int, index: Int, title: String, original: Any) -> NSView? {
+    guard page == 0, let field = InlineColumns.Field.forColumn(index, lite: shape.lite) else { return nil }
+    if let batch = inlineColumns, !batch.order.indices.contains(row) { return nil }
+    if field.toggle {
+      let id = sourceRow(row)
+      let button = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleFlag(_:)))
+      let raw = inlineColumns?.value(id, field) ?? cellText(original).uppercased()
+      button.state = field.checked(raw) ? .on : .off
+      button.isEnabled = inlineColumns?.supports(id, field) == true
+      button.setAccessibilityLabel("\(row + 1) · " + title)
+      button.toolTip = button.isEnabled ? title : L(writable ? "inline.bound" : "structure.viewOnly")
+      let cell = FieldCheckCell(button)
+      cell.modified = inlineColumns?.changed(id, field) == true
+      return cell
+    }
+    guard let batch = inlineColumns else { return nil }
     let id = batch.order[row]
     if field == .charset || field == .collation {
       let value = batch.value(id, field)
@@ -148,10 +228,24 @@ extension Structure {
       }
       return button
     }
-    let editable = batch.supports(id, field)
-    // ZEROFILL 隐含的 UNSIGNED 仍须显示，但不能独立取消。
-    guard editable || (field == .unsigned && batch.supports(id, .zerofill)) else { return nil }
-    return InlineColumnCell(self, row, field, title: title, editable: editable)
+    guard batch.supports(id, field) else { return nil }
+    return InlineColumnCell(self, row, field, title: title)
+  }
+
+  @objc private func toggleFlag(_ sender: NSButton) {
+    let table = grid.table
+    let row = table.row(for: sender)
+    guard let batch = inlineColumns, batch.order.indices.contains(row),
+      let field = fieldAt(table.column(for: sender)), field.toggle else { return }
+    let id = batch.order[row]
+    let value = field.flag(sender.state == .on)
+    guard acceptsInlineInput, draftCheck == nil, batch.set(id, field, value) else {
+      sender.state = field.checked(batch.value(id, field)) ? .on : .off
+      return
+    }
+    table.selectRowIndexes([row], byExtendingSelection: false)
+    reloadProperties(row)
+    inlineChanged()
   }
 
   func reloadProperties(_ row: Int, except field: InlineColumns.Field? = nil) {
@@ -188,13 +282,15 @@ extension Structure {
     let table = grid.table
     let column = table.column(withIdentifier: .init(String(field.index(lite: shape.lite))))
     guard column >= 0 else { return }
+    if let activeCell, table.view(atColumn: column, row: row, makeIfNecessary: false) === activeCell {
+      return
+    }
     activeCell?.finish(cancel: false)
     table.selectRowIndexes([row], byExtendingSelection: false)
-    table.scrollRowToVisible(row)
-    table.scrollColumnToVisible(column)
-    table.layoutSubtreeIfNeeded()
+    table.revealField(row: row, column: column, in: root)
     let cell = table.view(atColumn: column, row: row, makeIfNecessary: true)
-    if let choice = cell as? FieldChoice { choice.performClick(nil) }
+    if let check = cell as? FieldCheckCell { check.button.performClick(nil) }
+    else if let choice = cell as? FieldChoice { choice.performClick(nil) }
     else { (cell as? InlineColumnCell)?.begin() }
   }
 
@@ -204,8 +300,12 @@ extension Structure {
       !$0.toggle && $0 != .charset && $0 != .collation
     }
     guard let position = fields.firstIndex(of: field) else { return }
+    if direction < 0, row == 0, field == .name, tableNote.isEnabled, !tableNote.isHidden {
+      panel.focus(tableNote)
+      return
+    }
     var i = row * fields.count + position + direction
-    while i >= 0 && i < batch.names.count * fields.count {
+    while i >= 0 && i < batch.order.count * fields.count {
       let next = fields[i % fields.count]
       let line = i / fields.count
       if batch.supports(sourceRow(line), next) {
@@ -214,24 +314,31 @@ extension Structure {
       }
       i += direction
     }
+    if direction > 0, let last = batch.order.last, batch.isNew(last), batch.changed(last) {
+      appendInlineColumn()
+    }
   }
 
   func inlineChanged() {
     guard let batch = inlineColumns, page == 0 else { return }
     let dirty = hasInlineChanges
-    for button in [revertColumn, revertColumns, saveColumns, showColumnSQL] { button.isHidden = !dirty }
-    if !dirty && !sqlBox.isHidden { displayColumnSQL(false) }
-    for button in [add, drop, rename] { button.isHidden = dirty || !writable }
+    let changedLayout = dirty == showColumnSQL.isHidden
+    if !dirty { locateError.isHidden = true }
+    for button in [revertColumn, revertColumns, showColumnSQL] { button.isHidden = !dirty }
+    saveColumns.isHidden = !writable
+    for button in [drop, rename] { button.isHidden = dirty || !writable }
     edit.isHidden = dirty || shape.lite || !writable
     for button in [moveUp, moveDown] { button.isHidden = shape.lite || !writable }
     copySQL.isHidden = dirty
-    layoutActions()
+    updateFieldCount()
+    if changedLayout {
+      panel.refreshSaveHint()
+      layoutPreview()
+    }
     reload.isEnabled = !dirty
-    add.isEnabled = !dirty && ready && writable && !loadingFields
     text.cancelRefresh()
     inlineSQLValid = false
     copyPreview.isEnabled = false
-    locateError.isHidden = true
     if !dirty {
       text.showSQL("", lite: shape.lite)
       describe(L(shape.lite ? "inline.lite" : "inline.hint"))
@@ -246,11 +353,14 @@ extension Structure {
   }
 
   private func refreshColumnSQL(_ batch: InlineColumns) {
+    let hidden = locateError.isHidden
+    defer { if hidden != locateError.isHidden { layout() } }
     do {
       let sql = try batch.sql(tableComment: changedComment)
+      locateError.isHidden = true
       inlineSQLValid = true
       copyPreview.isEnabled = true
-      if !sqlBox.isHidden { text.showSQL(sql, lite: shape.lite) }
+      text.showSQL(sql, lite: shape.lite)
       if batch.count == 0 { describe(L("design.commentOnly")) }
       else { describe(L(changedComment == nil ? "inline.pending" : "design.commentBoth", ["n": String(batch.count)])) }
     } catch {
@@ -270,6 +380,11 @@ extension Structure {
       inlineChanged()
       if inlineSQLValid { status.textColor = .systemOrange }
       return false
+    }
+    if page == 0, let batch = inlineColumns, batch.order.count > batch.names.count {
+      let id = sourceRow(grid.table.selectedRow)
+      batch.revert()
+      refreshFieldOrder(select: batch.order.firstIndex(of: id))
     }
     return true
   }
@@ -300,16 +415,15 @@ extension Structure {
   @objc func toggleColumnSQL() {
     activeCell?.finish(cancel: false)
     guard let batch = inlineColumns, hasInlineChanges, draftCheck == nil else { return }
-    displayColumnSQL(sqlBox.isHidden)
+    previewCollapsed.toggle()
+    layoutPreview()
     if !sqlBox.isHidden {
       refreshColumnSQL(batch)
       text.scrollToBeginningOfDocument(nil)
     }
   }
 
-  private func displayColumnSQL(_ show: Bool) {
-    sqlBox.isHidden = !show
-    showColumnSQL.title = L(show ? "inline.hideSQL" : "index.preview")
+  private func layoutPreview() {
     text.setAccessibilityLabel(L("index.preview"))
     layout()
     if grid.table.selectedRow >= 0 { grid.table.scrollRowToVisible(grid.table.selectedRow) }

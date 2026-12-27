@@ -314,6 +314,62 @@ final class EditorAssistTests: XCTestCase {
     XCTAssertEqual(SQLIndent.shift(right, spaces: 2, reverse: true), source)
   }
 
+  func testContinuationUsesOnlyWhitespaceBeforeCaretInCode() {
+    func pad(_ value: String, at offset: Int? = nil, lite: Bool = false) -> String? {
+      let text = value as NSString
+      var lines = SQLTextIndex()
+      lines.reset(text, lite: lite)
+      return SQLIndent.continuation(text, at: offset ?? text.length, lines: &lines)
+    }
+    XCTAssertEqual(pad("SELECT '🌊'\r\n\t  FROM 表"), "\t  ")
+    XCTAssertEqual(pad("    WHERE x", at: 2), "  ")
+    XCTAssertEqual(pad("  'a''b'"), "  ")
+    XCTAssertEqual(pad("  /* a */ SELECT"), "  ")
+    XCTAssertNil(pad("  SELECT", at: 0))
+    XCTAssertNil(pad("SELECT"))
+    XCTAssertNil(pad("  SELECT\n"))
+    XCTAssertNil(pad("  SELECT 'x\n  y"))
+    XCTAssertNil(pad("  `column"))
+    XCTAssertNil(pad("  [name", lite: true))
+    XCTAssertNil(pad("  -- comment"))
+    XCTAssertNil(pad("  /* still\n  inside"))
+    XCTAssertNil(pad(#"  SELECT 'a\', 'bc"#))
+    XCTAssertNil(pad(#"  SELECT "a\", "bc"#))
+    XCTAssertEqual(pad(#"  SELECT 'a\\', 'bc'"#), "  ")
+    XCTAssertEqual(pad(#"  SELECT 'a\', 'bc'"#, lite: true), "  ")
+  }
+
+  func testIndentationRechecksAmbiguousMySQLQuotesAfterEdits() {
+    let first = #"  SELECT 'a\', 'b"#
+    let text = NSMutableString(string: first + "\n  cd")
+    var lines = SQLTextIndex()
+    lines.reset(text, lite: false)
+    XCTAssertNil(SQLIndent.continuation(text, at: text.length, lines: &lines))
+    let old = (first as NSString).length
+    let replacement = "  SELECT 1"
+    let length = (replacement as NSString).length
+    text.replaceCharacters(in: NSRange(location: 0, length: old), with: replacement)
+    lines.update(text, edited: NSRange(location: 0, length: length), delta: length - old)
+    XCTAssertEqual(SQLIndent.continuation(text, at: text.length, lines: &lines), "  ")
+  }
+
+  func testLegacyCompletionOptionsKeepCustomizedValues() throws {
+    var options = EditorOptions()
+    options.delay = 750
+    options.fuzzy = true
+    options.keywordCase = "lower"
+    let encoder = JSONEncoder(), decoder = JSONDecoder()
+    let old = try encoder.encode(options)
+    let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: old) as? [String: Any])
+    XCTAssertNil(keys["autoIndent"])
+    XCTAssertNil(keys["tabOnly"])
+    let restored = try decoder.decode(EditorOptions.self, from: old)
+    XCTAssertEqual(restored, options)
+    options.autoIndent = true
+    options.tabOnly = true
+    XCTAssertEqual(try decoder.decode(EditorOptions.self, from: encoder.encode(options)), options)
+  }
+
   func testTemplateSubstitutionIsLiteralAndNonrecursive() throws {
     let insertion = SQLSnippet.expand("SELECT ${selection} ${cursor}FROM t", selection: "'🌊${cursor}'")
     XCTAssertEqual(insertion.value, "SELECT '🌊${cursor}' FROM t")

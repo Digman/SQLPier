@@ -2,7 +2,7 @@ import AppKit
 
 /// Each host supplies its own menu and selection policy. Import previews
 /// without a host keep AppKit's standard behavior.
-final class PreviewTable: NSTableView {
+final class PreviewTable: FieldTable {
   weak var output: QueryPane?
   lazy var layoutState = TableColumns(self)
   weak var profilePane: ProfilerPane?
@@ -19,9 +19,10 @@ final class PreviewTable: NSTableView {
   override func mouseDown(with event: NSEvent) {
     guard isEnabled else { return }
     info?.tab?.workspace?.owner?.selectFocus(self)
-    if let structure, structure.acceptsInlineInput, event.clickCount == 1,
+    if let structure, structure.acceptsInlineInput,
       event.modifierFlags.intersection([.control, .command, .shift, .option]).isEmpty {
       let point = convert(event.locationInWindow, from: nil)
+      if handleInsertion(event, at: point, add: structure.appendInlineColumn) { return }
       let line = row(at: point)
       if line >= 0, let field = structure.fieldAt(column(at: point)), !field.toggle,
         field != .charset, field != .collation,
@@ -34,7 +35,7 @@ final class PreviewTable: NSTableView {
       output.workspace?.owner?.selectFocus(self)
       let index = column(at: convert(event.locationInWindow, from: nil))
       let hit = row(at: convert(event.locationInWindow, from: nil))
-      if output.gridEditing.handleDoubleClick(event, in: self, row: hit, column: sourceIndex(index)) { return }
+      if output.gridEditing.handleMouseDown(event, in: self, row: hit, column: sourceIndex(index)) { return }
       if !output.gridEditing.move(to: hit, column: sourceIndex(index)) { return }
       if tableColumns.indices.contains(index) { fieldColumn = index }
     }
@@ -107,9 +108,13 @@ extension PreviewGrid {
     to board: NSPasteboard = .general
   ) {
     guard table.output?.previewPaging != true else { return }
-    let columns = table.tableColumns
+    let columns = table.tableColumns.filter { $0.identifier.rawValue != "#" }
     func valueAt(_ row: Int, _ index: Int) -> Any {
       let original = rows[row][index]
+      if let structure = table.structure, structure.page == 0, structure.inlineColumns == nil,
+        index == InlineColumns.Field.nullable.index(lite: structure.shape.lite) {
+        return L(InlineColumns.Field.nullable.checked(cellText(original).uppercased()) ? "structure.yes" : "structure.no")
+      }
       return table.structure?.inlineColumns?.copyValue(row, index: index, original: original)
         ?? original
     }
@@ -118,13 +123,17 @@ extension PreviewGrid {
     guard !columns.isEmpty, order.count == columns.count else { return }
     switch operation {
     case .cell:
-      guard let column, order.indices.contains(column), let r = clickedSourceRow,
-        rows.indices.contains(r), rows[r].indices.contains(order[column])
+      guard let column, table.tableColumns.indices.contains(column), let r = clickedSourceRow,
+        rows.indices.contains(r)
       else { return }
-      QueryPane.publishText(cellText(valueAt(r, order[column])), to: board)
+      let key = table.tableColumns[column].identifier.rawValue
+      if key == "#" { QueryPane.publishText(String(r + 1), to: board) }
+      else if let index = Int(key), rows[r].indices.contains(index) {
+        QueryPane.publishText(cellText(valueAt(r, index)), to: board)
+      }
     case .name:
-      guard let column, titles.indices.contains(column) else { return }
-      QueryPane.publishText(titles[column], to: board)
+      guard let column, table.tableColumns.indices.contains(column) else { return }
+      QueryPane.publishText(table.tableColumns[column].title, to: board)
     case .names:
       QueryPane.publishText(titles.map(SQL.ident).joined(separator: ", "), to: board)
     case .visible, .rows, .selection:

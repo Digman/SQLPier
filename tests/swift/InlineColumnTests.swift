@@ -43,6 +43,158 @@ final class InlineColumnTests: XCTestCase {
   let liteDDL =
     "CREATE TABLE orders(id INTEGER PRIMARY KEY, region TEXT, customer TEXT NOT NULL, copy TEXT AS (region))"
 
+  func testRequiredCheckboxUsesInverseMetadataWithoutChangingTheSource() throws {
+    let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
+    let required = InlineColumns.Field.nullable
+    for field in InlineColumns.Field.allCases where field.toggle {
+      for checked in [true, false] { XCTAssertEqual(field.checked(field.flag(checked)), checked) }
+    }
+    XCTAssertEqual(required.flag(true), "NO")
+    XCTAssertEqual(InlineColumns.Field.unsigned.flag(true), "YES")
+    XCTAssertTrue(required.checked(batch.value(0, required)))
+    XCTAssertFalse(batch.set(0, required, required.flag(false)))
+    XCTAssertFalse(batch.hasChanges)
+    XCTAssertFalse(required.checked(batch.value(1, required)))
+    XCTAssertTrue(batch.set(1, required, required.flag(true)))
+    XCTAssertTrue(try batch.sql().contains("NOT NULL"))
+    XCTAssertEqual(batch.copyValue(1, index: 3, original: "YES") as? String, L("structure.yes"))
+    XCTAssertTrue(batch.set(1, required, required.flag(false)))
+    XCTAssertFalse(batch.hasChanges)
+    XCTAssertEqual(batch.copyValue(1, index: 3, original: "YES") as? String, L("structure.no"))
+    let added = batch.appendColumn()
+    XCTAssertEqual(batch.fieldCount, rows.count)
+    XCTAssertTrue(batch.set(added, .name, "rating"))
+    XCTAssertTrue(batch.set(added, required, required.flag(true)))
+    XCTAssertTrue(try batch.sql().contains("ADD COLUMN `rating` VARCHAR(255) NOT NULL"))
+    XCTAssertEqual(batch.fieldCount, rows.count + 1)
+    batch.revert(added)
+    XCTAssertEqual(batch.fieldCount, rows.count)
+  }
+
+  func testSQLiteLengthOnNewFieldsOnly() throws {
+    let batch = try XCTUnwrap(InlineColumns(sqlite, rows: liteRows, ddl: liteDDL))
+    let row = batch.appendColumn()
+    XCTAssertFalse(batch.supports(0, .length))
+    XCTAssertFalse(batch.supports(row, .length))
+    XCTAssertTrue(batch.set(row, .name, "tag"))
+    XCTAssertTrue(batch.set(row, .type, "VARCHAR(80)"))
+    XCTAssertTrue(batch.set(row, .length, "32"))
+    XCTAssertEqual(batch.copyValue(row, index: 6, original: "") as? String, "32")
+    XCTAssertTrue(try batch.sql().contains("ADD COLUMN `tag` VARCHAR(32)"))
+  }
+
+  func testInlineAdditionsShareThePreviewWithoutChangingSourceRows() throws {
+    let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
+    let first = batch.appendColumn()
+    XCTAssertEqual(batch.appendColumn(), first)
+    XCTAssertEqual(batch.order.count, rows.count + 1)
+    XCTAssertEqual(batch.names.count, rows.count)
+    XCTAssertFalse(batch.hasChanges)
+    XCTAssertTrue(batch.set(4, .name, "remarks"))
+    XCTAssertFalse(try batch.sql().contains("ADD COLUMN"))
+    for name in ["ID", "REMARKS", "note", "bad\nname"] {
+      XCTAssertTrue(batch.set(first, .name, name))
+      XCTAssertThrowsError(try batch.sql())
+    }
+    XCTAssertTrue(batch.set(first, .name, "client`id"))
+    XCTAssertTrue(batch.set(first, .length, "64"))
+    XCTAssertTrue(batch.set(first, .comment, "user's ID"))
+    let second = batch.appendColumn()
+    XCTAssertTrue(batch.set(second, .name, "CLIENT`ID"))
+    XCTAssertThrowsError(try batch.sql())
+    XCTAssertTrue(batch.set(second, .name, "amount"))
+    XCTAssertTrue(batch.set(second, .type, "INT"))
+    XCTAssertTrue(batch.set(second, .unsigned, "YES"))
+    XCTAssertTrue(batch.set(second, .nullable, "NO"))
+    XCTAssertTrue(batch.set(second, .defaultValue, "0"))
+    let sql = try batch.sql(tableComment: "sales")
+    XCTAssertEqual(try TableChange.alter(mysql, sql: sql).statements, 1)
+    XCTAssertTrue(sql.contains("ADD COLUMN `client``id` VARCHAR(64) COMMENT 'user''s ID',"))
+    XCTAssertTrue(sql.contains("ADD COLUMN `amount` INT UNSIGNED NOT NULL DEFAULT 0,"))
+    XCTAssertEqual(batch.count, 3)
+    try batch.move(from: 4, to: 0)
+    batch.revert(4)
+    XCTAssertEqual(batch.order, Array(rows.indices) + [first, second])
+    batch.set(4, .name, "remarks")
+    try batch.move(from: rows.count + 1, to: 0)
+    XCTAssertTrue(try batch.sql().contains("DEFAULT 0 FIRST"))
+    XCTAssertEqual(batch.copyValue(0, index: 1, original: "") as? String, "INT UNSIGNED")
+    batch.revert(first)
+    XCTAssertFalse(batch.set(first, .name, "stale"))
+    XCTAssertFalse(try batch.sql().contains("client"))
+    XCTAssertEqual(batch.value(second, .name), "amount")
+    batch.revertCell(second, .type)
+    XCTAssertThrowsError(try batch.sql())
+    batch.revert(second)
+    XCTAssertEqual(batch.order, Array(rows.indices))
+    XCTAssertEqual(batch.count, 1)
+    batch.revert()
+    XCTAssertFalse(batch.hasChanges)
+  }
+
+  func testSQLiteInlineAddWithRenameAndRollback() throws {
+    let batch = try XCTUnwrap(InlineColumns(sqlite, rows: liteRows, ddl: liteDDL))
+    XCTAssertFalse(batch.supports(1, .type))
+    let item = batch.appendColumn()
+    XCTAssertTrue(batch.set(item, .name, "item"))
+    XCTAssertTrue(batch.set(item, .nullable, "NO"))
+    XCTAssertThrowsError(try batch.sql())
+    XCTAssertEqual(batch.invalidProperty, .defaultValue)
+    for invalid in ["NULL", "CURRENT_TIMESTAMP"] {
+      XCTAssertTrue(batch.set(item, .defaultValue, invalid))
+      XCTAssertThrowsError(try batch.sql())
+    }
+    XCTAssertTrue(batch.set(item, .defaultValue, "a'b"))
+    XCTAssertTrue(batch.set(1, .name, "area"))
+    let extra = batch.appendColumn()
+    XCTAssertTrue(batch.set(extra, .name, "qty"))
+    XCTAssertTrue(batch.set(extra, .type, "INTEGER"))
+    XCTAssertFalse(batch.set(extra, .comment, "ignored"))
+    XCTAssertThrowsError(try batch.move(from: 0, to: 1))
+    let sql = try batch.sql()
+    XCTAssertEqual(try TableChange.alter(sqlite, sql: sql).statements, 5)
+    XCTAssertTrue(sql.contains("ADD COLUMN `item` TEXT NOT NULL DEFAULT 'a''b'"))
+    for conflict in [false, true] {
+      var db: OpaquePointer?
+      XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+      defer { sqlite3_close(db) }
+      XCTAssertEqual(sqlite3_exec(db, liteDDL, nil, nil, nil), SQLITE_OK)
+      if conflict {
+        XCTAssertEqual(sqlite3_exec(db, "ALTER TABLE orders ADD COLUMN qty REAL", nil, nil, nil), SQLITE_OK)
+        XCTAssertNotEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "SELECT region FROM orders", nil, nil, nil), SQLITE_OK)
+        XCTAssertNotEqual(sqlite3_exec(db, "SELECT item FROM orders", nil, nil, nil), SQLITE_OK)
+      } else {
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "SELECT area, item, qty FROM orders", nil, nil, nil), SQLITE_OK)
+      }
+      XCTAssertEqual(sqlite3_get_autocommit(db), 1)
+    }
+  }
+
+  func testChangingAnInsertedTypeKeepsConflictingOptionsRemovable() throws {
+    let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
+    let id = batch.appendColumn()
+    batch.set(id, .name, "orders")
+    for (type, flag) in [("INT", InlineColumns.Field.unsigned), ("INT", .zerofill), ("DATETIME", .onUpdate)] {
+      batch.set(id, .type, type)
+      XCTAssertTrue(batch.set(id, flag, "YES"))
+      batch.set(id, .type, "VARCHAR(64)")
+      XCTAssertThrowsError(try batch.sql())
+      XCTAssertTrue(batch.set(id, flag, "NO"))
+      XCTAssertNoThrow(try batch.sql())
+    }
+    batch.set(id, .nullable, "NO")
+    batch.set(id, .defaultValue, "NULL")
+    XCTAssertThrowsError(try batch.sql())
+    XCTAssertEqual(batch.invalidProperty, .defaultValue)
+    batch.set(id, .defaultValue, "")
+    batch.set(id, .comment, String(repeating: "a", count: 1025))
+    XCTAssertThrowsError(try batch.sql())
+    XCTAssertEqual(batch.invalidProperty, .comment)
+  }
+
   func testMultipleEditsPreserveTypesOptionsAndUntouchedAttributes() throws {
     let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
     XCTAssertFalse(batch.supports(0, .nullable))

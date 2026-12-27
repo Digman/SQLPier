@@ -232,25 +232,14 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     editor.backgroundColor = Design.canvas
     editor.textColor = Design.text
     editor.insertionPointColor = Design.accent
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.lineSpacing = 2
-    editor.defaultParagraphStyle = paragraph
-    editor.textContainerInset = NSSize(
-      width: Design.size("editor", "gutter", 54), height: Design.size("editor", "inset", 16))
+    textBox.frame = top.bounds
+    editor.textContainerInset.height = Design.size("editor", "inset", 16)
     editor.isVerticallyResizable = true
-    editor.isHorizontallyResizable = false
-    editor.textContainer?.widthTracksTextView = true
-    editor.autoresizingMask = [.width]
-    editor.frame = NSRect(x: 0, y: 0, width: 820, height: 200)
+    editor.frame.size = textBox.contentSize
     editor.string = sql
     editor.delegate = self
-    editor.textStorage?.addAttribute(
-      .paragraphStyle, value: paragraph,
-      range: NSRange(location: 0, length: (sql as NSString).length))
-    editor.typingAttributes = [
-      .paragraphStyle: paragraph, .font: editor.font!, .foregroundColor: Design.text,
-    ]
-    editor.highlight()
+    editor.typingAttributes = [.font: TextRole.sql.font, .foregroundColor: Design.text]
+    editor.applyEditorLayout()
     editor.setAccessibilityLabel(L("ui.sql_editor"))
     grid.pane = self
     preview.table.output = self
@@ -444,6 +433,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   func textViewDidChangeSelection(_ notification: Notification) {
     editor.userSelectionChanged()
     editor.needsDisplay = true
+    editor.invalidateLineRuler()
     if let owner = workspace?.owner, owner.tab === self, acceptsEditorCommands {
       owner.caret.stringValue = editor.position
     }
@@ -1144,7 +1134,7 @@ func showText(_ title: String, _ detail: String, code: Bool = true) {
 
 /// AppKit's view-based table selects rows. Shift-click additionally defines
 /// the rectangular range used by Copy without changing the underlying data.
-final class CellGrid: NSTableView {
+final class CellGrid: EditableTable {
   weak var pane: QueryPane?
   override func selectAll(_ sender: Any?) {
     if pane?.gridEditing.selectAll(in: self) != true { super.selectAll(sender) }
@@ -1189,7 +1179,7 @@ final class CellGrid: NSTableView {
     let r = row(at: p)
     let c = column(at: p)
     pane?.workspace?.owner?.selectFocus(self)
-    if pane?.gridEditing.handleDoubleClick(event, in: self, row: r, column: c) == true { return }
+    if pane?.gridEditing.handleMouseDown(event, in: self, row: r, column: c) == true { return }
     if pane?.gridEditing.move(to: r, column: c) == false { return }
     if r >= 0 && c >= 0 {
       if event.modifierFlags.contains(.shift), let (start, from) = anchor,

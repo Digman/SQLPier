@@ -6,13 +6,12 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   let panel = ToolPanel(
     contentRect: NSRect(x: 0, y: 0, width: 960, height: 570), styleMask: [.titled, .resizable],
     backing: .buffered, defer: false)
-  let body = Panel(Design.canvas), grid = NSTableView(), preview = SQLPreview()
+  let body = Panel(Design.canvas), grid = DesignerTable(), preview = SQLPreview()
   let tableName = field(), heading = label(L("ui.table"), InterfaceType.panelTitle, .semibold),
     target = label("", 12, .medium)
   let count = label("", 12, .semibold), status = label("", 12)
   let grip = PreviewGrip()
   var sqlHeight: CGFloat?
-  var fieldWidth: CGFloat = 0
   var collapsed = false
   lazy var sqlTitle = Button(L("index.preview"), "chevron.down") { [weak self] in
     guard let self else { return }
@@ -25,7 +24,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   }
   lazy var rows = scrollPane(grid)
   lazy var sqlPane = scrollPane(preview, horizontal: false)
-  lazy var add = Button(L("design.add"), "plus") { [weak self] in self?.addField() }
+  lazy var add = Button(L("ui.add_column"), "plus") { [weak self] in self?.addField() }
   lazy var duplicate = Button(L("design.duplicate"), "plus.square.on.square") { [weak self] in
     self?.duplicateField()
   }
@@ -104,12 +103,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     target.alignment = .right
     tableName.delegate = self
     tableName.setAccessibilityLabel(heading.stringValue)
-    grid.rowHeight = 32
-    grid.style = .plain
-    grid.headerView = GridHeader(frame: NSRect(x: 0, y: 0, width: 400, height: 25))
-    grid.usesAlternatingRowBackgroundColors = true
-    grid.allowsColumnReordering = false
-    grid.setAccessibilityLabel(L("ui.columns"))
+    grid.configureFieldGrid()
     buildFields()
     grid.delegate = self
     grid.dataSource = self
@@ -168,69 +162,27 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     reload(1)
   }
   func layout() {
-    let w = body.bounds.width
-    let h = body.bounds.height
-    let headingHeight = ceil(heading.intrinsicContentSize.height)
-    heading.box(20, h - 29 - headingHeight / 2, ceil(heading.intrinsicContentSize.width) + 6, headingHeight)
-    let targetEnd = w - (!lite && !retry.isHidden ? 130 : 22)
-    let targetWidth = lite ? 250 : min(218, w * 0.21)
-    target.box(targetEnd - targetWidth, h - 38, targetWidth, 18)
-    let nameX = heading.frame.minX + max(48, ceil(heading.intrinsicContentSize.width) + 10)
-    let nameWidth = lite ? target.frame.minX - nameX - 12 : floor((target.frame.minX - nameX) * 0.39)
-    tableName.box(nameX, h - 43, nameWidth, 28)
-    if !lite {
-      noteLabel.box(tableName.frame.maxX + 16, h - 37, ceil(noteLabel.intrinsicContentSize.width) + 4, 16)
-      let x = noteLabel.frame.maxX + 4
-      tableNote.box(x, h - 43, target.frame.minX - x - 12, 28)
-    }
+    let layout = TableDesignLayout(body)
+    layout.header(heading, name: tableName, noteLabel: noteLabel, note: tableNote,
+                  target: target, tabs: tabs, count: count, retry: lite ? nil : retry)
+    layout.toolbar([add, duplicate, paste, remove, up, down, addKey, updateKey, removeKey],
+                   advanced: lite ? nil : advanced)
     let wide = activeSection == 4
-    let sectionWidth = min(w - 41, TableSections.width(options: !lite))
-    tabs.box(17, h - 85, sectionWidth, 30)
-    let y = h - 123
-    var x: CGFloat = 17
-    for b in [add, duplicate, paste, remove, up, down] {
-      let width = b.style == .icon ? ToolbarGeometry.button : b.intrinsicContentSize.width + 5
-      b.box(x, y, width, ToolbarGeometry.button)
-      x += width + DialogActions.iconGap
-    }
-    if !lite {
-      let width = advanced.intrinsicContentSize.width
-      advanced.box(w - 17 - width, y, width, 28)
-    }
-    count.alignment = .right
-    count.box(tabs.frame.maxX + 9, h - 80, w - tabs.frame.maxX - 28, 22)
-    addKey.box(17, y, 116, 28)
-    updateKey.box(142, y, 118, 28)
-    removeKey.box(269, y, 114, 28)
-    let maxHeight = storageVisible ? max(68, h - 467) : max(78, h - 325)
-    let height = min(max(78, sqlHeight ?? min(198, floor(h * 0.2))), maxHeight)
-    let hide = collapsed && !wide
-    let bottom = wide ? h - 94 : hide ? 96 : height + 102
-    if !wide {
-      rows.box(20, bottom, w - 40, max(1, y - bottom - 8))
-      fitFieldColumns()
-      keyGrid.boxView.box(20, bottom, w - 40, max(1, y - bottom - 8))
-      triggerHint.box(24, bottom + max(0, y - bottom - 26) / 2, w - 48, 24)
-    }
-    if !lite {
-      options.header.box(0, h - 153, w, 63)
-      if storageVisible { options.body.box(0, bottom, w, h - bottom - 156) }
-      retry.box(w - 120, h - 41, 99, 27)
-    }
-    grip.isHidden = hide || wide
-    grip.box(20, bottom - 8, w - 40, 8)
-    sqlPane.isHidden = hide
     sqlTitle.isEnabled = !wide
-    sqlTitle.symbol = hide ? "chevron.right" : "chevron.down"
-    sqlTitle.box(15, bottom - 38, sqlTitle.intrinsicContentSize.width + 6, 28)
-    copyPreview.iconBox(w - 46, bottom - 38)
-    sqlPane.box(20, 61, w - 40, bottom - 102)
-    preview.frame.size.width = sqlPane.contentSize.width
-    let actionWidth: CGFloat = activeSection == 3 ? 234 : 110
-    let edge = DialogActions(width: w, centerY: 29).trailing([(cancel, 96), (apply, actionWidth)])
-    locateError.iconBox(16, 15)
-    let start: CGFloat = locateError.isHidden ? 21 : 50
-    status.box(start, 18, edge - start - DialogActions.gap, 22)
+    let bottom = layout.preview(sqlPane, title: sqlTitle, grip: grip, copy: copyPreview,
+                                collapsed: collapsed, preferred: sqlHeight, wide: wide, storage: storageVisible)
+    if !wide {
+      let frame = layout.gridFrame(bottom: bottom)
+      rows.frame = frame
+      fitFieldColumns()
+      keyGrid.boxView.frame = frame
+      triggerHint.box(24, frame.midY - 12, layout.width - 48, 24)
+    }
+    if !lite {
+      options.header.box(0, layout.height - 153, layout.width, 63)
+      if storageVisible { options.body.box(0, bottom, layout.width, layout.height - bottom - 156) }
+    }
+    layout.footer([(cancel, 96), (apply, activeSection == 3 ? 234 : 110)], status: status, locate: locateError)
   }
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
     CellRow.reuse(in: tableView, owner: self)
@@ -270,12 +222,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     let i = grid.selectedRow < 0 ? fields.count : grid.selectedRow + 1
     fields.insert(contentsOf: drafts, at: i)
     reload(i + drafts.count - 1)
-    if focus, let cell = grid.view(atColumn: 1, row: i, makeIfNecessary: true) as? InlineFieldCell,
-      let input = cell.textField
-    {
-      panel.focus(input)
-      input.selectText(nil)
-    }
+    if focus { focusField(i, .name) }
   }
   func pasteNames(_ text: String) {
     let names = text.split(whereSeparator: { $0.isNewline || $0 == "\t" }).map {
@@ -284,9 +231,12 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     insert(names.map { ColumnDraft(name: $0, type: "VARCHAR(255)") })
   }
   func addField() {
-    if fields.last?.blank == true && grid.selectedRow >= fields.count - 2 {
-      focusField(fields.count - 1, .name)
-    } else { insert([ColumnDraft(name: "", type: "VARCHAR(255)")], focus: true) }
+    guard activeSection == 0, !panel.submitting, !panel.showingReceipt else { return }
+    if fields.last?.blank != true {
+      fields.append(ColumnDraft(name: "", type: "VARCHAR(255)"))
+      grid.noteNumberOfRowsChanged()
+    }
+    focusField(fields.count - 1, .name)
   }
   func duplicateField() {
     let i = grid.selectedRow

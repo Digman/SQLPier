@@ -10,7 +10,74 @@
         designer.reload(1)
       }
       designer.tableName.stringValue = "draft"
-      designer.focusField(1, .name)
+      let grid = designer.grid
+      let window = grid.window!
+      let primary = checkFieldFlag(grid, "design.required", row: 0)
+      precondition(primary.state == .on && !primary.isEnabled)
+      for key in ["options.unsigned", "design.required", "design.primary", "design.auto", "design.unique"] {
+        _ = checkFieldFlag(grid, key, row: 1)
+      }
+      func tab(back: Bool = false) {
+        let text = back ? "\u{19}" : "\t"
+        let event = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: back ? [.shift] : [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: text, charactersIgnoringModifiers: text,
+          isARepeat: false, keyCode: 48)!
+        window.sendEvent(event)
+      }
+      precondition(designer.panel.focus(designer.tableName))
+      let composing = designer.tableName.currentEditor() as! NSTextView
+      composing.setMarkedText("拼音", selectedRange: NSRange(location: 2, length: 0),
+                              replacementRange: composing.selectedRange())
+      precondition(composing.hasMarkedText())
+      precondition(!designer.control(designer.tableName, textView: composing, doCommandBy: #selector(NSResponder.insertTab(_:))))
+      composing.unmarkText()
+      composing.selectAll(nil)
+      composing.insertText("draft", replacementRange: composing.selectedRange())
+      tab()
+      precondition(designer.tableNote.currentEditor() != nil)
+      tab(back: true)
+      precondition(designer.tableName.currentEditor() != nil)
+      tab()
+      tab()
+      precondition(checkInlineControl(grid, 0, 1).currentEditor() != nil)
+      tab(back: true)
+      precondition(designer.tableNote.currentEditor() != nil)
+      grid.layoutSubtreeIfNeeded()
+      for index in [1, 2, 3, grid.column(withIdentifier: .init("structure.comment"))] {
+        grid.revealField(row: 1, column: index, in: designer.body)
+        let frame = grid.frameOfCell(atColumn: index, row: 1)
+        let corner = NSPoint(x: frame.minX + 2, y: frame.maxY - 2)
+        precondition(grid.visibleRect.contains(corner))
+        clickTable(grid, at: corner, twice: true)
+        precondition(grid.selectedRow == 1 && checkInlineControl(grid, 1, index).currentEditor() != nil)
+      }
+      grid.revealField(row: 1, column: 2, in: designer.body)
+      let typeBox = grid.frameOfCell(atColumn: 2, row: 1)
+      clickTable(grid, at: NSPoint(x: typeBox.midX, y: typeBox.midY))
+      let typeEditor = checkInlineControl(grid, 1, 2).currentEditor() as! NSTextView
+      typeEditor.selectAll(nil)
+      typeEditor.insertText("VARCHAR(32)", replacementRange: typeEditor.selectedRange())
+      let length = grid.frameOfCell(atColumn: 3, row: 1)
+      clickTable(grid, at: NSPoint(x: length.midX, y: length.minY + 1))
+      precondition(checkInlineControl(grid, 1, 3).currentEditor()?.string == "32")
+      designer.panel.focus(nil)
+      designer.fields = original
+      designer.reload(0)
+      grid.revealField(row: 1, column: 1, in: designer.body)
+      let point = NSPoint(x: grid.rect(ofColumn: 1).midX, y: grid.rect(ofRow: 1).maxY + 6)
+      precondition(grid.belowLastRow(point))
+      clickTable(grid, at: point)
+      precondition(grid.numberOfRows == 2 && checkInlineControl(grid, 1, 1).currentEditor() != nil)
+      let rightClick = NSEvent.mouseEvent(
+        with: .rightMouseDown, location: grid.convert(point, to: nil), modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+      let add = grid.menu(for: rightClick)?.items.first as! CommandItem
+      precondition(add.identifier?.rawValue == "ui.add_column")
+      add.invoke()
+      precondition(grid.numberOfRows == 2 && checkInlineControl(grid, 1, 1).currentEditor() != nil)
       func type(_ property: TableDesigner.Property, _ value: String, _ key: Selector, row: Int = 1) {
         let index = designer.grid.column(withIdentifier: .init(property.rawValue))
         let input = checkInlineControl(designer.grid, row, index)
@@ -25,6 +92,8 @@
       type(.type, "VARCHAR(80)", next)
       type(.length, "42", next)
       type(.value, "'NULL'", next)
+      let note = grid.column(withIdentifier: .init("structure.comment"))
+      precondition(grid.visibleRect.intersects(grid.frameOfCell(atColumn: note, row: 1)))
       type(.note, "Label", next)
       precondition(designer.preview.string.contains("`label` VARCHAR(42) DEFAULT 'NULL' COMMENT 'Label'"))
       type(.name, "discard", #selector(NSResponder.cancelOperation(_:)), row: 2)
@@ -146,7 +215,7 @@
       editor.selectAll(nil)
       editor.insertText("New column", replacementRange: editor.selectedRange())
       sheet.activeCell?.finish(cancel: false)
-      sheet.toggleColumnSQL()
+      precondition(!sheet.sqlBox.isHidden)
       precondition(sheet.copyPreview.isEnabled && !sheet.copyPreview.isHidden && sheet.saveColumns.isEnabled)
       precondition(sheet.text.string.contains("COMMENT 'New column' AFTER `amount`"))
       precondition(sheet.text.string.contains("COMMENT='New table'") && starts.isEmpty)

@@ -132,20 +132,19 @@ struct TableChange {
     let statements = script.statements.map {
       script.text.substring(with: $0).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    func matchesTable(_ statement: String) -> Bool {
+      guard statement.utf8.starts(with: prefix.utf8), statement.hasSuffix(";") else { return false }
+      let suffix = String(statement.dropFirst(prefix.count).dropLast())
+      return suffix.first?.isWhitespace == true && validAlter(suffix, lite: shape.lite)
+    }
     if shape.lite, statements.count >= 4,
       statements.first == "BEGIN IMMEDIATE;", statements.last == "COMMIT;",
-      statements.dropFirst().dropLast().allSatisfy({
-        $0.hasPrefix(prefix + " RENAME COLUMN ") || $0.hasPrefix(prefix + " ALTER COLUMN ")
-      })
+      statements.dropFirst().dropLast().allSatisfy(matchesTable)
     {
       return try Self(shape, .alter, sql: sql, statements: statements.count)
     }
     guard sql.hasSuffix(";") else { throw PierError(L("structure.invalid")) }
-    if sql.utf8.starts(with: prefix.utf8) {
-      let suffix = String(sql.dropFirst(prefix.count).dropLast())
-      guard suffix.first?.isWhitespace == true, validAlter(suffix, lite: shape.lite)
-      else { throw PierError(L("structure.invalid")) }
-    } else {
+    if !matchesTable(sql) {
       let indexTarget = " ON " + (shape.lite ? SQL.ident(shape.table) : shape.target) + " ("
       let start = ["CREATE INDEX ", "CREATE UNIQUE INDEX ", "CREATE FULLTEXT INDEX "].map {
         $0 + (shape.lite ? SQL.ident(shape.database) + "." : "")

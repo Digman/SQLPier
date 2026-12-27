@@ -1,26 +1,48 @@
 import AppKit
 
+class EditableTable: NSTableView {
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let hit = super.hitTest(point)
+    guard hit != nil, hit !== self, isEnabled else { return hit }
+    // AppKit's alternating-row background may otherwise swallow clicks after a resize.
+    return belowLastRow(convert(point, from: superview)) ? self : hit
+  }
+}
+
+extension NSTableView {
+  func belowLastRow(_ point: NSPoint) -> Bool {
+    let end = numberOfRows == 0 ? 0 : rect(ofRow: numberOfRows - 1).maxY
+    return visibleRect.contains(point) && point.y >= end
+  }
+}
+
 extension GridEditing {
   func isTable(_ view: NSTableView) -> Bool {
     visible && table === view
   }
 
-  /// The second mouse down already identifies the exact cell. Don't wait for
-  /// AppKit to reselect it or read clickedColumn after focus has moved.
-  func handleDoubleClick(_ event: NSEvent, in view: NSTableView, row: Int, column: Int) -> Bool {
-    guard event.clickCount == 2, isTable(view),
+  /// Only a plain click below the data leaves the current row. A missing row
+  /// from a context menu, keyboard navigation or a header is not a save request.
+  func handleMouseDown(_ event: NSEvent, in view: NSTableView, row: Int, column: Int) -> Bool {
+    guard event.type == .leftMouseDown, isTable(view),
       event.modifierFlags.intersection([.control, .command, .shift]).isEmpty
     else { return false }
     if row == -1 {
       let point = view.convert(event.locationInWindow, from: nil)
-      let end = view.numberOfRows == 0 ? 0 : view.rect(ofRow: view.numberOfRows - 1).maxY
-      guard view.visibleRect.contains(point), point.y >= end,
-        !event.modifierFlags.contains(.option)
+      guard view.belowLastRow(point), !event.modifierFlags.contains(.option)
       else { return false }
-      if !pending && ready { insert(prefer: column) }
+      if event.clickCount == 2 {
+        if !pending && ready { insert(prefer: column) }
+        return true
+      }
+      guard event.clickCount == 1, pending else { return false }
+      if ready {
+        finishEditor()
+        if let draft { _ = leaveRow(draft, to: nil) }
+      }
       return true
     }
-    guard (0..<view.numberOfRows).contains(row), view.tableColumns.indices.contains(column)
+    guard event.clickCount == 2, (0..<view.numberOfRows).contains(row), view.tableColumns.indices.contains(column)
     else { return false }
     if let operation {
       operation.continueEditing(row: row, column: column)
@@ -98,15 +120,19 @@ extension GridEditing {
     finishEditor()
     guard let draft, draft.row != row else { return true }
     guard row >= 0 else { return false }
-    if draft.model.action == .insert && !draft.model.dirty {
-      discard()
-      return true
-    }
+    return leaveRow(draft, to: .init(row: row, column: max(0, column), edit: edit))
+  }
+
+  private func leaveRow(_ draft: Draft, to destination: Destination?) -> Bool {
     guard !needsManualSave else {
       if !error { note(L("gridEdit.manual"), problem: true) }
       return false
     }
-    commit(to: .init(row: row, column: max(0, column), edit: edit))
+    if draft.model.action == .insert && !draft.model.dirty {
+      discard()
+      return true
+    }
+    commit(to: destination)
     return false
   }
 

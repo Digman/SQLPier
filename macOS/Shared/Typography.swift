@@ -79,6 +79,7 @@ extension Preferences {
       fonts[role] = next
       if previewFolder == nil { next.persist(role, in: storage) }
     }
+    editorLayout.spacing = EditorLayout().spacing
     refresh()
   }
   static var gridHeight: CGFloat { max(rows, TextRole.result.style.lineHeight + 2) }
