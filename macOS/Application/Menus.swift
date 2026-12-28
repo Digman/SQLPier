@@ -88,6 +88,10 @@ extension App {
       self?.guide.window?.makeKeyAndOrderFront(nil)
     })
     help.addItem(CommandItem(L("menu.help")) { [weak self] in self?.settings.present(4) })
+    help.divide()
+    for (title, url) in ProjectInfo.links {
+      help.addItem(CommandItem(title) { NSWorkspace.shared.open(url) })
+    }
     NSApp.mainMenu = main
     Shortcuts.shared.install(main)
   }
@@ -148,7 +152,9 @@ extension App {
     ) {
       app.addItem(CommandItem(title, block, key: key, flags: mods))
     }
-    cmd(L("ui.about_sqlpier")) { NSApp.orderFrontStandardAboutPanel(nil) }
+    cmd(L("ui.about_sqlpier")) {
+      NSApp.orderFrontStandardAboutPanel(options: ProjectInfo.aboutOptions())
+    }
     #if SQLPIER_UPDATES || SQLPIER_LOCAL
       MainActor.assumeIsolated {
         let updates = SoftwareUpdates.shared
@@ -404,7 +410,6 @@ extension App {
     add(sql, "menu.refresh", "r", [.command, .option], command: "ui.refresh") { $0.active?.refresh() }
     sql.divide()
     bind(sql, "ui.explain_2", "e", [.command, .option]) { self.current?.tab?.run(explain: true) }
-    add(sql, "menu.explainExtended", mysql: true) { $0.tab?.run(extended: true) }
     add(sql, "menu.queryReport") { w in
       w.tab?.showSection("classic.profiler")
       w.focus(.output)

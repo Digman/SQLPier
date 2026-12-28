@@ -261,6 +261,146 @@ def write_transactions():
         print("MySQL：多行关联更新、绑定、DDL、警告、撤权、断连不重放通过")
 
 
+def batch_transactions(timeout=False):
+    with fixture(BIN) as (peer, rpc, original, env, _), bridge(BIN, env, 35) as client, ThreadPoolExecutor(1) as pool:
+        saved = rpc("save", profile={**original, "readonly":False}, password="")
+        pid = saved["id"]
+        set_scope(rpc, pid, "write", confirmWrite=True)
+        tx = b"\xfe\0\0\x03\0"
+        calls = []
+        mode = ""
+        held, resume = threading.Event(), threading.Event()
+        sql = "UPDATE orders SET name=? WHERE id=?"
+        items = [dict(sql=sql, params=["a'\\?;--!", "42"], expectedAffectedRows=1),
+                 dict(sql="DELETE FROM orders WHERE id=0", expectedAffectedRows=0)]
+
+        def command(stream, query, readonly):
+            assert not readonly
+            if query == b"SELECT DATABASE(), @@SESSION.autocommit":
+                result(stream, [b"other_fixture", b"1"])
+            elif query == b"START TRANSACTION":
+                calls.append("start")
+                packet(stream, 1, b"\0\0\0\x03\0\0\0")
+            elif query == b"SELECT 1 FROM `orders` LIMIT 0":
+                calls.append("lock")
+                for i, part in enumerate([b"\x01", COL, tx, tx], 1):
+                    packet(stream, i, part)
+            elif query == b"SHOW GRANTS":
+                grants = [br"GRANT ALL PRIVILEGES ON `other\_fixture`.* TO 'fixture'@'%'"]
+                if mode == "other_db":
+                    grants = [b"GRANT ALL PRIVILEGES ON `otherXfixture`.* TO 'fixture'@'%'"]
+                if mode == "hidden":
+                    grants = [b"GRANT SELECT, UPDATE ON *.* TO 'fixture'@'%'"]
+                if mode == "partial":
+                    grants.append(b"REVOKE TRIGGER ON `other_fixture`.* FROM 'fixture'@'%'")
+                rows(stream, 1, [(g,) for g in grants])
+            elif query in (b"COMMIT AND NO CHAIN NO RELEASE", b"ROLLBACK AND NO CHAIN NO RELEASE"):
+                action = query.split()[0].decode().lower()
+                calls.append(action)
+                if mode == "lost_" + action:
+                    stream.shutdown(socket.SHUT_RDWR)
+                else:
+                    packet(stream, 1, b"\0\0\0\x02\0\0\0")
+            else:
+                return False
+            return True
+
+        def prepared(stream, req, readonly):
+            assert not readonly
+            if req[0] == 0x19:
+                return
+            if req[0] == 0x16:
+                if req[1:].startswith(b"SELECT TABLE_NAME FROM information_schema.TABLES"):
+                    assert b"ENGINE='InnoDB'" in req and b"information_schema.TRIGGERS" in req
+                    sid, fields, bindings = 1, 1, 1
+                else:
+                    sid = 2 if req[1:] == sql.encode() else 3
+                    assert req[1:] == items[sid-2]["sql"].encode()
+                    calls.append("prepare")
+                    fields, bindings = 0, 2 if sid == 2 else 0
+                    if sid == 3 and mode == "prepare_error":
+                        packet(stream, 1, b"\xff\x28\x04#42000Fixture syntax error")
+                        return
+                packet(stream, 1, struct.pack("<BIHHBH", 0, sid, fields, bindings, 0, 0))
+                parts = ([COL]*bindings + [tx] if bindings else []) + ([COL, tx] if fields else [])
+                for i, part in enumerate(parts, 2):
+                    packet(stream, i, part)
+                return
+            sid, = struct.unpack("<I", req[1:5])
+            if sid == 1:
+                assert req[14:] == b"\x06orders"
+                parts = [b"\x01", COL, tx]
+                if mode != "invalid_target":
+                    parts.append(b"\x00\x00\x06orders")
+                for i, part in enumerate([*parts,tx], 1):
+                    packet(stream, i, part)
+                return
+            calls.append("execute")
+            if sid == 2:
+                assert req[16:] == b"\x08a'\\?;--!\x0242"
+                if mode == "timeout":
+                    assert peer.killed.wait(28)
+                elif mode == "hold":
+                    held.set()
+                    assert resume.wait(6)
+                packet(stream, 1, b"\0\x01\0\x03\0\x01\0")
+            elif mode in ("deadlock", "lock_wait"):
+                packet(stream, 1, b"\xff" + struct.pack("<H", 1213 if mode == "deadlock" else 1205) + b"#40001Fixture")
+            else:
+                packet(stream, 1, b"\0\0\0\x03\0\0\0")
+
+        peer.metadata, peer.prepared = command, prepared
+
+        def batch(plan, **args):
+            return call(client, saved, "execute_sql", statements=plan, database="other_fixture", **args)
+
+        cases = [("", None), ("hidden", "transaction_unsupported"), ("partial", "transaction_unsupported"),
+                            ("other_db", "transaction_unsupported"),
+                            ("invalid_target", "transaction_unsupported"), ("prepare_error", "write_failed"),
+                            ("deadlock", "write_failed"), ("lock_wait", "write_failed"), ("mismatch", "affected_rows_mismatch"),
+                            ("lost_commit", "write_outcome_unknown"), ("lost_rollback", "write_outcome_unknown"), ("hold", "write_denied")]
+        if timeout:
+            cases.append(("timeout", "interrupted"))
+        for mode, error in cases:
+            peer.killed.clear()
+            calls.clear()
+            plan = list(items)
+            if mode in ("mismatch", "lost_rollback"):
+                plan[0] = dict(plan[0], expectedAffectedRows=2)
+            before = peer.logins
+            token = batch(plan)["confirmation"]
+            assert not calls and peer.logins == before
+            future = pool.submit(batch, plan, confirmation=token, error=error)
+            if mode == "hold":
+                try:
+                    assert held.wait(4)
+                    set_scope(rpc, pid, "read")
+                    set_scope(rpc, pid, "write", confirmWrite=True)
+                finally:
+                    resume.set()
+            response = future.result(timeout=32 if mode == "timeout" else 8)
+            if mode == "timeout":
+                assert response["executedStatements"] == 1 and "Allow writes" not in response["hint"]
+            assert calls[:2] == ["start", "lock"] and calls.count("start") == 1
+            assert response["executedStatements"] == calls.count("execute")
+            if calls.count("execute"):
+                assert calls[2:4] == ["prepare", "prepare"] and response["results"][0]["warnings"] == 1
+            if mode.startswith("lost_"):
+                assert response["transaction"] == "unknown" and "committedRows" not in response
+                assert not response["retryable"] and response["phase"] == mode[5:]
+            elif error:
+                assert response["transaction"] == "rolled_back" and response["committedRows"] == 0
+            else:
+                assert response["transaction"] == "committed" and response["committedRows"] == 1
+            assert calls[-1] == ("commit" if mode in ("", "lost_commit") else "rollback")
+            assert calls.count("commit") + calls.count("rollback") == 1
+            batch(plan, confirmation=token, error="confirmation_invalid")
+            if mode not in ("hold", "timeout"):
+                assert peer.logins == before + 1
+        assert not peer.resets
+        print("MySQL 事务：预览零登录、整批准备、权限可见性、撤权、死锁、提交与回滚失联不重发通过")
+
+
 def environment_reads():
     identity = "SELECT @@hostname, @@port, DATABASE(), CURRENT_USER()"
     values = ["fixture-host", "3306", "fixture", "reader@fixture"]
@@ -506,6 +646,7 @@ def benchmark(legacy):
 
 def isolation():
     with fixture(BIN) as (peer, rpc, saved, env, restart), bridge(BIN, env) as a, bridge(BIN, env) as b:
+        peer.version = b"5.5.5-10.11.6-MariaDB-private"
         peer.metadata = reads = Reads()
         set_scope(rpc, saved["id"], "read")
         assert peer.logins == 0
@@ -553,6 +694,17 @@ def isolation():
             assert reply["rows"] and peer.logins == before
             assert read() is clean and peer.logins == before
             assert len(peer.resets) == resets + 1 and peer.setups[-1] is clean
+        clean = read()
+        resets = len(peer.resets)
+        batch = call(a, saved, "run_query", statements=[dict(sql="SELECT 42")]*3)
+        assert [r["rows"] for r in batch["results"]] == [[["42"]]]*3 and reads.streams[-3:] == [clean]*3
+        assert read() is clean and len(peer.resets) == resets + 1
+        before = len(reads.streams)
+        failed = call(a, saved, "run_query", statements=[dict(sql="SELECT 42"),dict(sql="SELECT JSON_STORAGE_FREE('{}')")],
+                      error="read_rejected")
+        assert failed["failedAt"] == 2 and len(reads.streams) == before
+        assert failed["results"][0]["status"] == "not_executed"
+        released(clean)
         reused = read()
         before = peer.logins
         call(a, saved, "run_query", sql="DELETE FROM orders", error="read_rejected")
@@ -572,6 +724,74 @@ def isolation():
         released(distinct)
         call(a, saved, "list_tables", error="connection_locked")
         print("MCP isolation: clients, databases, profiles, fresh rows, LRU, samples, reset before reuse, exit OK")
+
+
+def initial_database():
+    """即使代理接受了选库登录，也必须在首条用户 SQL 前核对实际默认库。"""
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        probes = []
+        reads = Reads()
+        actual = b"fixture"
+        mode = "normal"
+        combined = b"SELECT DATABASE(), @@hostname, @@port, @@server_id"
+        database_only = b"SELECT DATABASE()"
+        denied = b"\xff" + struct.pack("<H", 1227) + b"#42000Variable unavailable"
+
+        def respond(stream, sql, readonly):
+            if sql == combined:
+                probes.append(sql)
+                if mode == "denied":
+                    packet(stream, 1, denied)
+                elif mode == "missing":
+                    packet(stream, 1, b"\x00\x00\x00\x02\x00\x00\x00")
+                else:
+                    row = [actual, b"local", b"3306", b"masked" if mode == "masked" else b"1"]
+                    result(stream, row, extra=[row] if mode == "ambiguous" else [], interrupt=mode == "late")
+                    if mode == "late":
+                        packet(stream, len(row) + 4, denied)
+            elif sql == database_only:
+                probes.append(sql)
+                result(stream, [actual if mode == "denied" else b"fixture"])
+            else:
+                return reads(stream, sql, readonly)
+            return True
+
+        peer.metadata = respond
+        set_scope(rpc, saved["id"], "read")
+        single = dict(sql="SELECT 42")
+        batch = dict(statements=[single, single])
+        for args in (single, batch):
+            call(client, saved, "run_query", database="other_fixture", error="database_unavailable", **args)
+        actual = None
+        call(client, saved, "list_tables", error="database_unavailable")
+        assert not reads.streams and probes == [combined] * 3 and peer.logins == 3
+
+        # 库名不符或结果不唯一时，不能用再次探测的结果覆盖第一次失败。
+        for mode in ("masked", "missing", "ambiguous", "late"):
+            probes.clear()
+            actual = b"other_fixture" if mode == "masked" else b"fixture"
+            error = "read_failed" if mode == "late" else "database_unavailable"
+            call(client, saved, "run_query", error=error, **single)
+            assert not reads.streams and probes == [combined]
+
+        # 只有明确拒绝身份探测才单查库名。未核实身份的连接不复用。
+        probes.clear()
+        mode = "denied"
+        actual = b"other_fixture"
+        call(client, saved, "run_query", error="database_unavailable", **single)
+        assert not reads.streams
+        actual = b"fixture"
+        for mode in ("denied", "masked"):
+            assert call(client, saved, "run_query", **single)["rows"] == [["42"]]
+            released(reads.streams[-1])
+        assert probes == [combined, database_only] * 2 + [combined]
+
+        probes.clear()
+        mode = "normal"
+        data = call(client, saved, "run_query", **batch)
+        assert [entry["rows"] for entry in data["results"]] == [[["42"]]] * 2
+        assert probes == [combined] and len(reads.streams) == 4
+        print("MCP 首次选库：单查、批查、元数据错库拦截，可选身份受限及正常探测次数通过")
 
 
 def standalone_reads():
@@ -1292,12 +1512,10 @@ def hidden_address():
     """A private authenticated socket can stay warm, a second session cannot infer its peer."""
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as a, bridge(BIN, env) as b:
         reads = Reads()
+        peer.identity_mode = "hidden"
         setup = []
 
         def handle(stream, sql, readonly):
-            if sql == b"SELECT @@hostname, @@port, @@server_id":
-                result(stream, [None, None, b"1"])
-                return True
             if sql in (b"SELECT @@max_allowed_packet", b"SET SESSION TRANSACTION READ ONLY"):
                 setup.append(sql)
             return reads(stream, sql, readonly)
@@ -1451,7 +1669,8 @@ def in_flight(timeout):
 
         # Acknowledging KILL does not mean the original statement has returned.
         reads.hold()
-        task = call(client, saved, "start_query", sql="SELECT 42")["task"]
+        previous = len(reads.streams)
+        task = call(client, saved, "start_query", statements=[dict(sql="SELECT 42")]*2)["task"]
         try:
             assert reads.started.wait(3)
             before = peer.logins
@@ -1463,6 +1682,7 @@ def in_flight(timeout):
             reads.resume.set()
         released(reads.streams[-1])
 
+        assert len(reads.streams) == previous + 1
         # 独立客户端在途的固定读取同样受换密影响。
         reads.hold()
         pending = pool.submit(rpc, "mcp", bridgeProtocol=2, bridge=str(uuid4()), request=request)
@@ -1563,10 +1783,12 @@ if __name__ == "__main__":
         benchmark(options.legacy)
     if not options.legacy:
         write_transactions()
+        batch_transactions(options.timeout)
         environment_reads()
         query_hints()
         path_boundaries()
         isolation()
+        initial_database()
         standalone_reads()
         reset_failures()
         reset_boundaries()

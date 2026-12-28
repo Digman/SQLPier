@@ -81,8 +81,14 @@ pub(super) struct Bridge {
 
 fn lost_reply(r: &Value) -> Value {
     let params = &r["params"];
+    let args = &params["arguments"];
+    let batch = args.get("statements").is_some() && args.get("sql").is_none();
     let outcome = match (r["method"].as_str(), params["name"].as_str()) {
-        (Some("tools/call"), Some("execute_sql")) => Problem::OutcomeUnknown,
+        (Some("tools/call"), Some("execute_sql"))
+            if !batch || args.get("confirmation").is_some() =>
+        {
+            Problem::OutcomeUnknown
+        }
         (Some("tools/call"), Some(name))
             if tools::side_effect(name) && params["arguments"].get("confirmation").is_some() =>
         {
@@ -97,8 +103,130 @@ fn lost_reply(r: &Value) -> Value {
             );
         }
     };
-    let result = super::tool_result(outcome.details(), true);
+    let mut data = outcome.details();
+    if batch && outcome == Problem::OutcomeUnknown {
+        data["transaction"] = json!("unknown");
+        data["phase"] = json!("delivery");
+        data["retryable"] = json!(false);
+    }
+    let result = super::tool_result(data, true);
     json!({"jsonrpc":"2.0","id":r["id"],"result":result})
+}
+
+// 确认后的事务只信任能解释终态的回执，或路由层明确在分发前返回的错误。
+fn transaction_receipt(reply: &Value, items: &[Value], database: Option<&str>) -> bool {
+    if let Some(error) = reply.get("error") {
+        return error["message"].is_string()
+            && matches!(
+                (error["code"].as_i64(), error["data"]["code"].as_str()),
+                (Some(-32001), Some("bridge_incompatible"))
+                    | (Some(-32002), Some("reinitialize"))
+                    | (Some(-32003), Some("tools_changed"))
+            );
+    }
+    let result = &reply["result"];
+    let receipt = &result["structuredContent"];
+    let state = receipt["transaction"].as_str();
+    // 分发前的拒绝可以没有库名。确认提交必须有目标库，显式选库时还须与请求一致。
+    if state == Some("committed") || receipt.get("database").is_some() {
+        let Some(actual) = receipt["database"].as_str() else {
+            return false;
+        };
+        if actual.is_empty() || database.is_some_and(|expected| actual != expected) {
+            return false;
+        }
+    }
+    if state == Some("committed") {
+        return result["isError"] == false && committed_receipt(receipt, items);
+    }
+    if result["isError"] != true
+        || receipt["preview"] == true
+        || !["code", "message", "hint", "phase"]
+            .iter()
+            .all(|&key| receipt[key].as_str().is_some_and(|v| !v.is_empty()))
+    {
+        return false;
+    }
+    if receipt["code"] == "write_outcome_unknown" {
+        return state == Some("unknown")
+            && receipt["retryable"] == false
+            && receipt.get("committedRows").is_none();
+    }
+    let Some(attempted) = receipt["executedStatements"].as_u64() else {
+        return false;
+    };
+    let count = items.len();
+    let rolled_back = state == Some("rolled_back")
+        && receipt["committedRows"] == 0
+        && receipt["statementCount"] == count;
+    let phase = receipt["phase"].as_str();
+    let consistent = match phase {
+        Some("validation" | "begin") => {
+            state == Some("not_started") && attempted == 0 && receipt.get("committedRows").is_none()
+        }
+        Some("target" | "prepare") => rolled_back && attempted == 0,
+        Some("execute") => rolled_back && attempted <= count as u64,
+        // SQLite 提交失败后仍可成功回滚，此时所有语句都已执行。
+        Some("commit") => rolled_back && attempted == count as u64,
+        _ => false,
+    };
+    if !consistent || receipt.get("results").is_none() {
+        return consistent;
+    }
+    // 执行遇错即停，失败语句计入尝试数，后续语句未执行。
+    let Some(rows) = receipt["results"].as_array() else {
+        return false;
+    };
+    rows.len() == count
+        && rows.iter().enumerate().all(|(i, row)| {
+            let index = i as u64 + 1;
+            row["index"] == index
+                && match row["status"].as_str() {
+                    Some("executed") => index <= attempted,
+                    Some("failed") => phase == Some("execute") && index == attempted,
+                    Some("not_executed") => index > attempted,
+                    _ => false,
+                }
+        })
+}
+
+fn committed_receipt(receipt: &Value, items: &[Value]) -> bool {
+    let count = items.len();
+    let Some(rows) = receipt["results"].as_array() else {
+        return false;
+    };
+    if receipt["preview"] != false
+        || receipt["phase"] != "commit"
+        || receipt.get("code").is_some()
+        || !receipt["failedAt"].is_null()
+        || count == 0
+        || rows.len() != count
+        || receipt["statementCount"] != count
+        || receipt["executedStatements"] != count
+    {
+        return false;
+    }
+    // 已提交必须与整批逐项结果一致，不能让顶层成功掩盖失败或未执行的语句。
+    let mut total = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        let expected = &items[i]["expectedAffectedRows"];
+        if row["index"] != i + 1
+            || row["status"] != "executed"
+            || row.get("code").is_some()
+            || row["expectedAffectedRows"] != *expected
+            || (!expected.is_null() && row["affectedRows"] != *expected)
+        {
+            return false;
+        }
+        let Some(sum) = row["affectedRows"]
+            .as_u64()
+            .and_then(|n| total.checked_add(n))
+        else {
+            return false;
+        };
+        total = sum;
+    }
+    receipt["committedRows"] == total
 }
 
 impl Bridge {
@@ -147,6 +275,16 @@ impl Bridge {
         if data["jsonrpc"] != "2.0"
             || data["id"] != r["id"]
             || data["result"].is_object() == data["error"].is_object()
+        {
+            return lost_reply(&r);
+        }
+        let params = &r["params"];
+        let args = &params["arguments"];
+        if r["method"] == "tools/call"
+            && params["name"] == "execute_sql"
+            && let Some(items) = args["statements"].as_array()
+            && args.get("confirmation").is_some()
+            && !transaction_receipt(&data, items, args["database"].as_str())
         {
             return lost_reply(&r);
         }

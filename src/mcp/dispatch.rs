@@ -132,6 +132,7 @@ pub(crate) fn read_problem(error: &anyhow::Error) -> Problem {
     match error.to_string().as_str() {
         "Access revoked" | "连接不存在或未授权" => Problem::NotShared,
         "MCP credentials unavailable" => Problem::Locked,
+        "MCP database unavailable" => Problem::DatabaseUnknown,
         "结果超出缓存上限，请缩小查询范围" | "行超过 4 MiB，请使用投影或 SUBSTRING 查询" => {
             Problem::TooLarge
         }
@@ -158,6 +159,21 @@ pub(super) fn execute(
         mask(&mut result);
     }
     Ok(result)
+}
+
+pub(super) fn start_query(
+    state: &Arc<State>,
+    ticket: &Arc<Ticket>,
+    run: impl FnOnce(&State, &Ticket) -> bool + Send + 'static,
+) -> Result<Value, Problem> {
+    let state = state.clone();
+    let worker = ticket.clone();
+    let launch = std::thread::Builder::new().spawn(move || {
+        let ok = run(&state, &worker);
+        state.log(&worker.job.profile, "background_read", ok);
+        state.finish_mcp_task(worker);
+    });
+    start_reply(ticket, launch)
 }
 
 fn start_reply(
@@ -226,13 +242,47 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
     }
     let params = a["params"].as_array().map_or(&[][..], Vec::as_slice);
     if name == "execute_sql" {
-        let plan = crate::policy::write(
-            a["sql"].as_str().unwrap(),
-            profile.is_sqlite(),
-            &profile.database,
-        )
-        .ok_or(Problem::WriteRejected)?;
-        return s.write_mcp(client, &profile, a, &plan, params);
+        use crate::db::{TransactionItem, WriteRequest};
+        let request = if let Some(items) = a["statements"].as_array() {
+            let mut plan = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let params = item["params"].as_array().map_or(&[][..], Vec::as_slice);
+                let dml = crate::policy::transaction_dml(
+                    item["sql"].as_str().unwrap(),
+                    profile.is_sqlite(),
+                    &profile.database,
+                );
+                let dml = match dml {
+                    Some(dml) if dml.bindings == params.len() => dml,
+                    invalid => {
+                        let mut value = if invalid.is_some() {
+                            Problem::Arguments
+                        } else {
+                            Problem::TransactionTarget
+                        }
+                        .details();
+                        value["failedAt"] = json!(index + 1);
+                        value["statementCount"] = json!(items.len());
+                        return Ok(value);
+                    }
+                };
+                plan.push(TransactionItem {
+                    dml,
+                    params,
+                    expected: item["expectedAffectedRows"].as_u64(),
+                });
+            }
+            WriteRequest::Transaction(plan)
+        } else {
+            let plan = crate::policy::write(
+                a["sql"].as_str().unwrap(),
+                profile.is_sqlite(),
+                &profile.database,
+            )
+            .ok_or(Problem::WriteRejected)?;
+            WriteRequest::Single(plan, params)
+        };
+        return s.write_mcp(client, &profile, a, request);
     }
     if name == "export_results" {
         let sql = a["sql"].as_str().unwrap();
@@ -247,6 +297,9 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
     {
         return s.admin_mcp(client, &profile, name, a);
     }
+    if let Some(items) = a["statements"].as_array() {
+        return super::batch::read(s, client, profile, name, items, a);
+    }
     let (sql, page) = if matches!(name, "run_query" | "start_query") {
         (Cow::Borrowed(a["sql"].as_str().unwrap()), None)
     } else {
@@ -256,15 +309,10 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
     let (ticket, read) = register(s, client, &profile, name, &sql)?;
     if name == "start_query" {
         let read = read.into_owned();
-        let state = s.clone();
-        let worker = ticket.clone();
         let params = params.to_vec();
-        let launch = std::thread::Builder::new().spawn(move || {
-            let ok = execute(&state, &worker, &profile, &read, &params).is_ok();
-            state.log(&worker.job.profile, "background_read", ok);
-            state.finish_mcp_task(worker);
+        return start_query(s, &ticket, move |state, worker| {
+            execute(state, worker, &profile, &read, &params).is_ok()
         });
-        return start_reply(&ticket, launch);
     }
     let result = execute(s, &ticket, &profile, &read, params)?;
     if name == "run_query" {

@@ -268,6 +268,9 @@ class Peer:
                 elif sql == b"SELECT @@hostname, @@port, @@server_id":
                     result(stream, [b"local", str(self.port).encode(), self.server_id],
                            fail_end=self.mode == "identityError")
+                elif mcp and sql == b"SELECT DATABASE(), @@hostname, @@port, @@server_id":
+                    result(stream, [b"mcp_example" if has_database else None,
+                                    b"local", str(self.port).encode(), self.server_id])
                 elif sql == b"SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()":
                     self.checks += 1
                     if self.mode == "denyAccount":

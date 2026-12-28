@@ -192,13 +192,16 @@ enum Purpose {
     UsedDatabase,
 }
 
+struct Scanned<'a> {
+    sql: Cow<'a, str>,
+    upper: Vec<u8>,
+    comments: bool,
+    bindings: Option<usize>,
+}
+
 /// 校验副本把注释替换成等长空格，避免注释两侧的词合并，
 /// 同时保留 OceanBase 路由、优化器提示和跟踪信息。
-fn statement(
-    input: &str,
-    sqlite: bool,
-    purpose: Purpose,
-) -> Checked<(Cow<'_, str>, Vec<u8>, bool)> {
+fn statement(input: &str, sqlite: bool, purpose: Purpose) -> Checked<Scanned<'_>> {
     if let Some(i) = input.find('\0') {
         return Err(ReadIssue::at(input, i, Reason::Symbol));
     }
@@ -207,6 +210,7 @@ fn statement(
     let mut start = 0;
     let mut statement = None;
     let mut last_comment = 0;
+    let mut bindings = Some(0);
     while let Some((i, c)) = chars.next() {
         let tail = &input[i..];
         let issue = |reason| ReadIssue::at(input, i, reason);
@@ -276,6 +280,14 @@ fn statement(
                 upper[i + 1..end].fill(b' ');
             }
             '@' => return Err(issue(Reason::Variable)),
+            // 批次只接受匿名占位符；保留单条语句原先的 SQLite ?NNN 语义。
+            '?' => {
+                if tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+                    bindings = None;
+                } else if let Some(n) = &mut bindings {
+                    *n += 1;
+                }
+            }
             _ if purpose == Purpose::UsedDatabase && (c == '$' || !c.is_ascii()) => {
                 upper[i..i + c.len_utf8()].fill(b'X');
             }
@@ -298,7 +310,12 @@ fn statement(
     } else {
         Cow::Borrowed(input[range].trim())
     };
-    Ok((sql, upper, last_comment > 0))
+    Ok(Scanned {
+        sql,
+        upper,
+        comments: last_comment > 0,
+        bindings,
+    })
 }
 
 type Token<'a> = (usize, &'a str);
@@ -454,6 +471,7 @@ pub(crate) struct ReadSql<'a> {
     sql: Cow<'a, str>,
     sqlite: bool,
     features: Vec<(Feature, usize)>,
+    pub(crate) bindings: Option<usize>,
 }
 
 impl ReadSql<'_> {
@@ -479,6 +497,7 @@ impl ReadSql<'_> {
             sql: Cow::Owned(self.sql.into_owned()),
             sqlite: self.sqlite,
             features: self.features,
+            bindings: self.bindings,
         }
     }
 }
@@ -544,6 +563,9 @@ fn mysql_name<'a>(sql: &'a str, (pos, t): Token<'a>) -> &'a str {
         return "";
     }
     let rest = &sql[pos + 1..];
+    if quote == b'[' {
+        return rest.split_once(']').map_or("", |(name, _)| name);
+    }
     match rest.split_once(quote as char) {
         Some((name, after)) if !after.starts_with(quote as char) => name,
         _ => "",
@@ -578,8 +600,18 @@ pub(crate) struct WritePlan<'a> {
 /// 只开放业务表 DML 和表、索引 DDL。库名是默认库，不是授权边界。
 /// 额外确认针对语法上没有外层 WHERE 的修改，不推测谓词实际会命中多少行。
 pub(crate) fn write<'a>(input: &'a str, sqlite: bool, database: &str) -> Option<WritePlan<'a>> {
-    let (sql, upper, _) = statement(input, sqlite, Purpose::Write).ok()?;
-    let tokens = read_tokens(std::str::from_utf8(&upper).ok()?, sqlite);
+    let Scanned { sql, upper, .. } = statement(input, sqlite, Purpose::Write).ok()?;
+    classify_write(input, sqlite, database, sql, &upper)
+}
+
+fn classify_write<'a>(
+    input: &'a str,
+    sqlite: bool,
+    database: &str,
+    sql: Cow<'a, str>,
+    upper: &[u8],
+) -> Option<WritePlan<'a>> {
+    let tokens = read_tokens(std::str::from_utf8(upper).ok()?, sqlite);
     let system = |name: &str| {
         ["mysql", "information_schema", "performance_schema", "sys"]
             .iter()
@@ -687,6 +719,108 @@ pub(crate) fn write<'a>(input: &'a str, sqlite: bool, database: &str) -> Option<
     Some(WritePlan { sql, ddl, confirm })
 }
 
+/// 事务只接受目标可确定的单表 DML。保留标识符原始大小写，不将别名或参数当成表名。
+pub(crate) struct TransactionDml<'a> {
+    pub plan: WritePlan<'a>,
+    pub table: &'a str,
+    pub verb: &'static str,
+    pub bindings: usize,
+}
+
+pub(crate) fn transaction_dml<'a>(
+    input: &'a str,
+    sqlite: bool,
+    database: &str,
+) -> Option<TransactionDml<'a>> {
+    let Scanned {
+        sql,
+        upper,
+        bindings,
+        ..
+    } = statement(input, sqlite, Purpose::Write).ok()?;
+    let plan = classify_write(input, sqlite, database, sql, &upper)?;
+    let mut tokens = read_tokens(std::str::from_utf8(&upper).ok()?, sqlite).peekable();
+    let verb = match tokens.next()?.1 {
+        "INSERT" if tokens.next()?.1 == "INTO" => "INSERT",
+        "DELETE" if tokens.next()?.1 == "FROM" => "DELETE",
+        "UPDATE" => "UPDATE",
+        _ => return None,
+    };
+    let name = |(pos, token): Token<'_>| {
+        let value = if token == "QUOTED ID" {
+            mysql_name(input, (pos, "QUOTED ID"))
+        } else {
+            input.get(pos..pos + token.len())?
+        };
+        (!value.is_empty() && value.chars().all(word)).then_some(value)
+    };
+    let mut table = name(tokens.next()?)?;
+    if tokens.next_if(|t| t.1 == ".").is_some() {
+        if table != database && !(sqlite && table.eq_ignore_ascii_case(database)) {
+            return None;
+        }
+        table = name(tokens.next()?)?;
+    }
+    if sqlite && table.to_ascii_lowercase().starts_with("sqlite_") {
+        return None;
+    }
+    let next = tokens.peek().map(|t| t.1);
+    match verb {
+        "INSERT" if matches!(next, Some("(" | "VALUES")) => (),
+        "UPDATE" if next == Some("SET") => (),
+        "DELETE" if matches!(next, None | Some("WHERE" | "ORDER" | "LIMIT")) => (),
+        _ => return None,
+    }
+    // 不放行子查询、多表写或任意函数调用。表达式括号和 INSERT 列表不属于函数。
+    let mut previous = ["", ""];
+    let mut values = false;
+    let mut depth = 0;
+    for (_, t) in tokens {
+        let [before, prev] = previous;
+        // SQLite 把 IN 表名（含 NOT IN）和括号内的 VALUES 都解释为子查询。
+        if sqlite && prev == "IN" && t != "(" {
+            return None;
+        }
+        match t {
+            "SELECT" | "WITH" | "JOIN" | "FROM" | "USING" | "RETURNING" | "INTO" | "REPLACE"
+            | "CONFLICT" | "DUPLICATE" | "IGNORE" | "INSERT" | "DELETE" | "UPDATE" | "TABLE"
+            | "NEXTVAL" | "SETVAL" | "NEXT" | "PROCEDURE" | "CALL" | "MATCH" | "REGEXP" => {
+                return None;
+            }
+            "VALUES" if verb == "INSERT" && depth == 0 && !values => values = true,
+            "VALUES" => return None,
+            "(" if before == "."
+                || ((prev.starts_with("QUOTED ") || prev.chars().next().is_some_and(word))
+                    && !matches!(
+                        prev,
+                        "VALUES"
+                            | "IN"
+                            | "WHERE"
+                            | "AND"
+                            | "OR"
+                            | "NOT"
+                            | "WHEN"
+                            | "THEN"
+                            | "ELSE"
+                            | "SET"
+                    )) =>
+            {
+                return None;
+            }
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => (),
+        }
+        previous = [prev, t];
+    }
+    (verb != "INSERT" || values).then_some(TransactionDml {
+        plan,
+        table,
+        verb,
+        bindings: bindings?,
+    })
+}
+
 /// 只接受不带参数、注释或附加语句的内置诊断。调用方仍须验证租约和目标库。
 pub(crate) fn session_diagnostic(sql: &str) -> Option<&'static str> {
     if sql.len() > SQL_LIMIT {
@@ -753,7 +887,7 @@ pub(crate) fn use_statement(sql: &str) -> bool {
     ) {
         return false;
     }
-    let Ok((_, upper, _)) = statement(sql, false, Purpose::UsedDatabase) else {
+    let Ok(Scanned { upper, .. }) = statement(sql, false, Purpose::UsedDatabase) else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&upper) else {
@@ -908,11 +1042,17 @@ fn checked_read<'s>(
     mcp_database: Option<&str>,
 ) -> Checked<ReadSql<'s>> {
     let desktop_mysql = extended && !sqlite;
-    let (normalized, upper, comments) = statement(sql, sqlite, Purpose::Read)?;
+    let Scanned {
+        sql: normalized,
+        upper,
+        comments,
+        bindings,
+    } = statement(sql, sqlite, Purpose::Read)?;
     let mut read = ReadSql {
         sql: normalized,
         sqlite,
         features: Vec::new(),
+        bindings,
     };
     let text = std::str::from_utf8(&upper).map_err(|_| ReadIssue::at(sql, 0, Reason::Symbol))?;
     let mut words = read_tokens(text, sqlite).peekable();
@@ -1175,6 +1315,60 @@ mod tests {
         ] {
             assert!(schema_sql(invalid, true).is_err());
         }
+    }
+
+    #[test]
+    fn transaction_targets_and_positional_bindings() {
+        for (sql, sqlite, expected) in [
+            (
+                "/*?*/ INSERT INTO `app`.`Orders`(id,note) VALUES (?, 'x;?'),(?,?)",
+                false,
+                3,
+            ),
+            (
+                "UPDATE Orders SET amount=amount-0.50 WHERE id IN (?,?)",
+                false,
+                2,
+            ),
+            ("UPDATE [Orders] SET label=? WHERE (id=? OR id=2)", true, 2),
+            ("DELETE FROM \"Orders\" WHERE id=?; -- ?", true, 1),
+            ("DELETE FROM Orders", false, 0),
+        ] {
+            let dml = transaction_dml(sql, sqlite, "app").unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(dml.table, "Orders");
+            assert_eq!(dml.bindings, expected);
+        }
+        for sql in [
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "TRUNCATE TABLE t",
+            "CREATE TABLE t(a INT)",
+            "UPDATE t JOIN u ON t.id=u.id SET t.x=0",
+            "UPDATE t,u SET t.x=1",
+            "DELETE FROM t USING t,u",
+            "DELETE FROM other.t",
+            "UPDATE `other`.`t` SET a=?",
+            "INSERT INTO t SELECT 1",
+            "INSERT INTO t VALUES (?) ON DUPLICATE KEY UPDATE n=1",
+            "UPDATE t SET a=(SELECT 1)",
+            "UPDATE t SET x=other.f(?)",
+            "DELETE FROM t WHERE `f`(?)",
+            "UPDATE t SET x=next value for seq",
+            "UPDATE t SET a=1; COMMIT",
+            "UPDATE t SET a=1 /*! COMMIT */",
+            "UPDATE t SET a=1 RETURNING *",
+            "UPDATE t SET a=?2",
+            "UPDATE t SET n=1 WHERE id=(WITH c AS (SELECT 1) SELECT * FROM c)",
+        ] {
+            assert!(transaction_dml(sql, false, "app").is_none(), "{sql}");
+        }
+        assert!(transaction_dml("UPDATE t SET x=1", false, "sys").is_none());
+        let qualified = "UPDATE MAIN.Orders SET n=1 WHERE id=2";
+        assert!(transaction_dml(qualified, true, "main").is_some());
+        assert!(transaction_dml(qualified, false, "main").is_none());
+        assert!(transaction_dml("DELETE FROM TEMP.Orders", true, "main").is_none());
+        assert!(transaction_dml("DELETE FROM [sqlite_schema]", true, "main").is_none());
     }
 
     #[test]

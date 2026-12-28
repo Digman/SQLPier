@@ -264,12 +264,10 @@ struct SQLScript {
     return text.substring(from: start).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  static func plan(_ sql: String, lite: Bool, extended: Bool = false, source: SQLScript? = nil)
-    throws -> String
-  {
+  static func plan(_ sql: String, dialect: SQLDialect, source: SQLScript? = nil) throws -> String {
     let parsed: SQLScript
-    if let source, source.lite == lite { parsed = source.execution(sql) }
-    else { parsed = SQLScript(sql, lite: lite) }
+    if let source, source.lite == dialect.lite { parsed = source.execution(sql) }
+    else { parsed = SQLScript(sql, lite: dialect.lite) }
     guard !parsed.hasExecutableComment else {
       throw PierError(L("error.policy.executable_comment"), policy: true)
     }
@@ -281,7 +279,7 @@ struct SQLScript {
       throw PierError(L("script.oneQuery"))
     }
     // 仅检查起始关键字时跳过注释，代理路由与优化器提示仍需随原文发送。
-    return (lite ? "EXPLAIN QUERY PLAN " : extended ? "EXPLAIN EXTENDED " : "EXPLAIN ") + sql
+    return dialect.explainCommand + " " + sql
   }
 }
 

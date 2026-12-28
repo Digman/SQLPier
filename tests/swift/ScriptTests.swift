@@ -161,21 +161,36 @@ final class ScriptTests: XCTestCase {
         "SELECT 1; DELETE FROM t", "DROP TABLE t", "WITH t AS (SELECT 1) SELECT * FROM t;SELECT 2",
         "SELECTIVITY", "EXPLAIN ANALYZE SELECT 1",
       ] {
-        XCTAssertThrowsError(try SQLScript.plan(sql, lite: lite))
+        XCTAssertThrowsError(try SQLScript.plan(sql, dialect: .init(lite: lite)))
       }
     }
     XCTAssertEqual(
-      try SQLScript.plan("-- header\n /* comment */\n SELECT 1", lite: false),
+      try SQLScript.plan("-- header\n /* comment */\n SELECT 1", dialect: .init(lite: false)),
       "EXPLAIN -- header\n /* comment */\n SELECT 1")
-    XCTAssertThrowsError(try SQLScript.plan("/*! DELETE FROM t; */ SELECT 1", lite: false))
-    XCTAssertEqual(try SQLScript.plan("/*+ hint */ SELECT 1", lite: false), "EXPLAIN /*+ hint */ SELECT 1")
-    XCTAssertThrowsError(try SQLScript.plan("/*m! SELECT 1 */ SELECT 1", lite: false))
-    XCTAssertEqual(try SQLScript.plan("SELECT ';';", lite: true), "EXPLAIN QUERY PLAN SELECT ';';")
-    XCTAssertEqual(
-      try SQLScript.plan("select 1;", lite: false, extended: true), "EXPLAIN EXTENDED select 1;")
+    XCTAssertThrowsError(try SQLScript.plan("/*! DELETE FROM t; */ SELECT 1", dialect: .init(lite: false)))
+    XCTAssertEqual(try SQLScript.plan("/*+ hint */ SELECT 1", dialect: .init(lite: false)), "EXPLAIN /*+ hint */ SELECT 1")
+    XCTAssertThrowsError(try SQLScript.plan("/*m! SELECT 1 */ SELECT 1", dialect: .init(lite: false)))
+    XCTAssertEqual(try SQLScript.plan("SELECT ';';", dialect: .init(lite: true)), "EXPLAIN QUERY PLAN SELECT ';';")
     XCTAssertEqual(
       format("update sum set avg = min where count = 2", lite: false),
       "UPDATE sum\nSET avg = min\nWHERE count = 2")
+  }
+
+  func testExplainAutomaticallyUsesConnectionDialect() throws {
+    let sql = "/*route=main*/ SELECT 1;"
+    let source = SQLScript("SELECT 0;" + sql, lite: false)
+    for (version, command) in [
+      ("5.6.51", "EXPLAIN EXTENDED"), ("5.7.2", "EXPLAIN EXTENDED"),
+      ("5.7.3", "EXPLAIN"), ("5.7.44-log", "EXPLAIN"), ("8.4.13", "EXPLAIN"),
+      ("", "EXPLAIN"), ("unknown", "EXPLAIN"),
+      ("5.5.5-10.11.8-MariaDB", "EXPLAIN EXTENDED"), ("11.4.2-MariaDB", "EXPLAIN EXTENDED"),
+    ] {
+      let dialect = SQLDialect(lite: false, serverVersion: version)
+      XCTAssertEqual(try SQLScript.plan(sql, dialect: dialect, source: source), command + " " + sql, version)
+      XCTAssertThrowsError(try SQLScript.plan("SELECT 1; SELECT 2", dialect: dialect))
+    }
+    let sqlite = SQLDialect(lite: true, serverVersion: "3.45.1")
+    XCTAssertEqual(try SQLScript.plan(sql, dialect: sqlite), "EXPLAIN QUERY PLAN " + sql)
   }
 
   func testCommentsArePreservedInCurrentSelectionScriptAndPlan() throws {
@@ -188,7 +203,7 @@ final class ScriptTests: XCTestCase {
       XCTAssertEqual(try script.executable(.init(location: caret, length: 0)), query)
       XCTAssertEqual(try script.executable((source as NSString).range(of: query)), query)
       XCTAssertEqual(try script.executable(zero, all: true), source)
-      XCTAssertEqual(try SQLScript.plan(query, lite: lite), (lite ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + query)
+      XCTAssertEqual(try SQLScript.plan(query, dialect: .init(lite: lite)), (lite ? "EXPLAIN QUERY PLAN " : "EXPLAIN ") + query)
     }
   }
 
@@ -199,13 +214,13 @@ final class ScriptTests: XCTestCase {
     let cursor = (source as NSString).range(of: "FORCE INDEX")
     let script = SQLScript(source, lite: false)
     XCTAssertEqual(try script.executable(NSRange(location: cursor.location, length: 0)), sql + ";")
-    XCTAssertEqual(try SQLScript.plan(sql, lite: false), "EXPLAIN " + sql)
+    XCTAssertEqual(try SQLScript.plan(sql, dialect: .init(lite: false)), "EXPLAIN " + sql)
     XCTAssertFalse(QueryOrigin.editor.mayChangeSession(SQLScript(sql, lite: false), readOnly: false))
     for marker in ["!", "M!", "m!"] {
       let input = "SELECT 1 /*\(marker) FOR UPDATE */"
-      XCTAssertThrowsError(try SQLScript.plan(input, lite: false))
+      XCTAssertThrowsError(try SQLScript.plan(input, dialect: .init(lite: false)))
       let quoted = "SELECT '/*\(marker) FOR UPDATE */'"
-      XCTAssertEqual(try SQLScript.plan(quoted, lite: false), "EXPLAIN " + quoted)
+      XCTAssertEqual(try SQLScript.plan(quoted, dialect: .init(lite: false)), "EXPLAIN " + quoted)
     }
   }
 

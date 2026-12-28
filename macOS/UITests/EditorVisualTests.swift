@@ -32,11 +32,18 @@
       let candidates = editor.completions(forPartialWordRange: token, indexOfSelectedItem: &pick)
       precondition(candidates.contains("customers") && !candidates.contains("orders"))
       editor.setSelectedRange(NSRange(location: 0, length: editor.string.utf16.count))
+      let plan = "ui.explain_2"
+      let actions = tab.editorMenu(NSMenu()).items.filter { $0.identifier?.rawValue == plan }
+      precondition(actions.count == 1 && actions[0].title == L(plan))
       respondToAlert(false)
-      tab.run(explain: true)
+      (actions[0] as! CommandItem).invoke()
       precondition(!tab.running && tab.history.isEmpty && tab.job.isEmpty)
       editor.setSelectedRange(NSRange(location: 2, length: 0))
-      tab.run(explain: true)
+      let prior = menuTestWindow
+      menuTestWindow = host
+      precondition(Shortcuts.shared.isAvailable(plan))
+      Shortcuts.shared.invoke(plan)
+      menuTestWindow = prior
       let startTime = ProcessInfo.processInfo.systemUptime
       var millis = 0
       let run = host.nativeBar.items.first { $0.itemIdentifier.rawValue == "ui.run" }!

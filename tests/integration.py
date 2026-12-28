@@ -100,7 +100,11 @@ def smoke():
         if tool["name"] not in ("list_connections","list_databases","list_tables","describe_table","show_create_table","list_indexes","sample_table","run_query","explain_query"):
             continue
         print("testing",tool["name"],flush=True)
-        r=mcp(tool["name"],**{k:args[k] for k in tool["inputSchema"]["required"]})
+        fields = {k:args[k] for k in tool["inputSchema"]["required"]}
+        if tool["name"] == "run_query":
+            assert mcp("run_query", **fields)["structuredContent"]["code"] == "invalid_arguments"
+            fields["sql"] = args["sql"]
+        r = mcp(tool["name"], **fields)
         assert not r["isError"],tool["name"]
     for sql in ["DELETE FROM orders","SELECT 1; SELECT 2","SELECT * FROM pragma_table_xinfo('orders')","SELECT load_extension('x')","ATTACH 'x' AS y"]:
         assert mcp("run_query",connection="demo",sql=sql)["isError"]

@@ -25,11 +25,12 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 | `Contents/Resources/AppIcon.icns` | 应用图标 |
 | `Contents/Resources/StatusMark.svg` | 系统菜单栏单色图标 |
 | `Contents/Resources/BrandMark.svg` | 起始页矢量标志 |
+| `Contents/Resources/LICENSE.txt`、`Contents/Resources/THIRD_PARTY_NOTICES.txt` | 「关于 SQLPier」离线查看的 MIT 许可证和第三方声明，逐字节复制自仓库原文 |
 | `Contents/Resources/{primitive,semantic,component}.json` | 运行时读取的颜色和控件参数 |
 | `Contents/Resources/locales/<语言>.json` | 每个语言包中的界面文案与使用指南 |
 | `Contents/Resources/<语言>.lproj/{InfoPlist,Localizable}.strings` | 每个语言的原生字符串 |
 
-基础应用包含 10 个固定文件，每种语言再增加 3 个文件。简体中文与英文合计 16 个文件。`scripts/check_package.py` 单独核对更新框架的文件内容、路径和链接目标，拒绝框架外的符号链接、未列入的文件和测试入口。构建会重映射 Rust 源码路径并移除 Swift 调试信息。
+基础应用包含 12 个固定文件，每种语言再增加 3 个文件。简体中文与英文合计 18 个文件。发行版、本机签名版和界面测试版都随包提供两份许可文件。打包时从 `LICENSE` 提取版权行写入 `NSHumanReadableCopyright`，验包时核对版权及两份许可原文。映像根目录仍保留两份声明。`scripts/check_package.py` 单独核对更新框架的文件内容、路径和链接目标，拒绝框架外的符号链接、未列入的文件和测试入口。构建会重映射 Rust 源码路径并移除 Swift 调试信息。
 
 ## 本机自用签名
 

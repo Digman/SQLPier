@@ -163,6 +163,77 @@ def check_access(call, pid, token, home):
     call("get_query", connection=pid, task=token, error="unknown_task")
 
 
+def check_transaction(call, pid, rows, other):
+    def transaction(items, **args):
+        return call("execute_sql", connection=pid, statements=items, **args)
+
+    def submit(items, **args):
+        preview = transaction(items)
+        assert preview["preview"] and preview["expiresIn"] == 60 and preview["transaction"] == "not_started"
+        assert preview["statementCount"] == len(items) and "do_not_log" not in str(preview)
+        return transaction(items, confirmation=preview["confirmation"], **args)
+
+    insert = dict(sql="INSERT INTO main.[batch](n,label) VALUES (?,?) /* ? */", params=[81,"do_not_log"], expectedAffectedRows=1)
+    update = dict(sql="UPDATE batch SET label=? WHERE n=?", params=["done",81], expectedAffectedRows=1)
+    delete = dict(sql="DELETE FROM batch WHERE n=?", params=[81], expectedAffectedRows=1)
+    items = [insert,update]
+    for bad in ([], [insert]*101, [dict(insert,limit=1)], [dict(update,expectedAffectedRows=-1)],
+                [dict(insert,params=[1]*16384)]*2, [dict(insert,expectedAffectedRows=True)]):
+        transaction(bad, error="invalid_arguments")
+    for sql in ("BEGIN", "COMMIT", "ALTER TABLE batch ADD extra INT", "UPDATE temp.batch SET n=1",
+                "UPDATE batch SET label='a'; DELETE FROM batch", "INSERT INTO batch SELECT * FROM batch",
+                "DELETE FROM batch WHERE n IN (SELECT n FROM batch)", "UPDATE batch SET n=?2",
+                "UPDATE batch SET label='x' WHERE n IN seq", "DELETE FROM batch WHERE n NOT IN main.seq",
+                "UPDATE batch SET n=0 WHERE n IN (VALUES (1),(2))", "INSERT INTO batch(n) VALUES ((VALUES (1)))"):
+        rejected = transaction([insert,dict(sql=sql)], error="transaction_unsupported")
+        assert rejected["transaction"] == "not_started" and rejected["failedAt"] == 2 and "confirmation" not in rejected
+    assert transaction([insert,dict(update,params=[])], error="invalid_arguments")["failedAt"] == 2
+    for altered in (items[::-1], [insert,dict(update,expectedAffectedRows=0)], [insert,dict(update,params=["other",81])]):
+        token = transaction(items)["confirmation"]
+        transaction(altered, confirmation=token, error="confirmation_invalid")
+        transaction(items, confirmation=token, error="confirmation_invalid")
+    preview = transaction(items)
+    assert preview["results"][0]["table"] == "batch" and preview["results"][0]["operation"] == "INSERT"
+    assert rpc("audit")[0]["action"] == "preview_transaction" and not rows()
+    token = preview["confirmation"]
+    transaction(items, via=other, confirmation=token, error="confirmation_invalid")
+    result = transaction(items, confirmation=token)
+    assert result["transaction"] == "committed" and result["committedRows"] == result["executedStatements"] == 2
+    assert all(r["status"] == "executed" and r["elapsedMs"] >= 0 and r["warnings"] == 0 for r in result["results"])
+    assert rows() == [(81,"done")] and rpc("audit")[0]["action"] == "transaction_committed"
+    history = call("get_query_history", connection=pid)["queries"][0]
+    assert history["transaction"] == "committed" and history["statementCount"] == history["executedStatements"] == 2
+    assert "task" not in history and "do_not_log" not in str(history) and token not in str(history)
+    transaction(items, confirmation=token, error="confirmation_invalid")
+    for second, code, phase in [(dict(update,expectedAffectedRows=1), "affected_rows_mismatch", "execute"),
+                                (dict(sql="UPDATE batch SET missing=1 WHERE n=0"), "write_failed", "prepare"),
+                                (dict(sql="UPDATE view_things SET id=1 WHERE id=0"), "transaction_unsupported", "target"),
+                                (dict(sql="UPDATE plain SET id=1 WHERE id=0"), "transaction_unsupported", "target")]:
+        result = submit([delete,second,insert], error=code)
+        assert result["failedAt"] == 2 and result["transaction"] == "rolled_back" and result["phase"] == phase
+        assert result["executedStatements"] == (2 if phase == "execute" else 0)
+        assert result["committedRows"] == 0 and result["results"][2]["status"] == "not_executed"
+        assert rows() == [(81,"done")] and rpc("audit")[0]["action"] == "transaction_rolled_back"
+    failed = submit([dict(update,params=["do_not_log",81]),insert,delete], error="write_failed")
+    assert failed["transaction"] == "rolled_back" and rows() == [(81,"done")]
+    assert [r["status"] for r in failed["results"]] == ["executed","failed","not_executed"]
+    deferred = submit([delete, dict(sql="INSERT INTO deferred_child(parent) VALUES (81)")], error="write_failed")
+    assert deferred["phase"] == "commit" and deferred["transaction"] == "rolled_back"
+    assert deferred["executedStatements"] == 2 and deferred["committedRows"] == 0 and rows() == [(81,"done")]
+    token = transaction([delete])["confirmation"]
+    change(pid, "read")
+    transaction([delete], confirmation=token, error="write_denied")
+    change(pid, "write", confirmWrite=True)
+    transaction([delete], confirmation=token, error="confirmation_invalid")
+    assert submit([dict(sql="UPDATE batch SET label=? WHERE n IN (?,?)", params=["ok",81,82])])["committedRows"] == 1
+    assert rows() == [(81,"ok")]
+    qualified = submit([dict(sql='UPDATE "MaIn".batch SET label=? WHERE n=81', params=["qualified"])])
+    assert qualified["database"] == "main" and qualified["committedRows"] == 1 and rows() == [(81,"qualified")]
+    assert submit([delete])["committedRows"] == 1 and not rows()
+    assert submit([dict(delete,expectedAffectedRows=0)]*100)["executedStatements"] == 100
+    print("SQLite：整批确认、参数和顺序绑定、唯一冲突、预期行数、预处理失败、撤权及回读通过")
+
+
 def check_write(call, pid, db, other):
     def execute(sql, **args):
         return call("execute_sql", connection=pid, sql=sql, **args)
@@ -184,6 +255,10 @@ def check_write(call, pid, db, other):
     assert execute(create) == dict(preview=False, database="main", affectedRows=0, warnings=0)
     for schema in ("temp", "`temp`", '"TeMp"', "[temp]"):
         execute(f"CREATE TABLE {schema}.copy AS SELECT * FROM main.batch", error="write_rejected")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TRIGGER plain_check AFTER UPDATE ON plain BEGIN SELECT 1; END")
+        conn.execute("CREATE TABLE deferred_child(parent INTEGER REFERENCES batch(n) DEFERRABLE INITIALLY DEFERRED)")
+    check_transaction(call, pid, rows, other)
     execute("CREATE INDEX batch_label ON batch(label)")
     execute("ALTER TABLE batch ADD COLUMN note TEXT")
     execute("ALTER TABLE batch RENAME COLUMN note TO memo")
@@ -244,6 +319,70 @@ def check_write(call, pid, db, other):
     change(pid, "read")
     execute(create, error="write_denied")
     print("SQLite：批量增删改、绑定、UPSERT、DDL、破坏性确认与权限失效通过")
+
+
+def check_batch_reads(call, pid, other, specs):
+    def run(**args):
+        return call("run_query", connection=pid, **args)
+
+    jobs = [dict(sql="SELECT ? AS token, 'a;?' AS literal", params=["do_not_log"]),
+            dict(sql="SELECT n FROM seq WHERE n<=? ORDER BY n", params=[5], limit=2),
+            dict(sql="SELECT 7 AS empty WHERE 0")]
+    for bad in [dict(), dict(sql="SELECT 1", statements=jobs), dict(params=[], statements=jobs),
+                dict(statements=jobs, offset=0), dict(statements=jobs, limit=1), dict(statements=[]),
+                dict(statements=jobs*11), dict(statements=[dict(sql="SELECT 1", database="other")]),
+                dict(statements=[dict(sql="SELECT 1", expectedAffectedRows=1)]),
+                dict(statements=[dict(sql="SELECT ?", params=[1]*1000)]),
+                dict(statements=[dict(sql="SELECT 1".ljust(1<<19))]*3)]:
+        run(**bad, error="invalid_arguments")
+    for name in ("run_query", "start_query"):
+        failure = call(name, connection=pid, statements=[jobs[0], dict(sql="DELETE FROM seq")], error="read_rejected")
+        assert failure["failedAt"] == 2
+        failure = call(name, connection=pid, statements=[jobs[0],dict(sql="SELECT ?")], error="invalid_arguments")
+        assert failure["failedAt"] == 2 and "task" not in failure
+    def defaults(name):
+        return {key:field["default"] for key,field in specs[name]["inputSchema"]["properties"].items() if "default" in field}
+    single = run(sql="SELECT 1", **defaults("run_query"))
+    assert single["limit"] == 500 and single["offset"] == 0
+    assert run(statements=jobs, **defaults("run_query"))["statementCount"] == 3
+    response = run(statements=jobs, timing=True)
+    assert response["statementCount"] == 3 and response["done"] and response["timing"]["connection"] == "sqlite"
+    first, second, empty = response["results"]
+    assert first["rows"] == [["[redacted]", "a;?"]] and first["redactedColumns"] == ["token"]
+    assert second["rows"] == [["1"],["2"]] and second["cachedRows"] == 5 and second["nextOffset"] == 2
+    assert not second["sourceTruncated"] and empty["columns"] == ["empty"] and not empty["rows"]
+    task = response["task"]
+    assert call("get_query", connection=pid, task=task, **defaults("get_query"))["results"] == response["results"]
+    call("get_query", via=other, connection=pid, task=task, resultIndex=2, error="unknown_task")
+    for bad in (dict(resultIndex=0), dict(resultIndex=4), dict(offset=1)):
+        call("get_query", connection=pid, task=task, error="invalid_arguments", **bad)
+    page = call("get_query", connection=pid, task=task, resultIndex=2, offset=2, compact=True)
+    assert page["rows"] == [["3"],["4"],["5"]] and page["index"] == 2 and not page["hasMore"]
+    token = call("start_query", connection=pid, statements=jobs)["task"]
+    for _ in range(200):
+        poll = call("get_query", connection=pid, task=token)
+        if poll["done"]:
+            assert poll["results"][1]["rows"] == second["rows"]
+            break
+        time.sleep(.01)
+    else:
+        raise TimeoutError("Batch read did not finish")
+    partial = run(statements=[jobs[0],dict(sql="SELECT missing FROM things"),jobs[2]], error="column_unavailable")
+    assert partial["failedAt"] == 2 and [r["status"] for r in partial["results"]] == ["success","failed","not_executed"]
+    prior = call("get_query", connection=pid, task=partial["task"], resultIndex=1, timing=True)
+    assert prior["rows"] == first["rows"] and prior["timing"]["connection"] == "sqlite"
+    assert prior["timing"]["driverUs"] >= prior["timing"]["firstRowUs"]
+    assert "do_not_log" not in str(partial)
+    call("get_query", connection=pid, task=partial["task"], resultIndex=2, error="invalid_arguments")
+    failed = run(statements=[jobs[0],dict(sql="SELECT payload FROM oversized")], error="result_too_large")
+    assert failed["results"][1]["status"] == "failed"
+    wide = run(statements=[dict(sql="SELECT padding FROM big")]*5)
+    assert len(json.dumps(wide)) < 4 << 20 and wide["results"][-1]["deferred"]
+    assert len(call("get_query", connection=pid, task=wide["task"], resultIndex=5)["rows"][0][0]) == 1000000
+    limited = run(statements=[dict(sql="SELECT n FROM seq"),jobs[0]], error="result_too_large")
+    assert limited["results"][0]["sourceTruncated"] and limited["results"][1]["status"] == "not_executed"
+    assert call("get_query", connection=pid, task=limited["task"], resultIndex=1, offset=49999)["count"] == 1
+    print("MCP batch: validation, per-set masking, paging, async ownership, partial error and capture limit OK")
 
 
 def check_reads(call, pid):
@@ -476,6 +615,13 @@ def check(send, other, home):
     assert {n for n,t in specs.items() if not t["annotations"]["readOnlyHint"]} == {"execute_sql", "kill_query", "export_results"}
     for name in ("run_query", "start_query", "explain_query", "export_results", "execute_sql"):
         assert specs[name]["inputSchema"]["properties"]["params"]["type"] == "array"
+    for name in ("run_query", "start_query", "execute_sql"):
+        schema = specs[name]["inputSchema"]
+        assert schema["required"] == ["connection"]
+        items = schema["properties"]["statements"]
+        assert items["maxItems"] == (100 if name == "execute_sql" else 32)
+        assert items["items"]["required"] == ["sql"] and not items["items"]["additionalProperties"]
+    assert specs["get_query"]["inputSchema"]["properties"]["resultIndex"]["minimum"] == 1
     assert specs["execute_sql"]["annotations"]["destructiveHint"]
     assert specs["execute_sql"]["inputSchema"]["properties"]["params"]["maxItems"] == 32766
     for name in ("run_query", "get_query"):
@@ -669,6 +815,7 @@ def check(send, other, home):
         call("list_tables", connection=pid, error="invalid_arguments", **args)
     assert call("run_query", connection=pid, sql="SELECT count(*) FROM things")["rows"] == [["1"]]
     check_reads(call, pid)
+    check_batch_reads(call, pid, other, specs)
     check_pages(call, pid, db, other)
     for profile, sql, code in [
         (pid, "SELECT * FROM do_not_log", "table_unavailable"),

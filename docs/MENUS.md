@@ -12,12 +12,15 @@
 
 ## 主菜单
 
+「SQLPier → 关于 SQLPier」显示版本、构建号和版权。点击「MIT 许可证」或「第三方开源声明」可离线查看原文。「关于」和「帮助」中的 GitHub 项目主页、反馈问题和版本记录会在默认浏览器打开。
+
 启用更新的发行版和本机签名版在「关于 SQLPier」下方提供「SQLPier → 检查更新…」（SQLPier → Check for Updates…）。在「设置 → 通用 → 软件更新」切换自动检查和测试版，并查看上次检查时间。本机版仅提示手动更新，未配置时可点击检查入口查看原因。
 
 ### 窗口、连接与文件
 
 | 中文路径 | English path | 默认快捷键 |
 | --- | --- | --- |
+| SQLPier › 关于 SQLPier | SQLPier › About SQLPier | — |
 | SQLPier › 设置… | SQLPier › Settings… | ⌘, |
 | SQLPier › 收起至菜单栏 | SQLPier › Hide in Menu Bar | — |
 | SQLPier › 退出 SQLPier | SQLPier › Quit SQLPier | ⌘Q |
@@ -99,6 +102,8 @@
 
 ### 查询与事务
 
+「执行计划」只分析选区或光标所在的一条 `SELECT` 或 `WITH` 查询。主菜单、右键菜单、工具栏和 `⌥⌘E` 都按连接自动选择命令：SQLite 使用 `EXPLAIN QUERY PLAN`，MariaDB 和低于 5.7.3 的 MySQL 使用 `EXPLAIN EXTENDED`，其余 MySQL（包括版本未知）使用 `EXPLAIN`。手写 SQL 不受影响。
+
 | 中文路径 | English path | 默认快捷键 |
 | --- | --- | --- |
 | 查询 › 执行选区或当前语句 | Query › Run Selection or Current Statement | ⌘R |
@@ -163,6 +168,9 @@
 | 窗口 › 切换结果标签 › 最后一个结果标签 | Window › Switch Result Tab › Last Result Tab | ⌥⌘9 |
 | 帮助 › 使用指南 | Help › User Guide | — |
 | 帮助 › 键盘快捷键 | Help › Keyboard Shortcuts | — |
+| 帮助 › GitHub 项目主页 | Help › GitHub | — |
+| 帮助 › 反馈问题 | Help › Report an Issue | — |
+| 帮助 › 版本记录 | Help › Releases | — |
 
 ## 右键菜单
 

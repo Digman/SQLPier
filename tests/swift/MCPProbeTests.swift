@@ -6,6 +6,12 @@ final class MCPProbeTests: XCTestCase {
     "get_query", "cancel_query", "get_table_context", "execute_sql"]
   let meta: Object = [MCPProbe.helperKey: ["bridgeProtocol": 2], MCPProbe.serviceKey: ["bridgeProtocol": 2]]
   let operations = ["processList": false, "killQuery": false, "exportResults": false]
+  private func tool(_ name: String) -> Object {
+    let key = name == "get_query" ? "resultIndex" : "statements"
+    let property = ["type": key == "resultIndex" ? "integer" : "array"]
+    return ["name": name, "inputSchema": ["properties": [key: property]]]
+  }
+
   func testPagedConnectionCheckOnlyListsNamesAndFlags() throws {
     var calls: [String] = []
     let status = try MCPProbe.inspect { request, response in
@@ -20,7 +26,7 @@ final class MCPProbeTests: XCTestCase {
         XCTAssertNil(request["id"])
         return [:]
       case "tools/list":
-        result = ["_meta":meta,"tools": tools.map { ["name": $0] }]
+        result = ["_meta":meta,"tools": tools.map(tool)]
       case "tools/call":
         let args = try XCTUnwrap(request["params"] as? Object)
         XCTAssertEqual(args.str("name"),"list_connections")
@@ -53,7 +59,7 @@ final class MCPProbeTests: XCTestCase {
           if wire != nil { result["_meta"] = [MCPProbe.helperKey: helper, MCPProbe.serviceKey: service] }
         case "notifications/initialized": return [:]
         case "tools/list":
-          result["tools"] = (tools + ["extra"]).map { ["name": $0] }
+          result["tools"] = (tools + ["extra"]).map(tool)
           if wire != nil { result["_meta"] = [MCPProbe.serviceKey: ["bridgeProtocol": wire!, "toolset": list] as Object] }
         case "tools/call":
           result["structuredContent"] = ["connections": [Object](), "offset": 0, "count": 0, "hasMore": false] as Object
@@ -108,7 +114,7 @@ final class MCPProbeTests: XCTestCase {
   }
 
   func testWriteGrantRequiresConsistentFlagsAndTool() throws {
-    func probe(_ row: Object, missing: String? = nil) throws -> MCPProbe.Status {
+    func probe(_ row: Object, missing: String? = nil, old: String? = nil) throws -> MCPProbe.Status {
       try MCPProbe.inspect { request, _ in
         let result: Object
         switch request.str("method") {
@@ -116,7 +122,7 @@ final class MCPProbeTests: XCTestCase {
           result = ["protocolVersion": MCPProbe.protocolVersion, "serverInfo": ["name": "sqlpier"], "_meta":meta]
         case "notifications/initialized": return [:]
         case "tools/list":
-          result = ["_meta":meta, "tools": tools.filter { $0 != missing }.map { ["name": $0] }]
+          result = ["_meta":meta, "tools": tools.filter { $0 != missing }.map { $0 == old ? ["name": $0] : tool($0) }]
         case "tools/call":
           result = ["structuredContent": ["connections": [row], "offset": 0, "count": 1, "hasMore": false]]
         default: throw PierError("unexpected method")
@@ -127,7 +133,10 @@ final class MCPProbeTests: XCTestCase {
     var row: Object = ["id": "fixture", "locked": false, "readOnly": false,
       "scope": "write", "operations": operations]
     XCTAssertEqual(try probe(row).ready, 1)
-    for name in ["run_query", "execute_sql"] {
+    for name in ["run_query", "start_query", "get_query", "execute_sql"] {
+      XCTAssertThrowsError(try probe(row, old: name)) {
+        XCTAssertEqual(($0 as? PierError)?.message, L("mcpTest.tools"))
+      }
       XCTAssertThrowsError(try probe(row, missing: name))
     }
     for invalid: Object in [["readOnly": true], ["scope": "sample"], ["scope": "read"], ["scope": "off"],

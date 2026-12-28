@@ -499,20 +499,16 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     }
     sortPage(column: i, ascending: sortIndex == i ? !ascending : true)
   }
-  var canExplainExtended: Bool {
-    SQLDialect(lite: profile.lite, serverVersion: workspace?.profile.str("serverVersion") ?? "")
-      .supportsExtendedExplain
-  }
 
-  func run(all: Bool = false, explain: Bool = false, extended: Bool = false) {
+  func run(all: Bool = false, explain: Bool = false) {
     guard !running else { return }
     do {
       let script = SQLScript(editor.string, lite: profile.lite)
       let range = editor.selectedRange()
       let raw = try script.executable(range, all: all)
       guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-      if explain || extended {
-        runSQL(try SQLScript.plan(raw, lite: profile.lite, extended: extended && canExplainExtended, source: script))
+      if explain {
+        runSQL(try SQLScript.plan(raw, dialect: editor.vocabulary.dialect, source: script))
       } else {
         runSQL(
           raw, origin: .editor, historySource: script.historySource(range, all: all),

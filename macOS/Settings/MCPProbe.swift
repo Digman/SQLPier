@@ -147,8 +147,17 @@ struct MCPProbe {
     guard compatible(helper, current) else { throw PierError(L("mcpTest.bridge")) }
     if let before = service?["toolset"] as? String, let after = current?["toolset"] as? String,
       before != after { throw PierError(L("mcpTest.changed")) }
-    let tools = (listing["tools"] as? [Object] ?? []).map { $0.str("name") }
-    let available = Set(tools)
+    let tools = listing["tools"] as? [Object] ?? []
+    let available = Set(tools.map { $0.str("name") })
+    // 工具名不变时也要检查批次能力，不能用相同的版本号推断后台已更新。
+    for tool in tools {
+      let name = tool.str("name")
+      guard ["run_query", "start_query", "get_query", "execute_sql"].contains(name) else { continue }
+      let key = name == "get_query" ? "resultIndex" : "statements"
+      guard let schema = tool["inputSchema"] as? Object, let properties = schema["properties"] as? Object,
+        let field = properties[key] as? Object, field.str("type") == (key == "resultIndex" ? "integer" : "array")
+      else { throw PierError(L("mcpTest.tools")) }
+    }
     guard available.isSuperset(of: ["list_connections", "describe_table", "search_schema",
       "run_query", "start_query", "get_query", "cancel_query", "get_table_context", "execute_sql"]),
       !available.contains(""), available.count == tools.count

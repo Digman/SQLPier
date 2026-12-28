@@ -570,7 +570,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     let progress = NSProgressIndicator()
     progress.style = .bar
     progress.isIndeterminate = true
-    progress.box(0, 0, 300, 16)
+    progress.box(0, 0, Design.size("dialog", "width", 430) - 2 * DialogActions.inset, 16)
     progress.startAnimation(nil)
     panel.accessoryView = progress
     reopening = true

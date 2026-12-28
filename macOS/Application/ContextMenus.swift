@@ -471,11 +471,6 @@ extension QueryPane {
     m.entry("ui.run_all_2", "forward.end.fill", canRunEditor) { [weak self] in self?.run(all: true)
     }
     m.entry("ui.explain_2", "chart.bar", canRunEditor) { [weak self] in self?.run(explain: true) }
-    if canExplainExtended {
-      m.entry("menu.explainExtended", "chart.bar.xaxis", canRunEditor) { [weak self] in
-        self?.run(extended: true)
-      }
-    }
     if canStop { m.entry("ui.stop", "stop.fill") { [weak self] in self?.stop() } }
     m.divide()
     m.entry("ai.copy", "doc.on.doc", !editor.string.isEmpty) { [weak self] in self?.copyAIContext() }

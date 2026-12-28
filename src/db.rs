@@ -1,6 +1,8 @@
 mod mcp_admin;
 pub(crate) use mcp_admin::Statement;
+mod mcp_transaction;
 mod mcp_write;
+pub(crate) use mcp_transaction::{TransactionItem, WriteRequest};
 
 pub(crate) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
@@ -378,6 +380,18 @@ impl ServerIdentity {
         }
     }
 
+    // 代理可以隐藏身份字段，但不能让身份解析失败掩盖选库错误。
+    fn from_mcp_probe(row: mysql::Row, expected: Option<&str>) -> Result<Self> {
+        ensure!(
+            row.len() == 4 && row.as_ref(0) == Some(&mysql::Value::from(expected)),
+            "MCP database unavailable"
+        );
+        Ok(mysql::from_row_opt::<(mysql::Value, _, _, _)>(row)
+            .map_or(Self::Unavailable, |(_, host, port, id)| {
+                Self::from_probe((host, port, id))
+            }))
+    }
+
     fn verified(&self) -> Option<&Identity> {
         match self {
             Self::Verified(id) => Some(id),
@@ -386,14 +400,63 @@ impl ServerIdentity {
     }
 }
 
-/// 固定探测只信任一个完整结果集的一行。首行后仍可能收到 ERR，不能依赖驱动 Drop。
 fn probe_row<T: mysql::prelude::FromRow>(conn: &mut Conn, sql: &str) -> mysql::Result<Option<T>> {
-    let mut result = conn.query_iter(sql)?;
+    let row = single_probe_row(conn.query_iter(sql)?)?;
+    Ok(row.and_then(|row| mysql::from_row_opt(row).ok()))
+}
+
+/// 固定探测只信任一个完整结果集的一行。首行后仍可能收到 ERR，不能依赖驱动 Drop。
+fn single_probe_row(
+    mut result: mysql::QueryResult<'_, '_, '_, mysql::Text>,
+) -> mysql::Result<Option<mysql::Row>> {
     let row = result.next().transpose()?;
     if result.next().transpose()?.is_some() || result.iter().is_some() {
         return Ok(None);
     }
-    Ok(row.and_then(|row| mysql::from_row_opt(row).ok()))
+    Ok(row)
+}
+
+/// 只认直接的全局或整库授权。角色、单表权限、部分撤销和未知格式不能证明元数据完整。
+/// 只比较权限和作用域，不记录或返回授权文本。
+pub(crate) fn schema_grant(conn: &mut Conn, database: &str, privilege: &str) -> Result<bool> {
+    let scope = format!("{}.*", ident(database));
+    // GRANT 的库级作用域可以把 _ 和 % 转义成字面值；不对其他库名做通配匹配。
+    let escaped = scope.replace('_', r"\_").replace('%', r"\%");
+    let mut allowed = false;
+    for row in conn.query_iter("SHOW GRANTS")? {
+        let row = row?;
+        let Some(mysql::Value::Bytes(bytes)) = row.as_ref(0) else {
+            return Ok(false);
+        };
+        let Ok(grant) = std::str::from_utf8(bytes) else {
+            return Ok(false);
+        };
+        if grant.starts_with("REVOKE ") {
+            return Ok(false);
+        }
+        let Some((privileges, target)) = grant
+            .strip_prefix("GRANT ")
+            .and_then(|g| g.split_once(" ON "))
+        else {
+            continue;
+        };
+        let Some((target, _)) = target.split_once(" TO ") else {
+            continue;
+        };
+        if (target == "*.*" || target == scope || target == escaped)
+            && privileges
+                .split(", ")
+                .any(|v| v == privilege || v == "ALL PRIVILEGES")
+        {
+            allowed = true;
+        }
+    }
+    Ok(allowed)
+}
+
+fn identity_restricted(code: u16) -> bool {
+    // Unknown variable, unsupported statement, or access denied to this probe.
+    matches!(code, 1193 | 1235 | 1227 | 1142)
 }
 
 fn identity(conn: &mut Conn) -> Result<ServerIdentity> {
@@ -403,8 +466,7 @@ fn identity(conn: &mut Conn) -> Result<ServerIdentity> {
             crate::service::diagnostic(c"mysql.identity: missing or incompatible fields");
             Ok(ServerIdentity::Unavailable)
         }
-        // Unknown variable, unsupported statement, or access denied to this probe.
-        Err(mysql::Error::MySqlError(e)) if matches!(e.code, 1193 | 1235 | 1227 | 1142) => {
+        Err(mysql::Error::MySqlError(e)) if identity_restricted(e.code) => {
             crate::service::diagnostic(c"mysql.identity: variable unavailable");
             Ok(ServerIdentity::Unavailable)
         }
@@ -478,6 +540,27 @@ impl Server {
         Some(TcpStream::from(fd.try_clone_to_owned().ok()?))
     }
 
+    /// 代理可能接受登录时指定的库，却把会话留在其他库。服务器身份可选，选库必须核实。
+    fn initial_mcp_identity(&mut self) -> Result<ServerIdentity> {
+        let expected = self.opts.get_db_name();
+        match self
+            .conn
+            .query_iter("SELECT DATABASE(), @@hostname, @@port, @@server_id")
+        {
+            Ok(result) => {
+                let row = single_probe_row(result)?.context("MCP database unavailable")?;
+                return ServerIdentity::from_mcp_probe(row, expected);
+            }
+            // 只有语句被明确拒绝时才降级。结果已开始传输时不能覆盖先前的错误。
+            Err(mysql::Error::MySqlError(e)) if identity_restricted(e.code) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let db = probe_row::<Option<String>>(&mut self.conn, "SELECT DATABASE()")?
+            .context("MCP database unavailable")?;
+        ensure!(db.as_deref() == expected, "MCP database unavailable");
+        Ok(ServerIdentity::Unavailable)
+    }
+
     /// 重置与备用登录共用一次固定请求，逐项核对只读设置、目标库和事务状态。
     /// 初次登录记录本套接字的身份，重置后还须与此前身份一致。
     fn setup_mcp(&mut self, socket: &TcpStream) -> Result<ServerIdentity> {
@@ -491,20 +574,20 @@ impl Server {
                 "Unexpected MCP setup result"
             );
         }
-        let (db, host, port, id): (Option<String>, Option<String>, Option<u16>, u64) = {
+        let row = {
             let mut probe = sets.iter().context("Missing MCP probe")?;
             let row = probe.next().transpose()?.context("Missing MCP identity")?;
             ensure!(
                 probe.next().transpose()?.is_none(),
                 "Ambiguous MCP identity"
             );
-            mysql::from_row_opt(row).map_err(|_| anyhow::anyhow!("Invalid MCP identity"))?
+            row
         };
         ensure!(sets.iter().is_none(), "Unexpected MCP results");
         drop(sets);
-        let identity = ServerIdentity::from_probe((host, port, id));
+        let identity = ServerIdentity::from_mcp_probe(row, self.opts.get_db_name())?;
         ensure!(
-            db.as_deref() == self.opts.get_db_name() && identity != ServerIdentity::Unavailable,
+            identity != ServerIdentity::Unavailable,
             "Invalid MCP session"
         );
         let flags = self
@@ -582,7 +665,7 @@ pub(crate) enum LinkUse {
     Mcp,
     /// 只供服务生成的 SQLite 结构查询使用，允许读取生成列与索引列。
     McpSchema,
-    /// 专用于一条写入 SQL，不进入查询池。
+    /// 专用于一次写入请求，不进入查询池或编辑器会话。
     McpWrite,
 }
 
@@ -1365,6 +1448,10 @@ impl Link {
                 Authorization::Deny
             }
             AuthAction::Pragma {
+                pragma_name: "table_list",
+                ..
+            } if usage == LinkUse::McpWrite => Authorization::Allow,
+            AuthAction::Pragma {
                 pragma_name: "table_info" | "index_list" | "foreign_key_list" | "index_info",
                 ..
             } => Authorization::Allow,
@@ -1493,6 +1580,10 @@ impl Link {
             // 客户端按包限制，分页结果不受整批大小影响，省去一次服务器变量探测。
             b = b.max_allowed_packet(Some(12 << 20));
         }
+        if usage == LinkUse::McpWrite {
+            // 事务在首条 DML 前预处理整个批次，不能让驱动驱逐仍待执行的语句。
+            b = b.stmt_cache_size(crate::mcp::WRITE_BATCH);
+        }
         if usage == LinkUse::Mcp {
             // 老版 MySQL 的 COM_CHANGE_USER 不兼容连接属性。
             b = b.connect_attrs::<String, String>(None);
@@ -1543,7 +1634,9 @@ impl Link {
         }
         if usage != LinkUse::Mcp || opening.is_none() {
             server.conn.query_drop("SET NAMES utf8mb4")?;
-            if usage != LinkUse::OneShot {
+            if usage == LinkUse::Mcp {
+                server.identity = server.initial_mcp_identity()?;
+            } else if usage != LinkUse::OneShot {
                 server.identity = identity(&mut server.conn)?;
                 if server.identity.verified().is_none() {
                     server.recovery = Recovery::Pinned;
@@ -1558,7 +1651,7 @@ impl Link {
 
     /// Desktop completion uses the handshake, not a second connection. MariaDB
     /// compatibility handshakes can hide the actual release behind 5.5.5.
-    fn handshake(&self) -> Option<policy::Handshake> {
+    pub(crate) fn handshake(&self) -> Option<policy::Handshake> {
         match &self.backend {
             Backend::My(server) => server.conn.handshake_version(),
             Backend::Sample(_) => None,

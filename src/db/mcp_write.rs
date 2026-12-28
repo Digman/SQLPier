@@ -1,4 +1,4 @@
-//! 一条 SQL 独占一条连接。写入不走查询池，也不把数据库错误或绑定值返回给客户端。
+//! 每次写入（含整笔事务）独占一条连接。写入不走查询池，也不把数据库错误或绑定值返回给客户端。
 use super::{Backend, Job, Link, LinkUse};
 use crate::{mcp::Problem, policy::WritePlan};
 use mysql::prelude::Queryable;
@@ -33,6 +33,48 @@ pub(super) fn mysql_value(v: &Value) -> mysql::Value {
     }
 }
 
+pub(super) fn prepare_sqlite<'a>(
+    db: &'a rusqlite::Connection,
+    sql: &str,
+    count: usize,
+) -> Result<rusqlite::Statement<'a>, Problem> {
+    let stmt = db
+        .prepare(sql)
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => Problem::WriteRejected,
+            _ => Problem::WriteFailed,
+        })?;
+    if stmt.readonly() || stmt.column_count() != 0 {
+        return Err(Problem::WriteRejected);
+    }
+    if stmt.parameter_count() != count {
+        return Err(Problem::Arguments);
+    }
+    Ok(stmt)
+}
+
+pub(super) fn prepare_mysql(
+    conn: &mut mysql::Conn,
+    sql: &str,
+    count: usize,
+) -> Result<mysql::Statement, Problem> {
+    let stmt = conn.prep(sql).map_err(|_| Problem::WriteFailed)?;
+    if stmt.num_columns() != 0 {
+        return Err(Problem::WriteRejected);
+    }
+    if usize::from(stmt.num_params()) != count {
+        return Err(Problem::Arguments);
+    }
+    Ok(stmt)
+}
+
+pub(super) fn mysql_failure(e: mysql::Error) -> Problem {
+    match e {
+        mysql::Error::MySqlError(_) => Problem::WriteFailed,
+        _ => Problem::OutcomeUnknown,
+    }
+}
+
 impl Link {
     /// 返回数据库报告的直接影响行数和警告数。MySQL DDL 可能隐式提交，非事务表也不能保证回滚。
     /// 即使没有参数也先预处理：一条语句只能有一次执行，不回退到多语句文本协议。
@@ -43,7 +85,7 @@ impl Link {
         job: &Job,
         check: impl Fn() -> Result<(), Problem>,
     ) -> Result<(u64, u16), Problem> {
-        use Problem::{Arguments, OutcomeUnknown, WriteDenied, WriteFailed, WriteRejected};
+        use Problem::{OutcomeUnknown, WriteDenied, WriteFailed};
         if self.usage != LinkUse::McpWrite {
             return Err(WriteDenied);
         }
@@ -58,20 +100,7 @@ impl Link {
                 .map_err(|_| WriteFailed)?;
                 let tx = db.transaction().map_err(|_| WriteFailed)?;
                 let affected = {
-                    let mut stmt =
-                        tx.prepare(&plan.sql)
-                            .map_err(|err| match err.sqlite_error_code() {
-                                Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => {
-                                    WriteRejected
-                                }
-                                _ => WriteFailed,
-                            })?;
-                    if stmt.readonly() || stmt.column_count() != 0 {
-                        return Err(WriteRejected);
-                    }
-                    if stmt.parameter_count() != params.len() {
-                        return Err(Arguments);
-                    }
+                    let mut stmt = prepare_sqlite(&tx, &plan.sql, params.len())?;
                     check()?;
                     stmt.execute(rusqlite::params_from_iter(params.iter().map(sqlite_value)))
                         .map_err(|_| WriteFailed)?
@@ -82,24 +111,11 @@ impl Link {
             }
             Backend::My(server) => {
                 let _active = job.activate(server);
-                let stmt = server
-                    .conn
-                    .prep(plan.sql.as_ref())
-                    .map_err(|_| WriteFailed)?;
-                if stmt.num_columns() != 0 {
-                    return Err(WriteRejected);
-                }
-                if usize::from(stmt.num_params()) != params.len() {
-                    return Err(Arguments);
-                }
+                let stmt = prepare_mysql(&mut server.conn, &plan.sql, params.len())?;
                 let values: Vec<_> = params.iter().map(mysql_value).collect();
-                let failure = |e| match e {
-                    mysql::Error::MySqlError(_) => WriteFailed,
-                    _ => OutcomeUnknown,
-                };
                 if plan.ddl {
                     check()?;
-                    server.conn.exec_drop(stmt, values).map_err(failure)?;
+                    server.conn.exec_drop(stmt, values).map_err(mysql_failure)?;
                     return Ok((server.conn.affected_rows(), server.conn.warnings()));
                 }
                 let mut tx = server
@@ -107,7 +123,7 @@ impl Link {
                     .start_transaction(mysql::TxOpts::default())
                     .map_err(|_| WriteFailed)?;
                 check()?;
-                tx.exec_drop(stmt, values).map_err(failure)?;
+                tx.exec_drop(stmt, values).map_err(mysql_failure)?;
                 let counts = (tx.affected_rows(), tx.warnings());
                 // 非事务表可能已经生效，撤权时即使请求了回滚也不声称一定没写入。
                 check().map_err(|_| OutcomeUnknown)?;

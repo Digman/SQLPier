@@ -209,18 +209,19 @@ impl State {
                 .any(|now| same_mcp_grant(now, p) && now.view_revision == p.view_revision)
     }
 
-    /// 普通写入直接执行。破坏性语句只在核对并消费一次性预览后执行。
+    /// 破坏性单句和所有事务必须先预览。整批只消费一次确认，不在等待确认时占用数据库连接。
     /// 每次独占新连接；驱动发出命令后失联不能重发。
     pub(crate) fn write_mcp(
         &self,
         client: Uuid,
         p: &Profile,
         args: &Value,
-        plan: &crate::policy::WritePlan<'_>,
-        params: &[Value],
+        request: crate::db::WriteRequest<'_>,
     ) -> Result<Value, Problem> {
-        if plan.confirm && args.get("confirmation").is_none() {
-            let mut result = json!({"database":p.database});
+        use crate::db::WriteRequest;
+        if args.get("confirmation").is_none()
+            && let Some(mut result) = request.preview(&p.database)
+        {
             self.preview(client, p, args, Target::Sql, &mut result, None)?;
             return Ok(result);
         }
@@ -231,13 +232,20 @@ impl State {
                 let (Target::Sql, expires) = self.consume(client, p, args, &ticket)? else {
                     return Err(Problem::Confirmation);
                 };
-                Some(expires)
+                // 批次的 60 秒是确认期限，不是独立的事务超时。
+                matches!(request, WriteRequest::Single(..)).then_some(expires)
             } else {
                 None
             };
             let check = |store: &Profiles| {
-                if !self.operation_current(store, p) || job.cancel.load(Ordering::Acquire) {
+                if !self.operation_current(store, p) {
                     return Err(Problem::WriteDenied);
+                }
+                if job.credentials_expired() {
+                    return Err(Problem::Locked);
+                }
+                if job.cancel.load(Ordering::Acquire) {
+                    return Err(Problem::Interrupted);
                 }
                 if expires.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Err(Problem::Confirmation);
@@ -254,15 +262,25 @@ impl State {
             // 代理可能在握手成功后选中其他默认库。核对之前不能预处理用户语句。
             link.check_database(&p.database)
                 .map_err(|_| Problem::WriteFailed)?;
-            let (affected, warnings) =
-                link.execute_write(plan, params, job, || check(&self.profiles.lock().unwrap()))?;
-            Ok(
-                json!({"preview":false,"database":p.database,"affectedRows":affected,"warnings":warnings}),
-            )
+            let recheck = || check(&self.profiles.lock().unwrap());
+            match &request {
+                WriteRequest::Single(plan, params) => {
+                    let (affected, warnings) = link.execute_write(plan, params, job, recheck)?;
+                    Ok(
+                        json!({"preview":false,"database":p.database,"affectedRows":affected,"warnings":warnings}),
+                    )
+                }
+                WriteRequest::Transaction(items) => {
+                    let result = link.execute_transaction(&p.database, items, job, recheck);
+                    ticket.record_transaction(&result);
+                    Ok(result)
+                }
+            }
         };
         let result = run_background(|| mcp_pool::timed(job, || Ok(execute())))
             .unwrap_or(Err(Problem::OutcomeUnknown));
-        job.done(result.is_err().then(|| "Write failed".into()));
+        let success = result.as_ref().is_ok_and(|v| v.get("code").is_none());
+        job.done((!success).then(|| "Write failed".into()));
         result
     }
 
@@ -387,4 +405,33 @@ impl State {
         )?;
         Ok(result)
     }
+}
+
+#[test]
+fn expired_batch_preview_cannot_be_consumed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = State::new(dir.path().to_path_buf())?;
+    let client = Uuid::new_v4();
+    let mut p = Profile::demo();
+    p.id = Uuid::new_v4().to_string();
+    let mut request =
+        json!({"connection":p.id,"statements":[{"sql":"UPDATE t SET n=1 WHERE id=0"}]});
+    let token = Uuid::new_v4();
+    state.previews.lock().unwrap().push(Preview {
+        connection: p.id.clone(),
+        client,
+        token,
+        created: Instant::now() - LIFETIME,
+        digest: digest(&p, &request),
+        target: Target::Sql,
+    });
+    request["confirmation"] = json!(token.to_string());
+    let ticket = state.activity.register(client, &p.id, "execute_sql")?;
+    assert!(matches!(
+        state.consume(client, &p, &request, &ticket),
+        Err(Problem::Confirmation)
+    ));
+    assert!(state.previews.lock().unwrap().is_empty());
+    ticket.job.done(None);
+    Ok(())
 }

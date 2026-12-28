@@ -619,43 +619,6 @@ impl Load {
     }
 }
 
-// Cache reuse requires a direct schema-wide or global read grant. Role-only,
-// per-table, unknown and partially revoked privileges fall back to a live scan.
-// Inspect just the privilege and scope, never retain or report grant strings.
-fn cache_allowed(conn: &mut Conn, database: &str) -> Result<bool> {
-    let scope = format!("\x60{}\x60.*", database.replace('\x60', "\x60\x60"));
-    let mut allowed = false;
-    for row in conn.query_iter("SHOW GRANTS")? {
-        let row = row?;
-        let Some(mysql::Value::Bytes(bytes)) = row.as_ref(0) else {
-            return Ok(false);
-        };
-        let Ok(grant) = std::str::from_utf8(bytes) else {
-            return Ok(false);
-        };
-        if grant.starts_with("REVOKE ") {
-            return Ok(false);
-        }
-        let Some((privileges, target)) = grant
-            .strip_prefix("GRANT ")
-            .and_then(|g| g.split_once(" ON "))
-        else {
-            continue;
-        };
-        let Some((target, _)) = target.split_once(" TO ") else {
-            continue;
-        };
-        if (target == "*.*" || target == scope)
-            && privileges
-                .split(", ")
-                .any(|v| matches!(v, "SELECT" | "ALL PRIVILEGES"))
-        {
-            allowed = true;
-        }
-    }
-    Ok(allowed)
-}
-
 impl Load {
     fn read_names(&self, conn: &mut Conn, warm: bool, started: Instant) -> Result<Index> {
         let mut next = Index::default();
@@ -742,9 +705,9 @@ impl Load {
             let mut cache_key = if check_later {
                 None
             } else {
-                identity
-                    .clone()
-                    .filter(|_| cache_allowed(conn, &p.database).unwrap_or(false))
+                identity.clone().filter(|_| {
+                    crate::db::schema_grant(conn, &p.database, "SELECT").unwrap_or(false)
+                })
             };
             let cached = cache_key
                 .as_deref()
@@ -777,7 +740,9 @@ impl Load {
                 s.skipping_types = skip;
             });
             if check_later && cache_current() {
-                cache_key = identity.filter(|_| cache_allowed(conn, &p.database).unwrap_or(false));
+                cache_key = identity.filter(|_| {
+                    crate::db::schema_grant(conn, &p.database, "SELECT").unwrap_or(false)
+                });
             }
             if let Some(key) = cache_key
                 .as_deref()

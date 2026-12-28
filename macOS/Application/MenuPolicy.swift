@@ -65,7 +65,7 @@ enum WorkbenchCommand {
     "menu.spBack", "menu.spRemove",
   ]
   static let editorOnly: Set<String> = [
-    "ui.run_selection_or_current", "ui.run_all_2", "ui.explain_2", "menu.explainExtended",
+    "ui.run_selection_or_current", "ui.run_all_2", "ui.explain_2",
     "menu.formatSelection", "menu.copyNormalized", "menu.upper", "menu.lower", "menu.comment",
     "menu.uncomment", "menu.formatAll", "menu.formatCurrent", "ui.format", "menu.addFavorite", "ai.copy",
     "ui.complete", "menu.goto", "menu.replace", "menu.insertfile", "menu.pickFavorite",
@@ -192,7 +192,6 @@ extension MainWindow {
         && (id.hasSuffix(".ui.definition") || writable)
     }
     switch id {
-    case "menu.explainExtended": return tab.canRunEditor && tab.canExplainExtended
     case "ui.run_selection_or_current", "ui.run_all_2", "ui.explain_2":
       return tab.canRunEditor
     case "ui.complete": return tab.editor.canSuggest

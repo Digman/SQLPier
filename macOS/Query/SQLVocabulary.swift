@@ -5,9 +5,13 @@ struct SQLDialect: Equatable {
   let engine: Engine
   let version: Int?
   var lite: Bool { engine == .sqlite }
-  // MySQL 8 已移除 EXTENDED；版本未知时始终可使用普通 EXPLAIN。
-  var supportsExtendedExplain: Bool {
-    engine == .maria || (engine == .mysql && version.map { $0 < 80000 } == true)
+  // MySQL 5.7.3 起默认包含扩展信息，8.0 移除了 EXTENDED；未知版本用普通 EXPLAIN。
+  var explainCommand: String {
+    switch engine {
+    case .sqlite: return "EXPLAIN QUERY PLAN"
+    case .maria: return "EXPLAIN EXTENDED"
+    case .mysql: return version.map { $0 < 50703 } == true ? "EXPLAIN EXTENDED" : "EXPLAIN"
+    }
   }
 
   init(lite: Bool, serverVersion: String = "") {

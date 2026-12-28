@@ -144,6 +144,11 @@ impl Store {
         self.mcp_pages && self.clipped
     }
 
+    /// 恰好填满时当前集合仍完整，但没有空间再发起下一条批量查询。
+    pub(crate) fn mcp_budget_exhausted(&self) -> bool {
+        self.clipped || self.total == self.limit || self.bytes == self.byte_limit()
+    }
+
     fn byte_limit(&self) -> u64 {
         if self.mcp_pages {
             64 << 20
@@ -527,8 +532,19 @@ impl Store {
 
     /// MCP 分页复用已完成的结果。只解码和请求范围相交的数据块，不重新执行 SQL。
     pub(crate) fn mcp_page(&mut self, offset: usize, take: usize) -> Result<Value> {
-        let mut result = self.header(0, 0, false)?;
-        let set = self.sets.first().context("Missing query result")?;
+        self.mcp_set_page(0, offset, take, 4 << 20)
+    }
+
+    /// 批量任务共享行数与缓存字节上限，分页坐标仅在选中的结果集内有效。
+    pub(crate) fn mcp_set_page(
+        &mut self,
+        idx: usize,
+        offset: usize,
+        take: usize,
+        budget: usize,
+    ) -> Result<Value> {
+        let mut result = self.header(idx, 0, false)?;
+        let set = self.sets.get(idx).context("Missing query result")?;
         let mut index = set
             .chunks
             .partition_point(|c| c.first <= offset)
@@ -537,13 +553,13 @@ impl Store {
         let mut row = offset;
         let mut bytes = 0;
         while row < end {
-            let Chunk { first, len, .. } = self.sets[0].chunks[index];
+            let Chunk { first, len, .. } = self.sets[idx].chunks[index];
             // 单个宽块独立交付。其余页以编码字节和行数中先到者为准。
-            if bytes != 0 && bytes + len > 4 << 20 {
+            if bytes != 0 && bytes + len > budget {
                 break;
             }
             bytes += len;
-            let mut block = self.page(0, index)?;
+            let mut block = self.page(idx, index)?;
             let rows = block["rows"].as_array_mut().context("Invalid row data")?;
             let size = (end - row).min(rows.len() - (row - first));
             ensure!(size > 0, "Invalid row count");
@@ -622,6 +638,21 @@ mod tests {
         assert!(s.rows_only().is_err());
         Ok(())
     }
+    #[test]
+    fn exact_mcp_budget_stops_next_set_without_clipping_this_one() -> Result<()> {
+        let mut s = Store::new(50_000)?;
+        s.enable_mcp_pages()?;
+        s.begin(vec!["n".into()], 0)?;
+        let rows = vec![vec![Some("42".into())]];
+        s.bytes = s.byte_limit() - serde_json::to_vec(&rows)?.len() as u64;
+        assert!(!s.mcp_budget_exhausted());
+        s.push(rows)?;
+        assert!(s.mcp_budget_exhausted());
+        assert!(!s.clipped);
+        assert_eq!(s.total, 1);
+        Ok(())
+    }
+
     #[test]
     fn independent_result_sets_share_a_row_limit() -> Result<()> {
         let mut s = Store::new(3)?;

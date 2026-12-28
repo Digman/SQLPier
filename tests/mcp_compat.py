@@ -104,7 +104,7 @@ def check_restarts(home):
             assert first(dict(WRITE, id=None))["error"]["code"] == -32600
             assert first(LIST)["result"]["structuredContent"]["connections"] == []
             set_scope(rpc, "demo", "read")
-            job = call(first, "start_query", sql="SELECT 1")["task"]
+            job = call(first, "start_query", statements=[dict(sql="SELECT 1"),dict(sql="SELECT 2")])["task"]
             assert call(second, "get_query", task=job)["code"] == "unknown_task"
             assert call(second, "cancel_query", task=job)["code"] == "unknown_task"
             assert "code" not in call(first, "get_query", task=job)
@@ -205,6 +205,56 @@ def check_contract_changes(home):
                 failed = exchange(WRITE, reply=response)["result"]
                 assert failed["isError"] and failed["structuredContent"]["code"] == "write_outcome_unknown"
                 assert "Do not retry" in failed["structuredContent"]["hint"]
+            args = dict(connection="demo", database="main", statements=[dict(sql="UPDATE orders SET amount=0 WHERE id=1")])
+            preview = frame("tools/call", name="execute_sql", arguments=args)
+            assert exchange(preview, None)["error"]["data"]["code"] == "service_unavailable"
+            batch = frame("tools/call", name="execute_sql", arguments=dict(args, confirmation=str(uuid.uuid4())))
+            item = dict(index=1, status="executed", affectedRows=1, elapsedMs=1, warnings=0)
+            committed = dict(transaction="committed", phase="commit", preview=False, database="main", elapsedMs=1,
+                             statementCount=1, executedStatements=1, committedRows=1, results=[item])
+            rolled = dict(transaction="rolled_back", code="write_failed", message="Failed", hint="Verify",
+                          phase="execute", committedRows=0, preview=False, statementCount=1, executedStatements=1)
+
+            def success(**changes):
+                return dict(isError=False, structuredContent=dict(committed, **changes))
+
+            def failure(data):
+                return dict(isError=True, structuredContent=data)
+
+            failed_item = dict(index=1, status="failed", code="write_failed")
+            skipped = dict(index=1, status="not_executed")
+            rejected = dict(transaction="not_started", phase="begin", code="write_failed",
+                            message="Failed", hint="Verify", executedStatements=0, results=[skipped])
+            for normal in (success(), failure(rejected), failure(rolled),
+                           failure(dict(rolled, failedAt=1, results=[failed_item])),
+                           failure(dict(rolled, phase="commit", results=[item]))):
+                assert exchange(batch, normal)["result"] == normal
+            changed = dict(jsonrpc="2.0", id=batch["id"], error=dict(code=-32003, message="Refresh", data=dict(code="tools_changed")))
+            assert exchange(batch, reply=changed) == changed
+            missing_target = success()
+            del missing_target["structuredContent"]["database"]
+            for lost in (None, {}, dict(isError=False, structuredContent=dict(preview=False)),
+                         missing_target, success(database=""), success(database="other"), failure(dict(rolled, database="other")),
+                         success(failedAt=1), success(phase="rollback"), success(results=[failed_item]),
+                         success(results=[dict(item, status="failed")]), success(results=[dict(item, status="not_executed")]),
+                         success(results=[dict(item, code="write_failed")]), success(results=[dict(item, index=2)]),
+                         success(results=[]), success(committedRows=2), success(executedStatements=0),
+                         success(results=[dict(item, expectedAffectedRows=0)]), failure(dict(rolled, executedStatements=2)),
+                         failure(dict(rejected, phase="commit")), failure(dict(rejected, results=[item])),
+                         failure(dict(rolled, phase="rollback")), failure(dict(rolled, results=[skipped])),
+                         failure(dict(rolled, phase="target", executedStatements=0, results=[item])),
+                         failure(dict(code="write_failed")), failure(dict(rolled, committedRows=2)),
+                         failure(dict(rolled, transaction="unknown")), failure(dict(rolled, transaction="committed")),
+                         failure(dict(rolled, transaction="not_started")), failure(dict(rolled, code="write_outcome_unknown")),
+                         dict(isError=False, structuredContent=dict(rolled, transaction="committed"))):
+                failed = exchange(batch, lost)["result"]
+                data = failed["structuredContent"]
+                assert failed["isError"] and data["code"] == "write_outcome_unknown" and not data["retryable"]
+                assert data["transaction"] == "unknown" and data["phase"] == "delivery" and "committedRows" not in data
+            for malformed in ({}, dict(code=-32603, message="Unavailable"), dict(code=-32003, data=dict(code="wrong"))):
+                failed = exchange(batch, reply=dict(changed, error=malformed))["result"]
+                assert failed["isError"] and failed["structuredContent"]["phase"] == "delivery"
+                assert failed["structuredContent"]["transaction"] == "unknown"
             for name in ["export_results", "kill_query"]:
                 preview = frame("tools/call", name=name, arguments={"connection":"demo"})
                 assert exchange(preview, None)["error"]["data"]["code"] == "service_unavailable"

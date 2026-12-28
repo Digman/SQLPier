@@ -4,6 +4,22 @@ import plistlib
 import sys
 from sparkle import BUNDLE_ID, FRAMEWORK, FRAMEWORK_SHA256, framework_digest, verify_update_settings
 
+ROOT = Path(__file__).resolve().parents[1]
+NOTICES = {"LICENSE": "LICENSE.txt", "THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt"}
+
+
+def notice_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or not (data := path.read_bytes()).strip():
+        raise ValueError(f"Missing or empty {path.name}")
+    return data
+
+
+def copyright_line() -> str:
+    prefix = "Copyright (c) "
+    lines = notice_bytes(ROOT / "LICENSE").decode("utf-8").splitlines()
+    author, = (line.removeprefix(prefix) for line in lines if line.startswith(prefix))
+    return "© " + author
+
 
 def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
     base = app / "Contents"
@@ -14,6 +30,7 @@ def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
         raise SystemExit("Mismatched test and release application identifiers")
     files = {"Info.plist", "MacOS/SQLPier", "Helpers/sqlpier", "_CodeSignature/CodeResources"}
     resources = {"AppIcon.icns", "StatusMark.svg", "BrandMark.svg", "component.json", "primitive.json", "semantic.json"}
+    resources.update(NOTICES.values())
     for locale in info["CFBundleLocalizations"]:
         resources.update({f"locales/{locale}.json", f"{locale}.lproj/InfoPlist.strings",
                           f"{locale}.lproj/Localizable.strings"})
@@ -39,7 +56,12 @@ def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
         raise SystemExit("Unexpected application directories")
     if updates and framework_digest(framework) != FRAMEWORK_SHA256:
         raise SystemExit("Sparkle.framework does not match the pinned distribution")
-    mark = Path(__file__).resolve().parents[1]/"design-system"/"logo"/"icon-ink.svg"
+    for name, filename in NOTICES.items():
+        if (base / "Resources" / filename).read_bytes() != notice_bytes(ROOT / name):
+            raise SystemExit(f"Bundled notice differs from {name}")
+    if info.get("NSHumanReadableCopyright") != copyright_line():
+        raise SystemExit("Copyright differs from LICENSE")
+    mark = ROOT / "design-system" / "logo" / "icon-ink.svg"
     if (base/"Resources/BrandMark.svg").read_bytes() != (mark.parent/"icon-light.svg").read_bytes():
         raise SystemExit("Invalid welcome logo")
     if (base/"Resources/StatusMark.svg").read_bytes() != mark.read_bytes():
@@ -51,7 +73,7 @@ def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
     if any(testing != (marker in binary) for marker in markers) or b"SQLPIER_TEST_ENGINE" in binary:
         raise SystemExit("Unexpected test entry points or missing UI test build")
     kind = "instrumented" if testing else "release"
-    print(f"Package OK: {kind}, updates={updates}, no external links or repository documents")
+    print(f"Package OK: {kind}, updates={updates}, licenses and resource allowlist verified")
     return info
 
 

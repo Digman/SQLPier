@@ -6,7 +6,8 @@
 - MCP 需要单独授权。只读和读写模式下，客户端可以读取该账号能访问的数据。「仅看结构」也能看到可能包含业务信息的定义和注释。「结构与样例」按列名启发式检查，无法识别所有敏感值。优先使用专用只读账号与 stdio。请勿将本地管理 socket 或管理 CLI 交给不受信任的工具。修改连接参数会撤销之前的 MCP 授权。只改名称、分组或加载方式会保留授权。文件校验失败时保留有效状态，包括原有授权。需要撤权请在设置中操作。
 - MySQL 和 MariaDB 的查询权限允许读取服务器报告的主机名、端口、账号、版本和部分会话设置。这些信息可能暴露内部环境。只向可信客户端授权；不要将一次只读查询的身份结果视为后续独立写入连接的保证。只读检查不展开视图，也不能替代数据库对存储例程和插件的权限控制。
 - 「允许写入」对所有接入该服务的 MCP 客户端生效，包含账号可写的现有和未来业务库。默认库和侧栏筛选不是权限边界。用专用账号限制库、表、函数和视图权限。SQLite 仅限 `main`。旧单行授权不自动升级。
-- `execute_sql` 在独立连接上执行一条参数化写入，可修改多行或表结构。普通写入不另弹窗。删除表或索引、清表、删列及无外层 WHERE 的更新和删除需要一次性确认。确认不预测行数：即使带 WHERE 也可能改动全表，触发器、函数或级联可能影响其他数据。只在可信数据库上使用。DDL 和非事务表不能保证回滚，结果未知时禁止自动重试。
+- `execute_sql(sql)` 在独立连接上执行一条参数化写入，可修改多行或表结构。普通写入不另弹窗。删除表或索引、清表、删列及无外层 WHERE 的更新和删除需要一次性确认。确认不预测行数：即使带 WHERE 也可能改动全表，触发器、函数或级联可能影响其他数据。只在可信数据库上使用。DDL 和非事务表不能保证回滚，结果未知时禁止自动重试。
+- 现有写授权也允许 `execute_sql(statements)`。数组必须整批预览，客户端须展示完整目标、SQL、参数和预期行数，经用户同意才能确认。令牌只证明请求一致，不证明用户同意。仅支持同库普通表的简单增删改，排除触发器和视图。MySQL / MariaDB 还须核实 InnoDB 和触发器可见性。不要仅为通过检查扩大账号权限。同库限制针对直接目标，外键级联仍可能影响其他表或库；回滚不保证恢复自增序号。
 - 附加权限默认关闭，按连接授予。`process_list` 会显示账号和库名，不返回主机和 SQL 正文。通用工具拒绝直接读取已识别的进程系统表，但不会展开用户视图。请用最小权限账号限制间接读取、日志和其他监控数据。
 - `kill_query` 仅在预览的原控制会话上复核会话标记、服务端身份、进程可见性和活动语句。原会话丢失时拒绝提交，不重连。只对能保持会话绑定的数据库端点授权。复核和 MySQL 按进程号执行 `KILL QUERY` 并非原子操作，目标仍可能在此期间切换语句。
 - 导出使用私有 `Exports` 目录，不覆盖文件；按列名遮盖不等于脱敏保证。预览令牌只能核对请求和客户端，不能证明用户同意。只向可信客户端授权，并要求客户端每次先确认。撤权不会撤回已发送的命令或已生成的文件。
@@ -28,7 +29,9 @@ MySQL and MariaDB query access can reveal hostnames, ports, accounts, versions a
 
 **Allow writes** applies to all clients and all current and future business databases the account can write to, including hidden ones. The default database and sidebar filters do not limit access. Use dedicated accounts to restrict databases, tables, functions and views. SQLite is limited to `main`. Single-row grants do not upgrade to SQL writes.
 
-`execute_sql` runs one prepared statement on a dedicated connection and can change multiple rows or table definitions. Ordinary writes do not open another dialog. Dropping tables or indexes, truncating tables, dropping columns, and updates or deletes without an outer WHERE require one-use confirmation. A predicate does not bound the row count. Triggers, functions and cascades can affect additional data. Use trusted databases only. DDL and nontransactional changes may not roll back. Never retry an uncertain outcome automatically.
+`execute_sql(sql)` runs one prepared statement on a dedicated connection and can change multiple rows or table definitions. Ordinary writes do not open another dialog. Dropping tables or indexes, truncating tables, dropping columns, and updates or deletes without an outer WHERE require one-use confirmation. A predicate does not bound the row count. Triggers, functions and cascades can affect additional data. Use trusted databases only. DDL and nontransactional changes may not roll back. Never retry an uncertain outcome automatically.
+
+Existing write grants also permit `execute_sql(statements)`. Each array requires a preview and one approval for the exact target, ordered SQL, values and row-count expectations. A token proves request consistency, not user consent. Only simple writes to ordinary same-database tables without triggers are eligible. MySQL and MariaDB require verified InnoDB targets and trigger visibility. Do not broaden grants merely to pass this check. The restriction covers direct targets: foreign-key cascades may still affect other tables or databases. Rollback does not guarantee gapless auto-increment values.
 
 Extra permissions default to off per connection. `process_list` shows accounts and database names, not hosts or SQL text. General tools block direct reads of recognized process tables but do not expand user views. Use least-privilege accounts to restrict indirect access, logs and other monitoring data.
 

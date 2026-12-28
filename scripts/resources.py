@@ -1,5 +1,6 @@
 """Build the app's resource tree and native Apple localization bundles from JSON."""
 import json, os, pathlib, plistlib, shutil, subprocess, sys
+from check_package import NOTICES, copyright_line, notice_bytes
 from sparkle import BUNDLE_ID, update_settings
 source=pathlib.Path(__file__).resolve().parents[1]
 # Resolve the exact package Cargo used for the bundled helper and MCP server.
@@ -38,6 +39,9 @@ metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdent
               CFBundlePackageType="APPL",CFBundleShortVersionString=version,CFBundleVersion=str(build),
               LSMinimumSystemVersion="13.0",NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",
               CFBundleDevelopmentRegion="en",CFBundleLocalizations=locales)
+for name, filename in NOTICES.items():
+    (resources / filename).write_bytes(notice_bytes(source / name))
+metadata["NSHumanReadableCopyright"] = copyright_line()
 if "--local" in sys.argv[2:]:
     metadata["SQLPierLocalBuild"] = True
 if "--updates" in sys.argv[2:]:

@@ -9,6 +9,8 @@ pub(crate) struct Page {
     limit: usize,
     offset: u64,
     pub(super) timing: bool,
+    pub(super) result_index: Option<usize>,
+    pub(super) window: bool,
 }
 impl Page {
     pub fn new(args: &Value) -> Self {
@@ -20,6 +22,8 @@ impl Page {
             limit: args["limit"].as_u64().unwrap_or(default) as usize,
             offset: args["offset"].as_u64().unwrap_or(0),
             timing: args["timing"] == true,
+            result_index: args["resultIndex"].as_u64().map(|n| n as usize),
+            window: args.get("offset").is_some() || args.get("limit").is_some(),
         }
     }
 
@@ -57,6 +61,29 @@ impl Page {
                 o.remove(attr);
             }
         }
+    }
+
+    /// 只有已缓存的行可以续页。来源截断时即使已到缓存末尾也要提示结果不完整。
+    pub(super) fn finish_query(
+        self,
+        mut result: Value,
+        cached: usize,
+        clipped: bool,
+        task: uuid::Uuid,
+    ) -> Result<Value, Problem> {
+        let count = result["rows"].as_array().ok_or(Problem::Failed)?.len();
+        let more = self.offset as usize + count < cached;
+        self.describe(&mut result, count, more);
+        result["cachedRows"] = json!(cached);
+        result["sourceTruncated"] = json!(clipped);
+        if clipped {
+            result["truncated"] = json!(true);
+        }
+        if more {
+            result["task"] = json!(task.to_string());
+        }
+        super::mask(&mut result);
+        Ok(result)
     }
 
     pub fn connections(self, mut list: Value, args: &Value) -> Value {

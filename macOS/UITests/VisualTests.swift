@@ -454,6 +454,42 @@
         exit(6)
       }
     }
+    private func checkAbout(_ menu: NSMenu, _ folder: String) {
+      guard let app = menu.items.first?.submenu,
+        let item = app.item(withTitle: L("ui.about_sqlpier")),
+        let help = menu.items.first(where: { $0.submenu?.title == L("ui.help") })?.submenu
+      else { preconditionFailure("Missing application or help menu") }
+      for (title, _) in ProjectInfo.links { precondition(help.item(withTitle: title) != nil) }
+      let visible = Set(NSApp.windows.filter(\.isVisible))
+      app.performActionForItem(at: app.index(of: item))
+      guard let panel = NSApp.windows.first(where: { $0.isVisible && !visible.contains($0) }),
+        let root = panel.contentView else { preconditionFailure("Missing About panel") }
+      defer { panel.orderOut(nil) }
+      func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+      let children = views(root)
+      let info = Bundle.main.infoDictionary!
+      let labels = children.compactMap { ($0 as? NSTextField)?.stringValue }
+      precondition(labels.contains(info["NSHumanReadableCopyright"] as! String))
+      precondition(labels.contains(L("about.version", ["version": info["CFBundleShortVersionString"] as! String,
+        "build": info["CFBundleVersion"] as! String])))
+      let credits = children.compactMap { $0 as? NSTextView }.first { $0.string.contains(L("about.license")) }!
+      let text = credits.attributedString()
+      var links = [URL]()
+      text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+        if let url = value as? URL { links.append(url) }
+      }
+      precondition(links.prefix(3).map(\.absoluteString) == ["https://github.com/Digman/SQLPier",
+        "https://github.com/Digman/SQLPier/issues", "https://github.com/Digman/SQLPier/releases"])
+      precondition(links.dropFirst(3).map(\.lastPathComponent) == ["LICENSE.txt", "THIRD_PARTY_NOTICES.txt"])
+      precondition(links.dropFirst(3).allSatisfy { $0.isFileURL && FileManager.default.isReadableFile(atPath: $0.path) })
+      for (name, mode) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+        panel.appearance = NSAppearance(named: mode)
+        snapshot(root, "about-" + name, folder)
+        precondition(credits.bounds.height <= credits.visibleRect.height + 1)
+      }
+      print("QA: About panel, five links, local notices and copyright OK")
+    }
+
     func checkWorkbench(_ w: MainWindow, _ t: QueryPane, _ folder: String) {
       guard let ws = w.active, ws.profile.str("id") == "demo", w.profiles.count == 1 else {
         exit(7)
@@ -467,6 +503,7 @@
         try paths.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
       } catch { exit(11) }
       print("runtime menu entries", paths.count)
+      checkAbout(menu, folder)
       precondition(displayError("已停止，之前已执行 3 条") == L("server.stopped", ["i": "3"]))
       precondition(displayError("缺少 id") == L("server.missing", ["k": "id"]))
       precondition(displayError("连接失败: 1045") == L("ui.connection_failed") + ": 1045")

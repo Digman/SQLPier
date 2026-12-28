@@ -60,6 +60,10 @@
       }
       let registered = Set(shortcuts.ids)
       precondition(registered.count > 190 && registered.isSubset(of: Set(mapped.keys)))
+      let explain = "ui.explain_2"
+      precondition(mapped[explain]?.count == 1 && shortcuts.standard(explain) == "⌥⌘E")
+      precondition(L("ui.explain") == L(explain))
+      precondition(!all.contains { $0.title.uppercased() == "EXPLAIN EXTENDED" })
       for key in ["menu.focusObjects", "menu.focusEditor", "menu.focusOutput"] {
         precondition(mapped[key]?.map { $0.menu?.title } == [L("ui.view")])
       }

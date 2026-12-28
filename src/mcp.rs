@@ -13,6 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod batch;
 mod compat;
 mod context;
 mod dispatch;
@@ -23,7 +24,7 @@ pub(crate) use compat::{capabilities, helper_info, route};
 pub(crate) use dispatch::read_problem;
 pub(crate) use metadata::Page;
 use tools::TOOLS;
-pub(crate) use tools::{Problem, valid_name};
+pub(crate) use tools::{Problem, WRITE_BATCH, valid_name};
 
 const REQUEST_BYTES: u64 = 8 << 20;
 const QUERY_ROWS: usize = 50_000;
@@ -86,6 +87,14 @@ fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
+fn compact(data: &mut Value) {
+    if let Some(fields) = data.as_object_mut() {
+        for key in ["error", "sets", "page", "pages", "affected", "total", "ms"] {
+            fields.remove(key);
+        }
+    }
+}
+
 fn tool_result(data: Value, failed: bool) -> Value {
     let mut result = json!({"content":[{"type":"text","text":data.to_string()}],"isError":failed});
     result["structuredContent"] = data;
@@ -134,22 +143,39 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
                 .as_str()
                 .filter(|x| *x == "demo" || Uuid::parse_str(x).is_ok())
                 .unwrap_or("mcp");
-            let action =
-                if spec.name == "execute_sql" && res.as_ref().is_ok_and(|v| v["preview"] == true) {
-                    "preview_execute_sql"
-                } else {
-                    action_name(spec.name, a)
-                };
-            s.log(profile, action, res.is_ok());
-            let failed = res.is_err();
-            let mut data = res.unwrap_or_else(|problem| problem.details());
-            if !failed
-                && a["compact"] == true
-                && let Some(fields) = data.as_object_mut()
-            {
-                for key in ["error", "sets", "page", "pages", "affected", "total", "ms"] {
-                    fields.remove(key);
+            let mut data = res.unwrap_or_else(|problem| {
+                let mut error = problem.details();
+                if problem == Problem::OutcomeUnknown && a.get("statements").is_some() {
+                    error["transaction"] = json!("unknown");
+                    error["phase"] = json!("execution");
                 }
+                error
+            });
+            let failed = data.get("code").is_some();
+            let action = if spec.name == "execute_sql" && a.get("statements").is_some() {
+                if failed && data.get("transaction").is_none() {
+                    data["transaction"] = json!("not_started");
+                    data["phase"] = json!("validation");
+                    data["executedStatements"] = json!(0);
+                }
+                if data["transaction"] == "unknown" {
+                    data["retryable"] = json!(false);
+                }
+                match data["transaction"].as_str() {
+                    Some("committed") => "transaction_committed",
+                    Some("rolled_back") => "transaction_rolled_back",
+                    Some("unknown") => "transaction_unknown",
+                    _ if !failed => "preview_transaction",
+                    _ => "transaction_rejected",
+                }
+            } else if spec.name == "execute_sql" && data["preview"] == true {
+                "preview_execute_sql"
+            } else {
+                action_name(spec.name, a)
+            };
+            s.log(profile, action, !failed);
+            if !failed && a["compact"] == true {
+                compact(&mut data);
             }
             tool_result(data, failed)
         }
@@ -203,6 +229,8 @@ pub(crate) struct Ticket {
     failure: std::sync::OnceLock<Problem>,
     returned: std::sync::OnceLock<u64>,
     timing: std::sync::OnceLock<QueryTiming>,
+    batch: std::sync::OnceLock<batch::ReadReport>,
+    transaction: std::sync::OnceLock<Value>,
 }
 struct QueryTiming {
     dispatched: Instant,
@@ -252,6 +280,12 @@ impl Ticket {
         });
     }
 
+    /// 历史只保留终态和数目，不保存语句、参数、确认句柄或目标表名。
+    pub(crate) fn record_transaction(&self, result: &Value) {
+        let _ = self.transaction.set(json!({"transaction":result["transaction"],
+            "statementCount":result["statementCount"],"executedStatements":result["executedStatements"]}));
+    }
+
     pub(crate) fn query(&self) -> bool {
         matches!(self.action.as_str(), "run_query" | "start_query")
     }
@@ -267,9 +301,17 @@ impl Ticket {
     }
 
     fn page(&self, page: metadata::Page) -> Result<Value, Problem> {
+        let page_start = Instant::now();
         let mut data = self.job.store.lock().unwrap();
         if self.job.cancel.load(Ordering::Acquire) {
             return Err(Problem::Interrupted);
+        }
+        if let Some(report) = self.batch.get().filter(|_| data.finished) {
+            let mut result = report.page(&mut data, page, self.id)?;
+            drop(data);
+            self.add_timing(page, page_start, &mut result);
+            self.check_read()?;
+            return Ok(result);
         }
         if data.error.is_some() {
             return Err(self.failure.get().copied().unwrap_or(Problem::Failed));
@@ -277,22 +319,21 @@ impl Ticket {
         if !data.finished {
             return Ok(json!({"done":false}));
         }
-        let page_start = Instant::now();
+        if page.result_index.is_some() {
+            return Err(Problem::Arguments);
+        }
         let (offset, limit) = page.range();
-        let mut rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
+        let rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
         let cached = data.total;
         let clipped = data.clipped;
         drop(data);
-        let count = rows["rows"].as_array().ok_or(Problem::Failed)?.len();
-        let more = offset + count < cached;
-        page.describe(&mut rows, count, more);
-        rows["cachedRows"] = json!(cached);
-        rows["sourceTruncated"] = json!(clipped);
-        rows["truncated"] = json!(clipped || more);
-        if more {
-            rows["task"] = json!(self.id.to_string());
-        }
-        mask(&mut rows);
+        let mut rows = page.finish_query(rows, cached, clipped, self.id)?;
+        self.add_timing(page, page_start, &mut rows);
+        self.check_read()?;
+        Ok(rows)
+    }
+
+    fn add_timing(&self, page: metadata::Page, page_start: Instant, rows: &mut Value) {
         if page.timing
             && let Some(timing) = self.timing.get()
             && let Some(start) = self.job.mcp_started.get().copied()
@@ -314,8 +355,6 @@ impl Ticket {
                 rows["timing"]["firstRowUs"] = json!(first.duration_since(start).as_micros());
             }
         }
-        self.check_read()?;
-        Ok(rows)
     }
 
     // Revocation also cancels the job. Report the permission change first.
@@ -418,6 +457,8 @@ impl Activity {
             failure: Default::default(),
             returned: Default::default(),
             timing: Default::default(),
+            batch: Default::default(),
+            transaction: Default::default(),
         });
         items.push_front(t.clone());
         Ok(t)
@@ -472,6 +513,15 @@ impl Activity {
                     "count": t.returned.get().copied().unwrap_or(data.total as u64),
                     "error": data.error.is_some()
                 });
+                if let Some(batch) = t.batch.get() {
+                    item["statementCount"] = json!(batch.count);
+                    item["completedStatements"] = json!(batch.completed());
+                }
+                if let Some(summary) = t.transaction.get() {
+                    for key in ["transaction", "statementCount", "executedStatements"] {
+                        item[key] = summary[key].clone();
+                    }
+                }
                 if owner.is_some() && t.query() {
                     item["task"] = json!(t.id.to_string());
                 }

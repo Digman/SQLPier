@@ -80,10 +80,14 @@ class Handler(socketserver.BaseRequestHandler):
         sequence, packet = receive(stream)
         assert sequence == 1
         has_database = bool(int.from_bytes(packet[:4], "little") & 8)
+        db = None
         if server.metadata:
             server.default_database.append(has_database)
-            # 只识别预设测试库，不保存或打印登录包。
-            if b"other_fixture\0" in packet:
+            # 固定握手使用一字节认证长度。只取其后的库名，用户名也可能叫 fixture。
+            if has_database:
+                auth = packet.index(b"\0", 32) + 1
+                db = packet[auth + 1 + packet[auth]:].partition(b"\0")[0]
+            if db == b"other_fixture":
                 server.other_database.add(stream)
         if server.deny:
             send(stream, 2, b"\xff\x15\x04#28000Fixture login denied")
@@ -168,11 +172,10 @@ class Handler(socketserver.BaseRequestHandler):
                         continue
                     readonly = True
                     send(stream, 2, more)
-                    db = b"other_fixture" if stream in server.other_database else b"fixture"
                     host, port = server.host, str(server.server_address[1]).encode()
                     if server.identity_mode == "hidden":
                         host = port = None
-                    result(stream, [b"wrong" if mode == "database" else db if has_database else None,
+                    result(stream, [b"wrong" if mode == "database" else db,
                                     host, port, b"2" if mode == "server" else b"1"],
                            seq=3, status=3 if mode == "transaction" else 2)
                     continue
@@ -180,7 +183,8 @@ class Handler(socketserver.BaseRequestHandler):
                     continue
                 if sql == b"SELECT @@max_allowed_packet":
                     result(stream, [b"16777216"])
-                elif sql == b"SELECT @@hostname, @@port, @@server_id":
+                elif sql in (b"SELECT @@hostname, @@port, @@server_id",
+                             b"SELECT DATABASE(), @@hostname, @@port, @@server_id"):
                     server.identity_reads += 1
                     if server.identity_mode == "wait-null":
                         # A second connection would see a valid identity before the main scan.
@@ -204,7 +208,11 @@ class Handler(socketserver.BaseRequestHandler):
                             fields[2] = b"unavailable"
                         elif server.identity_mode == "invalid_port":
                             fields[1] = b"65536"
+                        if sql.startswith(b"SELECT DATABASE()"):
+                            fields.insert(0, db)
                         result(stream, fields)
+                elif sql == b"SELECT DATABASE()":
+                    result(stream, [db])
                 elif sql == b"SELECT DATABASE(), @@SESSION.autocommit":
                     result(stream, [b"fixture", b"1"])
                 elif sql == b"SET NAMES utf8mb4":

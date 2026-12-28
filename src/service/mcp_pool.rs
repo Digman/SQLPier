@@ -391,6 +391,29 @@ impl State {
         sql: &ReadSql<'_>,
         params: &[Value],
     ) -> Result<Value> {
+        let result = self.with_read_link(t, snapshot, |link, _| {
+            if t.query() || t.export() {
+                t.job.store.lock().unwrap().enable_mcp_pages()?;
+                link.execute_read(sql, &t.job, params)?;
+                Ok(Value::Null)
+            } else {
+                Self::read_rows(link, &t.job, sql, t.detailed_schema(), params)
+            }
+        })?;
+        // 导出尚需原子发布文件，不能在读取结束时报告成功。
+        if t.query() {
+            t.job.done(None);
+        }
+        Ok(result)
+    }
+
+    /// 每次调用只借出一次、归还一次。批内失败、权限变化或截断时不复用连接。
+    pub(crate) fn with_read_link(
+        &self,
+        t: &mcp::Ticket,
+        snapshot: &Profile,
+        run: impl FnOnce(&mut Link, &dyn Fn() -> Result<()>) -> Result<Value>,
+    ) -> Result<Value> {
         let dispatched = Instant::now();
         let job = &t.job;
         let mut closing = Vec::new();
@@ -465,20 +488,15 @@ impl State {
                 (link, born, Demand::Single)
             }
         };
-        let value = timed(job, || {
+        let result = timed(job, || {
             recheck()?;
-            if t.query() || t.export() {
-                job.store.lock().unwrap().enable_mcp_pages()?;
-                link.execute_read(sql, job, params)?;
-                if t.query() {
-                    t.record_query(dispatched, timing);
-                }
-                // 首屏与后续分页共用同一读取路径，避免在工作线程展开完整结果。
-                Ok(Value::Null)
-            } else {
-                Self::read_rows(&mut link, job, sql, t.detailed_schema(), params)
-            }
-        })?;
+            run(&mut link, &recheck)
+        });
+        // 部分成功的批次仍可取回早先的页，保留原始计时，但失败连接不回池。
+        if t.query() && job.mcp_started.get().is_some() {
+            t.record_query(dispatched, timing);
+        }
+        let value = result?;
         if let Some(key) = key
             && t.reusable_result(&value)
             && link.mcp_reusable()
@@ -490,10 +508,6 @@ impl State {
             if clean {
                 self.return_mcp(key, link, born, generation, demand, t);
             }
-        }
-        // 导出仍须编码并原子发布文件，不能提前在活动列表中报告成功。
-        if t.query() {
-            job.done(None);
         }
         Ok(value)
     }

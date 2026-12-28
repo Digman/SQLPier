@@ -11,10 +11,9 @@ import subprocess
 import tempfile
 import zipfile
 
-from check_package import verify
+from check_package import NOTICES, notice_bytes, verify
 
 ROOT = Path(__file__).resolve().parents[1]
-NOTICES = ("LICENSE", "THIRD_PARTY_NOTICES.txt")
 
 
 def check_app(app):
@@ -160,8 +159,7 @@ def package(app, output, prerelease, kind="zip", tag=None):
     inputs = bundle_files(app)
     for notice in NOTICES:
         path = ROOT / notice
-        if path.is_symlink() or not path.is_file() or not path.read_bytes().strip():
-            raise ValueError(f"Missing or empty {notice}")
+        notice_bytes(path)
         inputs[Path(notice)] = path
 
     output.mkdir(parents=True, exist_ok=True)

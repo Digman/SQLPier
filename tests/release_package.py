@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,31 @@ class PackageReleaseTests(unittest.TestCase):
         with mock.patch.object(release, "ROOT", self.root), self.stub_check() as check:
             release.package(self.app, self.output, "beta.1")
             self.assertEqual(check.call_count, 2)
+
+    def test_installed_licenses_and_copyright(self):
+        subprocess.run([sys.executable, "-B", ROOT / "scripts/resources.py", self.app], check=True)
+        base = self.app / "Contents"
+        for path in ("MacOS/SQLPier", "Helpers/sqlpier", "_CodeSignature/CodeResources", "Resources/AppIcon.icns"):
+            (base / path).parent.mkdir(exist_ok=True)
+            (base / path).touch()
+        info = release.verify(self.app)
+        copyright = info["NSHumanReadableCopyright"]
+        self.assertIn(copyright.replace("©", "Copyright (c)"), (ROOT / "LICENSE").read_text())
+        for source, name in [("LICENSE", "LICENSE.txt"), ("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt")]:
+            path = base / "Resources" / name
+            original = path.read_bytes()
+            self.assertEqual(original, (ROOT / source).read_bytes())
+            path.unlink()
+            with self.assertRaisesRegex(SystemExit, "Bundle content mismatch"):
+                release.verify(self.app)
+            path.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(SystemExit, "Bundled notice differs"):
+                release.verify(self.app)
+            path.write_bytes(original)
+        info["NSHumanReadableCopyright"] = "Missing credit"
+        (base / "Info.plist").write_bytes(plistlib.dumps(info))
+        with self.assertRaisesRegex(SystemExit, "Copyright differs"):
+            release.verify(self.app)
 
     def test_contents_and_checksum(self):
         self.package()

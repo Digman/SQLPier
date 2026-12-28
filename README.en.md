@@ -55,7 +55,7 @@ Without MCP, the **Query** menu lets you preview redacted context or import a dr
 
 Once a connection is authorized and unlocked, MCP connects on demand through the running service. No database window or editor tab is required. Run `sqlpier serve` to keep a standalone service available independently of the desktop app.
 
-With MCP, start by listing authorized connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
+With MCP, start by listing authorized connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. Use `run_query(statements)` for multiple result sets or `execute_sql(statements)` to preview and commit a same-database transaction. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
 
 ## Development and distribution
 
