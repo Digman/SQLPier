@@ -33,7 +33,7 @@ final class QueryOriginTests: XCTestCase {
       "SELECT 'abc; COMMIT'; -- note\nWITH c AS (SELECT 1 /* DELETE */) SELECT * FROM c",
       "EXPLAIN SELECT 'ANALYZE' AS `analyze`", "((SELECT 1))", "SELECT COUNT(*) FROM t",
     ] {
-      XCTAssertFalse(source.mayChangeSession(input, readOnly: false, lite: false), input)
+      XCTAssertFalse(source.mayChangeSession(SQLScript(input, lite: false), readOnly: false), input)
     }
     for input in [
       "SELECT 1 /*!80000 FOR UPDATE */", "/*m! UPDATE t SET a=1 */ SELECT 1",
@@ -43,25 +43,25 @@ final class QueryOriginTests: XCTestCase {
       "WITH c AS (SELECT 1) UPDATE t SET a=1", "/*!80000 UPDATE t SET a=1 */",
       "CREATE TABLE t(x int)",
     ] {
-      XCTAssertTrue(source.mayChangeSession(input, readOnly: false, lite: false), input)
-      XCTAssertFalse(source.mayChangeSession(input, readOnly: true, lite: false), input)
-      XCTAssertFalse(QueryOrigin.reader.mayChangeSession(input, readOnly: false, lite: false))
+      XCTAssertTrue(source.mayChangeSession(SQLScript(input, lite: false), readOnly: false), input)
+      XCTAssertFalse(source.mayChangeSession(SQLScript(input, lite: false), readOnly: true), input)
+      XCTAssertFalse(QueryOrigin.reader.mayChangeSession(SQLScript(input, lite: false), readOnly: false))
     }
   }
 
   func testManualCommitCanRestoreRiskButCannotClearIt() {
     var state = SessionCloseRisk()
     state.willSend(confirmed: false)
-    state.accepted(job: "fn", sql: "SELECT db.write_fn()", confirmed: false)
+    state.accepted(job: "fn")
     state.completed(job: "fn", success: true, manualCommit: true)
     XCTAssertTrue(state.mayRollback)
     state.willSend(confirmed: false)
-    state.accepted(job: "more", sql: "SHOW PROCESSLIST", confirmed: false)
+    state.accepted(job: "more")
     state.completed(job: "more", success: true)
     XCTAssertTrue(state.mayRollback)
     state.willSend(confirmed: true)
-    state.accepted(job: "done", sql: "COMMIT;", confirmed: true)
-    state.completed(job: "done", success: true, manualCommit: true)
+    state.accepted(job: "done")
+    state.completed(job: "done", success: true, transactionActive: false, manualCommit: true)
     XCTAssertFalse(state.mayRollback)
     state.completed(job: "fn", success: true, manualCommit: true)
     XCTAssertFalse(state.mayRollback)

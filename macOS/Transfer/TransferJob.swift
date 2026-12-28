@@ -12,7 +12,8 @@ final class TransferJob {
   private var lease = ""
   private var job = ""
   private var currentDB: String
-  private let send: StartDelivery.Sender
+  private let injected: StartDelivery.Sender?
+  private var send: StartDelivery.Sender { injected ?? RPC.send }
   private var delivery: StartDelivery?
   private var step = Step.data
   private var checkingReceipt = false
@@ -42,13 +43,13 @@ final class TransferJob {
   }
 
   init(_ source: TransferSource, profile: Object, database: String,
-    send: @escaping StartDelivery.Sender = RPC.send)
+    send: StartDelivery.Sender? = nil)
   {
     self.source = source
     self.profile = profile
     self.database = database
     currentDB = database
-    self.send = send
+    injected = send
   }
 
   func prepare() {
@@ -140,12 +141,13 @@ final class TransferJob {
       "sql": sql, "confirmed": step != .metadata,
     ]
     if isScript { frame["editorRun"] = true }
-    do { _ = try RPC.frame(frame) } catch { finish(error.localizedDescription); return }
+    let packet: RPC.Prepared
+    do { packet = try RPC.Prepared(frame) } catch { finish(error.localizedDescription); return }
     phase = .submitting
     page = 0
     job = ""
     onChange?()
-    delivery = StartDelivery(frame, send: send) { [weak self] outcome in
+    delivery = StartDelivery(packet, send: injected) { [weak self] outcome in
       guard let self, self.phase == .submitting else { return }
       switch outcome {
       case .unknown: self.missing()
@@ -213,14 +215,11 @@ final class TransferJob {
     }
     if step == .data { batchAffected = data.num("affected") }
     if !isScript {
-      // 新服务以最终事务标记为准。只有旧 MySQL 服务可以退回执行前的手动提交提示。
-      let active = data.strictFlag("transactionActive")
-      let legacy = !source.lite && data["transactionActive"] == nil && data["autoCommit"] == nil
-      guard legacy || (active != nil && (source.lite || data.strictFlag("autoCommit") != nil)) else {
+      guard let transaction = SessionTransaction(data, lite: source.lite) else {
         finish(L("dataRun.unknown"))
         return
       }
-      if active ?? (step == .data && data.flag("manualCommit")) {
+      if transaction.active {
         guard !source.lite, step == .data else { finish(L("dataRun.unknown")); return }
         guard released else { finish(L("dataRun.cleanup")); return }
         if checkingReceipt {
@@ -235,9 +234,17 @@ final class TransferJob {
       }
     }
     if isScript {
-      uncommitted = source.lite && data["transactionActive"] as? Bool != false
-      // A successful USE changes the expected context for later statements.
-      if !source.lite, let database = Self.selectedDatabase(batch.sql) { currentDB = database }
+      uncommitted = source.lite && data.strictFlag("transactionActive") != false
+      if !source.lite {
+        let selected = data.str("sessionDatabase")
+        if !selected.isEmpty {
+          currentDB = selected
+        } else if batch.sql.range(of: "USE", options: .caseInsensitive) != nil,
+          SQLScript(batch.sql, lite: false).selectsDatabase {
+          finish(L("server.databaseUnknown"))
+          return
+        }
+      }
     }
     affected += batchAffected
     completed += isScript ? 1 : batch.last - batch.first + 1
@@ -246,29 +253,6 @@ final class TransferJob {
     self.batch = nil
     if !released { finish(L("dataRun.cleanup")); return }
     readFile(initial: false)
-  }
-
-  static func selectedDatabase(_ statement: String) -> String? {
-    guard statement.range(of: "USE", options: .caseInsensitive) != nil else { return nil }
-    let parsed = SQLScript(statement, lite: false)
-    let stripped = NSMutableString(string: statement)
-    for span in parsed.spans.reversed() where span.kind == .comment || span.kind == .line {
-      let value = parsed.text.substring(with: span.range)
-      guard !value.hasPrefix("/*!"), !value.hasPrefix("/*M!") else { return nil }
-      stripped.replaceCharacters(in: span.range, with: " ")
-    }
-    var text = (stripped as String).trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.last == ";" { text.removeLast() }
-    guard text.prefix(3).uppercased() == "USE", text.dropFirst(3).first?.isWhitespace == true else {
-      return nil
-    }
-    let name = text.dropFirst(3).trimmingCharacters(in: .whitespacesAndNewlines)
-    if name.count > 2, name.first?.asciiValue == 96, name.last?.asciiValue == 96 {
-      let tick = String(UnicodeScalar(96))
-      return String(name.dropFirst().dropLast()).replacingOccurrences(of: tick + tick, with: tick)
-    }
-    return !name.isEmpty && name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" })
-      ? name : nil
   }
 
   private func missing() { phase = .missing; onChange?() }

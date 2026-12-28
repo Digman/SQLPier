@@ -1,5 +1,18 @@
 import AppKit
 
+/// 只采信完整终态。执行前的 manualCommit 只能增加关闭风险，不能证明事务已经结束。
+struct SessionTransaction {
+  let active: Bool
+  let autoCommit: Bool?
+
+  init?(_ page: Object, lite: Bool) {
+    guard let active = page.strictFlag("transactionActive") else { return nil }
+    autoCommit = page.strictFlag("autoCommit")
+    guard lite || autoCommit != nil else { return nil }
+    self.active = active
+  }
+}
+
 /// The last verified mode and the risk of losing writes are separate. A
 /// pending command may require a warning before it has a terminal status.
 struct SessionCloseRisk {
@@ -7,40 +20,26 @@ struct SessionCloseRisk {
   private(set) var status: Status?
   private(set) var mayRollback = false
   private var acceptedJob: String?
-  private var finishingJob: String?
 
   mutating func willSend(confirmed: Bool) {
     acceptedJob = nil
-    finishingJob = nil
     if confirmed { mayRollback = true }
   }
 
-  mutating func accepted(job: String, sql: String, confirmed: Bool) {
-    guard !job.isEmpty else { return }
-    acceptedJob = job
-    guard confirmed, sql.utf8.count <= 64 else { return }
-    var statement = sql.trimmingCharacters(in: .whitespacesAndNewlines)
-    if statement.last == ";" {
-      statement.removeLast()
-      statement = statement.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    if ["COMMIT", "ROLLBACK"].contains(statement.uppercased()) { finishingJob = job }
+  mutating func accepted(job: String) {
+    if !job.isEmpty { acceptedJob = job }
   }
 
   /// Only the terminal page of this pane's accepted job can update its mode.
-  /// Old helpers provide a pre-execution manualCommit hint but no MySQL flags.
   mutating func completed(job: String, page: Object, lite: Bool) {
     guard job == acceptedJob, page.flag("done"),
       page["error"] is NSNull || page["error"] is String else { return }
-    let auto = page.strictFlag("autoCommit")
-    let active = page.strictFlag("transactionActive")
-    let legacy = !lite && page["autoCommit"] == nil && page["transactionActive"] == nil
-    let valid = legacy || (active != nil && (lite || auto != nil))
+    let transaction = SessionTransaction(page, lite: lite)
     let success = page.str("error").isEmpty && !page.flag("sessionLost")
-      && valid && (!page.flag("truncated") || (!lite && !legacy))
+      && transaction != nil && (!lite || !page.flag("truncated"))
     completed(
-      job: job, success: success, transactionActive: active,
-      manualCommit: !lite && page.flag("manualCommit"), autoCommit: auto)
+      job: job, success: success, transactionActive: transaction?.active,
+      manualCommit: !lite && page.flag("manualCommit"), autoCommit: transaction?.autoCommit)
   }
 
   mutating func completed(
@@ -49,14 +48,11 @@ struct SessionCloseRisk {
   ) {
     guard job == acceptedJob else { return }
     acceptedJob = nil
-    let completedTransaction = job == finishingJob
-    finishingJob = nil
     if manualCommit { mayRollback = true }
     if success, let transactionActive {
       mayRollback = transactionActive
       status = transactionActive ? .active : (autoCommit == false ? .manual : .automatic)
     } else {
-      if success && completedTransaction { mayRollback = false }
       status = mayRollback ? .unknown : nil
     }
   }

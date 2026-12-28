@@ -10,6 +10,7 @@ struct TableChange {
   let action: Action
   let sql: String
   let statements: Int
+  let ddlEscapes: Bool
   let destination: String
   let destinationDatabase: String
   let removes: String?
@@ -24,23 +25,30 @@ struct TableChange {
   }
 
   private init(
-    _ shape: TableShape, _ action: Action, sql: String, statements: Int = 1,
+    _ shape: TableShape, _ action: Action, sql: String, statements: Int = 1, parsed: SQLScript? = nil,
+    generatedLiterals: Bool = false,
     destination: String? = nil, destinationDatabase: String? = nil, removes: String? = nil, sqliteIndex: String? = nil
   ) throws {
     guard !shape.view, !shape.database.isEmpty, !shape.table.isEmpty, !sql.utf8.contains(0),
       !shape.lite || SQL.sameName(shape.database, "main"), (1...128).contains(statements)
     else { throw PierError(L("structure.invalid")) }
-    let script = SQLScript(sql, lite: shape.lite)
+    let script = parsed ?? SQLScript(sql, lite: shape.lite)
+    var escapes = false
     guard script.statements.count == statements,
       !script.spans.contains(where: { span in
         switch span.kind {
         case .invalid, .directive, .delimiter: return true
         case .line, .comment: return !shape.lite
         case .quoted:
-          // Server escape modes can disagree on the closing quote of a
-          // raw column fragment. Identifiers escape only by doubling `.
+          guard !shape.lite else { return false }
           let text = script.text.substring(with: span.range)
-          return !shape.lite && text.first != "`" && text.utf8.contains(92)
+          guard text.utf8.first != 96, text.utf8.contains(92) else { return false }
+          // 只有设计器生成的字符串有确定的转义语义，原始列定义不作猜测。
+          guard generatedLiterals, text.utf8.first == 39,
+            !text.replacingOccurrences(of: "\\\\", with: "", options: .literal).utf8.contains(92)
+          else { return true }
+          escapes = true
+          return false
         }
       })
     else { throw PierError(L("structure.invalid")) }
@@ -48,17 +56,18 @@ struct TableChange {
     self.action = action
     self.sql = sql
     self.statements = statements
+    ddlEscapes = escapes
     self.destination = destination ?? shape.table
     self.destinationDatabase = destinationDatabase ?? shape.database
     self.removes = removes
     self.sqliteIndex = sqliteIndex
   }
 
-  static func create(_ shape: TableShape, sql: String) throws -> Self {
+  static func create(_ shape: TableShape, sql: String, generatedLiterals: Bool = false) throws -> Self {
     guard sql.hasPrefix("CREATE TABLE " + shape.target + " (") else {
       throw PierError(L("structure.invalid"))
     }
-    return try Self(shape, .create, sql: sql)
+    return try Self(shape, .create, sql: sql, generatedLiterals: generatedLiterals)
   }
 
   static func create(
@@ -67,7 +76,7 @@ struct TableChange {
   ) throws -> Self {
     let create = try ColumnDraft.create(database: shape.database, name: shape.table,
       columns: columns, lite: shape.lite, options: options, server: server, keys: keys)
-    guard shape.lite, !keys.indexes.isEmpty else { return try Self.create(shape, sql: create) }
+    guard shape.lite, !keys.indexes.isEmpty else { return try Self.create(shape, sql: create, generatedLiterals: true) }
     // SQLite indexes are separate statements. Use the same private transaction
     // as a table copy so a failing index cannot leave half a new table.
     let indexes = try keys.resolvedIndexes(shape, columns: columns).map { try $0.sql() }
@@ -126,25 +135,30 @@ struct TableChange {
       sqliteIndex: shape.lite && part == .index ? name : nil)
   }
 
-  static func alter(_ shape: TableShape, sql: String) throws -> Self {
+  static func alter(_ shape: TableShape, sql: String, generatedLiterals: Bool = false) throws -> Self {
     let prefix = "ALTER TABLE " + shape.target
     let script = SQLScript(sql, lite: shape.lite)
-    let statements = script.statements.map {
-      script.text.substring(with: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+    let statements = script.statements
+    func text(_ range: NSRange) -> String {
+      script.text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    func matchesTable(_ statement: String) -> Bool {
-      guard statement.utf8.starts(with: prefix.utf8), statement.hasSuffix(";") else { return false }
-      let suffix = String(statement.dropFirst(prefix.count).dropLast())
-      return suffix.first?.isWhitespace == true && validAlter(suffix, lite: shape.lite)
+    func matchesTable(_ range: NSRange) -> Bool {
+      let statement = text(range)
+      guard statement.utf8.starts(with: prefix.utf8), statement.hasSuffix(";"),
+        statement.dropFirst(prefix.count).first?.isWhitespace == true else { return false }
+      let start = script.text.range(of: prefix, options: .literal, range: range)
+      guard start.location != NSNotFound else { return false }
+      let suffix = NSRange(location: NSMaxRange(start), length: statement.utf16.count - prefix.utf16.count - 1)
+      return validAlter(suffix, in: script, lite: shape.lite)
     }
     if shape.lite, statements.count >= 4,
-      statements.first == "BEGIN IMMEDIATE;", statements.last == "COMMIT;",
+      text(statements[0]) == "BEGIN IMMEDIATE;", text(statements[statements.count - 1]) == "COMMIT;",
       statements.dropFirst().dropLast().allSatisfy(matchesTable)
     {
-      return try Self(shape, .alter, sql: sql, statements: statements.count)
+      return try Self(shape, .alter, sql: sql, statements: statements.count, parsed: script)
     }
     guard sql.hasSuffix(";") else { throw PierError(L("structure.invalid")) }
-    if !matchesTable(sql) {
+    if !matchesTable(NSRange(location: 0, length: script.text.length)) {
       let indexTarget = " ON " + (shape.lite ? SQL.ident(shape.table) : shape.target) + " ("
       let start = ["CREATE INDEX ", "CREATE UNIQUE INDEX ", "CREATE FULLTEXT INDEX "].map {
         $0 + (shape.lite ? SQL.ident(shape.database) + "." : "")
@@ -156,21 +170,21 @@ struct TableChange {
         script.text.substring(from: NSMaxRange(name.range)).utf8.starts(with: indexTarget.utf8)
       else { throw PierError(L("structure.invalid")) }
     }
-    return try Self(shape, .alter, sql: sql)
+    return try Self(shape, .alter, sql: sql, parsed: script, generatedLiterals: generatedLiterals)
   }
 
   // A destructive action has its own confirmation route. The index editor
   // can replace an index only in a single DROP + ADD statement.
-  private static func validAlter(_ suffix: String, lite: Bool) -> Bool {
-    let parsed = SQLScript(suffix, lite: lite)
-    let masked = NSMutableString(string: suffix)
-    for span in parsed.spans.reversed() where span.kind == .quoted {
-      masked.replaceCharacters(in: span.range, with: "?")
+  private static func validAlter(_ suffix: NSRange, in script: SQLScript, lite: Bool) -> Bool {
+    let masked = NSMutableString(string: script.text.substring(with: suffix))
+    for span in script.spans.reversed() where span.kind == .quoted && NSLocationInRange(span.range.location, suffix) {
+      guard NSMaxRange(span.range) <= NSMaxRange(suffix) else { return false }
+      masked.replaceCharacters(in: NSRange(location: span.range.location - suffix.location, length: span.range.length), with: "?")
     }
     let clauses = (masked as String).components(separatedBy: ",\n").map {
       $0.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
-    guard clauses.allSatisfy(MySQLColumn.singleDefinition) else { return false }
+    guard clauses.allSatisfy({ MySQLColumn.singleDefinition($0, lite: lite) }) else { return false }
     if !lite, clauses.first == "DROP INDEX ?" {
       return clauses.count == 2
         && ["ADD INDEX ", "ADD UNIQUE INDEX ", "ADD FULLTEXT INDEX "]

@@ -20,7 +20,6 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::LazyCell,
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     sync::{
@@ -275,14 +274,14 @@ pub(crate) struct McpResetTiming {
     pub restore: Duration,
 }
 
-/// 每次备用登录独有。撤权可中断已登录的固定初始化，并阻止等待隧道的登录继续。
+/// 仅用于备用登录与桌面恢复。取消可中断握手后的固定探测，绝不关闭已经交给用户的连接。
 #[derive(Default)]
-pub(crate) struct McpOpening {
+pub(crate) struct PendingLogin {
     cancelled: AtomicBool,
     socket: OnceLock<TcpStream>,
 }
 
-impl McpOpening {
+impl PendingLogin {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(socket) = self.socket.get() {
@@ -291,10 +290,7 @@ impl McpOpening {
     }
 
     fn check(&self) -> Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Acquire),
-            "MCP login cancelled"
-        );
+        ensure!(!self.cancelled.load(Ordering::Acquire), "Login cancelled");
         Ok(())
     }
 }
@@ -310,7 +306,7 @@ impl Tunnel {
     fn launch(
         p: &Profile,
         mut client: Command,
-        opening: Option<&McpOpening>,
+        opening: Option<&PendingLogin>,
     ) -> Result<(Self, u16)> {
         if let Some(opening) = opening {
             opening.check()?;
@@ -390,9 +386,19 @@ impl ServerIdentity {
     }
 }
 
+/// 固定探测只信任一个完整结果集的一行。首行后仍可能收到 ERR，不能依赖驱动 Drop。
+fn probe_row<T: mysql::prelude::FromRow>(conn: &mut Conn, sql: &str) -> mysql::Result<Option<T>> {
+    let mut result = conn.query_iter(sql)?;
+    let row = result.next().transpose()?;
+    if result.next().transpose()?.is_some() || result.iter().is_some() {
+        return Ok(None);
+    }
+    Ok(row.and_then(|row| mysql::from_row_opt(row).ok()))
+}
+
 fn identity(conn: &mut Conn) -> Result<ServerIdentity> {
-    match conn.query_first_opt::<ProbeRow, _>("SELECT @@hostname, @@port, @@server_id") {
-        Ok(Some(Ok(row))) => Ok(ServerIdentity::from_probe(row)),
+    match probe_row(conn, "SELECT @@hostname, @@port, @@server_id") {
+        Ok(Some(row)) => Ok(ServerIdentity::from_probe(row)),
         Ok(_) => {
             crate::service::diagnostic(c"mysql.identity: missing or incompatible fields");
             Ok(ServerIdentity::Unavailable)
@@ -406,6 +412,14 @@ fn identity(conn: &mut Conn) -> Result<ServerIdentity> {
     }
 }
 
+// 只有首次预检能记录原认证账号。一旦执行过状态不明的命令，后续 SELECT
+// 不能证明临时表、变量或锁已清除，因此不再自动更换物理连接。
+enum Recovery {
+    FirstCheck,
+    Reads(String),
+    Pinned,
+}
+
 struct Server {
     identity: ServerIdentity,
     conn: Conn,
@@ -415,11 +429,48 @@ struct Server {
     profile_read_only: bool,
     forced_read_only: bool,
     pending_transaction: bool,
+    recovery: Recovery,
+    ping_failed: bool,
     /// 仅当最后下发的是用户命令时，下一条语句才能读取它的会话诊断。
     diagnostics_ready: bool,
 }
 
 impl Server {
+    // 账户仅用于恢复，不能成为首次连接的必要条件。
+    fn session_info(&mut self, account: bool) -> Result<(String, u8, Option<String>)> {
+        let info: Option<(Option<String>, u8, Option<String>)> = if account {
+            probe_row(
+                &mut self.conn,
+                "SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()",
+            )?
+        } else {
+            probe_row(&mut self.conn, "SELECT DATABASE(), @@SESSION.autocommit")?
+                .map(|(db, auto)| (db, auto, None))
+        };
+        let (db, auto, user) = info.context("Invalid session information")?;
+        ensure!(auto <= 1, "Invalid session information");
+        Ok((db.unwrap_or_default(), auto, user))
+    }
+
+    fn reads_only(&self) -> bool {
+        matches!(self.recovery, Recovery::Reads(_)) && !self.pending_transaction
+    }
+
+    fn restore_timeouts(&self, socket: &TcpStream) -> std::io::Result<()> {
+        socket.set_read_timeout(self.opts.get_read_timeout().copied())?;
+        socket.set_write_timeout(self.opts.get_write_timeout().copied())
+    }
+
+    fn autocommit_idle(&self) -> bool {
+        use mysql::consts::StatusFlags as Flags;
+        self.conn.last_status_flags().is_some_and(|flags| {
+            flags.contains(Flags::SERVER_STATUS_AUTOCOMMIT)
+                && !flags.intersects(
+                    Flags::SERVER_STATUS_IN_TRANS | Flags::SERVER_STATUS_IN_TRANS_READONLY,
+                )
+        })
+    }
+
     fn socket(&self) -> Option<TcpStream> {
         use std::os::fd::{AsRawFd, BorrowedFd};
         // SAFETY: the connection owns this descriptor throughout the borrow.
@@ -467,8 +518,7 @@ impl Server {
                 ),
             "Unexpected MCP transaction"
         );
-        socket.set_read_timeout(self.opts.get_read_timeout().copied())?;
-        socket.set_write_timeout(self.opts.get_write_timeout().copied())?;
+        self.restore_timeouts(socket)?;
         self.forced_read_only = true;
         Ok(identity)
     }
@@ -542,6 +592,8 @@ pub(crate) enum DesktopSql {
     Read(policy::ReadSql<'static>),
     Report(String),
     Interactive(String),
+    /// 设计器生成的单条 MySQL DDL，字符串中的反斜杠已成对编码。
+    Schema(String),
 }
 
 pub struct Job {
@@ -549,13 +601,24 @@ pub struct Job {
     published: Condvar,
     pub cancel: Arc<AtomicBool>,
     local_cancel_only: AtomicBool,
-    active: Mutex<Option<(Opts, u32, Option<Identity>)>>,
+    active: Mutex<Option<Active>>,
     desktop_stop: OnceLock<Result<(), String>>,
     pub(crate) mcp_started: OnceLock<Instant>,
     pub(crate) mcp_first_row: OnceLock<Instant>,
     pub profile: String,
     pub session: String,
 }
+enum Active {
+    Login(Arc<PendingLogin>),
+    Query(Opts, u32, Option<Identity>),
+}
+
+enum ReadCheck<'a> {
+    Interactive,
+    Checked,
+    Recovered(&'a dyn Fn() -> Result<String>),
+}
+
 struct ActiveQuery<'a>(&'a Job);
 impl Drop for ActiveQuery<'_> {
     fn drop(&mut self) {
@@ -626,8 +689,13 @@ impl Job {
     fn stop_with(&self, send: impl FnOnce(&Opts, u32, &Identity) -> Result<()>) -> Result<()> {
         self.cancel.store(true, Ordering::Release);
         let guard = self.active.lock().unwrap();
-        let Some((opts, id, expected)) = &*guard else {
-            return Ok(());
+        let (opts, id, expected) = match &*guard {
+            Some(Active::Login(opening)) => {
+                opening.cancel();
+                return Ok(());
+            }
+            Some(Active::Query(opts, id, expected)) => (opts, id, expected),
+            None => return Ok(()),
         };
         // 等待 active 期间凭据可能已失效。普通撤权同样置 cancel，但仍应允许远程停止。
         if self.credentials_expired() {
@@ -643,7 +711,7 @@ impl Job {
     }
 
     fn activate(&self, server: &Server) -> ActiveQuery<'_> {
-        *self.active.lock().unwrap() = Some((
+        *self.active.lock().unwrap() = Some(Active::Query(
             server.opts.clone(),
             server.conn.connection_id(),
             server.identity.verified().cloned(),
@@ -967,25 +1035,111 @@ impl Link {
 
     /// Replacing a live profile must not roll back an unreviewed transaction.
     /// A failed or interrupted write has no trustworthy final status.
-    pub(crate) fn can_reconnect(&self) -> bool {
-        match &self.backend {
-            Backend::Sample(conn) => conn.is_autocommit(),
-            Backend::My(server) => !server.pending_transaction && !server.session_lost,
+    pub(crate) fn check_reconnect(&self) -> Result<()> {
+        let busy = match &self.backend {
+            Backend::Sample(conn) => !conn.is_autocommit(),
+            Backend::My(server) => {
+                if server.session_lost || (server.ping_failed && !server.reads_only()) {
+                    bail!("Session lost. Open a new query tab.");
+                }
+                server.pending_transaction
+            }
+        };
+        ensure!(!busy, "Finish transaction before reconnecting");
+        Ok(())
+    }
+
+    /// 空闲探测只触及原套接字，不申请凭据、不登录、不提交用户 SQL。
+    pub(crate) fn keep_alive(&mut self) {
+        let Backend::My(server) = &mut self.backend else {
+            return;
+        };
+        if self.usage != LinkUse::Session || server.session_lost || server.ping_failed {
+            return;
+        }
+        let Some(socket) = server.socket() else {
+            return;
+        };
+        // COM_PING 也可能改变服务器保留的上一条命令诊断。
+        server.diagnostics_ready = false;
+        let ping = socket
+            .set_read_timeout(Some(CONTROL_TIMEOUT))
+            .and_then(|_| socket.set_write_timeout(Some(CONTROL_TIMEOUT)))
+            .is_ok()
+            && server.conn.ping().is_ok();
+        if !ping || server.restore_timeouts(&socket).is_err() {
+            server.ping_failed = true;
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         }
     }
-    /// 租约已由服务校验；连接在整个调用期间由当前标签独占。断线后不重连、不重放。
+
+    /// 原租约只允许在用户 SQL 发送前、无状态读取的预检断线时重建一次。
+    /// 连接、目标库与认证账号全部核对后才替换；失败沿用终态断线处理。
+    fn recover_read(
+        &mut self,
+        profile: &Profile,
+        job: &Job,
+        readonly: bool,
+        credential: &dyn Fn() -> Result<String>,
+    ) -> Result<()> {
+        let Backend::My(previous) = &self.backend else {
+            bail!("Invalid session")
+        };
+        let Recovery::Reads(account) = &previous.recovery else {
+            bail!("Invalid session")
+        };
+        let expected = previous.identity.verified().context("Missing identity")?;
+        ensure!(
+            profile.is_live()
+                && !previous.pending_transaction
+                && !previous.session_lost
+                && previous.opts.get_db_name().unwrap_or_default() == profile.database
+                && !job.cancel.load(Ordering::Acquire),
+            "Invalid session"
+        );
+        let password = credential()?;
+        ensure!(
+            previous.opts.get_pass() == Some(&password),
+            "Connection changed"
+        );
+        let opening = Arc::new(PendingLogin::default());
+        *job.active.lock().unwrap() = Some(Active::Login(opening.clone()));
+        let _guard = ActiveQuery(job);
+        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+        let mut next = Link::connect_mysql(profile, password, LinkUse::Session, Some(&opening))?;
+        ensure!(!next.check_database(&profile.database)?, "Manual commit");
+        let Backend::My(server) = &mut next.backend else {
+            bail!("Invalid session")
+        };
+        ensure!(
+            server.identity.verified() == Some(expected)
+                && matches!(&server.recovery, Recovery::Reads(current) if current == account)
+                && !job.cancel.load(Ordering::Acquire),
+            "Connection changed"
+        );
+        server.prepare_mode(readonly)?;
+        server.restore_timeouts(opening.socket.get().context("Missing login socket")?)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// 租约已由服务校验；连接在整个调用期间由当前标签独占。已下发的命令绝不重放。
     pub(crate) fn execute_desktop(
         &mut self,
         statement: &DesktopSql,
-        database: &str,
+        profile: &Profile,
         job: &Job,
         collect: bool,
         editor: bool,
+        credential: impl Fn() -> Result<String>,
     ) -> Result<()> {
+        let database = &profile.database;
         let sqlite = matches!(self.backend, Backend::Sample(_));
         let (sql, readonly) = match (self.usage, statement) {
             (LinkUse::Session, DesktopSql::Read(read)) => (read.for_engine(sqlite)?, true),
-            (LinkUse::Session, DesktopSql::Interactive(sql)) => (sql.as_str(), false),
+            (LinkUse::Session, DesktopSql::Interactive(sql) | DesktopSql::Schema(sql)) => {
+                (sql.as_str(), false)
+            }
             (LinkUse::Report, DesktopSql::Report(sql))
                 if !collect && policy::desktop_report(sql, sqlite) =>
             {
@@ -994,6 +1148,21 @@ impl Link {
             _ => bail!("Invalid desktop statement"),
         };
         let interactive = editor && !readonly;
+        // 读写编辑器仍然原样执行。此判定只用于恢复、采样和事务状态兜底。
+        let analyzed = (!readonly && (!sqlite || collect))
+            .then(|| policy::desktop_read(sql, sqlite).ok())
+            .flatten();
+        let read = match statement {
+            DesktopSql::Read(read) => Some(read),
+            _ => analyzed.as_ref(),
+        };
+        let supports = |link: &Link| {
+            if let Some(read) = read {
+                read.check_server(link.handshake())?;
+            }
+            Ok::<(), policy::ReadIssue>(())
+        };
+        let safe_read = readonly || (read.is_some() && supports(self).is_ok());
         let result = (|| {
             if let Backend::My(server) = &mut self.backend {
                 let ready = std::mem::take(&mut server.diagnostics_ready);
@@ -1009,18 +1178,90 @@ impl Link {
                 }
             }
             // USE 改变目标后，只允许单独的 ROLLBACK 释放原事务，不能提交到不同的库。
-            let statement = sql.trim();
-            let command = statement.strip_suffix(';').unwrap_or(statement).trim_end();
-            if (readonly || !command.eq_ignore_ascii_case("ROLLBACK"))
-                && self.check_database(database)?
-                && !readonly
-            {
-                job.store.lock().unwrap().manual_commit = true;
+            let trimmed = sql.trim();
+            let command = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+            if readonly {
+                supports(self)?;
             }
-            self.execute(sql, readonly, job, collect, &[])
+            let mut check = if safe_read {
+                ReadCheck::Checked
+            } else {
+                ReadCheck::Interactive
+            };
+            // 只有同一连接连续完成的无状态读取可以省略往返。待收数据可能是空闲断线通知。
+            let verified = safe_read
+                && matches!(&self.backend, Backend::My(server)
+                if server.reads_only() && !server.ping_failed && !server.session_lost
+                    && server.autocommit_idle()
+                    && server.opts.get_db_name().unwrap_or_default() == database)
+                && self.socket_idle();
+            if !verified && (readonly || !command.eq_ignore_ascii_case("ROLLBACK")) {
+                match self.check_database(database) {
+                    Ok(true) if !readonly => job.store.lock().unwrap().manual_commit = true,
+                    Ok(_) => (),
+                    Err(error) if connection_error(&error) => {
+                        if !safe_read
+                            || !(readonly || editor)
+                            || self
+                                .recover_read(profile, job, readonly, &credential)
+                                .is_err()
+                        {
+                            return Err(error);
+                        }
+                        supports(self)?;
+                        check = ReadCheck::Recovered(&credential);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let schema;
+            let sql = if let DesktopSql::Schema(ddl) = statement {
+                let Backend::My(server) = &mut self.backend else {
+                    bail!("Invalid desktop statement")
+                };
+                let (client, connection, mode): (String, String, String) = probe_row(
+                    &mut server.conn,
+                    "SELECT @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.sql_mode",
+                )?.context("Cannot verify DDL encoding")?;
+                ensure!(
+                    client == "utf8mb4" && connection == "utf8mb4",
+                    "Cannot verify DDL encoding"
+                );
+                schema = policy::schema_sql(
+                    ddl,
+                    mode.split(',')
+                        .any(|m| m.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES")),
+                )?;
+                schema.as_ref()
+            } else {
+                sql
+            };
+            self.execute(sql, readonly, job, collect, &[], check)?;
+            if interactive
+                && !sqlite
+                && !safe_read
+                && policy::use_statement(sql)
+                && let Backend::My(server) = &mut self.backend
+            {
+                server.diagnostics_ready = false;
+                match server.session_info(false) {
+                    Ok((db, _, _)) if !db.is_empty() => {
+                        job.store.lock().unwrap().database = Some(db)
+                    }
+                    _ => {
+                        server.session_lost = true;
+                        bail!("Cannot verify selected database");
+                    }
+                }
+            }
+            Ok(())
         })();
         if let Backend::My(server) = &mut self.backend {
-            server.session_lost |= result.as_ref().is_err_and(connection_error);
+            server.session_lost |=
+                server.ping_failed || result.as_ref().is_err_and(connection_error);
+            if result.is_err() && !safe_read {
+                server.recovery = Recovery::Pinned;
+            }
             server.diagnostics_ready &= interactive && !server.session_lost;
             if server.session_lost {
                 job.store.lock().unwrap().session_lost = true;
@@ -1066,24 +1307,45 @@ impl Link {
     pub fn check_database(&mut self, expected: &str) -> Result<bool> {
         if let Backend::My(server) = &mut self.backend {
             ensure!(!server.session_lost, "Session lost. Open a new query tab.");
-            // 必须读到 EOF。只取首行会在驱动丢弃余包时吞掉断线错误。
-            let mut result = server
-                .conn
-                .query_iter("SELECT DATABASE(), @@SESSION.autocommit")?;
-            let row = result
-                .next()
-                .transpose()?
-                .context("Missing session information")?;
-            let (actual, autocommit): (Option<String>, u8) = mysql::from_row_opt(row)
-                .map_err(|_| anyhow::anyhow!("Invalid session information"))?;
-            ensure!(
-                result.next().transpose()?.is_none(),
-                "Invalid session information"
-            );
-            ensure!(
-                actual.unwrap_or_default() == expected,
-                "Database changed. Verify the current database and open a new tab."
-            );
+            if server.ping_failed {
+                return Err(mysql::Error::server_disconnected().into());
+            }
+            let first = matches!(server.recovery, Recovery::FirstCheck);
+            let mut probe = server.session_info(first);
+            if first && probe.as_ref().is_err_and(|e| matches!(e.downcast_ref::<mysql::Error>(),
+                Some(mysql::Error::MySqlError(e)) if matches!(e.code, 1142 | 1193 | 1227 | 1235 | 1305 | 1370))) {
+                server.recovery = Recovery::Pinned;
+                probe = server.session_info(false);
+            }
+            // 只将预检阶段的 MySQL 空闲超时解释为断线，用户 SQL 返回相同编号时不重试。
+            let (actual, autocommit, account) = match probe {
+                Err(error)
+                    if self.usage == LinkUse::Session
+                        && matches!(error.downcast_ref::<mysql::Error>(),
+                    Some(mysql::Error::MySqlError(e)) if e.code == 4031 && e.state == "HY000") =>
+                {
+                    return Err(mysql::Error::server_disconnected().into());
+                }
+                Err(error) if !connection_error(&error) => {
+                    server.recovery = Recovery::Pinned;
+                    return Err(error);
+                }
+                other => other?,
+            };
+            if actual != expected {
+                server.recovery = Recovery::Pinned;
+                bail!("Database changed. Verify the current database and open a new tab.");
+            }
+            if autocommit != 1 || !server.autocommit_idle() {
+                server.recovery = Recovery::Pinned;
+            } else if first {
+                server.recovery = match account {
+                    Some(name) if !name.is_empty() && server.identity.verified().is_some() => {
+                        Recovery::Reads(name)
+                    }
+                    _ => Recovery::Pinned,
+                };
+            }
             return Ok(autocommit == 0);
         }
         Ok(false)
@@ -1180,7 +1442,11 @@ impl Link {
     }
 
     /// 备用登录与实际请求独立认证，仅允许受限读取。准备失败时直接释放连接及隧道。
-    pub(crate) fn open_mcp_spare(p: &Profile, pass: String, opening: &McpOpening) -> Result<Self> {
+    pub(crate) fn open_mcp_spare(
+        p: &Profile,
+        pass: String,
+        opening: &PendingLogin,
+    ) -> Result<Self> {
         ensure!(p.readonly && !p.is_sqlite(), "Invalid MCP profile");
         Self::connect_mysql(p, pass, LinkUse::Mcp, Some(opening))
     }
@@ -1189,7 +1455,7 @@ impl Link {
         p: &Profile,
         pass: String,
         usage: LinkUse,
-        opening: Option<&McpOpening>,
+        opening: Option<&PendingLogin>,
     ) -> Result<Self> {
         p.check()?;
         // Keep a failing driver initialization local to this connection, including
@@ -1202,7 +1468,7 @@ impl Link {
         p: &Profile,
         pass: String,
         usage: LinkUse,
-        opening: Option<&McpOpening>,
+        opening: Option<&PendingLogin>,
     ) -> Result<Self> {
         let (host, port, tunnel) = if p.ssh.is_empty() {
             (p.host.clone(), p.port, None)
@@ -1245,11 +1511,7 @@ impl Link {
         let opts: Opts = b.into();
         let login = if let Some(opening) = opening {
             opening.check()?;
-            OptsBuilder::from_opts(opts.clone())
-                .tcp_connect_timeout(Some(CONTROL_TIMEOUT))
-                .read_timeout(Some(CONTROL_TIMEOUT))
-                .write_timeout(Some(CONTROL_TIMEOUT))
-                .into()
+            Job::control_options(&opts)
         } else {
             opts.clone()
         };
@@ -1263,17 +1525,29 @@ impl Link {
             profile_read_only: p.readonly,
             forced_read_only: false,
             pending_transaction: false,
+            recovery: if usage == LinkUse::Session && p.is_live() {
+                Recovery::FirstCheck
+            } else {
+                Recovery::Pinned
+            },
+            ping_failed: false,
             diagnostics_ready: false,
         });
         if let Some(opening) = opening {
-            let socket = server.socket().context("Missing MCP socket")?;
+            let socket = server.socket().context("Missing login socket")?;
             let socket = opening.socket.get_or_init(|| socket);
             opening.check()?;
-            server.identity = server.setup_mcp(socket)?;
-        } else {
+            if usage == LinkUse::Mcp {
+                server.identity = server.setup_mcp(socket)?;
+            }
+        }
+        if usage != LinkUse::Mcp || opening.is_none() {
             server.conn.query_drop("SET NAMES utf8mb4")?;
             if usage != LinkUse::OneShot {
                 server.identity = identity(&mut server.conn)?;
+                if server.identity.verified().is_none() {
+                    server.recovery = Recovery::Pinned;
+                }
             }
         }
         Ok(Self {
@@ -1284,30 +1558,24 @@ impl Link {
 
     /// Desktop completion uses the handshake, not a second connection. MariaDB
     /// compatibility handshakes can hide the actual release behind 5.5.5.
-    pub(crate) fn editor_version(&mut self) -> String {
-        let Backend::My(server) = &mut self.backend else {
-            return rusqlite::version().into();
-        };
-        // Some proxies send a non-numeric handshake. mysql::Conn unwraps
-        // the parsed version, so an optional hint must not fail a valid login.
-        let Ok((major, minor, patch)) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                server.conn.server_version()
-            }))
-        else {
-            return String::new();
-        };
-        if ((major, minor, patch) == (5, 5, 5) || major >= 10)
-            && let Ok(Some(version)) = server.conn.query_first::<String, _>("SELECT VERSION()")
-            && let Some((prefix, _)) = version.split_once("-MariaDB")
-            && prefix.len() <= 40
-            && prefix
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || b".-".contains(&byte))
-        {
-            return format!("{}-MariaDB", prefix.trim_start_matches("5.5.5-"));
+    fn handshake(&self) -> Option<policy::Handshake> {
+        match &self.backend {
+            Backend::My(server) => server.conn.handshake_version(),
+            Backend::Sample(_) => None,
         }
-        format!("{major}.{minor}.{patch}")
+    }
+
+    pub(crate) fn editor_version(&self) -> String {
+        if matches!(self.backend, Backend::Sample(_)) {
+            return rusqlite::version().into();
+        }
+        match self.handshake() {
+            Some(((major, minor, patch), maria)) => {
+                let suffix = if maria { "-MariaDB" } else { "" };
+                format!("{major}.{minor}.{patch}{suffix}")
+            }
+            None => String::new(),
+        }
     }
 
     /// 仅比对驱动已持有的凭据，不将密码复制到复用键或审计记录。
@@ -1357,7 +1625,7 @@ impl Link {
     }
 
     /// 空闲连接不应有待读数据。已收到 EOF、错误或意外数据时，在发出 SQL 前淘汰。
-    pub(crate) fn mcp_socket_idle(&self) -> bool {
+    pub(crate) fn socket_idle(&self) -> bool {
         use std::os::fd::AsRawFd;
         let Backend::My(server) = &self.backend else {
             return false;
@@ -1392,6 +1660,7 @@ impl Link {
         params: &[serde_json::Value],
     ) -> Result<()> {
         let sql = read.for_engine(matches!(self.backend, Backend::Sample(_)))?;
+        read.check_server(self.handshake())?;
         ensure!(
             matches!(
                 self.usage,
@@ -1399,7 +1668,7 @@ impl Link {
             ),
             "Invalid read connection"
         );
-        self.execute(sql, true, job, false, params)
+        self.execute(sql, true, job, false, params, ReadCheck::Checked)
     }
 
     /// The caller owns the session exclusively. Never replay a failed statement.
@@ -1410,27 +1679,33 @@ impl Link {
         job: &Job,
         collect: bool,
         params: &[serde_json::Value],
+        check: ReadCheck<'_>,
     ) -> Result<()> {
+        let safe_read = !matches!(check, ReadCheck::Interactive);
         ensure!(
             params.is_empty() || (self.usage == LinkUse::Mcp && readonly && !collect),
             "Invalid parameter scope"
         );
         policy::check_sql_size(sql)?;
-        let sqlite = matches!(self.backend, Backend::Sample(_));
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
         let mut batch = Batch::new(job);
-        // Profiling and the transaction fallback share one optional policy check.
-        // On a writable link its result must never prevent or rewrite execution.
-        let safe_read = LazyCell::new(|| readonly || policy::desktop_read(sql, sqlite).is_ok());
-        let collect = collect && profiler::select(sql) && *safe_read;
+        let collect = collect && profiler::select(sql) && safe_read;
         match &mut self.backend {
             Backend::My(server) => {
-                ensure!(!server.session_lost, "Session lost. Open a new query tab.");
-                server.prepare_mode(readonly)?;
+                ensure!(
+                    !server.session_lost && !server.ping_failed,
+                    "Session lost. Open a new query tab."
+                );
+                if !safe_read {
+                    server.recovery = Recovery::Pinned;
+                }
+                if !matches!(check, ReadCheck::Recovered(_)) {
+                    server.prepare_mode(readonly)?;
+                }
                 // Keep a conservative fallback until the entire response arrives.
                 if !readonly && !server.pending_transaction {
                     let manual_commit = job.store.lock().unwrap().manual_commit;
-                    server.pending_transaction = manual_commit || !*safe_read;
+                    server.pending_transaction = manual_commit || !safe_read;
                 }
                 let _active = job.activate(server);
                 {
@@ -1444,6 +1719,14 @@ impl Link {
                             anyhow::anyhow!("Session lost before execution. Open a new query tab.")
                         })?;
                     ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                    if let ReadCheck::Recovered(credential) = check {
+                        // 模式设置和前置采样均可能阻塞，发出用户语句之前再核实绑定。
+                        if !credential().is_ok_and(|p| server.opts.get_pass() == Some(&p)) {
+                            server.session_lost = true;
+                            bail!("Connection changed");
+                        }
+                        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                    }
                     if self.usage == LinkUse::Mcp {
                         ensure!(!job.credentials_expired(), "MCP credentials unavailable");
                         let _ = job.mcp_started.set(Instant::now());
@@ -1471,6 +1754,15 @@ impl Link {
                         );
                     } else {
                         server.diagnostics_ready = true;
+                    }
+                    // 解析和名称解析拒绝发生在执行前，只保留原本已验证的读会话。
+                    // 其他错误、缺失终态或既有写入风险均不能据错误码恢复。
+                    let rejected_read = safe_read && server.reads_only() && read.as_ref().is_err_and(|e| {
+                        matches!(e.downcast_ref::<mysql::Error>(), Some(mysql::Error::MySqlError(err))
+                            if matches!((err.code, err.state.as_str()), (1064, "42000") | (1054, "42S22") | (1146, "42S02")))
+                    }) && !job.store.lock().unwrap().has_results();
+                    if !rejected_read && (read.is_err() || !server.autocommit_idle()) {
+                        server.recovery = Recovery::Pinned;
                     }
                     read?;
                     // A subsequent EXPLAIN or SHOW has its own status flags. Capture
@@ -1611,7 +1903,7 @@ mod binary_tests {
         assert_eq!(ctl.get_write_timeout(), Some(&timeout));
         assert_eq!(main.get_read_timeout(), Some(&Duration::from_secs(120)));
         let job = Job::new("test".into(), "slow".into(), 1)?;
-        *job.active.lock().unwrap() = Some((main, 1, None));
+        *job.active.lock().unwrap() = Some(Active::Query(main, 1, None));
         let first = job.stop_desktop().unwrap_err().to_string();
         assert!(first.contains("服务器标识不完整"));
         *job.active.lock().unwrap() = None;
@@ -1625,7 +1917,11 @@ mod binary_tests {
     #[test]
     fn only_expired_credentials_disable_remote_cancellation() -> Result<()> {
         let job = Job::new("probe".into(), String::new(), 1)?;
-        *job.active.lock().unwrap() = Some((Opts::default(), 8, Some(("fixture".into(), 3306, 3))));
+        *job.active.lock().unwrap() = Some(Active::Query(
+            Opts::default(),
+            8,
+            Some(("fixture".into(), 3306, 3)),
+        ));
         let mut sent = 0;
         job.cancel.store(true, Ordering::Release);
         job.stop_with(|_, _, _| {
@@ -1645,7 +1941,11 @@ mod binary_tests {
     #[test]
     fn cancelled_job_can_finish_after_control_driver_failure() -> Result<()> {
         let job = Job::new("probe".into(), "tab".into(), 1)?;
-        *job.active.lock().unwrap() = Some((Opts::default(), 8, Some(("fixture".into(), 3306, 3))));
+        *job.active.lock().unwrap() = Some(Active::Query(
+            Opts::default(),
+            8,
+            Some(("fixture".into(), 3306, 3)),
+        ));
         let active = ActiveQuery(&job);
         let failure = job.stop_with(|_, _, _| panic!("control connection failed"));
         assert_eq!(failure.unwrap_err().to_string(), "服务器未确认取消");
@@ -1673,7 +1973,14 @@ mod binary_tests {
                 usage: LinkUse::Session,
             };
             let sql = format!("BEGIN; INSERT INTO t VALUES (1); COMMIT;{tail}");
-            job.finish_desktop_query(link.execute(&sql, false, &job, false, &[]));
+            job.finish_desktop_query(link.execute(
+                &sql,
+                false,
+                &job,
+                false,
+                &[],
+                ReadCheck::Interactive,
+            ));
             let page = job.store.lock().unwrap().read_page(2, 0, true)?;
             assert_eq!(page["sets"], 3);
             if tail.contains("DELETE") {
@@ -1710,6 +2017,7 @@ mod binary_tests {
             &job,
             false,
             &[],
+            ReadCheck::Interactive,
         )?;
         job.done(None);
         let mut store = job.store.lock().unwrap();
@@ -1949,7 +2257,7 @@ mod tunnel_tests {
         client
             .args(["-c", r#"echo ready > "$1" && exec /bin/sleep 5"#, "fixture"])
             .arg(&marker);
-        let opening = McpOpening::default();
+        let opening = PendingLogin::default();
         let profile = Profile::default();
         thread::scope(|scope| {
             let tunnel = scope.spawn(|| Tunnel::launch(&profile, client, Some(&opening)));
@@ -1960,7 +2268,7 @@ mod tunnel_tests {
             opening.cancel();
             let result = tunnel.join().unwrap();
             assert!(marker.exists());
-            assert!(matches!(result, Err(e) if e.to_string() == "MCP login cancelled"));
+            assert!(matches!(result, Err(e) if e.to_string() == "Login cancelled"));
         });
         Ok(())
     }

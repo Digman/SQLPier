@@ -50,7 +50,7 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
   private let profile: Object
   private let reader = OptionReader()
   private var catalog: MySQLCatalog?
-  private let sender: StartDelivery.Sender
+  private let sender: StartDelivery.Sender?
   private var creation: SchemaExecution?
   private var loading = true
   private var message = ""
@@ -71,7 +71,7 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
   let dialog: FormDialog
 
   init(
-    _ ws: Workspace, action: DatabaseAction, sender: @escaping StartDelivery.Sender = RPC.catalog
+    _ ws: Workspace, action: DatabaseAction, sender: StartDelivery.Sender? = nil
   ) {
     workspace = ws
     tab = ws.current
@@ -144,7 +144,7 @@ final class DatabaseSheet: NSObject, NSTextFieldDelegate {
         }
         // The desktop metadata policy accepts SHOW VARIABLES. Keep only the
         // two server defaults, never assume the selected schema uses them.
-        self.sender([
+        (self.sender ?? RPC.catalog)([
           "op": "query", "id": self.profile.executionID,
           "revision": self.profile.num("revision"), "sql": "SHOW VARIABLES",
         ]) { [weak self] response in

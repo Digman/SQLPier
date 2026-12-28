@@ -109,6 +109,7 @@ enum SchemaSync {
           let tail = sqliteColumn(sqlite[i], name: name) else { throw unsupported }
         definition = tail
       } else {
+        // SHOW CREATE 的源会话与预览脚本的执行会话可能使用不同的转义规则。
         guard let raw = definitions[id], !raw.utf8.contains(92),
           let column = MySQLColumn(raw), let attr = column.attributes,
           !attr.extra.uppercased().contains("AUTO_INCREMENT") else { throw unsupported }
@@ -146,7 +147,7 @@ enum SchemaSync {
   private static func sqliteColumn(_ item: String, name: String) -> String? {
     guard let tail = SQLiteDeclaration.columnTail(item, named: name),
       tail.range(of: sqliteDefinition, options: .regularExpression) != nil,
-      MySQLColumn.singleDefinition(tail), !tail.utf8.contains(92) else { return nil }
+      MySQLColumn.singleDefinition(tail, lite: true) else { return nil }
     return tail
   }
 }

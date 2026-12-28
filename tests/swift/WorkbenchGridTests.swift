@@ -62,6 +62,63 @@ final class WorkbenchGridTests: XCTestCase {
     XCTAssertEqual(lite.editFieldsSQL, TableShape.sqliteFields(table: name, raw: true))
   }
 
+  func testCompositeNonNullUniqueKeyRecheckedOnTheWritingConnection() throws {
+    let db = try fixture()
+    defer { sqlite3_close(db) }
+    let shape = TableShape(database: "main", table: "k", lite: true, view: false)
+    _ = try run(db, "CREATE TABLE k(a TEXT NOT NULL, b INTEGER NOT NULL, note TEXT)")
+    _ = try run(db, "CREATE UNIQUE INDEX partial ON k(a) WHERE b>0")
+    _ = try run(db, "CREATE UNIQUE INDEX nullable ON k(note)")
+    _ = try run(db, "CREATE UNIQUE INDEX expression ON k(lower(a))")
+    let columns = try run(db, shape.editFieldsSQL)
+    XCTAssertTrue(RowKey.unique(columns, indexes: try run(db, shape.query(1)), shape: shape).isEmpty)
+    _ = try run(db, "DROP INDEX partial")
+    _ = try run(db, "DROP INDEX expression")
+    _ = try run(db, "CREATE UNIQUE INDEX pair ON k(b,a)")
+    let indexes = try run(db, shape.query(1))
+    let key = RowKey.unique(columns, indexes: indexes, shape: shape)
+    XCTAssertEqual(key, [1, 0])
+    let verification = RowVerification(shape: shape, fields: columns, keys: key)
+    XCTAssertTrue(verification.matches(columns, step: 0))
+    XCTAssertTrue(verification.matches(indexes, step: 1))
+    XCTAssertNil(verification.query(2))
+    _ = try run(db, "INSERT INTO k VALUES('a', 1, 'old'), ('b', 1, 'other')")
+    let rows = try run(db, "SELECT * FROM k WHERE a='a'").map { $0.map(FieldValue.init) }
+    let plan = RowStatements(target: shape.target, names: ["a","b","note"], keys: key, lite: true)
+    let sql = try plan.update([(2,.literal(.text("new")))], records: rows)
+    _ = try run(db, sql)
+    XCTAssertEqual(sqlite3_changes(db), 1)
+    _ = try run(db, "DROP INDEX pair")
+    XCTAssertFalse(verification.matches(try run(db, shape.query(1)), step: 1))
+    _ = try run(db, "UPDATE k SET note='old' WHERE a='a'")
+    _ = try run(db, "INSERT INTO k VALUES('a', 1, 'duplicate')")
+    _ = try run(db, sql)
+    XCTAssertEqual(sqlite3_changes(db), 0)
+  }
+
+  func testMySQLUniqueNeedsCompleteIndexRegardlessOfColumnHint() {
+    let shape = TableShape(database: "d", table: "t", lite: false, view: false)
+    var fields: Cells = [["a","int","NO","UNI",NSNull(),""], ["b","int","NO","MUL",NSNull(),""]]
+    func part(_ name: String, _ ordinal: String) -> [Any] {
+      ["t", "0", "k", ordinal, name, "A", "123", NSNull(), NSNull(), "", "BTREE"]
+    }
+    func key(_ rows: Cells) -> [Int] { RowKey.unique(fields, indexes: rows, shape: shape) }
+    let a = part("a", "2"), b = part("b", "1")
+    XCTAssertEqual(key([a,b]), [1,0])
+    for broken in [[], [a], [b,b], [part("b","3"),a], [part("missing","1"),a]] {
+      XCTAssertTrue(key(broken).isEmpty)
+    }
+    for (index, value) in [(1, "1"), (7, "4"), (10, "FULLTEXT")] {
+      var bad = b
+      bad[index] = value
+      XCTAssertTrue(key([a,bad]).isEmpty)
+    }
+    fields[0][2] = "YES"
+    XCTAssertTrue(key([a,b]).isEmpty)
+    fields[0][3] = "PRI"
+    XCTAssertFalse(RowKey.needsIndexes(fields, lite: false))
+  }
+
   func testAdjacentPagesTieBreakersAndNullsInBothDirections() throws {
     let db = try fixture()
     defer { sqlite3_close(db) }

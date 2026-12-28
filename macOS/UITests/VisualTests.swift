@@ -613,7 +613,10 @@
       }
       column.comment.stringValue = "a\\b"
       column.refresh()
-      precondition(!column.apply.isEnabled && column.comment.stringValue == "a\\b")
+      precondition(column.apply.isEnabled && column.preview.string.contains("COMMENT 'a\\\\b'"))
+      column.comment.stringValue = "a\0b"
+      column.refresh()
+      precondition(!column.apply.isEnabled)
       let alter = ColumnDesigner(
         shape: ix.model.shape, columns: fields.map(\.name), existing: "customer",
         initial: "VARCHAR(64) NOT NULL COMMENT 'old'")
@@ -816,7 +819,7 @@
         q.pageFailure(PierError("transport error"))
         precondition(q.canReadStatus && q.checkStatus.isEnabled && q.completedReport)
         precondition(q.queryReport.sql == "SELECT 42" && q.queryReport.truncated)
-        precondition(q.statusUnknown && !q.missingReceipt)
+        precondition(!q.statusUnknown && !q.missingReceipt)
         precondition(SessionCloseReview(tabs: [q], subset: true, connection: nil) == nil)
       }
       ws.closeCurrent()

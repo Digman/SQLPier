@@ -143,10 +143,12 @@ final class FieldValueTests: XCTestCase {
       keys: [("id", .text("12"))], nullable: false, type: .binary)
     XCTAssertNil(binary.statement(.null))
     XCTAssertTrue(binary.statement(.binary(Data([0, 4])))?.contains("= X'0004'") == true)
-    let invalid = FieldEdit(
+    let staged = FieldEdit(
       target: "t", column: "x", lite: true, original: .text("t"), keys: [], nullable: true,
       type: .json)
-    XCTAssertNil(invalid.statement(.text("{}")))
+    XCTAssertTrue(staged.fits(.text("{}")))
+    XCTAssertNil(staged.statement(.text("{}")))
+    XCTAssertFalse(staged.fits(.binary(Data(count: FieldCodec.fileLimit + 1))))
     let json = FieldEdit(
       target: "t", column: "x", lite: true, original: .text("[]"), keys: [("id", .text("2"))],
       nullable: false, type: .json)

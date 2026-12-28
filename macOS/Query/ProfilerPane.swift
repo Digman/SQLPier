@@ -17,7 +17,7 @@ extension QueryPane {
       serviceMS: valid ? executionMS : 0, totalMS: valid ? totalMS : 0,
       truncated: valid && resultTruncated,
       requested: valid && askedForAnalysis, analysis: valid ? analysis : nil,
-      sessionLost: disconnect != nil, outcomeUnknown: disconnect == .duringQuery)
+      disconnect: disconnect)
   }
   func displayReport() {
     if profilerPane == nil {

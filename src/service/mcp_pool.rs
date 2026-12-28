@@ -1,6 +1,6 @@
 //! 仅借出同桥接、同授权和同库的独占读取连接。用户查询执行后须先重置，失败即关闭。
 use super::*;
-use crate::db::{McpOpening, McpResetTiming};
+use crate::db::{McpResetTiming, PendingLogin};
 use mcp::{ConnectionState, ConnectionTiming};
 use std::{
     net::TcpStream,
@@ -98,7 +98,7 @@ enum Session {
     Used(Link, thread::ThreadId, Arc<TcpStream>),
     Resetting(Receiver<(Link, McpResetTiming)>, Weak<TcpStream>),
     // 只占一个空闲名额。借用者不等待建连，失效时移除此名额即可阻止发布。
-    Opening(Arc<McpOpening>),
+    Opening(Arc<PendingLogin>),
 }
 
 fn interrupt(socket: &Weak<TcpStream>) {
@@ -108,7 +108,7 @@ fn interrupt(socket: &Weak<TcpStream>) {
 }
 
 fn reset(mut link: Link, socket: Arc<TcpStream>) -> Option<(Link, McpResetTiming)> {
-    if !link.mcp_socket_idle() {
+    if !link.socket_idle() {
         return None;
     }
     let timing = link.reset_mcp(&socket).ok()?;
@@ -165,7 +165,7 @@ impl Session {
         };
         timing.pool_wait = start.elapsed();
         let (link, cleanup) = result?;
-        if !link.mcp_matches(pass) || !link.mcp_socket_idle() {
+        if !link.mcp_matches(pass) || !link.socket_idle() {
             return None;
         }
         timing.state = state;
@@ -183,7 +183,7 @@ fn remaining(born: Instant, seen: Instant, now: Instant) -> Duration {
 pub(super) struct Pool {
     idle: Vec<Idle>,
     // 即使预留名额被回收，同时也只允许一个后台建连。
-    opening: Weak<McpOpening>,
+    opening: Weak<PendingLogin>,
     // 借用方移除槽位后，仍须能中断正在等待的重置。只记录弱引用，最多 LIMIT 条。
     resetting: Vec<(String, Weak<TcpStream>)>,
     generation: u64,
@@ -213,7 +213,7 @@ impl Pool {
                 }
             }
             if let Session::Ready(link, _) = &slot.session {
-                if link.mcp_matches(pass) && link.mcp_socket_idle() {
+                if link.mcp_matches(pass) && link.socket_idle() {
                     return Some(self.idle.remove(i));
                 }
                 closing.extend(self.idle.remove(i).session.retire());
@@ -226,13 +226,13 @@ impl Pool {
         Some(self.idle.remove(i))
     }
 
-    fn reservation(&self, token: &Arc<McpOpening>) -> Option<usize> {
+    fn reservation(&self, token: &Arc<PendingLogin>) -> Option<usize> {
         self.idle.iter().position(
             |s| matches!(&s.session, Session::Opening(current) if Arc::ptr_eq(current, token)),
         )
     }
 
-    fn reserve_spare(&mut self, i: usize) -> Option<Arc<McpOpening>> {
+    fn reserve_spare(&mut self, i: usize) -> Option<Arc<PendingLogin>> {
         let slot = &self.idle[i];
         if !matches!(slot.demand, Demand::Expand)
             || self.idle.len() == LIMIT
@@ -243,7 +243,7 @@ impl Pool {
         let key = slot.key.clone();
         let pair = Arc::new(());
         self.idle[i].demand = Demand::Paired(pair.clone());
-        let token = Arc::new(McpOpening::default());
+        let token = Arc::new(PendingLogin::default());
         self.opening = Arc::downgrade(&token);
         let now = Instant::now();
         self.idle.push(Idle {
@@ -364,7 +364,7 @@ impl State {
     }
 
     // 不持锁建连。撤权、换密、清理或抢占均移除唯一预留名额，迟到的连接随即关闭。
-    fn open_spare(&self, token: &Arc<McpOpening>) -> Option<Link> {
+    fn open_spare(&self, token: &Arc<PendingLogin>) -> Option<Link> {
         let (profile, pass) = {
             let store = self.profiles.lock().unwrap();
             let key = {

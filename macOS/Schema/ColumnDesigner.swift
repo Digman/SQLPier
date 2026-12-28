@@ -363,6 +363,7 @@ extension ColumnDesigner {
       throw PierError(L("column.invalid"))
     }
     let spec = type.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !spec.utf8.contains(92) else { throw PierError(L("column.invalid")) }
     let sameType = spec.utf8.elementsEqual(p.type.utf8)
     guard sameType || ColumnDraft.validType(spec.uppercased()) else {
       throw PierError(L("design.invalidType", ["name": name.stringValue]))

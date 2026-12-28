@@ -3,10 +3,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=13.0
 app=${1-dist/SQLPier.app}
-mode=${2:-}
-if [[ $# -gt 2 || $app == -* || $app != *.app || ( $# -eq 2 && -z $mode ) ]]; then
-    printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local | --ui-tests | --updates]]' >&2
+usage() {
+    printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local] [--updates] | target/name.app --ui-tests]' >&2
     exit 2
+}
+[[ $app != -* && $app == *.app ]] || usage
+if (( $# )); then shift; fi
+local_build=0
+updates=0
+testing=0
+for flag in "$@"; do
+    case "$flag" in
+        --local) local_build=1 ;;
+        --updates) updates=1 ;;
+        --ui-tests) testing=1 ;;
+        *) usage ;;
+    esac
+done
+(( $# == local_build + updates + testing && (!testing || $# == 1) )) || usage
+if (( testing )); then
+    [[ $app =~ ^target/[A-Za-z0-9_-]+\.app$ ]] || usage
 fi
 
 # 只有显式的本机构建才读取证书指纹。配置是数据，不能作为 Shell 脚本加载。
@@ -42,25 +58,22 @@ PY
 
 identity=-
 unset SQLPIER_UPDATES
-case "$mode" in
-    '') ;;
-    --updates)
-        : "${SQLPIER_SPARKLE_PUBLIC_KEY:?Set the Sparkle public key for distribution builds}"
-        export SQLPIER_UPDATES=1
-        ;;
-    --ui-tests) [[ $app =~ ^target/[A-Za-z0-9_-]+\.app$ ]] || {
-        printf '%s\n' 'UI test bundles must use target/<name>.app --ui-tests' >&2
+if (( local_build )); then
+    if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
+        printf '%s\n' 'Personal signing is disabled in CI.' >&2
         exit 2
-    } ;;
-    --local)
-        if [[ -n ${CI:-} || -n ${GITHUB_ACTIONS:-} ]]; then
-            printf '%s\n' 'Personal signing is disabled in CI.' >&2
-            exit 2
-        fi
-        identity=$(local_identity)
-        ;;
-    *) printf '%s\n' 'Unknown build mode.' >&2; exit 2 ;;
-esac
+    fi
+    identity=$(local_identity)
+    if (( updates )) && [[ -z ${SQLPIER_SPARKLE_PUBLIC_KEY:-} ]]; then
+        printf '%s\n' 'No update public key. Building a local app with setup instructions only.' >&2
+        updates=0
+        set -- --local
+    fi
+fi
+if (( updates )); then
+    : "${SQLPIER_SPARKLE_PUBLIC_KEY:?Set the Sparkle public key for distribution builds}"
+    export SQLPIER_UPDATES=1
+fi
 if [[ -e "$app" || -L "$app" ]]; then
     printf 'Choose a new output path instead of replacing %s.\n' "$app" >&2
     exit 1
@@ -84,9 +97,10 @@ CARGO_ENCODED_RUSTFLAGS="${encoded%$'\x1f'}" cargo build --release --locked --ta
 # linked SDK to decide how to position title bar accessories on macOS 27.
 sdk=$(xcrun --sdk macosx --show-sdk-version)
 build=(swift build -c release)
-if [[ $mode == --ui-tests ]]; then
+if (( local_build )); then build+=(-Xswiftc -DSQLPIER_LOCAL); fi
+if (( testing )); then
     build+=(-Xswiftc -DSQLPIER_UI_TESTS --scratch-path target/ui-build)
-elif [[ $mode == --updates ]]; then
+elif (( updates )); then
     build+=(--scratch-path target/update-build)
 fi
 "${build[@]}" -Xlinker -platform_version -Xlinker macos \
@@ -105,13 +119,13 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 # Swift's debug map contains absolute paths. Remove it before signing the bundle.
 xcrun strip -S -o "$app/Contents/MacOS/SQLPier" "$bin/SQLPier"
 cp "target/$host/release/sqlpier" "$app/Contents/Helpers/sqlpier"
-if [[ $mode == --updates ]]; then
+if (( updates )); then
     mkdir "$app/Contents/Frameworks"
     ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
     /usr/bin/codesign --verify --deep --strict "$app/Contents/Frameworks/Sparkle.framework"
     otool -L "$app/Contents/MacOS/SQLPier" | grep -F '@rpath/Sparkle.framework/'
 fi
-python3 scripts/resources.py "$app" "${2:-}"
+python3 scripts/resources.py "$app" "$@"
 work=$(mktemp -d "${TMPDIR:-/tmp}/sqlpier-icons.XXXXXXXX")
 trap 'rm -f "$work"/AppIcon.iconset/icon_*.png; rmdir "$work/AppIcon.iconset" "$work"' EXIT
 mkdir "$work/AppIcon.iconset"
@@ -126,7 +140,7 @@ done
 iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 plutil -lint "$app/Contents/Info.plist"
 helper="$app/Contents/Helpers/sqlpier"
-if [[ $mode == --local ]]; then
+if (( local_build )); then
     # 构建期间若证书或配置发生变化，不改签其他身份，也不退回临时签名。
     if [[ $(local_identity) != "$identity" ]]; then
         printf '%s\n' 'Local signing identity changed. Build stopped.' >&2
@@ -138,7 +152,7 @@ else
 fi
 /usr/bin/codesign --force --sign "$identity" --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
-if [[ $mode == --local ]]; then
+if (( local_build )); then
     for code in "$helper" "$app"; do
         identifier=app.sqlpier.desktop
         if [[ $code == "$helper" ]]; then identifier=app.sqlpier.helper; fi
@@ -146,5 +160,5 @@ if [[ $mode == --local ]]; then
             -R="identifier \"$identifier\" and anchor apple generic and certificate leaf = H\"$identity\"" "$code"
     done
 fi
-python3 scripts/check_package.py "$app" "${2:-}"
+python3 scripts/check_package.py "$app" "$@"
 echo "Built $app"

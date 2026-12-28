@@ -94,6 +94,9 @@ pub(super) fn check_read<'s>(
 }
 
 pub(crate) fn read_problem(error: &anyhow::Error) -> Problem {
+    if let Some(issue) = error.downcast_ref::<crate::policy::ReadIssue>() {
+        return Problem::Rejected(*issue);
+    }
     if let Some(e) = error.downcast_ref::<mysql::Error>() {
         use mysql::{DriverError, Error};
         return match e {

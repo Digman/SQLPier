@@ -146,6 +146,29 @@ final class MCPAccessTests: XCTestCase {
     }
   }
 
+  func testReviewSeparatesReductionsRevocationsAndMixedGrants() throws {
+    let ordered: [MCPLevel] = [.off, .schema, .sample, .read, .write]
+    for (index, from) in ordered.enumerated() {
+      var source = row("a", from != .off)
+      source["mcpScope"] = from.rawValue
+      for (target, level) in ordered.enumerated() where index != target {
+        let change = try XCTUnwrap(MCPChange([source], level: level))
+        XCTAssertEqual(change.reducesOnly, target > 0 && target < index)
+        XCTAssertEqual(change.reviewBody.contains(L("access.interrupt")), target > 0 && index > 0)
+        XCTAssertEqual(change.reviewBody.contains(L("access.revokeBody")), level == .off)
+        XCTAssertEqual(change.request.flag("confirmWrite"), level == .write)
+      }
+    }
+    var writing = row("b", true)
+    writing["mcpScope"] = "write"
+    writing["mcpOperations"] = ["processList": true, "killQuery": false, "exportResults": false]
+    let mixed = try XCTUnwrap(MCPChange([writing, row("c"), row("d", true)], level: .read))
+    XCTAssertFalse(mixed.reducesOnly)
+    XCTAssertTrue(mixed.reviewBody.contains(L("access.readHelp")))
+    XCTAssertTrue(mixed.reviewBody.contains(L("access.resetOperations")))
+    XCTAssertEqual(mixed.targets.count, 2)
+  }
+
   func testOneConnectionWriteGrantHasOneExplicitConfirmationAndNoDatabaseList() throws {
     let first = row("a"), second = row("b", true)
     var existing = row("c", true)

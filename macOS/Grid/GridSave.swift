@@ -9,11 +9,12 @@ final class GridSave {
   private let expected: Int
   private let selection: IndexSet
   private var destination: GridEditing.Destination
-  private let sender: StartDelivery.Sender
+  private let sender: StartDelivery.Sender?
   private var delivery: StartDelivery?
   private var job = ""
   private var page = 0
   private var fields: Cells = []
+  private var verificationStep = 0
   private var writing = false
   private var recoveringCheck = false
   private var cancelled = false
@@ -33,7 +34,7 @@ final class GridSave {
     #if SQLPIER_UI_TESTS
       sender = editing.tab.sendSubmission
     #else
-      sender = RPC.send
+      sender = nil
     #endif
   }
 
@@ -74,8 +75,7 @@ final class GridSave {
       return
     }
     do {
-      var frame = try tab.startRequest(statement, origin: writing ? .rowEditor : .reader)
-      frame.removeValue(forKey: "deferCells")
+      let frame = try tab.startRequest(statement, origin: writing ? .rowEditor : .reader, deferCells: false)
       if writing {
         priorRisk = tab.closeRisk
         tab.closeRisk.willSend(confirmed: true)
@@ -98,7 +98,7 @@ final class GridSave {
           pane.lease = lease
           if self.writing {
             if pane.profile.str("id") == "demo" { pane.sampleChanged = true }
-            pane.closeRisk.accepted(job: token, sql: self.sql, confirmed: true)
+            pane.closeRisk.accepted(job: token)
             pane.timeline.begin(
               self.sql, job: token, profile: pane.profile, database: self.source.shape.database,
               date: Date())
@@ -114,7 +114,7 @@ final class GridSave {
     guard !unknown, !job.isEmpty, let editing, editing.operation === self else { return }
     let token = job
     let index = page
-    sender(["op": "page", "job": token, "page": page, "typed": true]) { [weak self] reply in
+    (sender ?? RPC.send)(["op": "page", "job": token, "page": page, "typed": true]) { [weak self] reply in
       guard let self, let editing = self.editing, editing.operation === self,
         self.job == token, self.page == index, !self.unknown
       else { return }
@@ -179,12 +179,19 @@ final class GridSave {
           self.finish(error: L("gridEdit.checkRecovered"))
           return
         }
-        guard !lost, self.source.matchesFields(self.fields) else {
+        let verification = self.source.verification
+        guard !lost, verification.matches(self.fields, step: self.verificationStep) else {
           self.finish(error: L("row.stale"))
           return
         }
-        self.writing = true
-        self.send(self.sql)
+        self.verificationStep += 1
+        self.fields.removeAll()
+        if let next = verification.query(self.verificationStep) {
+          self.send(next)
+        } else {
+          self.writing = true
+          self.send(self.sql)
+        }
         return
       }
       let affected = result.num("affected")

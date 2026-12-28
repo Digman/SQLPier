@@ -52,13 +52,13 @@ final class StartDeliveryTests: XCTestCase {
     }
   }
 
-  func testFailureAfterSendOnlyReadsReceipt() {
+  func testFailureAfterSendOnlyReadsReceipt() throws {
     var sent = [Object]()
     var replies = [(Result<Any, Error>) -> Void]()
     var recovered = false
     var unknown = 0
     let delivery = StartDelivery(
-      request,
+      try RPC.Prepared(request),
       send: {
         sent.append($0)
         replies.append($1)
@@ -106,10 +106,10 @@ final class StartDeliveryTests: XCTestCase {
     XCTAssertEqual(sent.map { $0.str("op") }, ["start", "receipt", "receipt", "receipt"])
   }
 
-  func testDefiniteRefusalDoesNotLookUpOrRetry() {
+  func testDefiniteRefusalDoesNotLookUpOrRetry() throws {
     var count = 0
     let delivery = StartDelivery(
-      request,
+      try RPC.Prepared(request),
       send: { _, reply in
         count += 1
         reply(.failure(PierError("rejected", policy: true, serverReply: true)))
@@ -124,12 +124,12 @@ final class StartDeliveryTests: XCTestCase {
     XCTAssertEqual(count, 1)
   }
 
-  func testMalformedAcknowledgementRecoversFirstLease() {
+  func testMalformedAcknowledgementRecoversFirstLease() throws {
     var first = request
     first["lease"] = ""
     var operations = [String]()
     let delivery = StartDelivery(
-      first,
+      try RPC.Prepared(first),
       send: { message, reply in
         operations.append(message.str("op"))
         if message.str("op") == "start" {

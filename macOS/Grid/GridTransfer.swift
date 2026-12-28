@@ -57,7 +57,7 @@ struct GridTransfer: Codable {
   static func read(_ board: NSPasteboard, width: Int) throws -> Self {
     if let data = board.data(forType: type) {
       guard data.count <= 16 << 20, let block = try? JSONDecoder().decode(Self.self, from: data),
-        !block.names.isEmpty, block.names.count <= width, block.rows.count <= 1000,
+        !block.names.isEmpty, block.names.count <= width, RowBudget.inserts.contains(block.rows.count),
         !block.rows.isEmpty,
         block.rows.allSatisfy({ $0.count == block.names.count })
       else {
@@ -66,11 +66,11 @@ struct GridTransfer: Codable {
       return block
     }
     // 剪贴板没有文件签名。AppKit 的 string(forType:) 会丢失首字段的 U+FEFF。
-    guard let data = board.data(forType: .string), data.count <= 8 << 20,
+    guard let data = board.data(forType: .string), data.count <= RowBudget.bytes,
       let tsv = String(exactBytes: data) else {
       throw PierError(L("ui.paste_at_most_1_000_rows"))
     }
-    let plain = try SQL.csv(tsv, delimiter: 9, rowLimit: 1000, columnLimit: width, stripBOM: false)
+    let plain = try SQL.csv(tsv, delimiter: 9, rowLimit: RowBudget.inserts.upperBound, columnLimit: width, stripBOM: false)
     guard let first = plain.first, plain.allSatisfy({ $0.count == first.count }) else {
       throw PierError(L("ui.paste_at_most_1_000_rows"))
     }
@@ -83,7 +83,7 @@ struct GridTransfer: Codable {
     _ target: String, columns: [String], selected: IndexSet, generated: IndexSet, lite: Bool,
     inlineLimit: Int = .max
   ) throws -> String {
-    guard let width = rows.first?.count, width > 0, rows.count <= 1000,
+    guard let width = rows.first?.count, width > 0, RowBudget.inserts.contains(rows.count),
       rows.allSatisfy({ $0.count == width })
     else { throw PierError(L("ui.paste_at_most_1_000_rows")) }
     let positions: [Int]
@@ -129,7 +129,7 @@ struct GridTransfer: Codable {
         pageBytes += value.pageBytes(lite: lite, inlineLimit: inlineLimit)
         guard pageBytes <= FieldCodec.rowLimit else { throw PierError(L("row.pageLimit")) }
         guard value.byteCount <= FieldCodec.fileLimit,
-          sql.utf8.count + value.literalSize(lite: lite) < (8 << 20) - 1
+          sql.utf8.count + value.literalSize(lite: lite) < RowBudget.bytes - 1
         else { throw PierError(L("field.sqlLimit")) }
         sql += value.literal(lite: lite)
       }

@@ -12,6 +12,7 @@ import tempfile
 import uuid
 
 from integration import BIN, ENV, frame, rpc
+from mcp_access import set_scope
 from mcp_tools import stdio
 from transport import stop_fixture
 
@@ -102,16 +103,15 @@ def check_restarts(home):
             assert "execute_sql" in init["instructions"] and "execute_sql" in contracts(listing)
             assert first(dict(WRITE, id=None))["error"]["code"] == -32600
             assert first(LIST)["result"]["structuredContent"]["connections"] == []
-            rpc("permission", id="demo", enabled=True)
+            set_scope(rpc, "demo", "read")
             job = call(first, "start_query", sql="SELECT 1")["task"]
             assert call(second, "get_query", task=job)["code"] == "unknown_task"
             assert call(second, "cancel_query", task=job)["code"] == "unknown_task"
             assert "code" not in call(first, "get_query", task=job)
-            rpc("permission", id="demo", enabled=False)
+            set_scope(rpc, "demo", "off")
             assert call(first, "get_query", task=job)["code"] == "not_shared"
             assert call(second, "run_query", sql="SELECT 1")["code"] == "not_shared"
-            revision = rpc("list")[0]["accessRevision"]
-            rpc("permission", id="demo", enabled=True, accessRevision=revision)
+            set_scope(rpc, "demo", "read")
             assert call(first, "get_query", task=job)["code"] == "unknown_task"
             job = call(first, "start_query", sql="SELECT 2")["task"]
         assert first(LIST)["error"]["data"]["code"] == "service_unavailable"
@@ -224,7 +224,7 @@ def check_old_grants(home):
     with service(home):
         for name in ["all", "named"]:
             p = rpc("save_locked", profile=dict(name=name, host="test.invalid", user="fixture"))
-            rpc("permission", id=p["id"], enabled=True)
+            set_scope(rpc, p["id"], "read")
     snapshot = home / "connection-state.json"
     stored = json.loads(snapshot.read_text())
     stored["items"][1]["mcpWriteAll"] = True

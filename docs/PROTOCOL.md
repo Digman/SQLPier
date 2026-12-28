@@ -2,13 +2,15 @@
 
 应用版本 0.8.0，随应用与后台二进制成对分发。命令 `sqlpier ping` 返回 version 与 pid。主应用调用同一包的 `Contents/Helpers/sqlpier`。服务默认在 `~/Library/Application Support/SQLPier/Library` 维护私有套接字、连接文件与私有状态，可用绝对路径 SQLPIER_HOME 隔离测试，目录必须归当前用户且仅所有者可访问。
 
-桌面 MySQL 还可在 `confirmed=false` 下执行完整单条 `SHOW PROCESSLIST`、`SHOW FULL PROCESSLIST`、`SHOW STATUS` 或 `SHOW VARIABLES`。可见线程和 SQL 文本由数据库账号权限决定。MCP 的 `run_query` 和 `start_query` 不接收这些命令。读取进程列表可能包含其他会话的 SQL，请留意结果复制与导出的范围。
+桌面 MySQL 还可在 `confirmed=false` 下执行完整单条 `SHOW PROCESSLIST`、`SHOW FULL PROCESSLIST`、`SHOW [GLOBAL|SESSION] STATUS [LIKE <字符串>]`、`SHOW [GLOBAL|SESSION] VARIABLES [LIKE <字符串>]`、`SHOW TABLE STATUS [FROM|IN 库] [LIKE <字符串>]` 或 `SHOW CREATE {DATABASE 或 SCHEMA} [IF NOT EXISTS] 库`。过滤条件只接受单个字面量。可见线程和 SQL 文本由数据库账号权限决定。MCP 的 `run_query` 和 `start_query` 不接收这些命令。读取进程列表可能包含其他会话的 SQL，请留意结果复制与导出的范围。
 
 桌面 MySQL 的对象查看器可以只读执行 `SHOW CREATE PROCEDURE`、`SHOW CREATE FUNCTION`、`SHOW CREATE TRIGGER`、`SHOW CREATE EVENT`。每次只接收一条语句，目标必须是分别以反引号引用的库名和对象名。数据库账号仍需具备查看定义的权限。MCP 的 `run_query` 和 `start_query` 继续禁止这些命令。
 
 桌面 SQLite 只读查询可通过 `pragma_table_xinfo` 和 `pragma_index_xinfo` 表值函数读取生成列及索引组成。常规只读请求仍限制多语句、限定函数和直接 PRAGMA。独立的桌面管理报告见下文。普通 MCP 查询与桌面只读编辑器共用按方言分类的内置函数和环境变量规则。MCP 另行限制进程信息和管理语句。
 
 ## 桌面本地通道
+
+后台在 `ping` 中声明 `desktopProtocol:1`。本版桌面发起 SQL 的线协议名称为 `desktop.1.start`、`desktop.1.query` 和 `desktop.1.schemaRead`，下表用不带前缀的操作名表示。协议 1 要求逻辑分页、带类型的终态和切库回执。后台不能识别操作时，在执行前拒绝，桌面提示更新或重启后台，不退回无版本操作重试。无需为每次执行额外发送 `ping`。命令行和旧客户端仍能使用原有操作名。状态、停止和查询回执等管理操作保持原名。
 
 命令行使用单次连接，桌面客户端还可以复用同一用户的私有套接字。首次连接先发一行 `{"op":"desktopChannel"}`，只在收到 `{"ok":true,"data":{"channel":1}}` 后发送业务请求。每条通道的 `seq` 从 1 开始递增。请求是 `{"seq":1,"request":{"op":"ping"}}`，响应在原有对象顶层回显同一 `seq`。每条通道同时处理一个请求，多个窗口可借用不同通道。乱序、重复编号或不完整响应会使该通道作废。
 
@@ -30,7 +32,7 @@
 
 ### 桌面结构读取
 
-`workspaceOpen` 和 `quickOpen` 成功响应的顶层可选字段 `schemaRead:1` 表示支持下列操作。只有 MySQL / MariaDB 运行连接使用此能力。缺少该字段时桌面仍通过 `query` 发起单次读取，不在请求失败后自动重放。SQLite 和示例不使用此连接池。
+`workspaceOpen` 和 `quickOpen` 成功响应的顶层可选字段 `schemaRead:1` 表示支持下列操作。只有 MySQL / MariaDB 运行连接使用此能力。缺少该字段时桌面仍通过 `desktop.1.query` 发起单次读取，不在请求失败后自动重放。SQLite 和示例不使用此连接池。
 
 - `schemaRead`：仅接受 `op`、工作区或快速连接句柄 `id`、原 `revision`、`database`、`table`、布尔值 `view` 和 `kind`。库表名均为 1–64 个字符，不接受 NUL 或反斜杠。数据库须在原连接的可选范围内。服务构造固定只读语句，不接受客户端 SQL。`fields` 为完整字段，`columns` 为简化字段，`indexes` 为索引，`keys` 和 `references` 分别为简要和详细外键，`triggers` 为触发器，`ddl` 按对象类型取定义，`comment`、`options` 和 `encodings` 分别为表注释、表选项和库级编码及引擎。结果格式与同步 `query` 一致，沿用其行数、大小和宽表限制。忙时拒绝，不在服务线程内排队。
 - `schemaTrim`：分别释放这个服务中桌面和 MCP 的空闲元数据连接，返回 `true`。不取消在途请求；清理前已经借出的连接在读取结束后不再归还。
@@ -39,7 +41,7 @@
 
 ## 桌面逻辑分页
 
-`ping`、`start` 和 `receipt` 的成功结果用 `resultPage:1` 声明支持。桌面按实际受理回执选择协议，不另发探测 SQL。缺少能力时保留原来的 `page` 和投影读法，不显示行数选择器。`page`、`pageBatch`、`take`、`cell` 及 CLI 的页号仍指物理块，不能用逻辑页号读大字段。MCP 的查询结果按行偏移量 `nextOffset` 续读。
+`ping`、`start` 和 `receipt` 的成功结果用 `resultPage:1` 声明支持。桌面按协议 1 直接请求逻辑页。读取失败时不切换分页协议，也不重新执行原语句。`page`、`pageBatch`、`take`、`cell` 及 CLI 的页号仍指物理块，不能用逻辑页号读大字段。MCP 的查询结果按行偏移量 `nextOffset` 续读。
 
 - `resultPage` 必填 `job/set/page/pageSize`。`set` 和 `page` 从零计，`pageSize` 只能为 100、250、500、1000，不与 `take` 合用。继承 `page(typed=true)` 的终态、事务、断线、分析及等待字段。尚未出现结果集时仅允许第 0 集第 0 页；空集允许第 0 页，`displayPages=0`。`waiting` 短回复不包含页数据。
 - `pages` 为该结果集已发布的物理块数，`count` 为已发布行数，`total` 跨结果集。未收到 `done=true` 时都不是最终值。返回请求的 `pageSize`、按行宽估算的 `pageLimit`（1–1000）、`effectiveSize=min(pageLimit,pageSize)` 和 `displayPages=ceil(count/effectiveSize)`。只有极宽结果才降低显示容量，不改变原始顺序和行数。
@@ -64,6 +66,11 @@
 ## 管理 RPC / Trusted local API
 
 `sqlpier rpc` 从 stdin 接收一个 UTF-8 JSON 对象，输出一行 `{"ok":true,"data":...}` 或 `{"ok":false,"error":"..."}`。`rpc` 和 `desktop-rpc` 的标准输入超过 12 MiB 时整条拒绝。命令行在连接或启动服务前检查编码后的请求大小，发给 `pier.sock` 的单帧请求含末尾 LF 不超过 12 MiB。调用方限制响应 64 MiB。连接断开后原请求状态未知，禁止自动重发。管理 RPC 等同桌面用户权限，禁止暴露给模型或不受信客户端。
+
+**不兼容变更**。本机管理 RPC 已移除 `reconnect` 和 `permission`。旧请求返回未知动作，不更改收藏或授权。这两个操作未作为 MCP 工具公开。原有连接库仍可读取，旧写授权不会自动升级。
+
+- 修改收藏用 `update`。需要切换已打开的工作区时，在独占套接字上用 `workspaceOpen` 取得新绑定，调用 `checkReconnect` 校验所选标签。仅在校验通过且绑定和租约未变时逐个 `close`。校验失败保留原会话，不重放 SQL。
+- 单项和批量授权都用 `permissions`。先从 `list` 读取目标版本及 `mcpScope`，将后者作为 `expectedScope`。撤权也要携带快照并设置 `scope=off`。版本冲突时先刷新并重新核对，不能按 ID 强制执行。
 
 `query` 和 `start` 要求 SQL 非空且不超过 8 MiB。命令行在连接或启动服务前检查，服务端在受理请求前检查。缺少 SQL、仅有空白或 SQL 超限时，RPC 返回 `code: "error"`，不创建任务，也不替换该会话上次受理的回执。
 
@@ -93,15 +100,13 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | save_locked | profile, 可选 folder | 离线保存未填密码的 MySQL 或 MariaDB 新配置（包括副本）。仅限不复用密码、没有 password 字段且 remember=false 的新配置，返回 locked=true，初次使用需解锁。旧服务拒绝新操作，客户端不回退到普通保存 |
 | presentation | id, revision, viewRevision, name, mode, 可选 environment | 允许修改名称、加载模式和环境标签。只读字段不可传，变更环境标签（含 Production）保留原读写权限。返回含 locked 的完整新配置，viewRevision 加一，保留执行版本、租约、凭据和 MCP 授权 |
 | checkReconnect | id, target, tabs | 仅校验，不持久化或断开。id 和 target 为同一收藏的原、新工作区句柄，后者须仍是当前版本。tabs 为选中工作区的 id、session、lease；运行、租约变化或存在未结束事务时拒绝。客户端核对回执与工作区后才逐个关闭原租约 |
-| reconnect | id, revision, viewRevision, accessRevision, expectedMCP, profile, password 或 reuse, tabs | 兼容旧客户端的原位更新。存在工作区绑定时拒绝，否则仍需完整校验原会话集合、版本、授权和事务。新桌面不调用 |
 | update | id, revision, viewRevision, expectedMCP, 可选 accessRevision, profile, password 或 reuse | 更新收藏并增加版本，撤销原 MCP 授权。expectedMCP 须匹配，省略按未授权处理。新桌面同时核对 accessRevision。已绑定的工作区不受影响，直接用收藏 ID 运行的旧式会话仍需先关闭。禁止切换引擎或修改示例 |
 | unlock | id, revision, viewRevision, password | 为未保存密码的连接提供临时凭据 |
-| permission | id, revision, viewRevision, accessRevision, enabled | 单连接快捷开关。仅能授予只读权限或撤销授权，不授予写入。 |
 | mcpOperations | id, revision, viewRevision, accessRevision, expected, operations, confirm | 仅限本机管理端，逐连接核对附加权限。`expected` 与 `operations` 都必须包含 `processList`、`killQuery`、`exportResults` 三个布尔值；仅新增任一权限时 `confirm=true`，否则必须为 `false`。成功返回 `id`、递增的 `accessRevision` 和 `mcpOperations`，须回读 `list` 核对。 |
 | remove | id, revision, viewRevision | 移除配置和对应的凭据，不删除数据库。仍有绑定或活动会话时拒绝 |
-| permissions | scope, targets[], 可选 confirmWrite | `ping.sqlPermissions=true`。`scope` 为 `off`、`schema`、`sample`、`read` 或 `write`。每项包含 `id`、`revision`、`viewRevision`、`accessRevision`、`expectedScope`。只传需要改变的连接。仅 `write` 要求 `confirmWrite=true`，只读连接和示例不能授权写入。整批核对并原子保存，返回各项 `id`、`mcp`、`mcpScope`、`accessRevision`；保存后回读 `list`。 |
+| permissions | scope, targets[], 可选 confirmWrite | 单项和批量授权、降权与撤权共用此接口。`ping.sqlPermissions=true`。`scope` 为 `off`、`schema`、`sample`、`read` 或 `write`。每项包含 `id`、`revision`、`viewRevision`、`accessRevision`、`expectedScope`。只传需要改变的连接。仅 `write` 要求 `confirmWrite=true`，只读连接和示例不能授权写入。整批核对并原子保存，返回各项 `id`、`mcp`、`mcpScope`、`accessRevision`；保存后回读 `list`。 |
 | query | id, revision（桌面必带）, sql | 独立会话单条只读，返回第一个结果集，最多 50000 行，缓存上限 4 MiB |
-| start | id, revision, session, database, lease, sql, confirmed, editorRun, transient, deferCells, requestID, profileQuery | 按连接和 session 串行，其他标签可并发。返回 job 和 lease。首次省略 lease，此后必须携带返回值，过期或与预期库不符时拒绝执行。confirmed=true 表示读写连接主动执行或提交表格变更。editorRun=true 标识编辑器和事务命令。两个字段都不能解除只读限制 |
+| start | id, revision, session, database, lease, sql, confirmed, editorRun, transient, deferCells, requestID, profileQuery, ddlEscapes | 按连接和 session 串行，其他标签可并发。返回 job 和 lease。首次省略 lease，此后必须携带返回值，过期或与预期库不符时拒绝执行。confirmed=true 表示读写连接主动执行或提交表格变更。editorRun=true 标识编辑器和事务命令。两个字段都不能解除只读限制 |
 | receipt | id, session, requestID, lease | 只读找回同一标签最后一次已受理请求的 job 和 lease，不能提交 SQL。必须匹配原始请求的 lease（首条为空） |
 | page | job, set, page, take, typed, includeAnalysis, waitMs, observed, skipUnchanged | set、page 从 0 起，返回列名 columns、二维 rows、行数 count、页数 pages、结果数 sets、affected、ms、done、error、truncated |
 | resultPage | job, set, page, pageSize, offset, includeAnalysis, waitMs, observed, skipUnchanged | 从本机缓存按行号分段读取逻辑页，参见桌面逻辑分页 |
@@ -125,6 +130,10 @@ ping 额外报告 databaseFilter、transientRead、presentation、objectCatalog�
 
 MySQL / MariaDB 在同一可写标签连续使用 `confirmed=true,editorRun=true` 时，允许单独执行 `SELECT ROW_COUNT()`、`SELECT FOUND_ROWS()` 或 `SHOW WARNINGS` 读取上一条编辑器语句的诊断。仅匹配完整命令（不区分大小写，允许末尾一个分号），不接受别名、注释或附加语句进入此路径。服务先在原连接执行固定命令，暂存结果（最多 50,000 行、4 MiB），再核对目标库与提交模式。核对完成前不发布任何行，失败时丢弃暂存结果。新会话、同一连接插入后台读取、分析采集覆盖或诊断已消费时返回 `Previous statement diagnostics unavailable`。普通语句仍先核对目标库；只读、临时任务和 MCP 不增加权限。
 
+在 MySQL / MariaDB 可写编辑器或脚本导入中，单独执行 `USE` 成功后，后台在原连接回读实际库名。只有成功的带类型终态才返回 `sessionDatabase`。回读失败会使原租约不可继续执行。多语句或无法独立识别的切库不从文本推断库名，之后的常规执行仍须核对预期库。此状态不改变连接配置或 MCP 权限。
+
+`ddlEscapes=true` 仅供结构设计器生成的 MySQL / MariaDB 字面量使用。要求读写连接、新会话、`confirmed=true`、有效的 `requestID`，不能作为编辑器命令发送。设计器将单引号和反斜杠分别成对编码。后台在执行连接核对客户端和连接字符集均为 `utf8mb4`，并读取会话 SQL 模式。只有启用 `NO_BACKSLASH_ESCAPES` 时才还原字面量中的成对反斜杠。探测不完整、编码不符或字面量不明确时不发送 DDL。手写 SQL、结构同步中的原始定义和普通导入不做这种改写。
+
 ### 桌面管理报告
 
 仅 `start` 的 `transient=true` 独立只读任务可使用以下固定报告入口。服务按数据库引擎和完整 SQL 匹配，不接收附加参数、注释或第二条语句。管理报告不借用标签页连接，不进入编辑器分析。服务器按照当前账号的权限返回数据，结果可能包含账号、进程语句及本地文件路径。
@@ -144,17 +153,17 @@ start 设置 transient=true 时，服务只允许独立只读查询，拒绝 con
 
 `mcpScope=write` 表示允许对该连接执行 SQL 写入。开启时统一确认，关闭「允许写入」回到 `read`，关闭「允许访问」用 `off` 撤销授权。旧单行权限不等于 SQL 写入授权；读取原有私有快照时保留读取范围，不升级写权限。更改基础权限会清除运维权限。
 
-客户端以 `list` 返回的 `mcpScope` 为准，不能按环境标签推断。`ping.batchPermissions=true` 表示可用批量授权，`sharedCount` 和 `lockedSharedCount` 只返回数量。每次修改授权都增加版本，撤权后旧任务和预览失效，再授权也不恢复。单项开启同样检查 `accessRevision`，只有当前为零才可省略。单项撤销可以立即执行。MCP 工具列表没有权限管理接口。
+客户端以 `list` 返回的 `mcpScope` 为准，不能按环境标签推断。`ping.batchPermissions=true` 表示可用批量授权，`sharedCount` 和 `lockedSharedCount` 只返回数量。每次修改授权都增加版本，撤权后旧任务和预览失效，再授权也不恢复。`permissions` 的每个目标都必须显式提供 `id`、`revision`、`viewRevision`、`accessRevision` 和 `expectedScope`。三个版本字段的值即使为 `0` 也不能省略。MCP 工具列表没有权限管理接口。
 
-新连接 revision、viewRevision 都为 0。编辑、预检、解锁、移除和开启授权都检查显示版本，省略显示版本等价于传入零，presentation 始终要求显式传入两项版本。版本冲突时重新读取列表，不能自动覆盖。查询和租约绑定 revision，显示改动不触发重连。管理调用以 list 返回的 revision 为准，陈旧的编辑、删除、解锁、授权和查询启动会失败。撤销授权仍允许立即执行。CLI 查询按当前配置执行。复用凭据要求账号、主机、端口、SSH、TLS 和 CA 完全一致，复制配置必须输入新凭据。更新先写新版本钥匙串项目，原子保存元数据后清理旧项目，清理失败时成功响应附带 credentialCleanupRequired=true。保存结果未知时先核对列表，禁止自动重试。已保存连接的密码不会作为 RPC 返回值。
+新连接 revision、viewRevision 都为 0。编辑、预检、解锁和移除都检查 `viewRevision`，省略时按 `0` 校验。`presentation` 始终要求显式传入 `revision` 和 `viewRevision`。版本冲突时重新读取列表，不能自动覆盖。查询和租约绑定 revision，显示改动不触发重连。管理调用以 list 返回的 revision 为准，陈旧的编辑、删除、解锁、授权和查询启动会失败。即使连接库文件 `connections.json` 异常，仍可通过 `permissions` 设置 `scope=off` 撤权。撤权同样必须提交与服务端当前状态一致的完整目标快照。CLI 查询按当前配置执行。复用凭据要求账号、主机、端口、SSH、TLS 和 CA 完全一致，复制配置必须输入新凭据。更新先写新版本钥匙串项目，原子保存元数据后清理旧项目，清理失败时成功响应附带 credentialCleanupRequired=true。保存结果未知时先核对列表，禁止自动重试。已保存连接的密码不会作为 RPC 返回值。
 
 profile 字段为 name、host、port、user、database、databases、environment、mode、tls、ca、ssh、sqlite、readonly、remember。新建时未提供 readonly 默认可读写，生产环境例外。编辑和按 ID 测试均以已保存的连接为基础，只覆盖传入字段，不允许改变引擎。编辑 MySQL 连接需传入字符串 password 或显式 reuse=true。新建时未提供 tls 默认关闭，显式 true 时严格验证，不回退明文。新连接默认为 Auto，桌面可选 Auto 和 Manual。新建或导入 Production 时省略 readonly 默认只读，显式 false 允许桌面读写。MCP 独立授权，默认只读。写入可授权整个连接或指定数据库。可选 SSH 为已配置别名或 user@host，使用系统 SSH Agent。SQLite 选择已有文件。demo 是每个会话独立的内存样例。不要在日志、脚本、命令参数和仓库中写入密码。
 
-每个结果集采用位置列，行内 JSON null 代表 SQL NULL。数字和时间以文本返回以保留精度。普通页、合并读取、命令行与 MCP 沿用原有输出，MySQL 字节能直接表示为无 NUL 的 UTF-8 时保留原文。SQLite BLOB、无效 UTF-8 和含 NUL 的值使用 `base64:` 前缀。桌面单页读取 `typed=true` 时统一编码所有数据库标注的二进制值，并增加 `binaryCells`，每项是从零计数的 [页内行号, 列号]，标记实际以 Base64 编码的字节。未标记的同前缀文本保留原文。包含 NUL 或非 UTF-8 的文本也按字节保留。SQLite 非空类型页另返回 `sqliteTypes`，每行一段等列宽 ASCII，`n/i/r/t/b` 分别为 NULL、INTEGER、REAL、TEXT、BLOB。存储类型与传输编码互相独立，含 NUL 的 TEXT 仍按 TEXT 生成谓词。使用 take 合并多个块时不返回类型标记。旧后台缺少可靠类型时禁止自动生成改删草稿。旧后台没有该字段时，不据前缀猜测实际类型或生成二进制写入。每批至多 250 行，批次也会按大小和耗时提前结束。异步任务 512 MiB 或 200 万行上限，超出容量以错误或 truncated 显式呈现。结果在完成或最后一次读取后空闲 30 分钟可回收，会话在最后一次执行完成后闲置 60 分钟可断开。定时扫描约每 61 秒一次。查询过程中不回收，旧租约在断开后不能自动创建新会话。同步请求（含连接测试和临时只读查询）执行期间 stop 会拒绝退出。不要让未提交事务无人值守。
+每个结果集采用位置列，行内 JSON null 代表 SQL NULL。数字和时间以文本返回以保留精度。普通页、合并读取、命令行与 MCP 沿用原有输出，MySQL 字节能直接表示为无 NUL 的 UTF-8 时保留原文。SQLite BLOB、无效 UTF-8 和含 NUL 的值使用 `base64:` 前缀。桌面单页读取 `typed=true` 时统一编码所有数据库标注的二进制值，并增加 `binaryCells`，每项是从零计数的 [页内行号, 列号]，标记实际以 Base64 编码的字节。未标记的同前缀文本保留原文。包含 NUL 或非 UTF-8 的文本也按字节保留。SQLite 非空类型页另返回 `sqliteTypes`，每行一段等列宽 ASCII，`n/i/r/t/b` 分别为 NULL、INTEGER、REAL、TEXT、BLOB。存储类型与传输编码互相独立，含 NUL 的 TEXT 仍按 TEXT 生成谓词。使用 take 合并多个块时不返回类型标记。旧后台缺少可靠类型时禁止自动生成改删草稿。旧后台没有该字段时，不据前缀猜测实际类型或生成二进制写入。每批至多 250 行，批次也会按大小和耗时提前结束。异步任务 512 MiB 或 200 万行上限，超出容量以错误或 truncated 显式呈现。结果在完成或最后一次读取后空闲 30 分钟可回收，与标签会话分开计时。`workspaceOpen` 和 `quickOpen` 绑定的查询页不会因一小时空闲被回收。`close` 释放对应标签，持有套接字 EOF 释放该绑定的全部会话。无工作区绑定的直接 RPC 会话仍在执行结束后空闲 60 分钟可回收。查询过程中不回收，已关闭或失效的租约不能创建新会话。同步请求（含连接测试和临时只读查询）执行期间 stop 会拒绝退出。不要让未提交事务无人值守。
 
 仅成功结束且会话未丢失的 `page(typed=true)` 或 `resultPage` 才可返回 `transactionActive`。SQLite 读取标签连接自身的事务状态。MySQL/MariaDB 在完整消费用户命令的所有结果后、性能分析前读取最后一个 OK/EOF 包的 `SERVER_STATUS_IN_TRANS` 和 `SERVER_STATUS_AUTOCOMMIT`，分别返回布尔值 `transactionActive` 和 `autoCommit`。两者彼此独立。显示行数受限时，后台仍完整读取结果。只有收到终包才采纳状态。未完成、失败、断线、旧任务和缺少字段的页面均不能证明事务已经结束。普通页、CLI 和 MCP 保留原有返回格式。
 
-`manualCommit=true` 是旧客户端使用的执行前提示，来自原有的当前库校验。新客户端优先使用同一标签、同一任务的最终状态。与旧后台配合时沿用保守判断。关闭和重连不隐式提交事务，也不重放 SQL。后台只恢复自身为临时读取而改变的事务默认模式。
+`manualCommit=true` 是旧客户端使用的执行前提示，来自原有的当前库校验。桌面只按同一标签、同一任务的布尔终态确认事务状态。字段缺失或类型不符时保留关闭风险，批量导入停止，不猜测是否应提交。关闭和重连不隐式提交事务，也不重放 SQL。后台只恢复自身为临时读取而改变的事务默认模式。
 
 ### 连接导入及密码同步
 
@@ -181,7 +190,7 @@ profile 字段为 name、host、port、user、database、databases、environment
 | catalogCancel | catalog | 停止本订阅的精确查找。最后一个活跃订阅离开时请求停止目录读取，已收到的名称仍可分页搜索 |
 | catalogRelease | catalog | 取消并释放订阅。重复释放无副作用。已结束的目录空闲一小时后可被回收 |
 
-连接测试的 `connectMs` 从开始建连计至完成初始化。`serverVersion` 取 SQLite 运行库或服务器握手版本。握手只提供兼容版本或无法区分厂商时可用同一连接的版本查询补充 MariaDB 标识。SSH 连接的预检隧道随测试结束立即释放。仅自动模式、直连且指定默认数据库的 MySQL 或 MariaDB 在同时请求 `includeVersion=true` 和 `prepareCatalog=true` 时可获得短期预连接票据。票据只在内存传递，不进入连接库。后台最多保留 8 个票据，8 秒到期。仅在连接版本、账户、端点、凭据、传输参数及数据库相符时复用一次，允许预检后立即保存产生的版本递增。目录连接始终只读，不进入查询会话和 MCP。票据失效时按当前已授权配置建立目录连接。
+连接测试的 `connectMs` 从开始建连计至完成初始化。`serverVersion` 取 SQLite 运行库或服务器握手版本。MariaDB 兼容前缀后的实际版本由驱动解析。版本未知时不额外发送版本 SQL。SSH 连接的预检隧道随测试结束立即释放。仅自动模式、直连且指定默认数据库的 MySQL 或 MariaDB 在同时请求 `includeVersion=true` 和 `prepareCatalog=true` 时可获得短期预连接票据。票据只在内存传递，不进入连接库。后台最多保留 8 个票据，8 秒到期。仅在连接版本、账户、端点、凭据、传输参数及数据库相符时复用一次，允许预检后立即保存产生的版本递增。目录连接始终只读，不进入查询会话和 MCP。票据失效时按当前已授权配置建立目录连接。
 
 `catalogPage.timings` 含 `reused`、`identityMs`、`cacheMs`、`firstNameMs`、`firstExactMs`、`namesMs` 和 `completeMs`。时间均从开始本次目录任务计至相应阶段，未到达的阶段为 null。缓存时间只记命中，首个精确命中只计算目录已确认的对象或成功的名称查询。冷启动没有可用快照时先查询名称，等名称发布后才探测能否保存快照。
 
@@ -214,13 +223,21 @@ profile 字段为 name、host、port、user、database、databases、environment
 
 MySQL 会话诊断包含带单次标记的前置状态、原始语句、后置状态。服务器事件或已开启的历史分析必须匹配三个相邻记录。前后标记逐字匹配；中间语句仅接受原文或服务器移除末尾分号和 ASCII 空白后的完整文本。只采用当前连接和已核实的事件号，不匹配、截断、无权限均不猜测。未返回历史不代表采集一定关闭。会话采样同时记录临时表、磁盘临时表、连接、范围检查及排序增量，不额外探测服务器设置。附加 SQL 不改变服务器采集配置，但会增加往返并可能覆盖本会话的末条诊断和计数。原始 SELECT 不重放。资料不完整时 UI 显示可用部分，原始语句的成功或失败由主查询决定。
 
-MySQL / MariaDB 在执行、取数、核对目标库或性能采集期间出现连接或协议错误后，该租约不再执行 SQL。带类型的桌面终态页返回 `sessionLost=true`。普通 SQL 已开始发送但回执不完整时另有 `outcomeUnknown=true`，不能据此推断写入失败或回滚。这是已受理任务的终态，不是 RPC 提交回执丢失。前置检查或采样断流时不发送原 SQL。原结果已收到才发生采集断流时保留原结果和部分报告，`interrupted=true`。后两种情况均不返回 `outcomeUnknown`。客户端不自动重连或重放，提示在新标签核实数据和事务。仅诊断权限不足则继续提供可用资料。
+首次执行、写入和目标状态不明时仍在实际连接核对默认库。只有同一物理连接、目标库一致、自动提交且无事务、无待收数据的连续可信读取可以省去重复预检。认证身份不可读取时，基本库校验仍可正常进行，但该会话不再自动恢复。明确的语法、列或表不存在错误只有在原会话可信、本次为无状态读取且尚未产生结果时才保留原资格，不能清除已有风险。
+
+绑定的 MySQL / MariaDB 标签空闲约 60 秒后用原连接发送 `COM_PING`，查询中跳过，不设置服务端超时。探测用 3 秒套接字读写超时，成功后恢复原设置。失败会关闭该套接字，可能丢失未提交事务。探测不重新登录，可能使上一条语句的诊断失效。仅在保活或执行前目标库预检断线、本次普通读取尚未下发时，后台可在原租约内尝试重建一次物理连接。原会话必须一直只有可判定的普通读取，末次完整状态为自动提交且无事务。重建前后检查绑定与凭据，并比对主机、端口、服务器编号、`CURRENT_USER()` 和默认库；身份不完整、配置变化或任务取消时不发送用户 SQL。物理连接 ID 可能变化。手动提交、临时表、用户变量、写入、依赖上一条命令的诊断及不确定状态不能借此切换会话。
+
+无法安全恢复，或在执行、取数或性能采集期间出现连接或协议错误后，该租约不再执行 SQL。带类型的桌面终态页返回 `sessionLost=true`。普通 SQL 已开始发送但回执不完整时另有 `outcomeUnknown=true`，不能据此推断写入失败或回滚。这是已受理任务的终态，不是 RPC 提交回执丢失。预检无法恢复或前置采样断流时不发送原 SQL。原结果已收到才发生采集断流时保留原结果和部分报告，`interrupted=true`。后两种情况均不返回 `outcomeUnknown`。收到终态断线提示后在新标签核实数据和事务，不自动重放。仅诊断权限不足则继续提供可用资料。
+
+已完成任务的结果过期只表示缓存不可用，不能据此判断连接或事务状态。任务尚未收到终态时丢失回执或结果，仍需要核实执行结果。
 
 ### 启动回执
 
 `ping.startReceipt=true` 表明后台支持 `receipt`。桌面非临时 `start` 可附带每次新生成的 UUID v4 `requestID`。此值与任务、会话及租约一样仅保留在内存，不得写入日志。后台仅在成功受理任务时记录该标签最近一次回执。匹配 id、session、requestID 及原始 lease 才返回相同 job 和 lease，不续期，不触发数据库访问。后续受理、关闭或过期会使前一回执失效。即使结果已释放，仍可凭回执取回关闭会话所需的租约。`receipt` 只证明请求已受理，执行和提交结果仍需查原任务及数据库。它不提供重复执行保护，丢失回包时禁止重新发送 `start`。不存在、暂未受理和旧服务无法分辨时，客户端保留结果未知状态，允许重新查回执或经确认放弃这一页。MCP 不提供此接口。
 
 ## Connection files
+
+**Breaking change for local RPC clients.** The service rejects the retired `reconnect` and `permission` operations. Use `update` to edit a saved profile. To move selected tabs, obtain a new `workspaceOpen` binding on a dedicated socket, validate the leases with `checkReconnect`, then `close` only those leases if still current. Use `permissions` for one or more connections, including revocation (`scope=off`). Pass each target’s `id`, `revision`, `viewRevision`, `accessRevision` and `expectedScope` from `list` (`mcpScope` supplies the expected scope). Refresh on conflicts. Neither retired operation was an MCP tool.
 
 Since 0.5.0, the connection library has used the same directory, `~/Library/Application Support/SQLPier/Library`. Edit only `connections.json`. Keep `connection-state.json` and `connection-events` private and managed by the service. The editable file represents the complete library. An omitted entry removes its local connection, so use import to append. Invalid edits preserve the last accepted state. Correct the file to resume updates. External changes to connection settings revoke MCP access and detach credentials. Renaming, moving or changing metadata mode or the environment label preserves the binding if access mode stays the same. Open desktop sessions stay on their original targets.
 
@@ -313,6 +330,10 @@ An empty `path` means no visible declared route was found. Grants may hide links
 MCP requests accept up to 8 MiB. SQL input accepts up to 1 MiB of UTF-8. For query tools use a single restricted read. Ordinary comments, MySQL `#` and `-- ` line comments and `/*+ … */` hints, including OceanBase routing hints, are retained in supported queries. When a comment follows a read’s final delimiter, the read-only path replaces trailing statement separators with spaces to avoid a second empty result. Semicolons in literals and comments stay intact. Executable MySQL and MariaDB comments, stacked SQL, variable assignments, unsafe functions and file access are rejected. The desktop editor keeps its own execution permissions. Supply a SELECT or a WITH query to `explain_query`. Read-only editor queries and MCP share the same checks for CTEs, derived tables, supported built-in functions, window clauses and MySQL index hints (`USE`, `FORCE`, `IGNORE` with `INDEX` or `KEY`). The server determines which syntax its version supports.
 
 **Connection identity (MySQL and MariaDB).** With `read` or `write` access, `run_query` and `start_query` accept `SELECT @@hostname, @@port, DATABASE(), CURRENT_USER();`. `CURRENT_USER` with or without parentheses reports the authenticated account. `USER()` describes the login identity, which may differ. `CONNECTION_ID()` identifies this session. A later call may run on another connection or backend; a proxy can mask server fields. `server_info` uses a separate session without a default database.
+
+For MySQL and MariaDB, the read policy checks version-dependent functions against the execution connection's handshake. This covers window functions, JSON and regular expression families, `ANY_VALUE`, `GROUPING` and UUID conversions. Completion suggestions do not grant access. Unknown or incompatible versions fail the restricted read before dispatch. An unrestricted editor on a writable profile still sends the original SQL, without classifying an unverified function as safe for reconnect.
+
+MySQL restricted reads allow `JSON_STORAGE_SIZE(doc)` from [5.7.22](https://dev.mysql.com/doc/relnotes/mysql/5.7/en/news-5-7-22.html) on the 5.7 branch and [8.0.2](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-2.html) on the 8.0 branch. `JSON_STORAGE_FREE(doc)` requires 8.0.2 or later. For `GROUP BY … WITH ROLLUP`, [`GROUPING(expr [, expr] …)`](https://dev.mysql.com/doc/refman/8.0/en/group-by-modifiers.html) requires [8.0.1](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-1.html) in the select list or `HAVING`, and 8.0.12 in `ORDER BY`. MySQL checks that arguments match the grouping expressions. SQLPier does not allow these three functions on MariaDB or SQLite in restricted reads.
 
 Use `@@name` or `@@global.name` for `hostname`, `port`, `server_id`, `version`, `version_comment`, `read_only`, `super_read_only`, `system_time_zone` and `lower_case_table_names`. For `autocommit`, `time_zone`, `sql_mode`, `character_set_client`, `character_set_connection`, `character_set_results`, `character_set_server`, `collation_connection`, `collation_server`, `transaction_isolation`, `tx_isolation`, `transaction_read_only` and `tx_read_only`, `@@session.name` and `@@local.name` are also accepted. The engine determines availability. Server read-only settings are not an authorization check. User variables, assignment, other system variables and unknown function names are rejected. This does not change SQLite syntax, write permissions or the independent export grant.
 

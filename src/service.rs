@@ -56,10 +56,9 @@ impl Shared {
             .link
             .try_lock()
             .map_err(|_| anyhow::anyhow!("请先停止当前查询"))?;
-        ensure!(
-            link.as_ref().is_none_or(Link::can_reconnect),
-            "Finish transaction before reconnecting"
-        );
+        if let Some(link) = link.as_ref() {
+            link.check_reconnect()?;
+        }
         Ok(())
     }
 }
@@ -81,7 +80,9 @@ fn request_id(r: &Value) -> Result<Uuid> {
     Ok(id)
 }
 const RESULT_IDLE: Duration = Duration::from_secs(30 * 60);
-const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
+// 只有未绑定工作区的直接 RPC 会话需要超时兜底；桌面持有者通过套接字 EOF 释放。
+const UNBOUND_IDLE: Duration = Duration::from_secs(60 * 60);
+const KEEP_ALIVE: Duration = Duration::from_secs(60);
 
 fn retain_results(jobs: &mut HashMap<String, Arc<Job>>, now: Instant) {
     jobs.retain(|_, job| {
@@ -152,7 +153,6 @@ pub struct State {
     profiles: Mutex<Profiles>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     reads: Mutex<Vec<Weak<Job>>>,
-    probes: Mutex<Vec<Weak<String>>>,
     sessions: Mutex<HashMap<(String, String), Shared>>,
     audit: Mutex<VecDeque<Value>>,
     pub activity: mcp::Activity,
@@ -198,10 +198,24 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .with_context(|| format!("缺少 {k}"))
 }
 
+// A versioned operation requires explicit support. Older services reject it before
+// dispatch, even on the one-shot transport. Public RPC names remain available.
+fn operation(op: &str) -> &str {
+    match op {
+        "desktop.1.start" => "start",
+        "desktop.1.query" => "query",
+        "desktop.1.schemaRead" => "schemaRead",
+        other => other,
+    }
+}
+
 // Both standalone clients and persistent desktop channels submit these requests.
 // Reject invalid SQL before acquiring credentials, a lease or a new start receipt.
 fn check_query(request: &Value) -> Result<()> {
-    if matches!(request["op"].as_str(), Some("query" | "start")) {
+    if matches!(
+        request["op"].as_str().map(operation),
+        Some("query" | "start")
+    ) {
         crate::policy::check_sql_size(field(request, "sql")?)?;
     }
     Ok(())
@@ -311,7 +325,6 @@ impl State {
             profiles: Mutex::new(profiles),
             jobs: Mutex::default(),
             reads: Mutex::default(),
-            probes: Mutex::default(),
             sessions: Mutex::default(),
             audit: Mutex::default(),
             activity: mcp::Activity::default(),
@@ -457,9 +470,9 @@ impl State {
             "授权请求无效"
         );
         let enabled = scope != McpScope::Off;
+        let targets = r["targets"].as_array().context("授权请求无效")?;
         let mut closing = Vec::new();
         let mut store = self.profiles.lock().unwrap();
-        let targets = r["targets"].as_array().context("授权请求无效")?;
         ensure!(
             !targets.is_empty() && targets.len() <= store.items.len(),
             "授权请求无效"
@@ -518,91 +531,14 @@ impl State {
         }
         Ok(Value::Array(receipt))
     }
-    // The caller holds profiles through persistence and retirement. This is
-    // also the admission lock for start(), even on a previously leased tab.
-    fn review_reconnect(&self, old: &Profile, r: &Value) -> Result<()> {
-        ensure!(
-            r["expectedMCP"].as_bool() == Some(old.mcp.enabled())
-                && r["accessRevision"].as_u64() == Some(old.access_revision)
-                && r["viewRevision"].as_u64() == Some(old.view_revision),
-            "配置已更新，请重新打开连接管理"
-        );
-        let tabs = r["tabs"].as_array().context("Invalid desktop sessions")?;
-        ensure!(tabs.len() <= 64, "Invalid desktop sessions");
-        let mut approved = HashMap::new();
-        for tab in tabs {
-            ensure!(
-                field(tab, "id")? == old.id
-                    && approved
-                        .insert(field(tab, "session")?, field(tab, "lease")?)
-                        .is_none(),
-                "Invalid desktop sessions"
-            );
-        }
-        ensure!(!self.catalogs.busy(Some(&old.id)), "请先停止当前查询");
-        ensure!(
-            !self
-                .reads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .any(|job| job.profile == old.id)
-                && !self
-                    .probes
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .any(|id| *id == old.id),
-            "请先停止当前查询"
-        );
-        let jobs = self.jobs.lock().unwrap();
-        ensure!(
-            !jobs
-                .values()
-                .any(|j| j.profile == old.id && !j.store.lock().unwrap().finished),
-            "请先停止当前查询"
-        );
-        let sessions = self.sessions.lock().unwrap();
-        for ((profile, session), tab) in sessions.iter().filter(|((id, _), _)| id == &old.id) {
-            ensure!(
-                tab.binding.revision == old.revision
-                    && tab.binding.id == *profile
-                    && approved.remove(session.as_str()) == Some(tab.lease.as_str()),
-                "Connection sessions changed"
-            );
-            tab.check_reconnect()?;
-        }
-        ensure!(approved.is_empty(), "Connection sessions changed");
-        Ok(())
-    }
-
-    fn retire_sessions(&self, id: &str) {
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut sessions = self.sessions.lock().unwrap();
-        let removed: Vec<_> = sessions
-            .extract_if(|(profile, _), _| profile == id)
-            .collect();
-        jobs.retain(|_, job| {
-            if job.profile != id {
-                return true;
-            }
-            job.store.lock().unwrap().release_projection(None);
-            false
-        });
-        drop(sessions);
-        drop(jobs);
-        drop(removed);
-    }
 
     fn change(&self, r: &Value, op: &str) -> Result<Value> {
         let mut closing = Vec::new();
         let mut store = self.profiles.lock().unwrap();
         let mut items = store.items.clone();
-        if matches!(op, "save" | "save_locked" | "update" | "reconnect") {
+        if matches!(op, "save" | "save_locked" | "update") {
             let mut p: Profile;
-            let previous = if matches!(op, "update" | "reconnect") {
+            let previous = if op == "update" {
                 let id = field(r, "id")?;
                 ensure!(id != "demo", "内置示例不可编辑");
                 let index = items
@@ -620,20 +556,14 @@ impl State {
                     "配置已更新，请重新打开连接管理"
                 );
                 p = edited_profile(&old, r)?;
-                if op == "reconnect" {
-                    ensure!(!store.bound_to(id), "Connection sessions changed");
-                    self.review_reconnect(&old, r)?;
-                } else {
-                    // Legacy sessions and directory requests still use the saved ID directly.
-                    // A bound workspace has its own admission key and is never retired here.
-                    if let Some(access) = r.get("accessRevision") {
-                        ensure!(
-                            access.as_u64() == Some(old.access_revision),
-                            "配置已更新，请重新打开连接管理"
-                        );
-                    }
-                    self.require_idle(id)?;
+                // 直接使用收藏 ID 的会话需要先关闭。独立工作区持有原绑定，不能在这里断开。
+                if let Some(access) = r.get("accessRevision") {
+                    ensure!(
+                        access.as_u64() == Some(old.access_revision),
+                        "配置已更新，请重新打开连接管理"
+                    );
                 }
+                self.require_idle(id)?;
                 ensure!(
                     !p.sqlite.is_empty() || r["reuse"] == true || r["password"].is_string(),
                     "请明确是否保留密码"
@@ -700,9 +630,6 @@ impl State {
                         .context("写入配置失败，需检查钥匙串")?;
                 }
                 return Err(e);
-            }
-            if op == "reconnect" {
-                self.retire_sessions(&p.id);
             }
             if previous.is_some() {
                 store.invalidate_catalog(self, &p.id);
@@ -783,40 +710,6 @@ impl State {
                 store.file.changed(&self.root);
                 return Ok(json!(true));
             }
-            "permission" => {
-                ensure!(
-                    r.get("scope").is_none() && r.get("mcpScope").is_none(),
-                    "授权请求无效"
-                );
-                ensure!(
-                    r["enabled"] != true
-                        || items[pos].revision == r["revision"].as_u64().unwrap_or_default(),
-                    "配置已更新，请重新打开连接管理"
-                );
-                if r["enabled"] == true {
-                    ensure!(
-                        !items[pos].mcp.enabled() || items[pos].mcp.scope() == McpScope::Read,
-                        "授权列表已变更，请刷新"
-                    );
-                    check_view_revision(&items[pos], r)?;
-                    let access = match r.get("accessRevision") {
-                        None => 0,
-                        Some(v) => v.as_u64().context("授权请求无效")?,
-                    };
-                    ensure!(
-                        access == items[pos].access_revision,
-                        "授权列表已变更，请刷新"
-                    );
-                }
-                set_access(
-                    &mut items[pos],
-                    if r["enabled"].as_bool().context("需要 enabled")? {
-                        McpScope::Read
-                    } else {
-                        McpScope::Off
-                    },
-                )?;
-            }
             "remove" => {
                 check_view_revision(&items[pos], r)?;
                 ensure!(
@@ -830,23 +723,15 @@ impl State {
             }
             _ => bail!("不支持的操作"),
         }
-        if op == "remove" {
-            store.file.save_without(&self.root, &items, id)?;
-        } else {
-            store
-                .file
-                .save_access(&self.root, &items, r["enabled"] == true)?;
-        }
+        store.file.save_without(&self.root, &items, id)?;
         self.forget_mcp(id, &mut closing);
         self.activity.revoke(id);
         let previous = std::mem::replace(&mut store.items, items);
-        if op == "remove" {
-            self.catalogs.forget(&self.root, id);
-            store.volatile.remove(id);
-            if previous[pos].remember {
-                delete_generic_password(SERVICE, &key(&previous[pos]))
-                    .context("已移除连接，但旧钥匙串项目未删除")?
-            }
+        self.catalogs.forget(&self.root, id);
+        store.volatile.remove(id);
+        if previous[pos].remember {
+            delete_generic_password(SERVICE, &key(&previous[pos]))
+                .context("已移除连接，但旧钥匙串项目未删除")?
         }
         Ok(json!(true))
     }
@@ -909,12 +794,56 @@ impl State {
             .lock()
             .unwrap()
             .extract_if(|_, tab| {
-                Arc::strong_count(&tab.link) == 1
-                    && now.saturating_duration_since(tab.seen) >= SESSION_IDLE
+                !tab.binding.is_live()
+                    && Arc::strong_count(&tab.link) == 1
+                    && now.saturating_duration_since(tab.seen) >= UNBOUND_IDLE
             })
             .collect();
         drop(expired);
         self.activity.reap();
+    }
+    /// 只调度仍由工作区持有的空闲连接。网络等待不占服务循环或会话表锁；
+    /// 弱引用避免排队的心跳延长已关闭标签及 SSH 隧道的寿命。
+    fn keep_alive(
+        &self,
+        now: Instant,
+        workers: &mut Vec<thread::JoinHandle<()>>,
+    ) -> Option<Duration> {
+        workers.retain(|worker| !worker.is_finished());
+        let mut due = Vec::new();
+        let mut wait = None;
+        for tab in self.sessions.lock().unwrap().values_mut() {
+            if !tab.binding.is_live()
+                || tab.binding.is_sqlite()
+                || Arc::strong_count(&tab.link) != 1
+            {
+                continue;
+            }
+            if now.saturating_duration_since(tab.seen) >= KEEP_ALIVE {
+                tab.seen = now;
+                due.push(Arc::downgrade(&tab.link));
+            }
+            let left = KEEP_ALIVE.saturating_sub(now.saturating_duration_since(tab.seen));
+            wait = Some(wait.map_or(left, |w: Duration| w.min(left)));
+        }
+        for weak in due {
+            let launch = thread::Builder::new()
+                .name("sqlpier-keepalive".into())
+                .spawn(move || {
+                    if let Some(link) = weak.upgrade()
+                        && let Ok(mut slot) = link.try_lock()
+                        && Arc::strong_count(&link) == 2
+                        && let Some(conn) = slot.as_mut()
+                    {
+                        conn.keep_alive();
+                    }
+                });
+            match launch {
+                Ok(worker) => workers.push(worker),
+                Err(_) => diagnostic(c"keepalive: thread unavailable"),
+            }
+        }
+        wait
     }
     fn finish_session(&self, job: &Job) {
         let key = (job.profile.clone(), job.session.clone());
@@ -1027,7 +956,19 @@ impl State {
         let sqlite = p.is_sqlite();
         let report = transient && crate::policy::desktop_report(sql, sqlite);
         let editor = !transient && r["editorRun"] == true;
-        let sql = if report {
+        let sql = if r.get("ddlEscapes").is_some() {
+            ensure!(
+                r["ddlEscapes"] == true
+                    && !ro
+                    && !editor
+                    && !sqlite
+                    && lease.is_empty()
+                    && receipt.is_some(),
+                "Invalid desktop statement"
+            );
+            crate::policy::check_sql_size(sql)?;
+            DesktopSql::Schema(sql.to_owned())
+        } else if report {
             DesktopSql::Report(sql.to_owned())
         } else if ro {
             DesktopSql::Read(crate::policy::desktop_read(sql, sqlite)?.into_owned())
@@ -1135,7 +1076,19 @@ impl State {
                         *slot = Some(Link::open(&p, pass, usage)?)
                     }
                     let conn = slot.as_mut().unwrap();
-                    conn.execute_desktop(&sql, &p.database, &j, collect, editor)
+                    conn.execute_desktop(&sql, &p, &j, collect, editor, || {
+                        let store = state.profiles.lock().unwrap();
+                        let live = store.live.get(&id).context("Workspace expired")?;
+                        ensure!(
+                            !state.quit.load(Ordering::Acquire)
+                                && live
+                                    .source
+                                    .as_ref()
+                                    .is_none_or(|s| s.current.load(Ordering::Acquire)),
+                            "Connection changed"
+                        );
+                        store.live_password(&id)
+                    })
                 });
                 // Until the worker drops the link it is protected against expiry.
                 // Measure idle time from completion, including failed statements.
@@ -1243,7 +1196,7 @@ impl State {
     }
 
     fn handle(self: &Arc<Self>, r: Value, peer: &UnixStream) -> Result<Value> {
-        let op = field(&r, "op")?;
+        let op = operation(field(&r, "op")?);
         // A synchronous query or connection test holds no desktop job or lease.
         // Refuse shutdown while a request is executing. A worker admitted just
         // before shutdown must not dispatch work after the stop acknowledgement.
@@ -1318,7 +1271,7 @@ impl State {
                     "connectionLibrary":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
                     "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(),
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
-                    "desktopChannel":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
+                    "desktopChannel":1, "desktopProtocol":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
                     "batchPermissions":true,"sqlPermissions":true,
                     "deferredCells":true, "startReceipt":true, "queryProfiler":true, "editorProfiler":true, "sharedCount":shared.count(), "lockedSharedCount":locked
                 }))
@@ -1335,7 +1288,7 @@ impl State {
             "mcpOperations" => self.operation_permissions(r),
             "list" => Ok(self.list()),
             "test" => {
-                let (p, pass, _probe) = {
+                let (p, pass) = {
                     let store = self.profiles.lock().unwrap();
                     let mut p = if r.get("id").is_some() {
                         let id = field(&r, "id")?;
@@ -1350,16 +1303,9 @@ impl State {
                         fresh.check()?;
                         fresh
                     };
-                    let probe = r["id"].as_str().map(|id| {
-                        let mut probes = self.probes.lock().unwrap();
-                        probes.retain(|p| p.strong_count() > 0);
-                        let id = Arc::new(id.to_owned());
-                        probes.push(Arc::downgrade(&id));
-                        id
-                    });
                     p.id.clear();
                     let pass = Self::edit_password(&store, &r, &p)?;
-                    (p, pass, probe)
+                    (p, pass)
                 };
                 let prepare = r["includeVersion"] == true
                     && r["prepareCatalog"] == true
@@ -1371,7 +1317,7 @@ impl State {
                     target.readonly = true;
                 }
                 let started = Instant::now();
-                let mut link = Link::open(&target, pass, LinkUse::OneShot)?;
+                let link = Link::open(&target, pass, LinkUse::OneShot)?;
                 if r["includeVersion"] != true {
                     return Ok(json!(true));
                 }
@@ -1387,8 +1333,9 @@ impl State {
                 }
                 Ok(info)
             }
-            "save" | "save_locked" | "update" | "reconnect" | "presentation" | "remove"
-            | "unlock" | "permission" => self.change(&r, op),
+            "save" | "save_locked" | "update" | "presentation" | "remove" | "unlock" => {
+                self.change(&r, op)
+            }
             "audit" => Ok(json!(*self.audit.lock().unwrap())),
             "activity" => Ok(self.activity.list(None)),
             "mcp" => {
@@ -1692,6 +1639,7 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
         }
     }
     let mut last_reap = Instant::now();
+    let mut heartbeats = Vec::new();
     while !state.quit.load(Ordering::Acquire) {
         state.trim_mcp(false);
         state.trim_metadata(false);
@@ -1701,7 +1649,8 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
         }
         // Poll the socket and the library together, including while clients
         // continuously queue new requests, so edits cannot be starved.
-        watcher.wait(&listener, &state)?;
+        let next_ping = state.keep_alive(Instant::now(), &mut heartbeats);
+        watcher.wait(&listener, &state, next_ping)?;
         if state.quit.load(Ordering::Acquire) {
             break;
         }
@@ -1726,6 +1675,9 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     }
     if desktop_owner.is_some() {
         state.finish_desktop();
+    }
+    for worker in heartbeats {
+        let _ = worker.join();
     }
     fs::remove_file(path)?;
     Ok(())
@@ -1891,35 +1843,7 @@ fn cached_pages(input: impl Read) -> Result<Value> {
         response["ok"] != false || response["error"] != INVALID_BATCH_PAGE,
         INVALID_BATCH_PAGE
     );
-    // Only an explicit unsupported-operation reply selects an older daemon.
-    if response["ok"] != false || response["error"] != "未知动作" {
-        return Ok(response);
-    }
-    let job = batch.job;
-    let mut pages = Vec::new();
-    let mut size = 0;
-    for page in batch.pages {
-        let stream = UnixStream::connect(&path)?;
-        let query = json!({"op":"page","job":job,"set":batch.set,"page":page,"typed":true});
-        let mut response = transport::exchange(
-            &stream,
-            format!("{query}\n").as_bytes(),
-            64 << 20,
-            Duration::from_secs(15),
-        )?;
-        if response["ok"] != true {
-            return Ok(response);
-        }
-        let item = response["data"].take();
-        size += checked_page_size(&item, page)?;
-        pages.push(item);
-        if size >= BATCH_BYTES {
-            break;
-        }
-    }
-    let mut result = json!({"ok":true});
-    result["data"] = Value::Array(pages);
-    Ok(result)
+    Ok(response)
 }
 
 fn cli_input() -> Result<Vec<u8>> {
@@ -2098,15 +2022,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let state = State::new(dir.path().to_path_buf())?;
         let client = Uuid::new_v4();
-        let old = json!({"id":"demo","enabled":true});
-        state.change(&old, "permission")?;
+        let access = |scope, expected, revision| {
+            json!({"op":"permissions","scope":scope,"targets":[{
+                "id":"demo","revision":0,"viewRevision":0,
+                "accessRevision":revision,"expectedScope":expected
+            }]})
+        };
+        let old = access("read", "off", 0);
+        state.permissions(&old)?;
         let snapshot = state.shared_profile("demo")?;
-        state.change(&json!({"id":"demo","enabled":false}), "permission")?;
-        assert!(state.change(&old, "permission").is_err());
-        state.change(
-            &json!({"id":"demo","enabled":true,"accessRevision":2}),
-            "permission",
-        )?;
+        state.permissions(&access("off", "read", 1))?;
+        assert!(state.permissions(&old).is_err());
+        state.permissions(&access("read", "off", 2))?;
         assert!(
             state
                 .admit_mcp(client, &snapshot, "compare_schema")
@@ -2140,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn result_expiry_keeps_running_and_active_readers() -> Result<()> {
+    fn idle_result_expiry_keeps_running_and_active_readers() -> Result<()> {
         let mut jobs = HashMap::new();
         let new = || Job::new("demo".into(), "main".into(), 250);
         let done = new()?;
@@ -2170,7 +2097,125 @@ mod tests {
     }
 
     #[test]
-    fn lease_expiry_starts_after_long_query_and_rejects_reuse() -> Result<()> {
+    fn idle_heartbeat_skips_busy_sessions_and_waits_for_the_next_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::new(dir.path().to_path_buf())?;
+        let binding = Profile {
+            id: "workspace:test".into(),
+            ..Profile::default()
+        };
+        let key = (binding.id.clone(), "tab".into());
+        let busy = Arc::new(Mutex::new(None));
+        let start = Instant::now();
+        state.sessions.lock().unwrap().insert(
+            key.clone(),
+            Shared {
+                binding,
+                link: busy.clone(),
+                seen: start,
+                lease: "held".into(),
+                latest: None,
+            },
+        );
+        let mut workers = Vec::new();
+        assert_eq!(state.keep_alive(start + KEEP_ALIVE, &mut workers), None);
+        assert!(workers.is_empty());
+        drop(busy);
+        let now = start + KEEP_ALIVE;
+        assert_eq!(state.keep_alive(now, &mut workers), Some(KEEP_ALIVE));
+        assert_eq!(workers.len(), 1);
+        workers.pop().unwrap().join().unwrap();
+        assert_eq!(
+            state.keep_alive(now + Duration::from_secs(5), &mut workers),
+            Some(KEEP_ALIVE - Duration::from_secs(5))
+        );
+        assert!(workers.is_empty());
+        state.reap(now + 2 * UNBOUND_IDLE);
+        assert_eq!(state.sessions.lock().unwrap()[&key].lease, "held");
+        Ok(())
+    }
+
+    #[test]
+    fn idle_bound_sessions_outlive_results_and_end_with_their_owner() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::new(dir.path().to_path_buf())?;
+        let file = dir.path().join("live.sqlite");
+        rusqlite::Connection::open(&file)?;
+        let (owner, data) = state.open_quick(&json!({"profile":{"name":"held", "sqlite":file}}))?;
+        let id = &data["profile"]["id"];
+        let mut request =
+            json!({"id":id,"session":"tab","revision":0,"confirmed":true,"sql":"BEGIN IMMEDIATE"});
+        let accepted = state.start(&request)?;
+        let job = state.jobs.lock().unwrap()[accepted["job"].as_str().unwrap()].clone();
+        job.wait_page(Duration::from_secs(3), 0);
+        assert!(job.store.lock().unwrap().finished);
+        drop(job);
+        let now = Instant::now() + 2 * UNBOUND_IDLE;
+        state.reap(now);
+        assert!(state.jobs.lock().unwrap().is_empty());
+        assert_eq!(state.sessions.lock().unwrap().len(), 1);
+        assert_eq!(state.keep_alive(now, &mut Vec::new()), None);
+        let other = rusqlite::Connection::open(file)?;
+        other.busy_timeout(Duration::ZERO)?;
+        assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+        drop(owner);
+        assert!(state.sessions.lock().unwrap().is_empty());
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
+        request["lease"] = accepted["lease"].clone();
+        assert!(state.start(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_expiry_rolls_back_unbound_writes_and_releases_the_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::new(dir.path().to_path_buf())?;
+        let file = dir.path().join("expiry.sqlite");
+        let reader = rusqlite::Connection::open(&file)?;
+        reader.busy_timeout(Duration::ZERO)?;
+        reader.execute_batch("CREATE TABLE numbers(n INTEGER PRIMARY KEY)")?;
+        let saved = state.change(&json!({"profile":{"name":"Expiry","sqlite":file}}), "save")?;
+        let id = saved["id"].as_str().unwrap();
+        let mut request = json!({"id":id, "session":"transaction", "revision":saved["revision"],
+            "confirmed":true, "sql":"BEGIN IMMEDIATE; INSERT INTO numbers VALUES(37)"});
+        let accepted = state.start(&request)?;
+        let job = state.jobs.lock().unwrap()[accepted["job"].as_str().unwrap()].clone();
+        job.wait_page(Duration::from_secs(3), 0);
+        {
+            let status = job.store.lock().unwrap();
+            assert!(
+                status.finished && status.error.is_none(),
+                "{:?}",
+                status.error
+            );
+        }
+        let key = (id.to_owned(), job.session.clone());
+        let deadline = state.sessions.lock().unwrap()[&key].seen + UNBOUND_IDLE;
+        state.reap(deadline - Duration::from_nanos(1));
+        let blocked = reader.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+        assert_eq!(
+            blocked.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        state.reap(deadline);
+        reader.execute_batch("BEGIN IMMEDIATE")?;
+        let count: i64 = reader.query_row("SELECT count(*) FROM numbers", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        reader.execute_batch("ROLLBACK")?;
+        request["lease"] = accepted["lease"].clone();
+        request["sql"] = json!("SELECT 1");
+        assert!(
+            state
+                .start(&request)
+                .unwrap_err()
+                .to_string()
+                .starts_with("Session expired.")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn idle_unbound_lease_expiry_starts_after_long_query_and_rejects_reuse() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let state = State::new(dir.path().to_path_buf())?;
         let job = Job::new("demo".into(), "long".into(), 250)?;
@@ -2187,15 +2232,15 @@ mod tests {
                 latest: None,
             },
         );
-        state.reap(start + SESSION_IDLE);
+        state.reap(start + UNBOUND_IDLE);
         assert!(state.sessions.lock().unwrap().contains_key(&key));
         state.finish_session(&job);
         let finish = state.sessions.lock().unwrap()[&key].seen;
         assert!(finish > start);
         drop(link);
-        state.reap(finish + SESSION_IDLE - Duration::from_nanos(1));
+        state.reap(finish + UNBOUND_IDLE - Duration::from_nanos(1));
         assert!(state.sessions.lock().unwrap().contains_key(&key));
-        state.reap(finish + SESSION_IDLE);
+        state.reap(finish + UNBOUND_IDLE);
         assert!(state.sessions.lock().unwrap().is_empty());
         let expired = json!({"id":"demo","session":"long","sql":"SELECT 1","lease":"first"});
         assert!(

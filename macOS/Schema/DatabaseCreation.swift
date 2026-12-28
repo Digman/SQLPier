@@ -43,7 +43,8 @@ final class SchemaExecution {
   private let change: TableChange?
   private let sample: Bool
   var onSampleLease: ((String) -> Void)?
-  private let send: StartDelivery.Sender
+  private let injected: StartDelivery.Sender?
+  private var send: StartDelivery.Sender { injected ?? RPC.catalog }
   private let report: (Outcome) -> Void
   private var delivery: StartDelivery?
   private var job = "", lease = ""
@@ -60,7 +61,7 @@ final class SchemaExecution {
   init?(
     profile: Object, change: TableChange? = nil,
     example: (session: String, lease: String)? = nil,
-    send: @escaping StartDelivery.Sender = RPC.send,
+    send: StartDelivery.Sender? = nil,
     report: @escaping (Outcome) -> Void
   ) {
     guard !profile.flag("readonly"), !profile.str("id").isEmpty,
@@ -73,7 +74,7 @@ final class SchemaExecution {
     originalLease = example?.lease ?? ""
     id = profile.executionID
     revision = profile.num("revision")
-    self.send = send
+    injected = send
     self.report = report
   }
 
@@ -94,10 +95,13 @@ final class SchemaExecution {
       "lease": rollbackReason == nil ? originalLease : lease,
       "requestID": UUID().uuidString, "confirmed": true, "sql": sql,
     ]
-    if let change { frame["database"] = change.shape.database }
-    _ = try RPC.frame(frame)
+    if let change {
+      frame["database"] = change.shape.database
+      if change.ddlEscapes && rollbackReason == nil { frame["ddlEscapes"] = true }
+    }
+    let packet = try RPC.Prepared(frame)
     phase = .pending
-    delivery = StartDelivery(frame, send: send) { [weak self] result in
+    delivery = StartDelivery(packet, send: injected, duringTermination: true) { [weak self] result in
       guard let self, self.phase == .pending else { return }
       switch result {
       case .refused(let error):

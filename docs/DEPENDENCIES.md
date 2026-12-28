@@ -6,6 +6,7 @@
 
 `vendor/mysql` 来自 crates.io 的 `mysql 28.0.4`，原始归档的 SHA-256 为 `ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487`。保留源码、构建脚本、发布清单及 MIT 和 Apache 2.0 许可证。清单关闭了未随附的 README。本地补丁集中在 `src/conn/mod.rs`。
 
+- `Conn::handshake_version()` 返回握手中已解析的版本和 MariaDB 标记。优先采用 MariaDB 的真实版本，无法识别时不开放依赖版本的只读函数。
 - `Conn::last_status_flags()` 供 SQLPier 核对当前命令最后一个成功响应的事务状态。
 - `Conn::reset_once()` 只按已识别的握手版本选择一种重置命令。支持原生重置时，失败即丢弃连接。旧版服务器使用一次 `COM_CHANGE_USER`。版本无法识别时跳过复用。上游 `Conn::reset()` 的回退行为保持不变。
 
@@ -152,7 +153,7 @@
 
 ## macOS 应用内更新
 
-仅 `--updates` 发行构建使用 [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1)。`Package.swift` 固定上游 SwiftPM 二进制包的版本和 SHA-256，普通构建无需下载。Sparkle 及其内含组件的许可见[第三方声明](../THIRD_PARTY_NOTICES.txt)。
+仅启用 `--updates` 的发行版和本机签名版使用 [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1)。`Package.swift` 固定上游 SwiftPM 二进制包的版本和 SHA-256，普通构建无需下载。Sparkle 及其内含组件的许可见[第三方声明](../THIRD_PARTY_NOTICES.txt)。
 
 升级时与上游标签下的 `Package.swift` 核对下载地址和校验值，检查框架文件和链接，更新 `scripts/sparkle.py` 的框架摘要及许可文本。用[发行构建验证步骤](PACKAGING.md#sparkle-应用内更新)检查真实签名、旧清单兼容性和归档回读。
 

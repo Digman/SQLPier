@@ -18,7 +18,7 @@ extension GridEditing {
   func batchInput(_ field: Int, mode: RowMutation.Mode? = nil) {
     let selected = table.selectedRowIndexes
     guard ready, !pending, let source = GridSource(tab), source.fields.indices.contains(field),
-      !source.keys.isEmpty, !source.keys.contains(field), (2...100).contains(selected.count),
+      !source.keys.isEmpty, !source.keys.contains(field), selected.count > 1, RowBudget.changes.contains(selected.count),
       selected.allSatisfy(rows.indices.contains) else { return }
     let name = cellText(source.fields[field][0])
     let input: RowMutation.Input
@@ -64,7 +64,7 @@ extension GridEditing {
         return
       }
       guard let first = selected.first, !source.keys.isEmpty, width == span.count,
-        (1...100).contains(block.rows.count), selected.count == 1 || selected.count == block.rows.count
+        RowBudget.changes.contains(block.rows.count), selected.count == 1 || selected.count == block.rows.count
       else { throw PierError(L("gridPaste.shape")) }
       let target = selected.count == 1 ? IndexSet(integersIn: first..<(first + block.rows.count)) : selected
       guard target.allSatisfy(rows.indices.contains) else { throw PierError(L("gridPaste.shape")) }
@@ -80,7 +80,7 @@ extension GridEditing {
   func addBlockMenu(_ menu: NSMenu, source: GridSource, field: Int, valid: Bool) {
     guard browsing, !pending else { return }
     let selected = table.selectedRowIndexes
-    if valid, (2...100).contains(selected.count), !source.keys.isEmpty,
+    if valid, selected.count > 1, RowBudget.changes.contains(selected.count), !source.keys.isEmpty,
       source.fields.indices.contains(field), !source.keys.contains(field),
       FieldRule(source.fields[field], primary: false, lite: source.shape.lite)?.generated == false
     {
@@ -95,7 +95,7 @@ extension GridEditing {
       }
     }
     if valid && !source.keys.isEmpty {
-      menu.entry("gridPaste.replace", "square.and.pencil", ready && selected.count <= 100) {
+      menu.entry("gridPaste.replace", "square.and.pencil", ready && RowBudget.changes.contains(selected.count)) {
         [weak self] in self?.pasteBlock(insert: false)
       }
     }

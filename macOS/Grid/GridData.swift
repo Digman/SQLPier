@@ -109,6 +109,7 @@ struct GridSource {
       else { return nil }
       preview = snapshot.request
       fields = snapshot.fields
+      keys = snapshot.uniqueKey.isEmpty ? RowKey.primary(fields) : snapshot.uniqueKey
       shape = snapshot.request.shape
       inlineLimit = .max
     } else {
@@ -118,14 +119,14 @@ struct GridSource {
       shape = TableShape(
         database: tab.dbName, table: tab.tableName, lite: tab.profile.lite, view: false)
       fields = tab.fields
+      keys = tab.pk
       preview = nil
       inlineLimit = tab.inlineLimit
     }
     guard SQL.sameName(ws.database, shape.database), SQL.sameName(tab.dbName, shape.database) else {
       return nil
     }
-    let metadata = fields
-    keys = metadata.indices.filter { cellText(metadata[$0][3]) == "PRI" }
+    guard keys.allSatisfy(fields.indices.contains) else { return nil }
     job = tab.job
     session = tab.session
     lease = tab.lease
@@ -146,13 +147,11 @@ struct GridSource {
       current.generation == generation, current.job == job,
       preview != nil || (current.version == version && current.page == page && current.set == set)
     else { return false }
-    return matchesFields(current.fields)
+    return current.keys == keys && verification.matches(current.fields, step: 0)
   }
 
-  func matchesFields(_ other: Cells) -> Bool {
-    fields.elementsEqual(other) { first, second in
-      first.elementsEqual(second) { FieldValue($0) == FieldValue($1) }
-    }
+  var verification: RowVerification {
+    RowVerification(shape: shape, fields: fields, keys: keys)
   }
 
   func mutation(_ action: RowMutation.Action, row: [Any]?) throws -> RowMutation {

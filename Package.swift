@@ -2,7 +2,7 @@
 import Foundation
 import PackageDescription
 
-// Keep local and test builds offline. Pin the same binary and checksum as Sparkle's SwiftPM manifest.
+// Only update-enabled builds fetch the pinned SwiftPM binary.
 let updates = ProcessInfo.processInfo.environment["SQLPIER_UPDATES"] == "1"
 let sparkle = Target.binaryTarget(
   name: "Sparkle",

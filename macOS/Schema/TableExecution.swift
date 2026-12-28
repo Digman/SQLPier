@@ -83,9 +83,9 @@ struct TableTarget {
     }
     let example = id == "demo" ? (tab.session, tab.lease) : nil
     #if SQLPIER_UI_TESTS
-      let send = ws.schemaSender ?? RPC.catalog
+      let send = ws.schemaSender
     #else
-      let send = RPC.catalog
+      let send: StartDelivery.Sender? = nil
     #endif
     guard
       let operation = SchemaExecution(

@@ -10,6 +10,13 @@ final class TableCountTests: XCTestCase {
       columns: ["id"], rows: Array(repeating: ["1"], count: size), more: more)
   }
 
+  func testCountHintFollowsPrecision() {
+    XCTAssertEqual(TableCount.exact(323020).countHint, L("counts.refreshHelp"))
+    XCTAssertEqual(TableCount.exact(0).countHint, L("counts.refreshHelp"))
+    XCTAssertEqual(TableCount.estimate(323020).countHint, L("counts.exactHelp"))
+    XCTAssertEqual(TableCount.minimum(101).countHint, L("counts.help"))
+  }
+
   func testBoundsWithoutCounting() {
     XCTAssertEqual(TableCount.observed(page(0, 0)), .exact(0))
     XCTAssertEqual(TableCount.observed(page(0, 99)), .exact(99))

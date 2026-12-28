@@ -54,6 +54,8 @@ struct Set {
 }
 /// 只发布完整数据块。普通结果按每块首行定位，不建立逐行索引。
 pub struct Store {
+    /// 仅在单条 USE 成功并回读实际目标后，随桌面终态返回。
+    pub(crate) database: Option<String>,
     cache: cache::Cache,
     mcp_pages: bool,
     typed_pages: bool,
@@ -99,6 +101,7 @@ impl Store {
             transaction_active: None,
             auto_commit: None,
             manual_commit: false,
+            database: None,
             analysis: None,
             session_lost: false,
             outcome_unknown: false,
@@ -251,6 +254,10 @@ impl Store {
             "data":base64::engine::general_purpose::STANDARD.encode(chunk)}))
     }
 
+    pub(crate) fn has_results(&self) -> bool {
+        !self.sets.is_empty()
+    }
+
     pub fn begin(&mut self, names: Vec<String>, affected: u64) -> Result<()> {
         ensure!(self.pending_cells.is_empty(), "Incomplete result batch");
         ensure!(self.sets.len() < 128, "结果集超过 128 个");
@@ -401,6 +408,14 @@ impl Store {
         ensure!(!typed || self.typed_pages, "No cell types for this result");
         self.touched = Instant::now();
         let mut result = json!({"done":self.finished,"error":self.error,"sets":self.sets.len(),"total":self.total,"truncated":self.clipped,"ms":if self.finished{self.elapsed}else{self.started.elapsed().as_millis()}});
+        if typed
+            && self.finished
+            && self.error.is_none()
+            && !self.session_lost
+            && let Some(database) = &self.database
+        {
+            result["sessionDatabase"] = json!(database);
+        }
         if typed && self.finished && self.manual_commit {
             result["manualCommit"] = json!(true);
         }

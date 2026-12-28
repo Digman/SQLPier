@@ -11,6 +11,52 @@ pub(crate) fn check_sql_size(sql: &str) -> Result<()> {
     Ok(())
 }
 
+/// 只接受设计器的标准形式。单引号和反引号用双写转义，反斜杠必须成对。
+/// 保留标识符的原始字节。普通编辑器、导入和 MCP 不走这个转换。
+pub(crate) fn schema_sql(sql: &str, no_escapes: bool) -> Result<Cow<'_, str>> {
+    const INVALID: &str = "Cannot verify DDL encoding";
+    ensure!(
+        (sql.starts_with("CREATE TABLE ") || sql.starts_with("ALTER TABLE "))
+            && sql.ends_with(';')
+            && !sql.contains('\0'),
+        INVALID
+    );
+    let mut output = String::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut chars = sql.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if let Some(mark) = quote {
+            if mark == '\'' && c == '\\' {
+                ensure!(chars.next_if(|&(_, next)| next == '\\').is_some(), INVALID);
+                if no_escapes {
+                    output.push_str(&sql[start..=i]);
+                    start = i + 2;
+                }
+            } else if c == mark && chars.next_if(|&(_, next)| next == mark).is_none() {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '`' => quote = Some(c),
+                ';' => ensure!(i + 1 == sql.len(), INVALID),
+                '"' | '#' | '\\' => anyhow::bail!(INVALID),
+                '/' | '-' => ensure!(
+                    !sql[i..].starts_with("/*") && !sql[i..].starts_with("--"),
+                    INVALID
+                ),
+                _ => (),
+            }
+        }
+    }
+    ensure!(quote.is_none(), INVALID);
+    if start == 0 {
+        return Ok(Cow::Borrowed(sql));
+    }
+    output.push_str(&sql[start..]);
+    Ok(Cow::Owned(output))
+}
+
 /// 只返回固定原因和从 1 开始的字符位置，不向客户端回显 SQL、对象名或参数。
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +74,7 @@ pub(crate) enum Reason {
     SideEffect,
     QualifiedFunction,
     Function,
+    FunctionVersion,
     IndexHint,
     Cte,
     ProcessData,
@@ -77,6 +124,9 @@ impl ReadIssue {
             }
             Reason::QualifiedFunction => {
                 "Only unqualified, approved built-in functions are allowed."
+            }
+            Reason::FunctionVersion => {
+                "This built-in requires a supported MySQL or MariaDB server version. Check the server handshake."
             }
             Reason::Function => {
                 "Use a read-only built-in for this database engine. Stored functions and extensions are not allowed."
@@ -134,12 +184,20 @@ fn mysql_environment(name: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Read,
+    Write,
+    // 仅用于已执行语句的回读判断，不能授权执行 SQL。
+    UsedDatabase,
+}
+
 /// 校验副本把注释替换成等长空格，避免注释两侧的词合并，
 /// 同时保留 OceanBase 路由、优化器提示和跟踪信息。
 fn statement(
     input: &str,
     sqlite: bool,
-    allow_environment: bool,
+    purpose: Purpose,
 ) -> Checked<(Cow<'_, str>, Vec<u8>, bool)> {
     if let Some(i) = input.find('\0') {
         return Err(ReadIssue::at(input, i, Reason::Symbol));
@@ -205,7 +263,7 @@ fn statement(
                 upper[i..end].fill(b' ');
                 last_comment = end;
             }
-            '@' if allow_environment && !sqlite && tail.starts_with("@@") => {
+            '@' if purpose == Purpose::Read && !sqlite && tail.starts_with("@@") => {
                 chars.next(); // 第二个 @
                 while chars.next_if(|&(_, ch)| word(ch) || ch == '.').is_some() {}
                 let end = chars.peek().unwrap().0;
@@ -218,6 +276,9 @@ fn statement(
                 upper[i + 1..end].fill(b' ');
             }
             '@' => return Err(issue(Reason::Variable)),
+            _ if purpose == Purpose::UsedDatabase && (c == '$' || !c.is_ascii()) => {
+                upper[i..i + c.len_utf8()].fill(b'X');
+            }
             _ if c.is_alphanumeric()
                 || c.is_ascii_whitespace()
                 || "_.,()*/+-%><=!?|&".contains(c) => {}
@@ -268,11 +329,131 @@ fn read_tokens(upper: &str, sqlite: bool) -> impl Iterator<Item = Token<'_>> + C
     })
 }
 
+pub(crate) type Handshake = ((u16, u16, u16), bool);
+
+/// 在不提供该内置函数的版本上，同名调用可能解析为存储函数。以实际连接握手为准。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Feature {
+    AnyValue,
+    Grouping,
+    GroupingOrder,
+    Uuid,
+    Window,
+    RegexpLike,
+    Regexp,
+    Json,
+    JsonShared,
+    JsonAppend,
+    JsonMerge,
+    JsonAggregate,
+    JsonPretty,
+    JsonStorageSize,
+    JsonStorageFree,
+    JsonTable,
+    JsonValue,
+    JsonOverlaps,
+}
+
+impl Feature {
+    fn function(name: &str, qualifier: &str, order_by: bool) -> Option<Self> {
+        Some(match name {
+            "ANY_VALUE" => Self::AnyValue,
+            "GROUPING" if order_by => Self::GroupingOrder,
+            "GROUPING" => Self::Grouping,
+            "IS_UUID" | "UUID_TO_BIN" | "BIN_TO_UUID" => Self::Uuid,
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LEAD" | "LAG" | "FIRST_VALUE"
+            | "LAST_VALUE" | "NTH_VALUE" | "PERCENT_RANK" | "CUME_DIST" => Self::Window,
+            "REGEXP_LIKE" => Self::RegexpLike,
+            "REGEXP_INSTR" | "REGEXP_REPLACE" | "REGEXP_SUBSTR" => Self::Regexp,
+            "JSON_EXTRACT" | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_VALID" | "JSON_TYPE"
+            | "JSON_INSERT" | "JSON_REPLACE" | "JSON_SET" | "JSON_REMOVE" | "JSON_QUOTE" => {
+                Self::JsonShared
+            }
+            "JSON_UNQUOTE" | "JSON_LENGTH" | "JSON_KEYS" | "JSON_CONTAINS"
+            | "JSON_ARRAY_INSERT" | "JSON_CONTAINS_PATH" | "JSON_DEPTH" | "JSON_SEARCH"
+            | "JSON_MERGE" => Self::Json,
+            "JSON_ARRAY_APPEND" => Self::JsonAppend,
+            "JSON_MERGE_PATCH" | "JSON_MERGE_PRESERVE" => Self::JsonMerge,
+            "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Self::JsonAggregate,
+            "JSON_PRETTY" => Self::JsonPretty,
+            "JSON_STORAGE_SIZE" => Self::JsonStorageSize,
+            "JSON_STORAGE_FREE" => Self::JsonStorageFree,
+            "JSON_TABLE" if matches!(qualifier, "FROM" | "JOIN" | "STRAIGHT_JOIN" | ",") => {
+                Self::JsonTable
+            }
+            "JSON_VALUE" => Self::JsonValue,
+            "JSON_OVERLAPS" => Self::JsonOverlaps,
+            _ => return None,
+        })
+    }
+
+    fn supported(self, (v, maria): Handshake) -> bool {
+        if maria {
+            return match self {
+                Self::AnyValue
+                | Self::Uuid
+                | Self::RegexpLike
+                | Self::Grouping
+                | Self::GroupingOrder
+                | Self::JsonStorageSize
+                | Self::JsonStorageFree => false,
+                Self::Window => v >= (10, 2, 0),
+                Self::Regexp => v >= (10, 0, 5),
+                Self::Json | Self::JsonShared | Self::JsonAppend | Self::JsonValue => {
+                    v >= (10, 2, 3)
+                }
+                // 这些别名分别回移到了多个维护分支，不能只比较一个最低版本。
+                Self::JsonMerge => v >= (10, 4, 5) || matches!(v, (10, 2, 25..) | (10, 3, 16..)),
+                Self::JsonPretty => {
+                    v >= (10, 11, 2)
+                        || matches!(
+                            v,
+                            (10, 4, 28..)
+                                | (10, 5, 19..)
+                                | (10, 6, 12..)
+                                | (10, 7, 8..)
+                                | (10, 8, 7..)
+                                | (10, 9, 5..)
+                                | (10, 10, 3..)
+                        )
+                }
+                Self::JsonAggregate => v >= (10, 5, 0),
+                Self::JsonTable => v >= (10, 6, 0),
+                Self::JsonOverlaps => v >= (10, 9, 1),
+            };
+        }
+        v.0 < 10
+            && v >= match self {
+                Self::AnyValue => (5, 7, 5),
+                Self::Uuid => (8, 0, 0),
+                Self::GroupingOrder => (8, 0, 12),
+                Self::Window | Self::JsonStorageFree => (8, 0, 2),
+                Self::Regexp | Self::RegexpLike | Self::JsonTable => (8, 0, 4),
+                Self::Json | Self::JsonShared => (5, 7, 8),
+                Self::JsonAppend => (5, 7, 9),
+                Self::JsonMerge
+                | Self::JsonPretty
+                | Self::JsonAggregate
+                | Self::JsonStorageSize
+                    if v.0 == 5 =>
+                {
+                    (5, 7, 22)
+                }
+                Self::JsonStorageSize => (8, 0, 2),
+                Self::JsonPretty | Self::JsonAggregate | Self::Grouping => (8, 0, 1),
+                Self::JsonMerge => (8, 0, 3),
+                Self::JsonValue => (8, 0, 21),
+                Self::JsonOverlaps => (8, 0, 17),
+            }
+    }
+}
+
 /// 只读校验和实际执行绑定到同一份规范化 SQL。跨线程仅转移所有权，不重新解释语句。
 #[derive(Debug, PartialEq)]
 pub(crate) struct ReadSql<'a> {
     sql: Cow<'a, str>,
     sqlite: bool,
+    features: Vec<(Feature, usize)>,
 }
 
 impl ReadSql<'_> {
@@ -281,10 +462,23 @@ impl ReadSql<'_> {
         Ok(&self.sql)
     }
 
+    pub(crate) fn check_server(&self, server: Option<Handshake>) -> Checked<()> {
+        for &(feature, position) in &self.features {
+            if !server.is_some_and(|s| feature.supported(s)) {
+                return Err(ReadIssue {
+                    reason: Reason::FunctionVersion,
+                    position,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn into_owned(self) -> ReadSql<'static> {
         ReadSql {
             sql: Cow::Owned(self.sql.into_owned()),
             sqlite: self.sqlite,
+            features: self.features,
         }
     }
 }
@@ -384,7 +578,7 @@ pub(crate) struct WritePlan<'a> {
 /// 只开放业务表 DML 和表、索引 DDL。库名是默认库，不是授权边界。
 /// 额外确认针对语法上没有外层 WHERE 的修改，不推测谓词实际会命中多少行。
 pub(crate) fn write<'a>(input: &'a str, sqlite: bool, database: &str) -> Option<WritePlan<'a>> {
-    let (sql, upper, _) = statement(input, sqlite, false).ok()?;
+    let (sql, upper, _) = statement(input, sqlite, Purpose::Write).ok()?;
     let tokens = read_tokens(std::str::from_utf8(&upper).ok()?, sqlite);
     let system = |name: &str| {
         ["mysql", "information_schema", "performance_schema", "sys"]
@@ -551,6 +745,28 @@ pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Checked<ReadSql<'_>> {
     checked_read(sql, true, schema, None)
 }
 
+/// 仅识别单条 USE 来触发回读，实际库名始终由执行连接提供。
+pub(crate) fn use_statement(sql: &str) -> bool {
+    if !matches!(
+        sql.trim_start().as_bytes().first(),
+        Some(b'U' | b'u' | b'/' | b'#' | b'-' | b';')
+    ) {
+        return false;
+    }
+    let Ok((_, upper, _)) = statement(sql, false, Purpose::UsedDatabase) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&upper) else {
+        return false;
+    };
+    let mut words = read_tokens(text, false);
+    matches!(words.next(), Some((_, "USE")))
+        && words
+            .next()
+            .is_some_and(|(_, t)| identifier(t) || t == "QUOTED TEXT")
+        && words.next().is_none()
+}
+
 /// Desktop metadata extensions are engine-specific. SQLite can inspect
 /// generated columns and index terms. MySQL can inspect a fully qualified stored object or
 /// the process list, variables and status visible to the connected account.
@@ -562,10 +778,7 @@ pub fn desktop_read(sql: &str, sqlite: bool) -> Checked<ReadSql<'_>> {
 /// 按方言和用途判定可读内置函数。补全还包含锁、等待、会话写入等操作，不能作为授权依据。
 fn builtin(name: &str, sqlite: bool, extended: bool) -> bool {
     match name {
-        // 聚合与窗口
-        "COUNT" | "MIN" | "MAX" | "AVG" | "SUM" | "GROUP_CONCAT" | "ROW_NUMBER" | "RANK"
-        | "DENSE_RANK" | "NTILE" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
-        | "PERCENT_RANK" | "CUME_DIST" => true,
+        "COUNT" | "MIN" | "MAX" | "AVG" | "SUM" | "GROUP_CONCAT" => true,
         // 标量、字符串与数学运算
         "CAST" | "IFNULL" | "NULLIF" | "COALESCE" | "CONCAT" | "CONCAT_WS" | "SUBSTR"
         | "SUBSTRING" | "UPPER" | "LOWER" | "LENGTH" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
@@ -574,10 +787,6 @@ fn builtin(name: &str, sqlite: bool, extended: bool) -> bool {
         "ABS" | "ROUND" | "SIGN" | "MOD" | "FLOOR" | "CEIL" | "CEILING" | "POW" | "POWER"
         | "SQRT" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" | "PI" | "DEGREES" | "RADIANS"
         | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" => true,
-        // JSON_SET 等只返回新文档，不更新表数据。
-        "JSON_EXTRACT" | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_VALID" | "JSON_TYPE"
-        | "JSON_INSERT" | "JSON_REPLACE" | "JSON_SET" | "JSON_REMOVE" | "JSON_QUOTE"
-        | "JSON_PRETTY" => true,
         // SQLite 固定元数据和普通表达式的权限不同。
         "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO" => sqlite && extended,
         "PRAGMA_TABLE_INFO"
@@ -620,26 +829,10 @@ fn builtin(name: &str, sqlite: bool, extended: bool) -> bool {
         | "FIND_IN_SET" | "CONVERT" | "ASCII" | "BIN" | "BIT_COUNT" | "BIT_LENGTH" | "CRC32"
         | "ELT" | "LCASE" | "UCASE" | "MID" | "OCT" | "ORD" | "POSITION" | "REPEAT" | "REVERSE"
         | "SPACE" | "STRCMP" | "TO_BASE64" | "FROM_BASE64" | "INET_ATON" | "INET_NTOA"
-        | "INET6_ATON" | "INET6_NTOA" | "REGEXP_INSTR" | "REGEXP_REPLACE" | "REGEXP_SUBSTR" => true,
+        | "INET6_ATON" | "INET6_NTOA" => true,
         "IS_IPV4" | "IS_IPV6" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED" | "MAKE_SET" | "EXPORT_SET"
         | "WEIGHT_STRING" | "SOUNDEX" | "SYSDATE" | "ROW" | "RAND" | "MD5" | "SHA" | "SHA1"
         | "SHA2" => true,
-        "JSON_UNQUOTE"
-        | "JSON_LENGTH"
-        | "JSON_KEYS"
-        | "JSON_CONTAINS"
-        | "JSON_ARRAYAGG"
-        | "JSON_OBJECTAGG"
-        | "JSON_ARRAY_APPEND"
-        | "JSON_ARRAY_INSERT"
-        | "JSON_CONTAINS_PATH"
-        | "JSON_DEPTH"
-        | "JSON_MERGE_PATCH"
-        | "JSON_MERGE_PRESERVE"
-        | "JSON_SEARCH"
-        | "JSON_VALUE"
-        | "JSON_OVERLAPS"
-        | "JSON_MERGE" => true,
         "POINT" | "ST_X" | "ST_Y" | "ST_ASTEXT" | "ST_ASBINARY" | "ST_ASGEOJSON" | "ST_AREA"
         | "ST_CONTAINS" | "ST_DISTANCE" | "ST_INTERSECTS" | "ST_LENGTH" | "ST_WITHIN" => true,
         _ => false,
@@ -715,25 +908,47 @@ fn checked_read<'s>(
     mcp_database: Option<&str>,
 ) -> Checked<ReadSql<'s>> {
     let desktop_mysql = extended && !sqlite;
-    let (normalized, upper, comments) = statement(sql, sqlite, true)?;
-    let read = ReadSql {
+    let (normalized, upper, comments) = statement(sql, sqlite, Purpose::Read)?;
+    let mut read = ReadSql {
         sql: normalized,
         sqlite,
+        features: Vec::new(),
     };
     let text = std::str::from_utf8(&upper).map_err(|_| ReadIssue::at(sql, 0, Reason::Symbol))?;
     let mut words = read_tokens(text, sqlite).peekable();
     let first_byte = words.peek().map_or(0, |t| t.0);
     let invalid = |reason| ReadIssue::at(sql, first_byte, reason);
-    // 只查看语句前缀。精确 SHOW 形式最多六个词，额外查看一词可发现后缀。
-    let head: Vec<_> = words.clone().take(7).map(|t| t.1).collect();
+    // 最长的固定 SHOW 形式有七个词，再取一词以拒绝额外后缀。
+    let head: Vec<_> = words.clone().take(8).map(|t| t.1).collect();
     let first = head.first().copied().unwrap_or("");
-    if comments && !matches!(first, "SELECT" | "WITH" | "EXPLAIN") {
+    if comments
+        && !matches!(first, "SELECT" | "WITH" | "EXPLAIN")
+        && !(desktop_mysql && matches!(first, "SHOW" | "DESC" | "DESCRIBE"))
+    {
         return Err(invalid(Reason::Metadata));
     }
+    if desktop_mysql && first == "SHOW" {
+        let filtered = head.strip_suffix(&["LIKE", "QUOTED TEXT"]).unwrap_or(&head);
+        match filtered {
+            ["SHOW", "STATUS" | "VARIABLES"]
+            | ["SHOW", "SESSION" | "GLOBAL", "STATUS" | "VARIABLES"]
+            | ["SHOW", "TABLE", "STATUS"] => return Ok(read),
+            ["SHOW", "TABLE", "STATUS", "FROM" | "IN", db] if identifier(db) => return Ok(read),
+            _ => (),
+        }
+    }
     match head.as_slice() {
-        ["SHOW", "PROCESSLIST" | "STATUS" | "VARIABLES"] | ["SHOW", "FULL", "PROCESSLIST"]
-            if desktop_mysql =>
-        {
+        ["SHOW", "CREATE", "DATABASE" | "SCHEMA", db]
+        | [
+            "SHOW",
+            "CREATE",
+            "DATABASE" | "SCHEMA",
+            "IF",
+            "NOT",
+            "EXISTS",
+            db,
+        ] if desktop_mysql && identifier(db) => return Ok(read),
+        ["SHOW", "PROCESSLIST"] | ["SHOW", "FULL", "PROCESSLIST"] if desktop_mysql => {
             return Ok(read);
         }
         [
@@ -782,9 +997,12 @@ fn checked_read<'s>(
     let mut last_byte = first_byte;
     let mut aliases = Vec::new();
     let mut in_keys = false;
+    // GROUPING 在 ORDER BY 中的版本门槛更高，嵌套表达式继承它，子查询独立判断。
+    let mut order_by = false;
     let mut in_from = false;
     let mut before_select = true;
     let mut frames = Vec::new();
+    let mut container = "";
     while let Some((pos, t)) = words.next() {
         let [qualifier, last] = previous;
         let alias_position = in_keys && matches!(last, "BY" | "," | "HAVING" | "AND" | "OR" | "(");
@@ -823,9 +1041,13 @@ fn checked_read<'s>(
             }
             "FROM" | "JOIN" | "STRAIGHT_JOIN" => in_from = true,
             "WHERE" | "GROUP" | "ORDER" if last != "." => in_from = false,
-            "BY" if matches!(last, "GROUP" | "ORDER") => in_keys = true,
+            "BY" if matches!(last, "GROUP" | "ORDER") => {
+                in_keys = true;
+                order_by = last == "ORDER";
+            }
             "HAVING" if last != "." => {
                 in_keys = true;
+                order_by = false;
                 in_from = false;
             }
             "SELECT" | "LIMIT" | "UNION" if last != "." => {
@@ -833,11 +1055,15 @@ fn checked_read<'s>(
                     before_select = false;
                 }
                 in_keys = false;
+                order_by = false;
                 in_from = false;
             }
             ")" => {
-                let (outer_keys, outer_from, cte) = frames.pop().unwrap_or_default();
+                let (outer_keys, outer_order, outer_from, cte, outer) =
+                    frames.pop().unwrap_or_default();
+                container = outer;
                 in_keys = outer_keys;
+                order_by = outer_order;
                 in_from = outer_from;
                 if cte {
                     previous = ["", "CTE END"];
@@ -852,6 +1078,7 @@ fn checked_read<'s>(
                 }
             }
             _ if alias_position && aliases.contains(&t) => {}
+            "FOR" if container == "COLUMNS" && matches!(words.peek(), Some((_, "ORDINALITY"))) => {}
             // 此处只区分关键字和函数调用；是否可用仍由下方的方言检查决定。
             "REPLACE" | "TRUNCATE" if matches!(words.peek(), Some((_, "("))) => {}
             "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER"
@@ -866,7 +1093,15 @@ fn checked_read<'s>(
                 return Err(issue(Reason::SideEffect));
             }
             "(" => {
-                frames.push((in_keys, in_from, previous == ["CTE", "AS"]));
+                frames.push((
+                    in_keys,
+                    order_by,
+                    in_from,
+                    previous == ["CTE", "AS"],
+                    container,
+                ));
+                let parent = container;
+                container = last;
                 // HAVING (alias > 0) 与 ORDER BY (alias) 仍在同一分组或排序表达式内。
                 in_keys = alias_position;
                 in_from = source;
@@ -874,6 +1109,18 @@ fn checked_read<'s>(
                     return Err(ReadIssue::at(sql, last_byte, Reason::QualifiedFunction));
                 }
                 let syntax = match last {
+                    "COLUMNS"
+                        if qualifier == "QUOTED TEXT"
+                            && matches!(parent, "JSON_TABLE" | "COLUMNS") =>
+                    {
+                        true
+                    }
+                    "VARCHAR" | "DECIMAL" | "NUMERIC" | "VARBINARY" | "BINARY" | "TIME"
+                    | "DATETIME"
+                        if parent == "COLUMNS" && identifier(qualifier) =>
+                    {
+                        true
+                    }
                     "FROM" | "JOIN" => matches!(words.peek(), Some((_, "SELECT" | "WITH"))),
                     "IN" | "WHERE" | "AND" | "OR" | "NOT" | "SELECT" | "AS" | "EXISTS" | "ON"
                     | "OVER" | "BY" | "HAVING" | "VALUES" | "DISTINCT" | "USING" | "WHEN"
@@ -886,11 +1133,18 @@ fn checked_read<'s>(
                     }
                     _ => false,
                 };
-                if last.chars().next().is_some_and(word)
-                    && !syntax
-                    && !builtin(last, sqlite, extended)
-                {
-                    return Err(ReadIssue::at(sql, last_byte, Reason::Function));
+                if !syntax && last.chars().next().is_some_and(word) {
+                    match Feature::function(last, qualifier, order_by) {
+                        Some(feature) if !sqlite => {
+                            if !read.features.iter().any(|&(f, _)| f == feature) {
+                                let position = sql[..last_byte].chars().count() + 1;
+                                read.features.push((feature, position));
+                            }
+                        }
+                        Some(Feature::Window | Feature::JsonShared | Feature::JsonPretty) => {}
+                        None if builtin(last, sqlite, extended) => {}
+                        _ => return Err(ReadIssue::at(sql, last_byte, Reason::Function)),
+                    }
                 }
             }
             _ => (),
@@ -904,6 +1158,25 @@ fn checked_read<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_escapes_follow_verified_sql_mode() {
+        let sql = r"ALTER TABLE `sl\\ash` COMMENT='C:\\临时\\''x; DROP y; -- \\';";
+        assert_eq!(schema_sql(sql, false).unwrap(), sql);
+        assert_eq!(
+            schema_sql(sql, true).unwrap(),
+            r"ALTER TABLE `sl\\ash` COMMENT='C:\临时\''x; DROP y; -- \';"
+        );
+        for invalid in [
+            r"ALTER TABLE t COMMENT='foo\';",
+            "ALTER TABLE t COMMENT='bar'; DROP TABLE t;",
+            "CREATE TABLE t (a TEXT) /*! ALTER */;",
+            "CREATE TABLE t (a INT) COMMENT='x;",
+            "UPDATE t SET x=1;",
+        ] {
+            assert!(schema_sql(invalid, true).is_err());
+        }
+    }
+
     #[test]
     fn sql_writes_use_outer_statement_not_the_read_function_list() {
         for sql in [
@@ -1085,7 +1358,11 @@ mod tests {
             assert_eq!(standard(sql), version, "{sql}");
             assert_eq!(
                 desktop_read(sql, sqlite).is_ok(),
-                version || sql == "SHOW FULL PROCESSLIST",
+                version
+                    || matches!(
+                        sql,
+                        "SHOW FULL PROCESSLIST" | "SHOW GLOBAL STATUS" | "SHOW GLOBAL VARIABLES"
+                    ),
                 "{sql}"
             );
             for suffix in [
@@ -1098,14 +1375,25 @@ mod tests {
                 let extended = format!("{sql}{suffix}");
                 assert!(!desktop_report(&extended, sqlite));
                 let plain_version = version && matches!(suffix, " /* note */" | " -- comment");
-                assert_eq!(desktop_read(&extended, sqlite).is_ok(), plain_version);
+                assert_eq!(
+                    desktop_read(&extended, sqlite).is_ok(),
+                    plain_version
+                        || (matches!(suffix, " /* note */" | " -- comment")
+                            && matches!(
+                                sql,
+                                "SHOW FULL PROCESSLIST"
+                                    | "SHOW GLOBAL STATUS"
+                                    | "SHOW GLOBAL VARIABLES"
+                            )),
+                    "{extended}"
+                );
                 assert_eq!(standard(&extended), plain_version);
             }
         }
         for sql in [
             "SHOW GRANTS FOR CURRENT_USER()",
             "SHOW GRANTS FOR 'other'@'localhost'",
-            "SHOW GLOBAL VARIABLES LIKE 'secret%'",
+            "SHOW GLOBAL VARIABLES LIKE other()",
             "PRAGMA database_list = 1",
             "PRAGMA main.compile_options",
             "KILL QUERY 55",
@@ -1134,12 +1422,237 @@ mod tests {
             "SHOW CREATE TRIGGER `d`.`t` INTO OUTFILE 'out'",
             "SHOW CREATE FUNCTION `d`.`f`()",
             "SHOW CREATE PROCEDURE `d`.`p`;CALL p()",
-            "SHOW CREATE PROCEDURE `d`.`p` /* ignored */",
+            "SHOW CREATE PROCEDURE `d`.`p` /*! ignored */",
             "SHOW CREATE USER `d`.`u`",
             "SELECT `d`.`f`()",
         ] {
             assert!(desktop_read(sql, false).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn use_detection_never_grants_execution() {
+        for sql in [
+            "USE sales$2026",
+            "/* route */ USE `a;b`; -- app",
+            "use /* region */ 账单",
+            "USE $foo",
+        ] {
+            assert!(use_statement(sql), "{sql}");
+            assert!(desktop_read(sql, false).is_err());
+            assert!(mcp_read(sql, "demo").is_err());
+        }
+        for sql in [
+            "USEFUL sales",
+            "USE db; DROP TABLE t",
+            "USE",
+            "SELECT 'USE sales'",
+        ] {
+            assert!(!use_statement(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn desktop_show_filters_stay_out_of_mcp() {
+        for sql in [
+            "SHOW VARIABLES LIKE 'sql_mode'",
+            "/* route */ SHOW GLOBAL STATUS LIKE 'Threads%'",
+            "SHOW SESSION VARIABLES",
+            "SHOW TABLE STATUS",
+            "SHOW TABLE STATUS FROM `app` LIKE 't%'",
+            "SHOW CREATE DATABASE IF NOT EXISTS app",
+            "SHOW CREATE SCHEMA `app`",
+            "SHOW PROCESSLIST /* note */",
+            "SHOW FULL PROCESSLIST -- note",
+            "SHOW CREATE PROCEDURE `d`.`p` /* note */",
+            "DESCRIBE /* route */ `app`.`t`",
+        ] {
+            assert!(desktop_read(sql, false).is_ok(), "{sql}");
+            assert!(desktop_read(sql, true).is_err(), "{sql}");
+            assert!(mcp_read(sql, "app").is_err(), "{sql}");
+        }
+        for sql in [
+            "SHOW VARIABLES LIKE f()",
+            "SHOW GLOBAL STATUS LIKE 'a' INTO OUTFILE 'b'",
+            "SHOW TABLE STATUS FROM db LIKE 't' suffix",
+            "SHOW CREATE DATABASE d.extra",
+            "SHOW CREATE DATABASE d; SET @x=2",
+            "SHOW TABLE STATUS /*! WHERE 1 */",
+        ] {
+            assert!(desktop_read(sql, false).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn versioned_builtins_require_the_execution_server() {
+        let vocabulary = include_str!("../macOS/Query/SQLVocabulary.swift");
+        for (name, version, sql) in [
+            ("ANY_VALUE", (5, 7, 5), "SELECT ANY_VALUE(v) FROM t"),
+            (
+                "JSON_STORAGE_SIZE",
+                (5, 7, 22),
+                "SELECT JSON_STORAGE_SIZE(?)",
+            ),
+            (
+                "JSON_STORAGE_FREE",
+                (8, 0, 2),
+                "SELECT JSON_STORAGE_FREE(j) FROM t",
+            ),
+            (
+                "GROUPING",
+                (8, 0, 1),
+                "SELECT a, GROUPING(a,b) FROM t GROUP BY a,b WITH ROLLUP HAVING GROUPING(a) = 1",
+            ),
+            (
+                "GROUPING",
+                (8, 0, 12),
+                "SELECT a FROM t GROUP BY a WITH ROLLUP ORDER BY IF(GROUPING(a),1,0)",
+            ),
+            ("IS_UUID", (8, 0, 0), "SELECT IS_UUID(?)"),
+            ("UUID_TO_BIN", (8, 0, 0), "SELECT UUID_TO_BIN(?)"),
+            ("BIN_TO_UUID", (8, 0, 0), "SELECT BIN_TO_UUID(?)"),
+            ("REGEXP_LIKE", (8, 0, 4), "SELECT REGEXP_LIKE(v, ?) FROM t"),
+            (
+                "JSON_TABLE",
+                (8, 0, 4),
+                "SELECT * FROM JSON_TABLE(?, '$[*]' COLUMNS (n FOR ORDINALITY, v VARCHAR(40) PATH '$')) jt",
+            ),
+        ] {
+            assert!(vocabulary.contains(name));
+            for read in [mcp_read(sql, "app"), desktop_read(sql, false)] {
+                let read = read.unwrap().into_owned();
+                assert!(read.check_server(None).is_err(), "{name}");
+                assert!(read.check_server(Some(((5, 7, 4), false))).is_err());
+                assert!(read.check_server(Some((version, false))).is_ok());
+                assert!(read.check_server(Some(((10, 5, 1), true))).is_err());
+                assert_eq!(
+                    read.check_server(Some(((10, 6, 0), true))).is_ok(),
+                    name == "JSON_TABLE"
+                );
+            }
+            assert!(sqlite_read(sql, false).is_err());
+        }
+        for sql in [
+            "SELECT JSON_TABLE(1)",
+            "SELECT columns(1)",
+            "SELECT d.ANY_VALUE(1)",
+            "SELECT * FROM JSON_TABLE(f(), '$' COLUMNS (v INT PATH '$')) j",
+            "SELECT * FROM JSON_TABLE(?, '$' COLUMNS (v INT PATH '$')) j FOR UPDATE",
+            "SELECT IS_UUID(LOAD_FILE('x'))",
+            "SELECT app.JSON_STORAGE_SIZE(j) FROM t",
+            "SELECT JSON_STORAGE_FREE(custom(j)) FROM t",
+            "SELECT JSON_STORAGE_SIZE(LOAD_FILE('x'))",
+            "SELECT JSON_STORAGE_SIZE(@@datadir)",
+            "SELECT app.GROUPING(a) FROM t GROUP BY a WITH ROLLUP",
+            "SELECT GROUPING(custom(a)) FROM t GROUP BY a WITH ROLLUP",
+            "SELECT GROUPING(a) FROM t GROUP BY a WITH ROLLUP FOR UPDATE",
+        ] {
+            assert!(desktop_read(sql, false).is_err(), "{sql}");
+            assert!(mcp_read(sql, "app").is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn json_storage_and_rollup_observe_branch_and_clause_boundaries() {
+        for (sql, before, first) in [
+            ("SELECT JSON_STORAGE_SIZE('{}')", (5, 7, 21), (5, 7, 22)),
+            ("SELECT JSON_STORAGE_SIZE(j) FROM t", (8, 0, 1), (8, 0, 2)),
+            ("SELECT JSON_STORAGE_FREE(j) FROM t", (8, 0, 1), (8, 0, 2)),
+            (
+                "SELECT a FROM t GROUP BY a WITH ROLLUP HAVING GROUPING(a)",
+                (8, 0, 0),
+                (8, 0, 1),
+            ),
+            (
+                "SELECT GROUPING(a) FROM t GROUP BY a WITH ROLLUP ORDER BY (GROUPING(a))",
+                (8, 0, 11),
+                (8, 0, 12),
+            ),
+        ] {
+            for read in [desktop_read(sql, false), mcp_read(sql, "app")] {
+                let read = read.unwrap();
+                let error = read.check_server(Some((before, false))).unwrap_err();
+                assert_eq!(error.reason, Reason::FunctionVersion);
+                assert!(read.check_server(Some((first, false))).is_ok(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn server_function_boundaries_and_backports() {
+        for (names, mysql, maria) in [
+            ("ROW_NUMBER LEAD", (8, 0, 2), (10, 2, 0)),
+            (
+                "REGEXP_INSTR REGEXP_SUBSTR REGEXP_REPLACE",
+                (8, 0, 4),
+                (10, 0, 5),
+            ),
+            (
+                "JSON_EXTRACT JSON_SET JSON_MERGE JSON_ARRAY_INSERT",
+                (5, 7, 8),
+                (10, 2, 3),
+            ),
+            ("JSON_ARRAY_APPEND", (5, 7, 9), (10, 2, 3)),
+            ("JSON_PRETTY", (5, 7, 22), (10, 4, 28)),
+            (
+                "JSON_MERGE_PATCH JSON_MERGE_PRESERVE",
+                (5, 7, 22),
+                (10, 2, 25),
+            ),
+            ("JSON_ARRAYAGG JSON_OBJECTAGG", (5, 7, 22), (10, 5, 0)),
+            ("JSON_VALUE", (8, 0, 21), (10, 2, 3)),
+            ("JSON_OVERLAPS", (8, 0, 17), (10, 9, 1)),
+        ] {
+            for name in names.split_whitespace() {
+                let sql = format!("SELECT '汉', {name}(?)");
+                for read in [mcp_read(&sql, "app"), desktop_read(&sql, false)] {
+                    let read = read.unwrap().into_owned();
+                    let err = read.check_server(None).unwrap_err();
+                    assert_eq!(err.reason, Reason::FunctionVersion);
+                    assert_eq!(err.position, 13);
+                    for ((major, minor, patch), maria) in [(mysql, false), (maria, true)] {
+                        let prev = if patch > 0 {
+                            (major, minor, patch - 1)
+                        } else {
+                            (major, minor - 1, 99)
+                        };
+                        assert!(read.check_server(Some((prev, maria))).is_err(), "{name}");
+                        assert!(
+                            read.check_server(Some(((major, minor, patch), maria)))
+                                .is_ok(),
+                            "{name}"
+                        );
+                    }
+                }
+            }
+        }
+        for (name, maria, version, valid) in [
+            ("JSON_MERGE_PATCH", true, (10, 3, 15), false),
+            ("JSON_MERGE_PATCH", true, (10, 3, 16), true),
+            ("JSON_MERGE_PATCH", true, (10, 4, 4), false),
+            ("JSON_PRETTY", true, (10, 6, 11), false),
+            ("JSON_PRETTY", true, (10, 6, 12), true),
+            ("JSON_MERGE_PATCH", false, (8, 0, 2), false),
+            ("JSON_MERGE_PATCH", false, (8, 0, 3), true),
+            ("JSON_ARRAYAGG", false, (8, 0, 0), false),
+        ] {
+            let sql = format!("SELECT {name}(?)");
+            let read = mcp_read(&sql, "app").unwrap();
+            assert_eq!(
+                read.check_server(Some((version, maria))).is_ok(),
+                valid,
+                "{name}"
+            );
+        }
+        let mixed = mcp_read("SELECT JSON_LENGTH(?), JSON_VALUE(?, '$')", "app").unwrap();
+        assert!(mixed.check_server(Some(((8, 0, 20), false))).is_err());
+        assert!(mixed.check_server(Some(((8, 0, 21), false))).is_ok());
+        assert!(
+            sqlite_read("SELECT JSON_EXTRACT(?, '$')", false)
+                .unwrap()
+                .check_server(None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1162,9 +1675,9 @@ mod tests {
             "SHOW FULL PROCESSLIST; KILL 42",
             "SHOW PROCESSLIST INTO OUTFILE 'x'",
             "SHOW FULL PROCESSLIST WHERE id=1",
-            "SHOW PROCESSLIST /* ignored */",
+            "SHOW PROCESSLIST /* ignored */ KILL 1",
             "SHOW /*! FULL */ PROCESSLIST",
-            "SHOW FULL PROCESSLIST -- extra",
+            "SHOW FULL PROCESSLIST -- extra\n; KILL 1",
             "KILL 123",
         ] {
             assert!(desktop_read(sql, false).is_err(), "{sql}");

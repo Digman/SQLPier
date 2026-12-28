@@ -736,24 +736,43 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     }
     let db = tab.dbName
     let table = tab.tableName
+    let id = tab.profile.executionID, revision = tab.profile.num("revision")
+    let shape = TableShape(database: db, table: table, lite: tab.profile.lite, view: tab.isView)
+    func current(_ ws: Workspace, _ pane: QueryPane) -> Bool {
+      pane.fetchingFields = false
+      return !pane.closedSession && ws.tabs.contains(where: { $0 === pane })
+        && pane.profile.executionID == id && pane.profile.num("revision") == revision
+        && SQL.sameName(pane.dbName, db) && SQL.sameName(pane.tableName, table)
+    }
     tab.fetchingFields = true
     RPC.send([
-      "op": "query", "id": profile.executionID, "revision": profile.num("revision"),
-      "sql": columnSQL(table),
+      "op": "query", "id": id, "revision": revision, "sql": shape.editFieldsSQL,
     ]) { [weak self, weak tab] response in
-      guard let self, let tab, self.tabs.contains(where: { $0 === tab }) else { return }
-      tab.fetchingFields = false
-      guard SQL.sameName(tab.dbName, db), SQL.sameName(tab.tableName, table) else { return }
+      guard let self, let tab, current(self, tab) else { return }
       do {
         guard let data = try response.get() as? Object, !data.flag("truncated") else {
           throw PierError(L("ui.invalid_result"))
         }
         let rows = data.rows
-        tab.fields = rows
-        tab.pk = rows.indices.filter { rows[$0].count > 3 && cellText(rows[$0][3]) == "PRI" }
-        tab.gridEditing.fieldsReady(tab.grid)
-        tab.exportSheet?.receivedFields(tab)
-        if SQL.sameName(self.database, db) { self.addColumnOptions(rows) }
+        func install(_ tab: QueryPane, in ws: Workspace, keys: [Int]) {
+          tab.fields = rows
+          tab.pk = keys
+          tab.gridEditing.fieldsReady(tab.grid)
+          tab.exportSheet?.receivedFields(tab)
+          if SQL.sameName(ws.database, db) { ws.addColumnOptions(rows) }
+        }
+        guard !shape.view, RowKey.needsIndexes(rows, lite: shape.lite) else {
+          install(tab, in: self, keys: RowKey.primary(rows))
+          return
+        }
+        tab.fetchingFields = true
+        RPC.send(["op": "query", "id": id, "revision": revision, "sql": shape.query(1)]) {
+          [weak self, weak tab] result in
+          guard let self, let tab, current(self, tab) else { return }
+          let data = try? result.get() as? Object
+          let indexes = data.flatMap { $0.flag("truncated") ? nil : $0.rows } ?? []
+          install(tab, in: self, keys: RowKey.unique(rows, indexes: indexes, shape: shape))
+        }
       } catch {
         tab.fields = []
         tab.pk = []

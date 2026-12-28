@@ -540,7 +540,7 @@ extension ConnectionTransferSheet {
       table.textContainerInset = NSSize(width: 8, height: 8)
       table.string = lines.joined(separator: "\n")
       table.scrollToBeginningOfDocument(nil)
-      guard FormDialog(L("transfer.reviewUpdates", ["n": String(lines.count)]), L("transfer.updateNote"),
+      guard FormDialog(L("transfer.reviewUpdates", ["n": String(lines.count)]), L("transfer.updatesPreserved"),
         confirm: submit.title, content: area, symbol: "arrow.triangle.2.circlepath").run() else { return }
     }
     if !source.isAce && !selection.editExisting && selection.chosen.contains(where: { selection.rows[$0].flag("duplicate") }),
@@ -549,11 +549,15 @@ extension ConnectionTransferSheet {
       return
     }
     let matches = credentials.state == .on && credentials.isEnabled ? self.matches : [:]
-    if selection.chosen.contains(where: { matches[$0] != nil && !selection.updating.contains($0) }),
-      !alert(L("transfer.keychain"), L("transfer.keychainHint"), confirm: submit.title)
-    {
-      return
+    let planned = selection.credentialTargets(matches)
+    if !planned.lookups.isEmpty {
+      var note = L("transfer.passwordCount", ["n": String(planned.lookups.count)])
+      if planned.unmatched > 0 {
+        note += "\n" + L("transfer.unmatchedCount", ["n": String(planned.unmatched)])
+      }
+      guard alert(L("transfer.keychain"), note, confirm: submit.title) else { return }
     }
+    let acknowledged = planned.lookups.isEmpty ? 0 : planned.unmatched
     working = true
     redraw()
     let source = self.source
@@ -567,7 +571,7 @@ extension ConnectionTransferSheet {
         guard let self, self.panel.sheetParent != nil else { return }
         do {
           let batch = try result.get()
-          if batch.missing > 0 {
+          if batch.missing > acknowledged {
             if batch.sync.isEmpty && batch.indices.isEmpty && batch.updates.isEmpty {
               throw PierError(L("transfer.noPasswords"))
             }
@@ -578,7 +582,7 @@ extension ConnectionTransferSheet {
                   "transfer.missingNote",
                   [
                     "n": String(batch.missing), "new": String(batch.indices.count),
-                    "sync": String(batch.sync.count),
+                    "sync": String(batch.sync.count), "updates": String(batch.updates.count),
                   ]),
                 confirm: L("ui.continue"))
             else {
@@ -729,7 +733,7 @@ extension ConnectionTransferSheet {
             self.summary.stringValue = L("transfer.changedResult",
               ["new": String(ids.count), "updated": String(updatedIDs.count), "saved": String(remembered.count)])
           }
-          self.note.stringValue = L(updatedIDs.isEmpty ? "transfer.copied" : "transfer.updateNote")
+          self.note.stringValue = L(updatedIDs.isEmpty ? "transfer.copied" : "transfer.updatesPreserved")
           self.note.toolTip = self.note.stringValue
           self.search.stringValue = ""
           self.folderList.selectItem(at: 0)

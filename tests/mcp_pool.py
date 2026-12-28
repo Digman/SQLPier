@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from integration import BIN, frame
+from mcp_access import current_target, set_scope
 from transport import result, send as packet
 if TYPE_CHECKING:
     from .catalog import COL, EOF, fixture, released, rows
-    from .mcp_tools import bridge, operations, target
+    from .mcp_tools import bridge, operations
 else:
     from catalog import COL, EOF, fixture, released, rows
-    from mcp_tools import bridge, operations, target
+    from mcp_tools import bridge, operations
 
 
 class Reads:
@@ -201,8 +202,6 @@ def write_transactions():
         peer.prepared = driver.prepared
         saved = rpc("save", profile={**original, "readonly":False}, password="")
         pid = saved["id"]
-        def share():
-            rpc("permissions", scope="write", confirmWrite=True, targets=[target(pid, via=rpc)])
 
         def execute(sql, **args):
             return call(client, saved, "execute_sql", sql=sql, database="other_fixture", **args)
@@ -210,11 +209,11 @@ def write_transactions():
         def update(**args):
             return execute(driver.update, params=["a'\\?;--!", "42"], **args)
 
-        rpc("permission",id=pid,enabled=True)
+        set_scope(rpc, pid, "read")
         update(error="write_denied")
-        share()
+        set_scope(rpc, pid, "write", confirmWrite=True)
         restart()
-        assert target(pid, via=rpc)["expectedScope"] == "write"
+        assert current_target(rpc, pid)["expectedScope"] == "write"
         update(error="connection_locked")
         rpc("unlock", id=pid, password="")
         for sql in ["GRANT SELECT ON test.* TO x", "KILL QUERY 12", "CREATE USER x", "SET NAMES gbk",
@@ -252,8 +251,8 @@ def write_transactions():
             pending = pool.submit(update, error=code)
             try:
                 assert driver.started.wait(4)
-                rpc("permissions",scope="read",targets=[target(pid, via=rpc)])
-                share()
+                set_scope(rpc, pid, "read")
+                set_scope(rpc, pid, "write", confirmWrite=True)
             finally:
                 driver.resume.set()
             pending.result(timeout=5)
@@ -278,7 +277,7 @@ def environment_reads():
 
         peer.metadata = respond
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         for sql in ["SELECT @user", "SELECT @@global.secure_file_priv", "SELECT @@hostname, other()",
                     "SELECT @@port FOR UPDATE", "SELECT @@hostname; DELETE FROM orders"]:
             for tool in ("run_query", "start_query", "explain_query"):
@@ -306,7 +305,7 @@ def environment_reads():
         assert call(client, saved, "explain_query", sql=identity)["rows"] == [values]
         assert sent == [identity.encode()] * 4 + [("EXPLAIN " + identity).encode()]
         writable = rpc("save", profile=dict(saved, readonly=False), password="")
-        rpc("permissions", scope="write", confirmWrite=True, targets=[target(writable["id"], via=rpc)])
+        set_scope(rpc, writable["id"], "write", confirmWrite=True)
         assert call(client, writable, "run_query", sql=identity)["rows"] == [values]
         call(client, writable, "run_query", sql="UPDATE orders SET id=1", error="read_rejected")
         assert len(sent) == 6
@@ -316,7 +315,7 @@ def environment_reads():
 def query_hints():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         sql = "/*route=fixture*/ SELECT /*+ READ_CONSISTENCY(WEAK) QUERY_TIMEOUT(1000000) */ 42 -- 中文"
         assert call(client, saved, "run_query", sql=sql)["rows"] == [["42"]]
         assert call(client, saved, "explain_query", sql=sql)["rows"]
@@ -381,15 +380,15 @@ def path_boundaries():
           bridge(BIN, env) as second, ThreadPoolExecutor(max_workers=1) as pool):
         peer.metadata = reads = Reads()
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         args = dict(tables=["orders", "groups"], include_path=True)
         reads.key_mode = "hold"
         pending = pool.submit(call, first, saved, "get_table_context", error="not_shared", **args)
         try:
             assert reads.started.wait(4)
-            rpc("permission", id=pid, enabled=False)
+            set_scope(rpc, pid, "off")
             call(second, saved, "get_table_context", error="not_shared", **args)
-            rpc("permission", id=pid, enabled=True, accessRevision=2)
+            set_scope(rpc, pid, "read")
         finally:
             reads.resume.set()
         assert pending.result(timeout=5)["code"] == "not_shared" and reads.key_reads == 1
@@ -432,7 +431,7 @@ def compare_reads(previous):
                 return True
 
             peer.metadata = handle
-            rpc("permission", id=saved["id"], enabled=True)
+            set_scope(rpc, saved["id"], "read")
 
             def query(sql):
                 start = time.perf_counter_ns()
@@ -476,7 +475,7 @@ def benchmark(legacy):
         with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as send:
             peer.roundtrip = delay / 1000
             peer.metadata = reads = Reads()
-            rpc("permission", id=saved["id"], revision=0, enabled=True)
+            set_scope(rpc, saved["id"], "read")
             pid = rpc("ping")["pid"]
 
             def rss():
@@ -508,7 +507,7 @@ def benchmark(legacy):
 def isolation():
     with fixture(BIN) as (peer, rpc, saved, env, restart), bridge(BIN, env) as a, bridge(BIN, env) as b:
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         assert peer.logins == 0
 
         def read(client=a, **args):
@@ -564,7 +563,7 @@ def isolation():
             assert peer.logins == before
         assert read() is reused
         duplicate = rpc("save", profile=dict(saved, name="Second fixture"), password="")
-        rpc("permission", id=duplicate["id"], enabled=True)
+        set_scope(rpc, duplicate["id"], "read")
         call(a, duplicate, "list_tables")
         distinct = reads.streams[-1]
         assert distinct is not reused and read() is reused
@@ -584,7 +583,7 @@ def standalone_reads():
             peer.metadata = reads = Reads()
             peer.version, peer.identity_mode = version, identity
             pid = saved["id"]
-            rpc("permission", id=pid, enabled=True)
+            set_scope(rpc, pid, "read")
             assert not peer.logins
 
             def query(client, **args):
@@ -621,7 +620,7 @@ def standalone_reads():
 def reset_failures():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         for mode in ("disconnect", "reset_error", "denied", "database", "server", "transaction"):
             peer.reset_mode = mode
             before = len(reads.streams)
@@ -649,7 +648,7 @@ def reset_boundaries():
     for operation in ("rotate", "revoke", "stop", "async_stop", "limit", "timeout"):
         with fixture(BIN) as (peer, rpc, saved, env, restart), bridge(BIN, env) as client:
             peer.metadata = reads = Reads()
-            rpc("permission", id=saved["id"], enabled=True)
+            set_scope(rpc, saved["id"], "read")
             peer.reset_mode = "hold_error"
             try:
                 if operation == "async_stop":
@@ -666,7 +665,7 @@ def reset_boundaries():
                 elif operation == "rotate":
                     rpc("unlock", id=saved["id"], password="temporary-new")
                 elif operation == "revoke":
-                    rpc("permission", id=saved["id"], enabled=False)
+                    set_scope(rpc, saved["id"], "off")
                 elif operation == "limit":
                     # With both cleanups blocked, other reads and settings must remain responsive.
                     peer.reset_waiting.clear()
@@ -690,7 +689,7 @@ def reset_boundaries():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.version = b"unidentified-proxy"
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         for _ in range(2):
             assert call(client, saved, "run_query", sql="SELECT 42")["rows"] == [["42"]]
             released(reads.streams[-1])
@@ -703,7 +702,7 @@ def owner_exit_during_reset():
     with (reader, writer, fixture(BIN, owner=reader) as (peer, rpc, saved, env, _),
           bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool):
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         peer.reset_mode = "hold_error"
         try:
             call(client, saved, "run_query", sql="SELECT 42")
@@ -732,7 +731,7 @@ def adaptive_reads(idle=False):
         with (fixture(BIN) as (peer, rpc, saved, env, _), socket.socket(socket.AF_UNIX) as opening,
               bridge(BIN, env) as b, ThreadPoolExecutor(1) as pool):
             pid = saved["id"]
-            rpc("permission", id=pid, enabled=True)
+            set_scope(rpc, pid, "read")
             peer.version, peer.identity_mode = b"5.6.16-log", "hidden"
             bridge_id = str(uuid4())
             reads = Reads()
@@ -798,7 +797,7 @@ def adaptive_reads(idle=False):
                 peer.reset_resume.set()
                 if operation == "login":
                     assert authenticating.wait(3)
-                    rpc("permission", id=pid, enabled=False)
+                    set_scope(rpc, pid, "off")
                     peer.spare_resume.set()
                     released(login[0])
                     assert not spare and len(reads.streams) == 3
@@ -853,7 +852,7 @@ def adaptive_reads(idle=False):
                         call(a, saved, "list_tables")
                         assert reads.streams[-1] is spare[0] and peer.logins == 2
                         print("MCP cooling: one of two sockets expired, the other stayed ready")
-                    rpc("permission", id=pid, enabled=False)
+                    set_scope(rpc, pid, "off")
                 elif operation == "other":
                     call(b, saved, "list_tables")
                     assert reads.streams[-1] not in [primary, *spare]
@@ -863,8 +862,8 @@ def adaptive_reads(idle=False):
                     rpc("unlock", id=pid, password="temporary-replacement")
                     rpc("unlock", id=pid, password="")
                 elif operation == "revoke":
-                    rpc("permission", id=pid, enabled=False)
-                    rpc("permission", id=pid, enabled=True, accessRevision=2)
+                    set_scope(rpc, pid, "off")
+                    set_scope(rpc, pid, "read")
                 else:
                     rpc("schemaTrim")
             finally:
@@ -882,7 +881,7 @@ def adaptive_reads(idle=False):
 def reset_in_flight():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool:
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         peer.metadata = reads = Reads()
         for operation in ("rotate", "revoke"):
             peer.reset_mode = "hold"
@@ -899,8 +898,8 @@ def reset_in_flight():
                 if operation == "rotate":
                     rpc("unlock", id=pid, password="fixture-replacement")
                 else:
-                    rpc("permission", id=pid, enabled=False)
-                    rpc("permission", id=pid, enabled=True, accessRevision=2)
+                    set_scope(rpc, pid, "off")
+                    set_scope(rpc, pid, "read")
             finally:
                 peer.reset_resume.set()
             pending.result(timeout=5)
@@ -912,7 +911,7 @@ def reset_in_flight():
 def failures():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         for mode, error in [("disconnect", "read_failed"), ("denied", "read_failed"),
                             ("transaction", None), ("readonly_tx", None), ("manual", None),
                             ("large", "result_too_large"), ("packet", "result_too_large"),
@@ -952,7 +951,7 @@ def process_read_boundaries():
     """进程授权只开放固定报表，不能通过自定义查询、采样或导出读取原始进程行。"""
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         sent = []
 
         def handle(stream, sql, readonly):
@@ -984,7 +983,7 @@ def process_read_boundaries():
         for table in ("PROCESSLIST", "threads"):
             assert call(client, saved, "sample_table", table=table, columns=["ID"])["rows"] == [["1"]]
         assert len(sent) == 2
-        rpc("permissions", scope="sample", targets=[target(pid, via=rpc)])
+        set_scope(rpc, pid, "sample")
         call(client, saved, "sample_table", database="information_schema", table="PROCESSLIST",
              columns=["ID"], error="operation_denied")
         assert len(sent) == 2
@@ -995,7 +994,7 @@ def export_in_flight():
     """目录和授权都可能在读取期间改变。无论失败在哪一步，都不能发布或重放。"""
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool:
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         rpc("mcpOperations", **operations(pid, via=rpc, exportResults=True))
         peer.metadata = reads = Reads()
         root = Path(env["SQLPIER_HOME"]) / "Exports"
@@ -1099,9 +1098,9 @@ def admin_and_objects(idle=False):
             return True
 
         peer.metadata = handle
-        rpc("permission", id=original["id"], enabled=True)
+        set_scope(rpc, original["id"], "read")
         rpc("mcpOperations", reject=True, **operations(original["id"], via=rpc, processList=True, killQuery=True))
-        rpc("permissions", scope="write", confirmWrite=True, targets=[target(pid, via=rpc)])
+        set_scope(rpc, pid, "write", confirmWrite=True)
         call(a, saved, "process_list", error="operation_denied")
         call(a, saved, "kill_query", process_id=52, error="operation_denied")
         call(a, saved, "export_results", sql="SELECT 1", error="operation_denied")
@@ -1279,7 +1278,7 @@ def prepared_analytics():
 
         peer.metadata = Reads()
         peer.prepared = prepare
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         data = call(client, saved, "run_query", sql=sql, params=[value])
         assert data["rows"] == [["2001-02-03 00:00:00.000", "2001-02-03", "ok"]], data
         assert call(client, saved, "run_query", sql=sql, params=[value])["rows"] == data["rows"]
@@ -1304,7 +1303,7 @@ def hidden_address():
             return reads(stream, sql, readonly)
 
         peer.metadata = handle
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         call(a, saved, "list_tables")
         initial = reads.streams[-1]
         reads.table = b"changed"
@@ -1331,7 +1330,7 @@ def hidden_address():
         finally:
             reads.resume.set()
         released(active)
-        rpc("permission", id=saved["id"], enabled=False)
+        set_scope(rpc, saved["id"], "off")
         released(initial)
         released(second)
         call(a, saved, "list_tables", error="not_shared")
@@ -1347,12 +1346,7 @@ def invalidate():
             call(client, saved, "list_tables")
             return reads.streams[-1]
 
-        def share():
-            p = rpc("list")[1]
-            rpc("permission", id=pid, revision=p["revision"], viewRevision=p["viewRevision"],
-                accessRevision=p["accessRevision"], enabled=True)
-
-        share()
+        set_scope(rpc, pid, "read")
         first = read()
         rpc("presentation", id=pid, name="Renamed", mode="Manual", revision=0, viewRevision=0)
         rpc("unlock", id=pid, viewRevision=1, password="")
@@ -1360,22 +1354,23 @@ def invalidate():
         rpc("unlock", id=pid, viewRevision=1, password="fixture-only")
         released(first)
         second = read()
-        share()
+        set_scope(rpc, pid, "schema")
         released(second)
+        set_scope(rpc, pid, "read")
         current = read()
-        target = dict(id=pid, revision=0, viewRevision=1, accessRevision=2, expectedScope="read")
+        target = dict(id=pid, revision=0, viewRevision=1, accessRevision=3, expectedScope="read")
         rpc("permissions", reject=True, targets=[dict(target, accessRevision=1)], scope="off")
         assert read() is current
         rpc("permissions", targets=[target], scope="off")
         released(current)
         call(client, saved, "list_tables", error="not_shared")
-        share()
+        set_scope(rpc, pid, "read")
         current = read()
         rpc("update", id=pid, revision=0, viewRevision=1, expectedMCP=True,
             profile=dict(database="other_fixture"), password="")
         released(current)
         call(client, saved, "list_tables", error="not_shared")
-        share()
+        set_scope(rpc, pid, "read")
         current = read()
         assert current in peer.other_database
         path = Path(env["SQLPIER_HOME"], "connections.json")
@@ -1384,7 +1379,7 @@ def invalidate():
         path.write_text(json.dumps(document))
         assert not rpc("reloadConnections")["profiles"][1]["mcp"]
         released(current)
-        share()
+        set_scope(rpc, pid, "read")
         call(client, saved, "list_tables", error="connection_locked")
         rpc("unlock", id=pid, revision=2, viewRevision=1, password="")
         current = read()
@@ -1405,7 +1400,7 @@ def rotate_during_login():
             return reads(stream, sql, readonly)
 
         peer.metadata = login
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         pending = pool.submit(call, client, saved, "list_tables", error="interrupted")
         try:
             assert reads.started.wait(3)
@@ -1423,7 +1418,7 @@ def in_flight(timeout):
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env, 32) as client, ThreadPoolExecutor(1) as pool:
         peer.metadata = reads = Reads()
         pid = saved["id"]
-        rpc("permission", id=pid, enabled=True)
+        set_scope(rpc, pid, "read")
         request = frame("tools/call", name="list_tables", arguments=dict(connection=pid))
         bridge_id = str(uuid4())
 
@@ -1503,7 +1498,7 @@ def in_flight(timeout):
                     assert reads.streams[-1] is not old
                 elif operation == "unrelated":
                     locked = rpc("save_locked", profile=dict(saved, name="Locked fixture"))
-                    rpc("permission", id=locked["id"], enabled=True)
+                    set_scope(rpc, locked["id"], "read")
                     other = frame("tools/call", name="list_tables", arguments=dict(connection=locked["id"]))
                     reply = rpc("mcp", bridgeProtocol=2, bridge=bridge_id, request=other)["result"]
                     assert reply["structuredContent"]["code"] == "connection_locked"
@@ -1519,8 +1514,8 @@ def in_flight(timeout):
                     assert not peer.killed.wait(21)
                     assert len(peer.default_database) == attempts and not pending.done()
                 elif operation == "revoke":
-                    rpc("permission", id=pid, enabled=False)
-                    rpc("permission", id=pid, enabled=True, accessRevision=2)
+                    set_scope(rpc, pid, "off")
+                    set_scope(rpc, pid, "read")
                     assert peer.killed.wait(3)
                 else:
                     assert peer.killed.wait(28) and 19.8 <= time.monotonic() - start < 30
@@ -1541,7 +1536,7 @@ def in_flight(timeout):
 def idle_expiry():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.metadata = reads = Reads()
-        rpc("permission", id=saved["id"], enabled=True)
+        set_scope(rpc, saved["id"], "read")
         call(client, saved, "list_tables")
         start = time.monotonic()
         released(reads.streams[-1], 65)

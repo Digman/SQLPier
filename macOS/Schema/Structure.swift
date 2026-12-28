@@ -952,7 +952,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     if applyingColumns {
       guard tableOptions?.otherChanges != true else { showWriteError(L("design.optionsPending")); return }
     } else if !applyingOptions && tableOptions?.canDiscard() == false { return }
-    do { submit(try .alter(shape, sql: statement)) }
+    do { submit(try .alter(shape, sql: statement, generatedLiterals: applyingOptions || applyingColumns)) }
     catch { showWriteError(error.localizedDescription) }
   }
 
@@ -1069,7 +1069,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
           owner.showWriteError(L("inline.newer"))
           return
         }
-        do { owner.submit(try .alter(owner.shape, sql: sql)) }
+        do { owner.submit(try .alter(owner.shape, sql: sql, generatedLiterals: owner.columnDesigner?.full == false)) }
         catch { owner.showWriteError(error.localizedDescription) }
       }
       return

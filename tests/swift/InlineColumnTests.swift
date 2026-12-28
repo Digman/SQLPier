@@ -195,6 +195,21 @@ final class InlineColumnTests: XCTestCase {
     XCTAssertEqual(batch.invalidProperty, .comment)
   }
 
+  func testRawEscapesCannotBeMistakenForDesignerLiterals() throws {
+    let original = #"enum('a\\b','z')"#
+    let ddl = listing.replacingOccurrences(of: "text DEFAULT NULL", with: original + " NOT NULL")
+    var fields = rows
+    fields[4][1] = original
+    fields[4][3] = "NO"
+    let batch = try XCTUnwrap(InlineColumns(mysql, rows: fields, ddl: ddl))
+    XCTAssertThrowsError(try batch.move(from: 4, to: 0))
+    XCTAssertTrue(batch.set(4, .name, "renamed"))
+    let sql = try batch.sql(tableComment: #"new\path"#)
+    XCTAssertTrue(sql.contains("RENAME COLUMN `note` TO `renamed`"))
+    XCTAssertFalse(sql.contains("enum"))
+    XCTAssertTrue(try TableChange.alter(mysql, sql: sql, generatedLiterals: true).ddlEscapes)
+  }
+
   func testMultipleEditsPreserveTypesOptionsAndUntouchedAttributes() throws {
     let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
     XCTAssertFalse(batch.supports(0, .nullable))
@@ -249,7 +264,10 @@ final class InlineColumnTests: XCTestCase {
     batch.set(4, .defaultValue, "CURRENT_TIMESTAMP")
     XCTAssertThrowsError(try batch.sql())
     batch.set(4, .defaultValue, "O'Brien\\x")
-    XCTAssertThrowsError(try batch.sql())
+    let sql = try batch.sql()
+    XCTAssertTrue(sql.hasSuffix("DEFAULT 'O''Brien\\\\x';"))
+    XCTAssertTrue(try TableChange.alter(mysql, sql: sql, generatedLiterals: true).ddlEscapes)
+    XCTAssertThrowsError(try TableChange.alter(mysql, sql: sql))
   }
 
   func testCollisionInvalidTypeAndUnsafeChanges() throws {

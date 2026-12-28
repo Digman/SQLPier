@@ -225,6 +225,9 @@ extension ConnectionTransferTests {
     XCTAssertEqual(choice.visible, [0])
     choice.selectVisible(true)
     XCTAssertEqual(choice.updateCount, 1)
+    let planned = choice.credentialTargets(matches)
+    XCTAssertTrue(planned.lookups.isEmpty)
+    XCTAssertEqual(planned.unmatched, 1) // The selected metadata update never reads Keychain.
     let request = try TransferBatch(selection: choice, source: imported, matches: matches, original: nil,
       reload: { _ in XCTFail("Unexpected reload"); return imported },
       read: { _ in XCTFail("Unexpected password lookup"); return nil })
@@ -276,7 +279,17 @@ extension ConnectionTransferTests {
     XCTAssertEqual(noAccess.indices, [3])
     XCTAssertTrue(noAccess.sync.isEmpty)
     selected.setMatches(matches)
+    let partial = matches.filter { $0.key != 3 }
+    let planned = selected.credentialTargets(partial)
+    XCTAssertEqual(planned.lookups, [0, 1, 2])
+    XCTAssertEqual(planned.unmatched, 1)
+    XCTAssertEqual(selected.credentialTargets([:]).unmatched, 0)
     let url = URL(fileURLWithPath: "/fixture/Favorites.plist")
+    let known = try TransferBatch(
+      selection: selected, source: source, matches: partial, original: url,
+      reload: { _ in installed }, read: { _ in "fixture-only" })
+    XCTAssertEqual(known.missing, planned.unmatched)
+    XCTAssertEqual(known.indices, [3])
     var reads = [AceCredential]()
     let batch = try TransferBatch(
       selection: selected, source: source, matches: matches, original: url,

@@ -122,14 +122,7 @@ extension Workspace {
     selectedPage = page
     counts.cancelIfStale()
     if page.content.superview !== right { right.addSubview(page.content) }
-    if !SQL.sameName(tab.dbName, database) {
-      database = tab.dbName
-      selectDatabaseItem(database)
-      startBrowser()
-    } else if sampleCatalogSession != (tab.sampleChanged ? tab.session : nil) {
-      startBrowser(force: true)
-    }
-    directory?.bindCurrentTab()
+    followDatabase(of: tab)
     if strip.buttons.dropLast().elementsEqual(workPages, by: { button, item in
       (button as? WorkPageButton)?.page === item && SQL.sameName(button.title, item.title)
         && button.symbol == item.symbol
@@ -153,6 +146,18 @@ extension Workspace {
     }
     updateRun()
     focusPage()
+  }
+
+  /// 选择标签和当前标签执行 USE 共用目录切换，避免 changeDB() 新建页签。
+  func followDatabase(of tab: QueryPane) {
+    if !SQL.sameName(tab.dbName, database) {
+      database = tab.dbName
+      selectDatabaseItem(database)
+      startBrowser()
+    } else if sampleCatalogSession != (tab.sampleChanged ? tab.session : nil) {
+      startBrowser(force: true)
+    }
+    directory?.bindCurrentTab()
   }
 
   func focusPage() {

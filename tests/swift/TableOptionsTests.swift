@@ -89,8 +89,9 @@ final class TableOptionsTests: XCTestCase {
     options = TableOptions(checksum: "1;SELECT")
     XCTAssertThrowsError(try options.clauses(server: c))
     options = TableOptions(comment: "\\'hi")
-    XCTAssertThrowsError(try options.clauses(server: c))
-    XCTAssertThrowsError(try ColumnDraft.literal("\\\u{301}'", lite: false))
+    XCTAssertEqual(try options.clauses(server: c), ["COMMENT='\\\\''hi'"])
+    XCTAssertEqual(try ColumnDraft.literal("\\\u{301}'", lite: false), "'\\\\\u{301}'''")
+    XCTAssertThrowsError(try ColumnDraft.literal("bad\0text", lite: false))
     XCTAssertTrue(SQL.literal("\\\u{301}'", lite: false).hasPrefix("CONVERT(X'"))
     XCTAssertEqual(SQL.literal("'\u{301}", lite: false), "'''\u{301}'")
   }

@@ -609,6 +609,7 @@ extension Workspace {
 
   func loadTables(force: Bool = false) {
     guard !database.isEmpty, catalogReader == nil, directory == nil else { return }
+    guard DatabaseScope.accepts(database, for: profile) else { return }
     let tables = Node(L("ui.tables"), "group")
     let views = Node(L("ui.views"), "group")
     let extras =
@@ -730,7 +731,9 @@ extension Workspace {
     let hintText: String
     var detail: String?
     // The database list and the table list may finish in either order.
-    if let message = message ?? catalogLoadError {
+    if !failure && directory == nil && !DatabaseScope.accepts(database, for: profile) {
+      hintText = L("catalog.outsideScope")
+    } else if let message = message ?? catalogLoadError {
       hintText = message
     } else if catalogInterrupted {
       hintText = L("catalog.cancelled", ["count": String(objectCount)])

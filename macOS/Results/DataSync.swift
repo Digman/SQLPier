@@ -38,7 +38,7 @@ struct ComparisonInput {
       rows = table.rows
       let fields = table.fields
       primary = fields.count == table.columns.count
-        ? fields.indices.filter { fields[$0].count > 3 && cellText(fields[$0][3]) == "PRI" } : []
+        ? RowKey.primary(fields) : []
     } else {
       snapshot = nil
       let page = L("compare.page", [
@@ -47,7 +47,7 @@ struct ComparisonInput {
       name = context + " / " + pane.caption + " · " + page
       columns = pane.cols
       rows = pane.display
-      primary = pane.baseTableMetadata ? pane.pk : []
+      primary = pane.baseTableMetadata ? RowKey.primary(pane.fields) : []
     }
   }
 
@@ -119,7 +119,7 @@ struct DataSync {
     deleting: Bool) throws -> SyncPreview
   {
     guard canMatch(delta, key: key) else { throw PierError(L("sync.keys")) }
-    guard (1...100).contains(selected.count) else { throw PierError(L("row.batchLimit")) }
+    guard RowBudget.changes.contains(selected.count) else { throw PierError(L("row.batchLimit")) }
     let names = delta.b.columns
     let builder = RowStatements(target: target, names: names, keys: primary, lite: lite)
     let rules = try fields.indices.map { i -> FieldRule in
@@ -171,7 +171,7 @@ struct DataSync {
 struct SyncPreview {
   private(set) var sql = ""
   var inserted = 0, updated = 0, deleted = 0
-  var remaining: Int { RowStatements.limit - sql.utf8.count }
+  var remaining: Int { RowBudget.bytes - sql.utf8.count }
 
   mutating func append(_ statement: String) throws {
     let gap = sql.isEmpty ? "" : "\n\n"

@@ -53,6 +53,10 @@ def exercise(binary, home, env, child):
     with channel(path) as (rpc, _, _, _):
         capabilities = rpc("ping")
         assert capabilities["pid"] == child.pid and capabilities["desktopChannel"] == 1
+        assert capabilities["desktopProtocol"] == 1
+        assert rpc("desktop.1.query", id="demo", sql="SELECT 42")["rows"] == [["42"]]
+        rpc("desktop.2.start", id="demo", session="wrong", sql="SELECT 1", reject=True)
+        rpc("desktop.1.start", id="demo", session="wrong", sql=" ", reject=True)
         assert capabilities["resultProjection"] and capabilities["catalogPreflight"]
         assert rpc("notAnOperation", reject=True) is None
         assert rpc("stop", reject=True) is None  # control commands use a one-shot socket

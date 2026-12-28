@@ -278,6 +278,15 @@ impl Conn {
             .unwrap()
     }
 
+    /// Parsed handshake version and whether it identifies MariaDB.
+    /// Prefer MariaDB's actual version over its 5.5.5 compatibility prefix.
+    pub fn handshake_version(&self) -> Option<((u16, u16, u16), bool)> {
+        self.0
+            .mariadb_server_version
+            .map(|version| (version, true))
+            .or_else(|| self.0.server_version.map(|version| (version, false)))
+    }
+
     /// Returns connection identifier.
     pub fn connection_id(&self) -> u32 {
         self.0.connection_id

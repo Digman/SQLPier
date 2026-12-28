@@ -40,11 +40,11 @@ struct QueryAnalysis: Decodable {
     }
   }
 
-  static func eligible(_ input: String, lite: Bool) -> Bool {
-    let sql = input.trimmingCharacters(in: .whitespacesAndNewlines)
+  static func eligible(_ script: SQLScript) -> Bool {
+    let sql = (script.text as String).trimmingCharacters(in: .whitespacesAndNewlines)
     let keyword = sql.prefix { $0.isLetter || $0.isNumber || $0 == "_" }.uppercased()
     return (keyword == "SELECT" || keyword == "WITH")
-      && SQLScript(sql, lite: lite).statements.count == 1
+      && script.statements.count == 1
   }
   static func decode(_ page: Object, lite: Bool) -> Self? {
     guard page.flag("done"), page.str("error").isEmpty, page.num("sets") == 1,
@@ -125,8 +125,30 @@ struct QueryReport {
   let truncated: Bool
   let requested: Bool
   let analysis: QueryAnalysis?
-  var sessionLost = false
-  var outcomeUnknown = false
+  enum Disconnect {
+    case beforeQuery, duringQuery, afterQuery, databaseUnknown
+
+    init?(_ page: Object) {
+      guard page.flag("done"), page.flag("sessionLost") else { return nil }
+      let error = page.str("error")
+      if page.flag("outcomeUnknown") { self = .duringQuery }
+      else if serviceKeys[error] == "server.databaseUnknown" { self = .databaseUnknown }
+      else { self = error.isEmpty ? .afterQuery : .beforeQuery }
+    }
+
+    func message(truncated: Bool) -> String {
+      switch self {
+      case .duringQuery: return L("query.lostDuring")
+      case .databaseUnknown: return L("server.databaseUnknown")
+      case .beforeQuery, .afterQuery:
+        let notice = L(self == .beforeQuery ? "perf.lostBefore" : "perf.lostAfter")
+        return truncated ? L("perf.partial") + " · " + notice : notice
+      }
+    }
+  }
+  var disconnect: Disconnect?
+  var sessionLost: Bool { disconnect != nil }
+  var outcomeUnknown: Bool { disconnect == .duringQuery }
 
   var serviceDuration: String { Self.duration(Double(serviceMS) * 1000) }
 
@@ -136,17 +158,12 @@ struct QueryReport {
     return value.formatted(.number.precision(.fractionLength(0...3)))
       + (micros < 1_000_000 ? " ms" : " s")
   }
-  static func disconnectMessage(before: Bool, truncated: Bool) -> String {
-    let notice = L(before ? "perf.lostBefore" : "perf.lostAfter")
-    return truncated ? L("perf.partial") + " · " + notice : notice
-  }
   var shouldCheckProfiler: Bool {
     analysis == nil && !sessionLost && !truncated
   }
 
   var summary: String {
-    if outcomeUnknown { return L("query.lostDuring") }
-    if sessionLost { return Self.disconnectMessage(before: sql.isEmpty, truncated: truncated) }
+    if let disconnect { return disconnect.message(truncated: truncated) }
     if sql.isEmpty { return L("perf.notRun") }
     if truncated { return L("perf.partial") }
     guard let analysis else { return L(requested ? "perf.unsupported" : "perf.noProfile") }

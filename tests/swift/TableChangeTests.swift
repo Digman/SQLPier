@@ -132,6 +132,19 @@ final class TableChangeTests: XCTestCase {
           of: "RENAME COLUMN", with: "DROP COLUMN")))
   }
 
+  func testDesignerMarksOnlyEscapedMySQLValues() throws {
+    let column = ColumnDraft(name: "note", type: "VARCHAR(64)", value: #"C:\临时\'x; DROP TABLE t; -- "#)
+    for shape in [mysql, lite] {
+      let change = try TableChange.create(shape, columns: [column], options: TableOptions(),
+        server: nil, keys: TableKeys())
+      XCTAssertEqual(change.ddlEscapes, !shape.lite)
+      XCTAssertEqual(change.statements, 1)
+      XCTAssertFalse(change.sql.contains("CONVERT("))
+    }
+    let sql = "ALTER TABLE " + mysql.target + " ADD COLUMN note TEXT DEFAULT 'x\\'y';"
+    XCTAssertThrowsError(try TableChange.alter(mysql, sql: sql, generatedLiterals: true))
+  }
+
   func testCopyPartialUnknownAndNoReplay() throws {
     let copy = try TableChange.copy(mysql, to: "clone", data: true, fields: fields)
     var frames = [Object]()

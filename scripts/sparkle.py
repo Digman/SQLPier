@@ -25,10 +25,11 @@ def update_settings(public_key):
     }
 
 
-def verify_update_settings(info):
-    if (info["CFBundleIdentifier"] != BUNDLE_ID or info.get("SQLPierLocalBuild")
+def verify_update_settings(info, *, local=False):
+    """Publishing accepts distribution bundles only. A local build must opt in at verification."""
+    if (info["CFBundleIdentifier"] != BUNDLE_ID or info.get("SQLPierLocalBuild", False) is not local
             or {k: v for k, v in info.items() if k.startswith("SU")} != update_settings(info.get("SUPublicEDKey"))):
-        raise ValueError("Expected an update-enabled distribution build")
+        raise ValueError("Unexpected update settings or signing mode")
 
 
 def framework_digest(framework):

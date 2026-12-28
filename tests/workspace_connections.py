@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from desktop_channel import channel, wire
+from mcp_access import access_target, set_scope
 
 if TYPE_CHECKING:
     from .catalog import fixture
@@ -52,7 +53,7 @@ def databases(home, rpc):
             db.close()
     first = rpc("save", profile=dict(name="A", sqlite=str(home / "first"), environment="Local"))
     pid = first["id"]
-    rpc("permission", id=pid, enabled=True, revision=0)
+    set_scope(rpc, pid, "read")
     with channel(home / "pier.sock") as (call, _, _, _):
         call("workspaceOpen", id=pid, revision=0, viewRevision=0, reject=True)
     with bind(home, first) as old, bind(home, first) as idle:
@@ -86,7 +87,7 @@ def databases(home, rpc):
         rpc("remove", id=pid, revision=1, reject=True)
         rpc("start", id=pid, session="stale", revision=0, sql=select, reject=True)
         rpc("query", id=old, revision=1, sql=select, reject=True)
-        rpc("permission", id=old, revision=0, enabled=True, reject=True)
+        rpc("permissions", scope="read", targets=[dict(access_target(first), id=old)], reject=True)
         with bind(home, first, reject=True):
             pass
         with bind(home, second) as new:

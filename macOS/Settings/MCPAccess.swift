@@ -1,6 +1,7 @@
 import AppKit
 
-enum MCPLevel: String {
+enum MCPLevel: String, CaseIterable {
+  // 与服务端 McpScope 的权限顺序一致，菜单展示顺序单独定义。
   case off, schema, sample, read, write
 
   static let choices: [Self] = [.read, .write, .schema, .sample]
@@ -54,6 +55,19 @@ struct MCPChange {
   let targets: [Object]
   let scope: MCPLevel
   var enable: Bool { scope != .off }
+  let reducesOnly: Bool
+
+  var reviewBody: String {
+    var notes = [String]()
+    if !reducesOnly { notes.append(scope == .write ? L("access.writeBody") : scope.help) }
+    if enable && targets.contains(where: { $0.flag("mcp") }) {
+      notes.append(L("access.interrupt"))
+    }
+    if targets.contains(where: { MCPOperations.current($0)?.isEmpty == false }) {
+      notes.append(L("access.resetOperations"))
+    }
+    return notes.joined(separator: "\n")
+  }
 
   static func hasValidRevisions(_ row: Object) -> Bool {
     ["revision", "viewRevision", "accessRevision"].allSatisfy {
@@ -64,15 +78,20 @@ struct MCPChange {
   init?(_ selected: [Object], level: MCPLevel) {
     var ids = Set<String>()
     var changes = [Object]()
+    let lower = MCPLevel.allCases.prefix { $0 != level }
+    var reduces = level != .off
     for p in selected {
       let id = p.str("id")
       guard !id.isEmpty, ids.insert(id).inserted, let current = MCPLevel.current(p),
         Self.hasValidRevisions(p), level != .write || MCPLevel.allowsWrite(p) else { return nil }
-      if current != level { changes.append(p) }
+      guard current != level else { continue }
+      if lower.contains(current) { reduces = false }
+      changes.append(p)
     }
     guard !changes.isEmpty else { return nil }
     targets = changes
     scope = level
+    reducesOnly = reduces
   }
 
   var request: Object {
@@ -651,14 +670,11 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
       return "\(i+1).  " + Self.identity(p) + "\n" + current + " → " + change.scope.title
     }.joined(separator: "\n\n")
     text.scrollRangeToVisible(NSRange(location: 0, length: 0))
-    var body = warning ? L("access.writeBody") : change.scope.help
-    if change.targets.contains(where: { MCPOperations.current($0)?.isEmpty == false }) {
-      body += "\n" + L("access.resetOperations")
-    }
+    let title = change.reducesOnly ? "access.reduceTitle" : enable ? "access.grantTitle" : "access.revokeTitle"
+    let action = change.reducesOnly ? "access.confirmReduce" : enable ? "access.confirmOn" : "access.confirmOff"
     let review = FormDialog(
-      warning ? L("access.writeTitle") :
-        L(enable ? "access.grantTitle" : "access.revokeTitle", ["n": String(change.targets.count)]),
-      body, confirm: L(warning ? "access.confirmWrite" : enable ? "access.confirmOn" : "access.confirmOff"),
+      warning ? L("access.writeTitle") : L(title, ["n": String(change.targets.count)]),
+      change.reviewBody, confirm: warning ? L("access.confirmWrite") : L(action),
       content: box, symbol: warning ? "exclamationmark.triangle.fill" : "lock.shield")
     if warning {
       review.apply.markDestructive()

@@ -13,6 +13,8 @@ import tempfile
 import time
 import uuid
 
+from mcp_access import set_scope
+
 
 def test(home, service):
     sock = home / "pier.sock"
@@ -151,7 +153,7 @@ def test(home, service):
     rpc("close", **desktop)
     print("Lost a page reply during a live query. Re-read, cancel, release and close OK", flush=True)
 
-    rpc("permission", id="demo", enabled=True)
+    set_scope(rpc, "demo", "read")
     client = str(uuid.uuid4())
 
     def mcp(name, **params):

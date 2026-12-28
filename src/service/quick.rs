@@ -120,26 +120,33 @@ impl State {
                     && p.view_revision == target.profile.view_revision),
             "配置已更新，请重新打开连接管理"
         );
+        // Only the selected tabs move. Other tabs may still be using the original binding.
         let tabs = r["tabs"].as_array().context("Invalid desktop sessions")?;
         ensure!(tabs.len() <= 64, "Invalid desktop sessions");
-        let jobs = self.jobs.lock().unwrap();
-        let sessions = self.sessions.lock().unwrap();
+        let mut approved = HashMap::with_capacity(tabs.len());
         for tab in tabs {
-            let session = field(tab, "session")?;
-            let current = sessions
+            ensure!(
+                field(tab, "id")? == id
+                    && approved
+                        .insert(field(tab, "session")?, field(tab, "lease")?)
+                        .is_none(),
+                "Invalid desktop sessions"
+            );
+        }
+        let jobs = self.jobs.lock().unwrap();
+        ensure!(
+            !jobs.values().any(|j| j.profile == id
+                && approved.contains_key(j.session.as_str())
+                && !j.store.lock().unwrap().finished),
+            "请先停止当前查询"
+        );
+        let sessions = self.sessions.lock().unwrap();
+        for (session, lease) in approved {
+            let tab = sessions
                 .get(&(id.to_owned(), session.to_owned()))
+                .filter(|tab| tab.binding.id == id && tab.lease == lease)
                 .context("Connection sessions changed")?;
-            ensure!(
-                field(tab, "id")? == id && field(tab, "lease")? == current.lease,
-                "Connection sessions changed"
-            );
-            ensure!(
-                !jobs.values().any(|j| j.profile == id
-                    && j.session == session
-                    && !j.store.lock().unwrap().finished),
-                "请先停止当前查询"
-            );
-            current.check_reconnect()?;
+            tab.check_reconnect()?;
         }
         Ok(json!(true))
     }
@@ -203,7 +210,7 @@ impl State {
             && profile.ssh.is_empty();
         let mut probe = profile.clone();
         probe.readonly |= prepare;
-        let mut link = Link::open(&probe, pass.clone(), LinkUse::OneShot)?;
+        let link = Link::open(&probe, pass.clone(), LinkUse::OneShot)?;
         let version = link.editor_version();
         let mut store = self.profiles.lock().unwrap();
         ensure!(

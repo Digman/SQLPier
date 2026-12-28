@@ -174,7 +174,7 @@ struct MySQLColumn {
 
   /// Commas and semicolons inside quoted defaults, ENUM values or comments
   /// are data. Outside quotes a definition may never add another ALTER action.
-  static func singleDefinition(_ source: String) -> Bool {
+  static func singleDefinition(_ source: String, lite: Bool = false) -> Bool {
     let bytes = Array(source.utf8)
     guard !bytes.isEmpty, !bytes.contains(0), !bytes.contains(10), !bytes.contains(13) else {
       return false
@@ -186,7 +186,7 @@ struct MySQLColumn {
       let c = bytes[i]
       let next = i + 1 < bytes.count ? bytes[i + 1] : 0
       if let mark = quote {
-        if c == 92 && mark != 96 {
+        if !lite && c == 92 && mark != 96 {
           i += 1
         } else if c == mark {
           if next == mark { i += 1 } else { quote = nil }

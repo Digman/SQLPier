@@ -59,7 +59,7 @@ struct Read<'a> {
 impl Read<'_> {
     fn sql(&self, profile: &Profile) -> Result<String> {
         ensure!(
-            self.op == "schemaRead"
+            operation(self.op) == "schemaRead"
                 && self.id == profile.id
                 && profile.is_live()
                 && self.revision == profile.revision

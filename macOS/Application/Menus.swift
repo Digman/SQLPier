@@ -149,7 +149,7 @@ extension App {
       app.addItem(CommandItem(title, block, key: key, flags: mods))
     }
     cmd(L("ui.about_sqlpier")) { NSApp.orderFrontStandardAboutPanel(nil) }
-    #if SQLPIER_UPDATES
+    #if SQLPIER_UPDATES || SQLPIER_LOCAL
       MainActor.assumeIsolated {
         let updates = SoftwareUpdates.shared
         let check = CommandItem(L("updates.check")) { updates.check() }

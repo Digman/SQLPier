@@ -250,7 +250,7 @@ final class SQLVocabulary {
         DUPLICATE DYNAMIC ELSEIF EMPTY ENABLE ENCLOSED ENCRYPTION ENDS ENFORCED ENGINE ENGINES ERROR
         ERRORS ESCAPED EVENT EVENTS EVERY EXCHANGE EXECUTE EXIT EXPANSION EXPIRE EXPORT EXTENDED
         EXTENT_SIZE FACTOR FAST FAULTS FETCH FILE FILE_BLOCK_SIZE FIRST FIXED FLUSH FOLLOWS FORCE
-        FORMAT FOUND FULL FULLTEXT FUNCTION GENERAL GEOMETRY GLOBAL GRANT GRANTS GROUPING
+        FORMAT FOUND FULL FULLTEXT FUNCTION GENERAL GEOMETRY GLOBAL GRANT GRANTS
         GROUP_REPLICATION GTIDS HANDLER HASH HELP HIGH_PRIORITY HISTOGRAM HISTORY HOST HOSTS HOUR
         HOUR_MICROSECOND HOUR_MINUTE HOUR_SECOND IDENTIFIED IGNORE_SERVER_IDS IMPORT INACTIVE
         INDEXES INFILE INITIAL_SIZE INOUT INSENSITIVE INSERT_METHOD INSTALL INSTANCE INT1 INT2 INT3
@@ -412,7 +412,10 @@ final class SQLVocabulary {
       }
       if db.supports(mysql: 50708, maria: 100207) { typesFor("JSON") }
       if db.supports(mysql: 50708, maria: 100203) {
-        fn("JSON_ARRAY_APPEND JSON_ARRAY_INSERT", "document, path, value, …")
+        fn("JSON_ARRAY_INSERT", "document, path, value, …")
+        if db.supports(mysql: 50709, maria: 100203) {
+          fn("JSON_ARRAY_APPEND", "document, path, value, …")
+        }
         fn("JSON_CONTAINS", "document, candidate", "document, candidate, path")
         fn("JSON_CONTAINS_PATH", "document, mode, path, …")
         fn("JSON_DEPTH JSON_UNQUOTE", "document")
@@ -420,10 +423,19 @@ final class SQLVocabulary {
         fn("JSON_MERGE", "document, other, …")
         fn("JSON_SEARCH", "document, mode, search", "document, mode, search, escape, path, …")
       }
-      if db.supports(mysql: 50722, maria: 100305) {
+      // 5.7 和 MariaDB 的维护分支也有回移。这里只决定补全，执行仍由后台按握手核验。
+      let version = db.version ?? Int.max
+      let mysql57 = version / 100 == 507
+      let mariaMerge: Int
+      switch version / 100 {
+      case 1002: mariaMerge = 100225
+      case 1003: mariaMerge = 100316
+      default: mariaMerge = 100405
+      }
+      if db.supports(mysql: mysql57 ? 50722 : 80003, maria: mariaMerge) {
         fn("JSON_MERGE_PATCH JSON_MERGE_PRESERVE", "document, other, …")
       }
-      if db.supports(mysql: 50722, maria: 100500) {
+      if db.supports(mysql: mysql57 ? 50722 : 80001, maria: 100500) {
         fn("JSON_ARRAYAGG", "expr")
         fn("JSON_OBJECTAGG", "key, value")
       }
@@ -432,13 +444,13 @@ final class SQLVocabulary {
         words("ORDINALITY")
       }
       if db.supports(mysql: 80021, maria: 100203) { fn("JSON_VALUE", "document, path") }
-      if db.supports(mysql: 80017, maria: 100900) { fn("JSON_OVERLAPS", "document, other") }
+      if db.supports(mysql: 80017, maria: 100901) { fn("JSON_OVERLAPS", "document, other") }
       if db.supports(mysql: 80000, maria: 100000) {
         fn("CURRENT_ROLE")
         words("ROLE")
       }
       if db.engine == .mysql {
-        fn("ANY_VALUE", "expr")
+        if db.supports(mysql: 50705) { fn("ANY_VALUE", "expr") }
         fn("GTID_SUBSET GTID_SUBTRACT", "set1, set2")
         fn("WAIT_FOR_EXECUTED_GTID_SET", "gtids", "gtids, timeout")
         fn("ST_GEOHASH", "point, length", "longitude, latitude, length")
@@ -448,13 +460,13 @@ final class SQLVocabulary {
         fn("ST_SIMPLIFY", "geometry, tolerance")
         fn("ST_VALIDATE", "geometry")
         fn("MBRCOVEREDBY MBRCOVERS", "geometry1, geometry2")
-        if db.supports(mysql: 50709) { fn("JSON_STORAGE_SIZE", "document") }
-        if db.supports(mysql: 50722) { fn("JSON_PRETTY", "document") }
+        if db.supports(mysql: mysql57 ? 50722 : 80001) { fn("JSON_PRETTY", "document") }
+        if db.supports(mysql: mysql57 ? 50722 : 80002) { fn("JSON_STORAGE_SIZE", "document") }
+        if db.supports(mysql: 80002) { fn("JSON_STORAGE_FREE", "document") }
+        if db.supports(mysql: 80001) { fn("GROUPING", "expr", "expr, …") }
         if db.supports(mysql: 80000) {
-          fn("GROUPING", "expr, …")
           fn("IS_UUID", "value")
           fn("UUID_TO_BIN BIN_TO_UUID", "value", "value, swap")
-          fn("JSON_STORAGE_FREE", "document")
           fn("ROLES_GRAPHML")
           fn("ST_LATITUDE ST_LONGITUDE", "point", "point, coordinate")
           fn("ST_TRANSFORM", "geometry, srid")
@@ -506,13 +518,23 @@ final class SQLVocabulary {
         fn("LAST_VALUE", "expr, …")
         fn("NATURAL_SORT_KEY", "text")
         fn("PASSWORD OLD_PASSWORD", "text")
-        fn("REGEXP_INSTR REGEXP_SUBSTR", "text, pattern")
-        fn("REGEXP_REPLACE", "text, pattern, replacement")
+        if db.supports(maria: 100005) {
+          fn("REGEXP_INSTR REGEXP_SUBSTR", "text, pattern")
+          fn("REGEXP_REPLACE", "text, pattern, replacement")
+        }
         fn("TO_SECONDS", "date")
         fn("TO_BASE64", "value")
+        if db.supports(maria: 100203) {
+          fn("JSON_QUERY", "document, path")
+          fn("JSON_EXISTS", "document, path")
+        }
         fn("JSON_COMPACT JSON_DETAILED JSON_LOOSE JSON_NORMALIZE", "document")
-        fn("JSON_QUERY", "document, path")
-        fn("JSON_EXISTS", "document, path")
+        switch version {
+        case 100428...100499, 100519...100599, 100612...100699, 100708...100799,
+          100807...100899, 100905...100999, 101003...101099, 101102...:
+          fn("JSON_PRETTY", "document")
+        default: break
+        }
         fn("MEDIAN PERCENTILE_CONT PERCENTILE_DISC", "expr")
         fn("MASTER_GTID_WAIT", "gtids", "gtids, timeout")
         fn("BINLOG_GTID_POS", "file, position")

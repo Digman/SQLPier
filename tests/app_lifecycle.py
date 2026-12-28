@@ -10,6 +10,8 @@ import tempfile
 import time
 from typing import Optional
 
+from mcp_access import access_target
+
 QUIT = """
 import AppKit
 let pid = Int32(CommandLine.arguments[1])!
@@ -39,8 +41,7 @@ def verify(app: Path, home: Path, background=False):
         assert len(rows) == 1 and rows[0]["id"] == "demo"
         p = rows[0]
         assert p["mcp"] is not enable
-        target = {k: p[k] for k in ("id", "revision", "viewRevision", "accessRevision")}
-        target["expectedScope"] = p["mcpScope"]
+        target = access_target(p)
         scope = "read" if enable else "off"
         response = run("rpc", json.dumps(dict(op="permissions", targets=[target], scope=scope)))
         assert response["ok"] and response["data"] == [
@@ -175,8 +176,8 @@ def verify(app: Path, home: Path, background=False):
                 name="Review", sqlite=str(local), environment="Local", mode="Manual"))))
             assert saved["ok"]
             target = saved["data"]["id"]
-            assert run("rpc", json.dumps(dict(op="permission", id=target,
-                                                revision=0, enabled=True)))["ok"]
+            grant = dict(op="permissions", scope="read", targets=[access_target(saved["data"])])
+            assert run("rpc", json.dumps(grant))["ok"]
             step("restore", "ready")
             step("connectionEdit", "ready")
             profile = next(row for row in run("list") if row["id"] == target)

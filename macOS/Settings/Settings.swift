@@ -453,14 +453,30 @@ final class Settings: NSWindowController, NSWindowDelegate {
       footer.autoresizingMask = [.width, .minYMargin]
       body.add(footer)
       minimumHeight = body.bounds.height - footer.frame.minY + 6
-      #if SQLPIER_UPDATES
+      #if SQLPIER_UPDATES || SQLPIER_LOCAL
         let updates = SoftwareUpdates.shared
         let top = minimumHeight + 16
         section("updates.title", top: top, action: updates.checkButton())
         minimumHeight = group(top: top + 32) { panel in
-          panel.row("updates.automatic", toggle("updates.automatic", updates.automatic), width: 40)
-          panel.row("updates.beta", toggle("updates.beta", updates.includesBeta), width: 40)
-          panel.row("updates.lastCheck", updates.lastCheckLabel(), width: body.bounds.width - 163)
+          if let reason = updates.unavailable {
+            let field = label(reason.title, InterfaceType.body)
+            field.alignment = .right
+            field.textColor = .secondaryLabelColor
+            field.toolTip = reason.detail
+            panel.row("updates.status", field, width: body.bounds.width - 163)
+            return
+          }
+          #if SQLPIER_UPDATES
+            #if SQLPIER_LOCAL
+              let detail: String? = L("updates.checkOnly")
+            #else
+              let detail: String? = nil
+            #endif
+            panel.row("updates.automatic", toggle("updates.automatic", updates.automatic),
+              width: 40, height: detail == nil ? 46 : 70, detail: detail)
+            panel.row("updates.beta", toggle("updates.beta", updates.includesBeta), width: 40)
+            panel.row("updates.lastCheck", updates.lastCheckLabel(), width: body.bounds.width - 163)
+          #endif
         } + 6
       #endif
     case 1:

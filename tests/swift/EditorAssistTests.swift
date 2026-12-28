@@ -49,6 +49,35 @@ final class EditorAssistTests: XCTestCase {
     XCTAssertTrue(mysql.matching("JSON_", fuzzy: false).allSatisfy { $0.name.hasPrefix("JSON_") })
   }
 
+  func testVersionedFunctionsAndMaintenanceReleases() {
+    for (version, present, missing) in [
+      ("5.7.8", "JSON_ARRAY_INSERT", "JSON_ARRAY_APPEND"),
+      ("5.7.21", "JSON_ARRAY_APPEND", "JSON_STORAGE_SIZE"),
+      ("5.7.22", "JSON_MERGE_PATCH", "REGEXP_REPLACE"),
+      ("5.7.22", "JSON_STORAGE_SIZE", "JSON_STORAGE_FREE"),
+      ("8.0.0", "ANY_VALUE", "GROUPING"),
+      ("8.0.1", "GROUPING", "JSON_STORAGE_SIZE"),
+      ("8.0.1", "GROUPING", "JSON_STORAGE_FREE"),
+      ("8.0.2", "JSON_STORAGE_SIZE", "JSON_TABLE"),
+      ("8.0.2", "JSON_STORAGE_FREE", "JSON_TABLE"),
+      ("8.0.2", "JSON_ARRAYAGG", "JSON_MERGE_PRESERVE"),
+      ("8.0.20", "REGEXP_LIKE", "JSON_VALUE"),
+      ("5.5.5-10.2.25-MariaDB", "JSON_MERGE_PATCH", "JSON_ARRAYAGG"),
+      ("10.3.15-MariaDB", "JSON_VALUE", "JSON_MERGE_PATCH"),
+      ("10.4.4-MariaDB", "REGEXP_INSTR", "JSON_MERGE_PRESERVE"),
+      ("10.6.11-MariaDB", "JSON_TABLE", "JSON_PRETTY"),
+      ("10.6.12-MariaDB", "JSON_PRETTY", "JSON_OVERLAPS"),
+      ("10.9.1-MariaDB", "JSON_OVERLAPS", "REGEXP_LIKE"),
+      ("10.11.2-MariaDB", "JSON_PRETTY", "GROUPING"),
+      ("10.11.2-MariaDB", "JSON_PRETTY", "JSON_STORAGE_SIZE"),
+      ("10.11.2-MariaDB", "JSON_PRETTY", "JSON_STORAGE_FREE"),
+    ] {
+      let functions = SQLVocabulary.shared(SQLDialect(lite: false, serverVersion: version)).functions
+      XCTAssertNotNil(functions[present], version)
+      XCTAssertNil(functions[missing], version)
+    }
+  }
+
   func testLexicalExclusionsAndUTF16() throws {
     for sql in [
       "SELECT 'unclosed|", "SELECT 'it''s | here'", "SELECT 'it\\'s | here'", "SELECT `unclosed|",

@@ -236,6 +236,13 @@ struct TransferSelection {
   var selectableVisible: [Int] { visible.filter(canSelect) }
   var syncCount: Int { chosen.intersection(syncable).count }
 
+  /// Metadata updates never access Keychain. Missing matches are known before authorization.
+  func credentialTargets(_ matches: [Int: AceCredential]) -> (lookups: Set<Int>, unmatched: Int) {
+    let eligible = chosen.subtracting(updating)
+    let lookups = eligible.intersection(matches.keys)
+    return (lookups, matches.isEmpty ? 0 : eligible.count - lookups.count)
+  }
+
   init(_ rows: [Object], layout: FavoriteFolders, exporting: Bool, ace: Bool = false, allowUpdates: Bool = false) {
     self.rows = rows
     let names = Dictionary(uniqueKeysWithValues: layout.folders.map { ($0.id, $0.name) })
@@ -348,7 +355,7 @@ struct TransferBatch {
     read: (AceCredential) throws -> String? = { try $0.read() }
   ) throws {
     let ordered = selection.chosen.sorted()
-    let lookups = ordered.filter { matches[$0] != nil && !selection.updating.contains($0) }
+    let lookups = selection.credentialTargets(matches).lookups
     if !lookups.isEmpty {
       guard let original else { throw PierError(L("transfer.stale")) }
       let fresh = source.matchedCredentials(from: try reload(original))

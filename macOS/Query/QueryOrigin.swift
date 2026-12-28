@@ -17,10 +17,10 @@ enum QueryOrigin {
 
   /// 仅用于关闭提示和信息缓存失效，不决定 SQL 是否允许执行。
   /// 后续读取不清除先前事务的待确认状态。
-  func mayChangeSession(_ sql: String, readOnly: Bool, lite: Bool) -> Bool {
+  func mayChangeSession(_ script: SQLScript?, readOnly: Bool) -> Bool {
     guard !readOnly, self != .reader else { return false }
     guard self == .editor else { return true }
-    return !SQLScript(sql, lite: lite).ordinaryQueryBatch
+    return script?.ordinaryQueryBatch != true
   }
 }
 

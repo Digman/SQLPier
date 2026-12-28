@@ -595,8 +595,8 @@ enum RPC {
     -> [Object]
   {
     if progress.isCancelled { throw CancellationError() }
-    let request: Object = ["job": source.job, "set": source.set, "pages": indices]
-    guard let pages = try invoke(request, cancellation: progress, pageBatch: true) as? [Object]
+    let batch: Object = ["job": source.job, "set": source.set, "pages": indices]
+    guard let pages = try invoke(["op": "pageBatch", "batch": batch], cancellation: progress) as? [Object]
     else {
       throw PierError(L("ui.invalid_result"))
     }
@@ -619,10 +619,31 @@ enum RPC {
     return bytes
   }
 
+  /// Keep the final immutable request and its exact encoded frame together.
+  struct Prepared {
+    let request: Object
+    fileprivate let data: Data
+    init(_ request: Object) throws {
+      self.request = request
+      data = try RPC.frame(request)
+    }
+
+    func send(duringTermination: Bool, _ completion: @escaping (Result<Any, Error>) -> Void) {
+      RPC.deliver(request, duringTermination: duringTermination, prepared: self, completion)
+    }
+  }
+
+  private static func execution(_ op: String) -> Bool {
+    op == "start" || op == "query" || op == "schemaRead"
+  }
+
   /// One byte is reserved for the newline read by the private service.
   static func frame(_ request: Object) throws -> Data {
+    var wire = request
+    let op = request.str("op")
+    if execution(op) { wire["op"] = "desktop.1." + op }
     let data = try JSONSerialization.data(
-      withJSONObject: request, options: [.withoutEscapingSlashes])
+      withJSONObject: wire, options: [.withoutEscapingSlashes])
     guard data.count < 12 << 20 else { throw PierError(L("ui.request_too_large")) }
     return data
   }
@@ -655,22 +676,30 @@ enum RPC {
     }
   }
 
-  private static func invoke(_ request: Object, cancellation: Progress?, pageBatch: Bool = false)
-    throws -> Any
-  {
-    let data = try frame(request)
+  private static func invoke(_ request: Object, cancellation: Progress?) throws -> Any {
+    try invoke(Prepared(request), cancellation: cancellation)
+  }
+
+  private static func invoke(_ packet: Prepared, cancellation: Progress?) throws -> Any {
+    let request = packet.request
+    let data = packet.data
     // Status must never launch the daemon. Use a fresh one-shot connection
     // for stop so it always wakes the listener, even with idle channels.
     let op = request.str("op")
+    func checked(_ reply: Object) throws -> Any {
+      if execution(op), reply.str("error") == "未知动作" {
+        throw PierError(L("query.incompatible"), serverReply: true)
+      }
+      return try checkedReply(reply)
+    }
     if !["status", "stop", "desktopQuit", "receipt"].contains(op) {
-      let payload = pageBatch ? try frame(["op": "pageBatch", "batch": request]) : data
-      if let response = try DesktopChannelPool.shared.exchange(payload, progress: cancellation) {
-        return try checkedReply(response)
+      if let response = try DesktopChannelPool.shared.exchange(data, progress: cancellation) {
+        return try checked(response)
       }
       // An existing job, catalog or leased session lives in one service only.
       // A replacement cannot serve its handles, even during cancellation.
-      if !pageBatch, request["job"] == nil, request["catalog"] == nil,
-        request.str("lease").isEmpty, op != "close", op != "reconnect"
+      if op != "pageBatch", request["job"] == nil, request["catalog"] == nil,
+        request.str("lease").isEmpty, op != "close", op != "checkReconnect"
       {
         try DesktopService.shared.prepare()
       }
@@ -680,7 +709,7 @@ enum RPC {
     let stdout = Pipe()
     let stderr = Pipe()
     proc.executableURL = engine
-    proc.arguments = [pageBatch ? "page-batch" : "desktop-rpc"]
+    proc.arguments = ["desktop-rpc"]
     proc.standardInput = stdin
     proc.standardOutput = stdout
     proc.standardError = stderr
@@ -691,7 +720,7 @@ enum RPC {
     let err = stderr.fileHandleForReading.readDataToEndOfFile()
     proc.waitUntilExit()
     guard proc.terminationStatus == 0 else { throw transportError(err) }
-    return try checkedReply(decodeReply(bytes))
+    return try checked(decodeReply(bytes))
   }
 
   static func transportError(_ stderr: Data) -> PierError {
@@ -737,11 +766,11 @@ enum RPC {
     deliver(req, duringTermination: true, completion)
   }
   private static func deliver(
-    _ req: Object, duringTermination: Bool,
+    _ req: Object, duringTermination: Bool, prepared: Prepared? = nil,
     _ completion: @escaping (Result<Any, Error>) -> Void
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      let result = Result { try call(req) }
+      let result = Result { try invoke(prepared ?? Prepared(req), cancellation: nil) }
       let tracked = ["start", "receipt", "close"].contains(req.str("op")) ? req : nil
       let finish = {
         if let tracked {

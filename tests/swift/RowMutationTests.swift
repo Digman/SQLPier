@@ -338,6 +338,44 @@ final class RowMutationTests: XCTestCase {
     XCTAssertTrue(try planner.delete(model.records).contains("`memo` IS NULL"))
   }
 
+  func testWideSQLiteGuardsRetainOriginalValuesAndExactBudget() throws {
+    var db: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
+    defer { sqlite3_close(db) }
+    let names = (0..<1024).map { "f\($0)" }
+    let row = Array(repeating: FieldValue.text("a'汉"), count: names.count)
+    let plan = RowStatements(target: "t", names: names, keys: [0], lite: true)
+    let sql = try plan.delete([row])
+    let setup = "CREATE TABLE t (\(names.joined(separator: ",")));" +
+      "INSERT INTO t VALUES (\(row.map { $0.literal(lite: true) }.joined(separator: ",")));"
+    XCTAssertEqual(sqlite3_exec(db, setup, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(db, "UPDATE t SET f1023='other';" + sql, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_changes(db), 0)
+    XCTAssertEqual(sqlite3_exec(db, "UPDATE t SET f1023='a''汉';" + sql, nil, nil, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_changes(db), 1)
+    for keyCount in [1, 64, 65, 128, 129, names.count] {
+      for lite in [true, false] {
+        let check = RowMatch(target: "t", lite: lite, keyCount: keyCount, terms: Array(zip(names, row)))
+        let bytes = check.sql.utf8.count
+        XCTAssertEqual(check.keySize, check.key.utf8.count)
+        XCTAssertTrue(check.fits(bytes: bytes))
+        XCTAssertFalse(check.fits(bytes: bytes - 1))
+      }
+    }
+  }
+
+  func testClipboardAndExecutedChangesHaveSeparateBudgets() throws {
+    let plan = RowStatements(target: "t", names: ["id", "v"], keys: [0], lite: false)
+    let rows: [[FieldValue]] = (1...101).map { [.text(String($0)), .text("x")] }
+    let draft = try plan.copyUpdates(rows, columns: [0, 1])
+    XCTAssertEqual(draft.components(separatedBy: "UPDATE t").count, 102)
+    XCTAssertThrowsError(try plan.delete(rows))
+    XCTAssertThrowsError(try plan.update([(1, .literal(.text("new")))], records: rows))
+    XCTAssertThrowsError(try plan.copyUpdates([[.null, .text("x")]], columns: [1]))
+    let large = FieldValue.text(String(repeating: "'", count: 2 << 20))
+    XCTAssertThrowsError(try plan.copyUpdates([[.text("a"),large]], columns: [1]))
+  }
+
   func testQuickValuesSeparateNullEmptyAndDefault() throws {
     let meta: Cells = [
       ["id", "INT", "NO", "PRI", NSNull(), "auto_increment"],

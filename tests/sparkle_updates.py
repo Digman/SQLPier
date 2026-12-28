@@ -1,18 +1,22 @@
 """Offline release tests. --signed additionally exercises the pinned Sparkle tools."""
 import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import uuid
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from scripts import update_feed as feed
-from scripts.sparkle import BUNDLE_ID, update_settings
+from scripts.sparkle import BUNDLE_ID, update_settings, verify_update_settings
 
 
 class FeedTests(unittest.TestCase):
@@ -46,6 +50,17 @@ class FeedTests(unittest.TestCase):
         for key in (None, "not-base64", "", self.public[:-4]):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 update_settings(key)
+
+    def test_local_and_distribution_checks_are_distinct(self):
+        info = dict(CFBundleIdentifier=BUNDLE_ID, SQLPierLocalBuild=True, **update_settings(self.public))
+        verify_update_settings(info, local=True)
+        with self.assertRaises(ValueError):
+            verify_update_settings(info)
+        for change in (dict(SQLPierLocalBuild=False), dict(SURequireSignedFeed=False),
+                       dict(SURequireFeedBundleIdentifier=False), dict(SUVerifyUpdateBeforeExtraction=False),
+                       dict(SUAllowsAutomaticUpdates=True), dict(SUFeedURL="http://localhost/")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_update_settings(info | change, local=True)
 
     def test_reject_local_unverified_or_unrelated_bundles(self):
         with patch.object(feed, "signed") as signer:
@@ -98,8 +113,7 @@ class FeedTests(unittest.TestCase):
             self.assertNotIn("fixture secret", str(run.call_args.args))
             self.assertEqual(run.call_args.kwargs["input"], b"fixture secret")
 
-    @unittest.skipUnless("--signed" in sys.argv, "Requires the distribution build")
-    def test_real_signatures_and_rejection(self):
+    def ephemeral_key(self):
         self.key = base64.b64encode(os.urandom(32))
         code = """import Foundation
         import CryptoKit
@@ -107,6 +121,88 @@ class FeedTests(unittest.TestCase):
           Data(base64Encoded: FileHandle.standardInput.readDataToEndOfFile())!)
         print(key.publicKey.rawRepresentation.base64EncodedString())"""
         self.public = subprocess.check_output(["xcrun", "swift", "-e", code], input=self.key).decode().strip()
+
+    @unittest.skipUnless("--probe" in sys.argv, "Requires Sparkle and a macOS GUI session")
+    def test_local_check_only(self):
+        self.ephemeral_key()
+        app = self.dir / "Probe.app" / "Contents"
+        binaries = app / "MacOS"
+        binaries.mkdir(parents=True)
+        frameworks = feed.SIGN_UPDATE.parents[1] / "Sparkle.xcframework/macos-arm64_x86_64"
+        swift = ["xcrun", "swiftc", "-parse-as-library", "-D", "SQLPIER_LOCAL",
+                 ROOT / "macOS/Application/SoftwareUpdates.swift", ROOT / "tests/LocalUpdateProbe.swift"]
+        subprocess.run([*swift, "-o", binaries / "Offline"], check=True)
+        subprocess.run([*swift, "-D", "SQLPIER_UPDATES", "-F", frameworks, "-Xlinker", "-rpath",
+                        "-Xlinker", frameworks, "-o", binaries / "Probe"], check=True)
+
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Type", "application/xml")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            local = f"http://127.0.0.1:{server.server_port}"
+            with patch.object(feed, "RELEASES", local):
+                stable = self.build("v0.9.0", 30)
+                beta = self.build("v0.9.1-beta.1", 31)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for case, expected in [
+                    ("offline", "updates.notConfigured updates.setup"),
+                    ("manual", "updates.available 0.9.0 updates.manual updates.releases"),
+                    ("automatic", "updates.available 0.9.0 updates.manual updates.releases"),
+                    ("same", "updates.title updates.noMatch"),
+                    ("older", "updates.title updates.noMatch"),
+                    ("beta-off", "updates.title updates.noMatch"),
+                    ("beta", "updates.available 0.9.1-beta.1 updates.manual updates.releases"),
+                    ("tampered", "updates.title updates.checkFailed"),
+                    ("other", "updates.title updates.checkFailed"),
+                    ("unavailable", "updates.title updates.checkFailed"),
+                ]:
+                    with self.subTest(case=case):
+                        name = "Offline" if case == "offline" else "Probe"
+                        identifier = "app.sqlpier.probe.t" + uuid.uuid4().hex
+                        home = self.dir / case
+                        home.mkdir()
+                        info = dict(CFBundleIdentifier=identifier, CFBundleName="Probe",
+                                    CFBundleExecutable=name, CFBundlePackageType="APPL", LSUIElement=True,
+                                    CFBundleVersion={"same": "30", "older": "31"}.get(case, "29"),
+                                    CFBundleShortVersionString="0.8.0", SQLPierLocalBuild=True)
+                        if case != "offline":
+                            info.update(update_settings(self.public))
+                            info.update(SUFeedURL=local + "/appcast.xml", SUEnableAutomaticChecks=case == "automatic",
+                                        NSAppTransportSecurity=dict(NSAllowsLocalNetworking=True))
+                        (app / "Info.plist").write_bytes(plistlib.dumps(info))
+                        tree = ET.parse(beta if case.startswith("beta") else stable)
+                        if case != "other":
+                            tree.find("channel/" + feed.S + "bundleIdentifier").text = identifier
+                        path = home / "appcast.xml"
+                        tree.write(path, encoding="utf-8", xml_declaration=True)
+                        feed.signed(self.key, path)
+                        body = path.read_bytes() if case != "unavailable" else b""
+                        if case == "tampered":
+                            body = body.replace(b"0.9.0", b"9.9.9")
+                        requests.clear()
+                        env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home))
+                        output = subprocess.check_output([binaries / name, case], env=env, text=True, timeout=12)
+                        self.assertEqual(output.strip(), expected)
+                        self.assertEqual(requests, [] if case == "offline" else ["/appcast.xml"])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    @unittest.skipUnless("--signed" in sys.argv, "Requires the distribution build")
+    def test_real_signatures_and_rejection(self):
+        self.ephemeral_key()
         stable = self.build("v1.0.0", 1)
         beta = self.build("v1.1.0-beta.1", 2, stable)
         feed.signed(self.key, "--verify", beta)
@@ -127,4 +223,4 @@ class FeedTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(argv=[arg for arg in sys.argv if arg != "--signed"])
+    unittest.main(argv=[arg for arg in sys.argv if arg not in ("--signed", "--probe")])

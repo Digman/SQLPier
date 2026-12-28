@@ -125,6 +125,7 @@ impl Watcher {
         &mut self,
         listener: &UnixListener,
         state: &State,
+        next_ping: Option<Duration>,
     ) -> Result<()> {
         // A desktop helper observes owner loss in the existing blocking poll.
         // Standalone servers have no owner and ignore stdin, including /dev/null.
@@ -153,7 +154,7 @@ impl Watcher {
             .unwrap_or(idle);
         let metadata = state.metadata.lock().unwrap().remaining();
         let queries = state.mcp_pool.lock().unwrap().remaining();
-        let timeout = [metadata, queries, state.preview_wait()]
+        let timeout = [metadata, queries, state.preview_wait(), next_ping]
             .into_iter()
             .flatten()
             .min()

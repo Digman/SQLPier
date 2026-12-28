@@ -1,5 +1,13 @@
 import Foundation
 
+/// A paste uses VALUES. UPDATE and DELETE also build per-row OR and CASE expressions.
+/// Never split a reviewed operation into separately committed statements.
+enum RowBudget {
+  static let changes = 1...100
+  static let inserts = 1...1000
+  static let bytes = 8 << 20
+}
+
 /// A multi-row change is a single statement. Each disjunct identifies one
 /// unique key and checks every original value the assignment could replace.
 /// Readback reports any rows that went stale during the confirmation panel.
@@ -9,41 +17,26 @@ struct RowStatements {
   let names: [String]
   let keys: [Int]
   let lite: Bool
-  static let limit = 8 << 20
 
-  private func condition(_ row: [FieldValue], checking columns: [Int], budget: Int) throws -> String
-  {
+  private func match(_ row: [FieldValue], checking columns: [Int]) throws -> RowMatch {
     guard !keys.isEmpty, !target.isEmpty, row.count == names.count,
       keys.allSatisfy({ row.indices.contains($0) && row[$0] != .null }),
       columns.allSatisfy(row.indices.contains)
     else { throw Issue("row.needKey") }
-    var remaining = budget - 2 - uniqueRow(target, key: "", lite: lite).utf8.count
-    var checks = [String]()
     let selected = keys + columns.filter { !keys.contains($0) }
-    for (position, index) in selected.enumerated() {
-      let old = row[index]
-      let name = names[index]
-      let indexed = position < keys.count
-      let bytes = old.predicateSize(name, lite: lite, indexed: indexed)
-      remaining -= bytes + 5
-      if indexed { remaining -= bytes + (position == 0 ? 0 : 5) }
-      guard remaining >= 0 else { throw Issue("field.sqlLimit", index) }
-      checks.append(old.predicate(name, lite: lite, indexed: indexed))
-    }
-    let key = checks.prefix(keys.count).joined(separator: " AND ")
-    checks.append(uniqueRow(target, key: key, lite: lite))
-    return "(" + checks.joined(separator: " AND ") + ")"
+    return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: selected.map { (names[$0], row[$0]) })
   }
 
   private func guarded(
     _ start: String, checking columns: [Int], records: [[FieldValue]], budget: Int
   ) throws -> String {
-    guard (1...100).contains(records.count) else { throw Issue("row.batchLimit") }
+    guard RowBudget.changes.contains(records.count) else { throw Issue("row.batchLimit") }
     var sql = start + "\nWHERE "
     for (i, row) in records.enumerated() {
       if i > 0 { sql += "\n   OR " }
-      let clause = try condition(row, checking: columns, budget: budget - sql.utf8.count - 1)
-      sql += clause
+      let check = try match(row, checking: columns)
+      guard check.fits(bytes: budget - sql.utf8.count - 3) else { throw Issue("field.sqlLimit") }
+      sql += "(" + check.sql + ")"
     }
     sql += ";"
     guard sql.utf8.count <= budget else { throw Issue("field.sqlLimit") }
@@ -53,17 +46,19 @@ struct RowStatements {
   func delete(_ records: [[FieldValue]]) throws -> String {
     try guarded(
       "DELETE FROM \(target)", checking: Array(names.indices), records: records,
-      budget: Self.limit)
+      budget: RowBudget.bytes)
   }
 
   func update(
-    _ changes: [(Int, RowMutation.Assignment)], records: [[FieldValue]], budget: Int = Self.limit
+    _ changes: [(Int, RowMutation.Assignment)], records: [[FieldValue]], budget: Int = RowBudget.bytes,
+    allowKeyChange: Bool = false
   ) throws -> String {
     guard !changes.isEmpty else { throw Issue("row.noChange") }
     var sql = "UPDATE \(target)\nSET "
     for (offset, change) in changes.enumerated() {
       let (column, value) = change
-      guard names.indices.contains(column), !keys.contains(column) else {
+      guard names.indices.contains(column), !keys.contains(column) || (allowKeyChange && records.count == 1)
+      else {
         throw Issue("row.lockedKey", column)
       }
       if lite && value.literalValue == nil { throw Issue("field.invalid", column) }
@@ -84,14 +79,13 @@ struct RowStatements {
     guard !indexes.isEmpty, indexes.allSatisfy(names.indices.contains) else {
       throw Issue("row.noWrite")
     }
-    guard (1...100).contains(records.count), records.allSatisfy({ $0.count == names.count }) else {
-      throw Issue("row.batchLimit")
-    }
+    guard !records.isEmpty else { throw Issue("row.noWrite") }
     var sql = ""
     for row in records {
+      guard row.count == names.count else { throw Issue("row.stale") }
       if !sql.isEmpty { sql += "\n" }
       let changes = indexes.map { ($0, RowMutation.Assignment.literal(row[$0])) }
-      sql += try update(changes, records: [row], budget: Self.limit - sql.utf8.count)
+      sql += try update(changes, records: [row], budget: RowBudget.bytes - sql.utf8.count)
     }
     return sql
   }
@@ -127,7 +121,7 @@ extension RowStatements {
   {
     guard !positions.isEmpty, Set(positions).count == positions.count,
       positions.allSatisfy(fields.indices.contains), fields.count == names.count,
-      (1...100).contains(records.count), block.rows.count == records.count,
+      RowBudget.changes.contains(records.count), block.rows.count == records.count,
       block.rows.allSatisfy({ $0.count == positions.count })
     else { throw Issue("row.rect") }
     guard positions.allSatisfy({ !keys.contains($0) }) else { throw Issue("row.lockedKey") }
@@ -138,7 +132,7 @@ extension RowStatements {
     }
     var original: [[FieldValue]] = []
     var assignments = Array(repeating: "", count: positions.count)
-    var remaining = Self.limit
+    var remaining = RowBudget.bytes
     for (r, record) in records.enumerated() {
       var edit = try RowMutation(action: .update, target: target, lite: lite, fields: fields,
         keys: keys, row: record, inlineLimit: inlineLimit)
@@ -166,13 +160,9 @@ extension RowStatements {
       guard values.contains(where: { $0 != nil }) else { continue }
       let row = record.map(FieldValue.init)
       var bytes = 0
-      var predicate = ""
-      for key in keys {
-        guard row[key].predicateSize(names[key], lite: lite, indexed: true) + predicate.utf8.count <= remaining
-        else { throw Issue("field.sqlLimit", key) }
-        if !predicate.isEmpty { predicate += " AND " }
-        predicate += row[key].predicate(names[key], lite: lite, indexed: true)
-      }
+      let key = try match(row, checking: [])
+      guard key.keySize <= remaining else { throw Issue("field.sqlLimit") }
+      let predicate = key.key
       for i in row.indices {
         bytes += (values[i]?.literalValue ?? row[i]).pageBytes(lite: lite, inlineLimit: inlineLimit)
         guard bytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
@@ -192,6 +182,6 @@ extension RowStatements {
     }
     guard !changes.isEmpty else { throw Issue("row.noChange") }
     let sql = "UPDATE \(target)\nSET " + changes.joined(separator: ",\n    ")
-    return (try guarded(sql, checking: positions, records: original, budget: Self.limit), original.count)
+    return (try guarded(sql, checking: positions, records: original, budget: RowBudget.bytes), original.count)
   }
 }

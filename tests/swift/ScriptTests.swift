@@ -200,7 +200,7 @@ final class ScriptTests: XCTestCase {
     let script = SQLScript(source, lite: false)
     XCTAssertEqual(try script.executable(NSRange(location: cursor.location, length: 0)), sql + ";")
     XCTAssertEqual(try SQLScript.plan(sql, lite: false), "EXPLAIN " + sql)
-    XCTAssertFalse(QueryOrigin.editor.mayChangeSession(sql, readOnly: false, lite: false))
+    XCTAssertFalse(QueryOrigin.editor.mayChangeSession(SQLScript(sql, lite: false), readOnly: false))
     for marker in ["!", "M!", "m!"] {
       let input = "SELECT 1 /*\(marker) FOR UPDATE */"
       XCTAssertThrowsError(try SQLScript.plan(input, lite: false))

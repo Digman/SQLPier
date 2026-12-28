@@ -60,6 +60,8 @@ struct TablePreview {
   var typed: Bool = false
   var fields: Cells = []
   var rowIDColumn: Int?
+  var uniqueKey = [Int]()
+  var metadataIssue: String?
   var catalogState: CatalogState = .current
   var range: String {
     guard !rows.isEmpty else { return L("browse.none") }
@@ -223,9 +225,8 @@ final class TableBrowseBar: NSView {
     total.title = ws.counts.toolbarTitle(node, loading: loading)
     total.toolTip = ws.counts.tooltip(node)
     let summary = ws.counts.summary(node, besideMatches: !request.filter.isEmpty)
-    let action =
-      ws.counts.counting(node) ? L("counts.busy") + " " + L("counts.cancel") : L("ctx.count")
-    total.setAccessibilityLabel(summary + " · " + action)
+    total.setAccessibilityLabel(summary)
+    total.setAccessibilityHelp(ws.counts.actionHint(node))
     total.needsDisplay = true
   }
 
@@ -462,20 +463,22 @@ extension QueryPane {
         && candidate.catalogState == .current ? candidate : nil
     }
     let stale = PierError(L("row.stale"))
-    func run(_ fields: Cells, alias: Int?) {
+    func run(_ fields: Cells, alias: Int?, unique: [Int] = [], issue: String? = nil) {
       guard current() else { done(.failure(stale)); return }
       if tableSnapshot == nil, !fields.isEmpty {
         preview.prepareTable(fields.map { cellText($0[0]) })
       }
       var ordered = request
-      ordered.navigation = TableNavigation.make(request, fields: fields, from: previous)
+      ordered.navigation = TableNavigation.make(request, fields: fields, from: previous, uniqueKey: unique)
       let planned = ordered
       readTablePage(planned) { result in
         done(result.flatMap { raw in
           guard let data = raw as? Object else { return .failure(PierError(L("ui.invalid_result"))) }
           do {
             var output = try planned.page(data)
+            output.metadataIssue = issue
             if fields.map({ cellText($0[0]) }).elementsEqual(output.columns, by: SQL.sameName) {
+              output.uniqueKey = unique
               output.fields = fields
               output.rowIDColumn = alias
             }
@@ -488,21 +491,32 @@ extension QueryPane {
     if let previous, !previous.fields.isEmpty,
       !refresh || previous.request.offset != request.offset || previous.request.sort != request.sort
         || previous.request.filter != request.filter {
-      run(previous.fields, alias: previous.rowIDColumn)
+      run(previous.fields, alias: previous.rowIDColumn, unique: previous.uniqueKey)
       return
     }
     // One fields read serves ordering and editing, including read-only tables.
     // Losing SHOW COLUMNS permission must not prevent a simple SELECT.
     ws.readPart(request.shape.lite ? .tableColumns : .columns, shape: request.shape,
       sql: request.columnMetadataQuery, valid: current) { result in
+      if case .failure(let error) = result {
+        run([], alias: nil, issue: error.localizedDescription)
+        return
+      }
       guard let response = try? result.get() as? Object, !response.flag("truncated"),
         response.rows.allSatisfy({ $0.count >= 6 && $0[0] is String && $0[1] is String })
-      else { run([], alias: nil); return }
+      else { run([], alias: nil, issue: L("gridEdit.noMetadata")); return }
       let rows = response.rows
-      if request.shape.lite {
-        let alias = rows.firstIndex { $0.count > 6 && cellText($0[6]) == "1" }
-        run(rows.map { Array($0.prefix(6)) }, alias: alias)
-      } else { run(rows, alias: nil) }
+      let shape = request.shape
+      let alias = shape.lite ? rows.firstIndex { $0.count > 6 && cellText($0[6]) == "1" } : nil
+      let fields = shape.lite ? rows.map { Array($0.prefix(6)) } : rows
+      guard RowKey.needsIndexes(fields, lite: shape.lite) else { run(fields, alias: alias); return }
+      ws.readPart(.indexes, shape: shape, sql: shape.query(1), valid: current) { response in
+        guard let data = try? response.get() as? Object, !data.flag("truncated") else {
+          run(fields, alias: alias, issue: L("gridEdit.indexUnavailable"))
+          return
+        }
+        run(fields, alias: alias, unique: RowKey.unique(fields, indexes: data.rows, shape: shape))
+      }
     }
   }
 

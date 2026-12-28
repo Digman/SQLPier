@@ -17,7 +17,7 @@ SQLPier requires **an Apple silicon Mac running macOS 13 or later**. Download th
 
 The app uses ad hoc signing and has no Apple Developer ID signature or notarization. macOS may block the first launch. Verify the source of the download or build the app locally.
 
-For in-app updates, install a release with **SQLPier → Check for Updates…** once. Under **Settings → General → Software Update**, automatic checks are on by default and beta releases are opt-in. Sparkle verifies the signed feed and DMG. You decide when to install. Finish queries and review transactions and unsaved changes before quitting. A separately started MCP service keeps running. Local and UI test builds do not check the public feed. See [release setup](docs/PACKAGING.md#sparkle-应用内更新).
+For in-app updates, install a release with **SQLPier → Check for Updates…** once. Under **Settings → General → Software Update**, automatic checks are on by default and beta releases are opt-in. Sparkle verifies the signed feed and DMG. You decide when to install. Finish queries and review transactions and unsaved changes before quitting. A separately started MCP service keeps running. A personal build made with `--local --updates` checks for new releases and offers a link to the release notes. Rebuild with the same signing identity to update it. With `--local` alone, the menu explains how to enable checks. See [release setup](docs/PACKAGING.md#sparkle-应用内更新).
 
 ## Build and run
 

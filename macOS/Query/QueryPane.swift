@@ -25,7 +25,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   private var delivery: StartDelivery?
   var missingReceipt: Bool { delivery?.missing == true || gridEditing.uncertain }
   #if SQLPIER_UI_TESTS
-    var sendSubmission: StartDelivery.Sender = RPC.send
+    var sendSubmission: StartDelivery.Sender?
     var sendCancellation: StartDelivery.Sender = RPC.send
     var sendTableRead: CatalogReader.Sender = RPC.catalog
     var resultLayoutCount = 0
@@ -138,9 +138,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   private var invalidatesInfo = false
   var schemaMutationPending: Bool { invalidatesInfo }
   var schemaUncertain: Bool { invalidatesInfo || statusUnknown || missingReceipt }
-  enum Disconnect { case beforeQuery, duringQuery, afterQuery }
   // 会话也可能因另一个借用任务失效，不改变原查询的结果和历史。
-  private(set) var disconnect: Disconnect?
+  private(set) var disconnect: QueryReport.Disconnect?
   private(set) var sessionLost = false
   func interruptSample() {
     closeRisk.willSend(confirmed: true)
@@ -513,12 +512,11 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       let raw = try script.executable(range, all: all)
       guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
       if explain || extended {
-        runSQL(try SQLScript.plan(raw, lite: profile.lite, extended: extended && canExplainExtended))
+        runSQL(try SQLScript.plan(raw, lite: profile.lite, extended: extended && canExplainExtended, source: script))
       } else {
-        let collect = profileQueries && QueryAnalysis.eligible(raw, lite: profile.lite)
         runSQL(
           raw, origin: .editor, historySource: script.historySource(range, all: all),
-          collect: collect)
+          collect: profileQueries, source: script)
       }
     } catch {
       notice(L("script.notRun"), error.localizedDescription)
@@ -530,19 +528,21 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     clipboard(script.formatted(range, normalize: true))
   }
   /// Validate the actual serialized start frame before presenting a write
-  /// or releasing its old page. Recreate it after a metadata round trip.
-  func startRequest(_ sql: String, origin: QueryOrigin, collect: Bool = false) throws -> Object {
+  /// or releasing its old page. A reviewed frame is bound to its original lease.
+  func startRequest(_ sql: String, origin: QueryOrigin, collect: Bool = false, deferCells: Bool = true)
+    throws -> RPC.Prepared
+  {
     guard sql.utf8.count <= 8 << 20 else { throw PierError(L("server.sizeSQL")) }
     var request: Object = [
-      "op": "start", "deferCells": true, "revision": profile.num("revision"), "session": session,
+      "op": "start", "revision": profile.num("revision"), "session": session,
       "lease": lease, "requestID": UUID().uuidString,
       "database": dbName, "id": profile.executionID, "sql": sql,
     ]
     for (k, v) in origin.flags(readOnly: profile.flag("readonly"), profile: collect) {
       request[k] = v
     }
-    _ = try RPC.frame(request)
-    return request
+    if deferCells { request["deferCells"] = true }
+    return try RPC.Prepared(request)
   }
 
   var canAdoptDatabase: Bool {
@@ -579,7 +579,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   func runSQL(
     _ input: String, table: Bool = false, origin: QueryOrigin = .reader,
     historySource: String? = nil, change: RowChange? = nil,
-    collect: Bool = false
+    collect: Bool = false, source: SQLScript? = nil, reviewed: RPC.Prepared? = nil
   ) {
     guard gridEditing.canLeave() else { return }
     let sql = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -592,14 +592,27 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       return
     }
     guard !running, !sampleWriting, sampleReads.isEmpty, delivery == nil, !sql.isEmpty else { return }
-    let request: Object
+    let script = origin == .editor && (collect || !profile.flag("readonly"))
+      ? source?.execution(sql) ?? SQLScript(sql, lite: profile.lite) : nil
+    let packet: RPC.Prepared
     do {
-      request = try startRequest(
-        sql, origin: origin, collect: collect && !table && change == nil)
+      if let reviewed {
+        let original = reviewed.request
+        guard origin == .rowEditor, change != nil, !profile.flag("readonly"),
+          original.str("id") == profile.executionID, original.num("revision") == profile.num("revision"),
+          original.str("session") == session, original.str("lease") == lease,
+          SQL.sameName(original.str("database"), dbName), original.str("sql").utf8.elementsEqual(sql.utf8)
+        else { throw PierError(L("row.stale")) }
+        packet = reviewed
+      } else {
+        packet = try startRequest(
+          sql, origin: origin, collect: collect && !table && change == nil && script.map(QueryAnalysis.eligible) == true)
+      }
     } catch {
       notice(L("query.notSent"), error.localizedDescription)
       return
     }
+    let request = packet.request
     invalidateFilter()
     tableSnapshot = nil
     if change == nil { gridEditing.returnTo = nil }
@@ -624,8 +637,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     cancelSelectionRead()
     generation += 1
     let g = generation
-    let mayChange = origin.mayChangeSession(
-      sql, readOnly: profile.flag("readonly"), lite: profile.lite)
+    let mayChange = origin.mayChangeSession(script, readOnly: profile.flag("readonly"))
     // A mutation may already have committed when its acknowledgement is lost.
     if request.flag("confirmed") || change != nil {
       invalidatePreview()
@@ -638,12 +650,12 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     #if SQLPIER_UI_TESTS
       let sender = sendSubmission
     #else
-      let sender = RPC.send
+      let sender: StartDelivery.Sender? = nil
     #endif
     let archiveToken = origin == .editor && !table && change == nil ? QueryArchive.shared.token : nil
     // The RPC uses a short-lived execution handle. Capture the original favorite
     // and revision separately so a recovered receipt has the same history scope.
-    let submission = StartDelivery(request, send: sender) { [weak self, profile] res in
+    let submission = StartDelivery(packet, send: sender) { [weak self, profile] res in
       guard let self, self.generation == g else { return }
       self.pendingStart = false
       switch res {
@@ -704,7 +716,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.summary.toolTip = text
         self.summary.textColor = .systemRed
       case .accepted(let j, let acceptedLease):
-        self.logicalPages = self.delivery?.logicalPages == true
+        self.logicalPages = true
         self.pageLimit = 1000
         self.resultRows = 0
         self.publishedPage = nil
@@ -723,7 +735,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.queryIssue = nil
         self.submissionRefused = false
         self.refreshedRows = nil
-        self.closeRisk.accepted(job: j, sql: sql, confirmed: mayChange)
+        self.closeRisk.accepted(job: j)
         self.lastSQL = sql
         self.analysis = nil
         self.askedForAnalysis = request.flag("profileQuery")
@@ -777,34 +789,29 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     cancelSelectionRead()
     generation += 1
     let g = generation
-    var request: Object = ["op": "page", "job": job, "set": set, "page": page, "typed": true]
-    if logicalPages {
-      request["op"] = "resultPage"
-      request["pageSize"] = pageSize
-      if running {
-        request["waitMs"] = rows.isEmpty ? 500 : (rows.count < effectiveSize ? 160 : 750)
-        request["observed"] = observedRows ?? 0
-        if publishedPage == resultPage { request["offset"] = rows.count }
+    var request: Object = [
+      "op": "resultPage", "job": job, "set": set, "page": page, "pageSize": pageSize, "typed": true,
+    ]
+    if running {
+      request["waitMs"] = rows.isEmpty ? 500 : (rows.count < effectiveSize ? 160 : 750)
+      request["observed"] = observedRows ?? 0
+      if publishedPage == resultPage { request["offset"] = rows.count }
+      if observedRows != nil {
+        if rows.count < min(resultRows, effectiveSize) {
+          // 已发布的段还没取完，无须等待新增行。
+          request.removeValue(forKey: "waitMs")
+        } else {
+          request["skipUnchanged"] = true
+        }
       }
     }
     if askedForAnalysis && analysis == nil { request["includeAnalysis"] = true }
-    if running, let observedRows {
-      if logicalPages && rows.count < min(resultRows, effectiveSize) {
-        // 还有已发布的段没取完，即使没有新行也要继续读取。
-        request.removeValue(forKey: "waitMs")
-      } else {
-        if !logicalPages { request["waitMs"] = 750 }
-        request["observed"] = observedRows
-        request["skipUnchanged"] = true
-      }
-    }
     let source = resultPage
-    let receive: (Result<Any, Error>) -> Void = { [weak self] res in
+    let receive: (Result<LogicalPage, Error>) -> Void = { [weak self] res in
       guard let self, g == self.generation, self.resultPage == source, !self.closedSession else { return }
       do {
-        let value = try res.get()
-        let logical = value as? LogicalPage
-        guard let r = logical?.header ?? (value as? Object) else { throw PierError(L("ui.invalid_result")) }
+        let logical = try res.get()
+        let r = logical.header
         self.pageLoading = false
         self.statusUnknown = false
         self.checkStatus.isHidden = true
@@ -818,14 +825,10 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         }
       } catch { self.pageFailure(error) }
     }
-    if logicalPages {
-      let frame = request, lite = profile.lite
-      DispatchQueue.global(qos: .userInitiated).async {
-        let result = Result<Any, Error> { try LogicalPage.read(frame, lite: lite, progress: Progress(totalUnitCount: 1)) }
-        DispatchQueue.main.async { receive(result) }
-      }
-    } else {
-      RPC.page(request, cancellation: nil, receive)
+    let frame = request, lite = profile.lite
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = Result { try LogicalPage.read(frame, lite: lite, progress: Progress(totalUnitCount: 1)) }
+      DispatchQueue.main.async { receive(result) }
     }
   }
   func pageFailure(_ error: Error) {
@@ -834,7 +837,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       workspace?.invalidateInfo(from: self)
       if expired { invalidatesInfo = false }
     }
-    timeline.markUnknown(job: job)
+    let pending = running || rowChange != nil
+    if pending { timeline.markUnknown(job: job) }
     publishedPage = nil
     pageLoading = false
     invalidateFilter()
@@ -849,13 +853,17 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     if expired {
       stopRequest = nil
       running = false
-      closeRisk.completed(job: job, success: false)
+      if pending { closeRisk.completed(job: job, success: false) }
     }
-    statusUnknown = !expired
+    statusUnknown = pending && !expired
     checkStatus.isEnabled = !expired && canReadStatus
     checkStatus.isHidden = expired
     let unknown = L(stoppingQuery ? "query.stopUnknown" : "query.unknown")
-    message = expired ? L("connection.lost") : unknown + " " + error.localizedDescription
+    if pending {
+      message = expired ? L("connection.lost") : unknown + " " + error.localizedDescription
+    } else {
+      message = expired ? L("query.cacheExpired") : error.localizedDescription
+    }
     if let change = rowChange {
       if expired {
         rowChangeFailed(change, message)
@@ -900,9 +908,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       }
     }
     running = !ended
-    let unknownOutcome = ended && r.flag("sessionLost") && r.flag("outcomeUnknown")
-    if ended && r.flag("sessionLost") {
-      disconnect = unknownOutcome ? .duringQuery : (r.str("error").isEmpty ? .afterQuery : .beforeQuery)
+    if let loss = QueryReport.Disconnect(r) {
+      disconnect = loss
       markDisconnected()
     }
     if askedForAnalysis && analysis == nil && !running {
@@ -916,7 +923,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     resultTruncated = r.flag("truncated")
     failed = !r.str("error").isEmpty
     if r["done"] as? Bool == true, r["error"] is NSNull || r["error"] is String {
-      if unknownOutcome {
+      if disconnect == .duringQuery {
         timeline.markUnknown(job: job)
       } else {
         timeline.finish(
@@ -924,6 +931,16 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
           milliseconds: totalMS)
       }
       closeRisk.completed(job: job, page: r, lite: profile.lite)
+      let selected = r.str("sessionDatabase")
+      if awaitingCompletion, !failed, !sessionLost, !profile.lite, !selected.isEmpty,
+        !SQL.sameName(dbName, selected) {
+        tableName = ""
+        isView = false
+        fields = []
+        pk = []
+        dbName = selected
+        if let ws = workspace, ws.current === self { ws.followDatabase(of: self) }
+      }
     }
     resultCount = r.num("sets")
     pages = r.num("pages")
@@ -1001,12 +1018,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     } else if stopRequested && ended {
       message = L("query.stopFinished") + " · " + message
     }
-    if disconnect == .duringQuery {
-      message = L("query.lostDuring")
-    } else if let disconnect {
-      message = QueryReport.disconnectMessage(
-        before: disconnect == .beforeQuery, truncated: resultTruncated)
-    }
+    if let disconnect { message = disconnect.message(truncated: resultTruncated) }
     if let refreshedRows { message = refreshedRows.text + " · " + message }
     if !running && rowChange == nil {
       messages.record(job: job, text: message, sql: lastSQL, failed: failed || disconnect != nil,

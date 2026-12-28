@@ -22,9 +22,9 @@ extension QueryPane {
     let n = grid.numberOfSelectedRows
     if action == 7 { return n > 0 }
     guard baseTableMetadata else { return false }
-    let bounded = !pk.isEmpty && (1...100).contains(n)
+    let bounded = !pk.isEmpty && RowBudget.changes.contains(n)
     if action == 5 { return n > 0 && !insertColumns.subtracting(generatedColumns).isEmpty }
-    if action == 6 { return bounded && !updateColumns.isEmpty }
+    if action == 6 { return n > 0 && !pk.isEmpty && !updateColumns.isEmpty }
     guard !profile.flag("readonly"), !closedSession, rowCheck == nil, !gridEditing.pending else {
       return false
     }

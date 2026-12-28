@@ -327,7 +327,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     let canWrite = destination?.canMatch(delta, key: key) == true
     let validRows = deleting || selected.allSatisfy { $0.status == .left || $0.status == .changed }
     sync.title = L(deleting ? "sync.previewDelete" : "sync.preview")
-    sync.isEnabled = canWrite && (1...100).contains(selected.count) && validRows
+    sync.isEnabled = canWrite && RowBudget.changes.contains(selected.count) && validRows
     sync.toolTip = L(!canWrite ? "sync.keys" : deleting ? "sync.right" : "sync.choose")
   }
 

@@ -70,7 +70,7 @@ final class PierTests: XCTestCase {
     XCTAssertTrue(SchemaMap(columns: [], foreignKeys: []).names.isEmpty)
   }
   func testDDLLiterals() throws {
-    XCTAssertThrowsError(try ColumnDraft.literal("a\\b", lite: false))
+    XCTAssertEqual(try ColumnDraft.literal("a\\b", lite: false), "'a\\\\b'")
     XCTAssertThrowsError(try ColumnDraft.literal("\0", lite: true))
     XCTAssertEqual(try ColumnDraft.literal("a\\b", lite: true), "'a\\b'")
     XCTAssertEqual(try ColumnDraft.literal("a'b", lite: false), "'a''b'")

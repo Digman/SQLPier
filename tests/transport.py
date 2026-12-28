@@ -15,7 +15,9 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import Any, Optional, TYPE_CHECKING
+
+from mcp_access import set_scope
 
 
 if not __debug__:
@@ -72,7 +74,7 @@ def send(stream, n, payload):
     stream.sendall(len(payload).to_bytes(3, "little") + bytes([n]) + payload)
 
 
-def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, seq=1):
+def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, seq=1, fail_end=False):
     def short(s):
         size = len(s)
         if size > 65535:
@@ -92,7 +94,9 @@ def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, s
         row = b"".join(short(v) if v is not None else b"\xfb" for v in current)
         seq += 1
         send(stream, seq, row)
-    if not interrupt:
+    if fail_end:
+        send(stream, seq + 1, b"\xff" + struct.pack("<H", 1317) + b"#70100Probe interrupted")
+    elif not interrupt:
         send(stream, seq + 1, b"\xfe" + struct.pack("<HH", warnings, status))
 
 
@@ -100,6 +104,13 @@ class Peer:
     OK = b"\0\0\0\x02\0\0\0"
     SSL = 0x800
     SELECT = b"SELECT 42"
+    ANY = b"SELECT ANY_VALUE(42)"
+    VALUE = b"SELECT JSON_VALUE('42', '$')"
+    SIZE = b"SELECT JSON_STORAGE_SIZE('{}')"
+    FREE = b"SELECT JSON_STORAGE_FREE('{}')"
+    ROLLUP = b"SELECT GROUPING(a) FROM (SELECT 1 AS a) t GROUP BY a WITH ROLLUP HAVING GROUPING(a)"
+    ORDERED = ROLLUP + b" ORDER BY IF(GROUPING(a), 1, 0)"
+    VERSIONED = (ANY, VALUE, SIZE, FREE, ROLLUP, ORDERED)
     FETCH = b"SELECT 315"
     CHANGE = b"UPDATE fixture SET note=1 WHERE id=1"
     WIDE_BATCH = b"SELECT REPEAT('x',4194305); UPDATE t SET n=3"
@@ -118,6 +129,15 @@ class Peer:
         self.checking_database = threading.Event()
         self.resume_check = threading.Event()
         self.current_database: Optional[bytes] = None
+        self.account = b"test@fixture"
+        self.server_id = b"1"
+        self.checks = 0
+        self.version = b"8.4.0-test"
+        self.sql_mode = b""
+        self.charset = b"utf8mb4"
+        self.stream = None
+        self.pings = 0
+        self.ping_seen = threading.Event()
         self.mode = "normal"
         self.executions = self.estimates = 0
         self.before = self.after = None
@@ -141,6 +161,16 @@ class Peer:
         self.server.close()
         assert not self.thread.is_alive() and not self.failures, self.failures
 
+    def disconnect(self, mode="normal"):
+        # Simulate a server closing an idle socket, independently of the next command.
+        stream = self.stream
+        assert stream is not None
+        self.mode = mode
+        if mode == "expired":
+            send(stream, 1, b"\xff" + struct.pack("<H", 4031) + b"#HY000Idle timeout")
+            self.mode = "normal"
+        stream.shutdown(socket.SHUT_RDWR)
+
     def serve(self):
         while not self.done.is_set():
             try:
@@ -151,7 +181,7 @@ class Peer:
             with client:
                 try:
                     assert addr[0] == "127.0.0.1"
-                    client.settimeout(3)
+                    client.settimeout(75 if self.mode in ("idle", "dropPing", "slowPing") else 3)
                     self.exchange(client)
                 except (EOFError, ConnectionError, ssl.SSLError):
                     # Expected on untrusted certificates and client-initiated close.
@@ -160,10 +190,13 @@ class Peer:
                     self.failures.append(type(error).__name__)
 
     def exchange(self, raw):
+        # Session cleanup may finish after the fixture has selected the next handshake.
+        mcp = self.mode == "mcp"
+        reset = b"\x11" if self.version == b"5.5.5-10.2.3-MariaDB" else b"\x1f"
         flags = 0x88205 | (self.SSL if self.tls else 0)
-        if self.mode == "mcp":
+        if mcp:
             flags |= 0x8  # CLIENT_CONNECT_WITH_DB
-        hello = b"\x0a8.4.0-test\0" + struct.pack("<I", 99) + b"12345678\0"
+        hello = b"\x0a" + self.version + b"\0" + struct.pack("<I", 99) + b"12345678\0"
         hello += struct.pack("<HBHHB", flags & 0xffff, 45, 2, flags >> 16, 21)
         hello += bytes(10) + b"abcdefgh1234\0mysql_native_password\0"
         send(raw, 0, hello)
@@ -178,7 +211,7 @@ class Peer:
                 # A client rejecting the server may still send COM_QUIT.
                 assert receive(stream)[1] == b"\x01"
                 return
-            if self.mode == "mcp":
+            if mcp:
                 # Test only the presence of our fixed database name in the
                 # empty-credential fixture. Never retain or print login bytes.
                 login, has_database = (lambda p: (p[0], b"mcp_example\0" in p[1]))(receive(stream))
@@ -186,6 +219,7 @@ class Peer:
                 login = receive(stream)[0]
                 has_database = False
             assert login == 2
+            self.stream = stream
             self.logins += 1
             send(stream, login + 1, self.OK)
             readonly = False
@@ -202,9 +236,22 @@ class Peer:
                 seq, request = receive(stream)
                 if request == b"\x01":
                     return
-                if self.mode == "mcp" and request == b"\x1f":
+                if request == b"\x0e":
+                    assert seq == 0 and self.mode in ("idle", "dropPing", "slowPing")
+                    self.pings += 1
+                    self.ping_seen.set()
+                    if self.mode == "dropPing":
+                        return
+                    if self.mode == "slowPing":
+                        # Withhold the response. Only the client may close this socket.
+                        stream.settimeout(6)
+                        assert not stream.recv(1)
+                        return
+                    ok()
+                    continue
+                if mcp and request[:1] == reset:
                     # TLS 夹具一次处理一条连接。显式拒绝重置，客户端必须丢弃该会话。
-                    assert seq == 0 and readonly and last_sql == b"SELECT DATABASE()"
+                    assert seq == 0 and readonly and last_sql in (b"SELECT DATABASE()", *self.VERSIONED)
                     send(stream, 1, b"\xff\x17\x04#HY000Reset unavailable")
                     return
                 assert seq == 0 and request[:1] == b"\x03"
@@ -219,8 +266,21 @@ class Peer:
                 elif sql == b"SELECT @@max_allowed_packet":
                     result(stream, [b"16777216"])
                 elif sql == b"SELECT @@hostname, @@port, @@server_id":
-                    result(stream, [b"local", str(self.port).encode(), b"1"])
+                    result(stream, [b"local", str(self.port).encode(), self.server_id],
+                           fail_end=self.mode == "identityError")
+                elif sql == b"SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()":
+                    self.checks += 1
+                    if self.mode == "denyAccount":
+                        send(stream, 1, b"\xff" + struct.pack("<H", 1227) + b"#42000Account unavailable")
+                        continue
+                    if self.mode == "holdLogin":
+                        self.checking_database.set()
+                        assert self.resume_check.wait(8)
+                    result(stream, [self.current_database, autocommit, self.account], status=status())
                 elif sql == b"SELECT DATABASE(), @@SESSION.autocommit":
+                    self.checks += 1
+                    if self.mode == "lostDatabase" and previous_sql == b"USE sales$2026":
+                        return
                     if self.mode == "holdCheck":
                         assert previous_sql == b"SHOW WARNINGS"
                         self.checking_database.set()
@@ -233,6 +293,9 @@ class Peer:
                 elif sql == b"SET NAMES utf8mb4":
                     send(stream, 1, self.OK)
                 elif sql in (b"SET SESSION TRANSACTION READ ONLY", b"SET SESSION TRANSACTION READ WRITE"):
+                    if self.mode == "holdMode":
+                        self.checking_database.set()
+                        assert self.resume_check.wait(8)
                     readonly = sql.endswith(b"ONLY")
                     self.mode_changes.append(readonly)
                     send(stream, 1, self.OK)
@@ -270,6 +333,22 @@ class Peer:
                     result(stream, [b"Threads_connected", b"2"])
                 elif sql.upper() in (b"SHOW PROCESSLIST", b"SHOW FULL PROCESSLIST"):
                     result(stream, [b"123", b"fixture"])
+                elif sql == b"SELECT @@SESSION.character_set_client, @@SESSION.character_set_connection, @@SESSION.sql_mode":
+                    result(stream, [self.charset, self.charset, self.sql_mode], status=status(),
+                           fail_end=self.mode == "modeError")
+                elif sql.startswith(b"ALTER TABLE fixture COMMENT="):
+                    assert not readonly
+                    self.commands.append(sql)
+                    ok()
+                elif sql in self.VERSIONED:
+                    assert not mcp or readonly
+                    self.commands.append(sql)
+                    result(stream, [b"42"], status=status())
+                elif sql == b"SELECT missing FROM absent":
+                    send(stream, 1, b"\xff" + struct.pack("<H", 1146) + b"#42S02No such table")
+                elif sql in (b"USE `Target`", b"USE sales$2026"):
+                    self.current_database = b"target" if sql.endswith(b"`") else b"sales$2026"
+                    ok()
                 elif sql == self.SELECT:
                     self.executions += 1
                     result(stream, [b"42"], status=status())
@@ -330,10 +409,10 @@ class Peer:
                         result(stream, [b"1", b"SIMPLE"], warnings=1)
                 elif sql == b"SHOW WARNINGS LIMIT 16":
                     result(stream, [b"Note", b"1003", b"select 42 AS answer"])
-                elif self.mode == "mcp" and sql == b"SELECT DATABASE()":
+                elif mcp and sql == b"SELECT DATABASE()":
                     assert readonly
                     result(stream, [b"mcp_example" if has_database else None])
-                elif self.mode == "mcp" and sql.startswith(b"SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES"):
+                elif mcp and sql.startswith(b"SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.TABLES"):
                     assert readonly and has_database
                     assert sql.endswith(b"WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME LIMIT 2 OFFSET 3")
                     result(stream, [b"four", b"BASE TABLE"], extra=[[b"five", b"VIEW"]])
@@ -399,6 +478,12 @@ def check(home, service):
         assert reply["ok"] == ok, (op, reply.get("error", "")[:200])
         return reply.get("data")
 
+    def tool(pid, name, *, bridge=None, **args):
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name=name, arguments=dict(connection=pid, **args)))
+        return call("mcp", bridgeProtocol=2, request=request,
+                    bridge=bridge or str(uuid.uuid4()))["result"]["structuredContent"]
+
     assert call("ping")["pid"] == service.pid
     check_capacity(home, service)
     assert call("ping")["pid"] == service.pid
@@ -413,9 +498,9 @@ def check(home, service):
         print("TLS", cert or "unsupported", "fixture CA" if ca else "system roots",
               "connected" if success else "rejected before login", flush=True)
 
-    def run(scope, sql, *, confirmed=False, measure=False, editor=False):
+    def run(scope, sql, *, confirmed=False, measure=False, editor=False, **options):
         job = call("start", **scope, sql=sql.decode(), confirmed=confirmed, profileQuery=measure,
-                   editorRun=editor)
+                   editorRun=editor, **options)
         if "lease" in scope:
             assert job["lease"] == scope["lease"]
         scope["lease"] = job["lease"]
@@ -435,41 +520,229 @@ def check(home, service):
         raise TimeoutError("Probe did not finish")
 
     with Peer(home, "valid") as peer:
+        profile = dict(name="Designer", host="127.0.0.1", user="fixture", port=peer.port, tls=True, ca=trusted)
+        saved = call("save", profile=profile, password="")
+        scope = dict(id=saved["id"], revision=saved["revision"], session="schema")
+        ddl = rb"ALTER TABLE fixture COMMENT='path\\user''s\\'"
+        for mode, charset in [(b"", b"utf8mb4"), (b"ANSI,NO_BACKSLASH_ESCAPES", b"utf8mb4"),
+                              (b"", b"latin1")]:
+            peer.sql_mode, peer.charset = mode, charset
+            page = run(scope, ddl + b";", confirmed=True, ddlEscapes=True, requestID=str(uuid.uuid4()))
+            if charset == b"utf8mb4":
+                assert not page["error"] and peer.commands.pop() == (ddl.replace(b"\\\\", b"\\") if mode else ddl)
+            else:
+                assert "DDL encoding" in page["error"] and not peer.commands
+            call("close", **scope)
+            scope.pop("lease")
+        peer.charset = b"utf8mb4"
+        for failure in ("identityError", "modeError"):
+            peer.mode = failure
+            page = run(scope, ddl + b";", confirmed=True, ddlEscapes=True, requestID=str(uuid.uuid4()))
+            assert page["error"] and not peer.commands and not page.get("outcomeUnknown")
+            call("close", **scope)
+            scope.pop("lease")
+        peer.mode = "normal"
+        peer.sql_mode = b"NO_BACKSLASH_ESCAPES"
+        assert not run(scope, ddl, confirmed=True, editor=True)["error"] and peer.commands.pop() == ddl
+        call("close", **scope)
+        scope.pop("lease")
+        call("start", **scope, sql=ddl.decode(), ddlEscapes=True, requestID=str(uuid.uuid4()), ok=False)
+        maria = b"5.5.5-10.11.2-MariaDB"
+        for version, sql, supported in [
+            (b"5.7.4", Peer.ANY, False), (b"5.7.5", Peer.ANY, True),
+            (b"5.5.5-10.6.1-MariaDB", Peer.ANY, False),
+            (b"8.0.20", Peer.VALUE, False), (b"8.0.21", Peer.VALUE, True),
+            (b"5.5.5-10.2.3-MariaDB", Peer.VALUE, True),
+            (b"5.7.21", Peer.SIZE, False), (b"5.7.22", Peer.SIZE, True),
+            (b"8.0.1", Peer.SIZE, False), (b"8.0.2", Peer.SIZE, True),
+            (b"8.0.1", Peer.FREE, False), (b"8.0.2", Peer.FREE, True),
+            (b"8.0.0", Peer.ROLLUP, False), (b"8.0.1", Peer.ROLLUP, True),
+            (b"8.0.11", Peer.ORDERED, False), (b"8.0.12", Peer.ORDERED, True),
+            (maria, Peer.SIZE, False), (maria, Peer.FREE, False), (maria, Peer.ROLLUP, False),
+        ]:
+            peer.version = version
+            expected = [sql] if supported else []
+            page = run(scope, sql)
+            assert bool(page.get("error")) != supported and peer.commands == expected, (version, page)
+            call("close", **scope)
+            scope.pop("lease")
+            peer.commands.clear()
+            # Revoke between handshakes so a cached session cannot hide a version boundary.
+            peer.mode = "mcp"
+            set_scope(call, saved["id"], "read")
+            result = tool(saved["id"], "run_query", sql=sql.decode())
+            if supported:
+                assert result.get("rows") == [["42"]], (version, result)
+            else:
+                assert result.get("code") == "read_rejected" and result["reason"] == "function_version", (version, result)
+            set_scope(call, saved["id"], "off")
+            assert peer.commands == expected, (version, sql)
+            peer.commands.clear()
+            peer.mode = "normal"
+        print("Dedicated DDL escaping and desktop/MCP version gates passed", flush=True)
+    # 持有工作区套接字才允许恢复，不能用未绑定的 RPC 测试替代桌面路径。
+    if TYPE_CHECKING:
+        from .workspace_connections import bind
+    else:
+        from workspace_connections import bind
+    with Peer(home, "valid") as peer:
+        profile = dict(name="Workspace", host="127.0.0.1", user="fixture",
+                       port=peer.port, tls=True, ca=trusted, remember=False)
+        saved = call("save", profile=profile, password="")
+        with bind(home, saved) as handle:
+            scope: dict[str, Any] = dict(id=handle, revision=0, session="held")
+
+            def close_tab():
+                call("close", **scope)
+                scope.pop("lease")
+
+            peer.mode = "denyAccount"
+            assert run(scope, Peer.SELECT)["rows"] == [["42"]] and peer.checks == 2
+            before = peer.logins
+            peer.disconnect()
+            assert run(scope, Peer.SELECT)["sessionLost"] and peer.logins == before
+            close_tab()
+
+            for interactive in (False, True):
+                checks = peer.checks
+                for _ in range(4):
+                    assert run(scope, Peer.SELECT, confirmed=interactive, editor=interactive)["rows"] == [["42"]]
+                assert peer.checks == checks + 1, peer.checks
+                assert run(scope, b"SELECT missing FROM absent", confirmed=interactive, editor=interactive)["error"]
+                for mode in ("normal", "expired"):
+                    before = peer.executions
+                    connections = peer.logins
+                    peer.disconnect(mode)
+                    answer = run(scope, Peer.SELECT, confirmed=interactive, editor=interactive)
+                    assert answer["rows"] == [["42"]] and not answer.get("sessionLost")
+                    assert peer.logins == connections + 1 and peer.executions == before + 1
+                close_tab()
+
+            change = run(scope, b"USE `Target`", confirmed=True, editor=True)
+            assert not change["error"] and change["sessionDatabase"] == "target", change
+            assert run(scope, Peer.CHANGE, confirmed=True, editor=True)["error"] and peer.changes == 0
+            scope["database"] = "target"
+            assert run(scope, Peer.SELECT)["rows"] == [["42"]]
+            change = run(scope, b"USE sales$2026", confirmed=True, editor=True)
+            assert change["sessionDatabase"] == "sales$2026"
+            scope["database"] = change["sessionDatabase"]
+            assert run(scope, Peer.SELECT)["rows"] == [["42"]]
+            scope.pop("database")
+            peer.current_database = None
+            close_tab()
+
+            peer.mode = "lostDatabase"
+            change = run(scope, b"USE sales$2026", confirmed=True, editor=True)
+            assert change["sessionLost"] and change["error"] == "Cannot verify selected database"
+            assert "sessionDatabase" not in change and not change.get("outcomeUnknown")
+            assert run(scope, Peer.CHANGE, confirmed=True, editor=True)["sessionLost"] and peer.changes == 0
+            peer.current_database = None
+            peer.mode = "normal"
+            close_tab()
+
+            for first, second in [(b"SET @fixture=1", Peer.SELECT), (b"START TRANSACTION", Peer.SELECT),
+                                  (b"SET autocommit=0", Peer.SELECT), (Peer.SELECT, Peer.CHANGE),
+                                  (Peer.SELECT, b"SELECT @fixture")]:
+                assert not run(scope, first, confirmed=True, editor=True)["error"]
+                if first != Peer.SELECT:
+                    # 之后一次甚至多次普通读取也不能清除原有会话依赖。
+                    assert not run(scope, Peer.SELECT, confirmed=True, editor=True)["error"]
+                    assert run(scope, b"SELECT missing FROM absent", confirmed=True, editor=True)["error"]
+                peer.disconnect()
+                before = peer.logins, peer.executions
+                lost = run(scope, second, confirmed=True, editor=True)
+                assert lost["sessionLost"] and not lost.get("outcomeUnknown")
+                assert (peer.logins, peer.executions) == before and not peer.changes
+                close_tab()
+
+            for key, value in [("server_id", b"2"), ("account", b"changed@fixture"),
+                               ("current_database", b"other")]:
+                assert run(scope, Peer.SELECT)["rows"] == [["42"]]
+                original = getattr(peer, key)
+                setattr(peer, key, value)
+                before = peer.logins, peer.executions
+                peer.disconnect()
+                lost = run(scope, Peer.SELECT)
+                assert lost["sessionLost"] and not lost.get("outcomeUnknown")
+                assert run(scope, Peer.SELECT)["error"]
+                assert peer.logins == before[0] + 1 and peer.executions == before[1]
+                setattr(peer, key, original)
+                close_tab()
+
+            # 用户命令开始传输后断线，后续同租约不能恢复或重放。
+            assert not run(scope, Peer.SELECT)["error"]
+            connections = peer.logins
+            lost = run(scope, Peer.FETCH)
+            assert lost["sessionLost"] and lost["outcomeUnknown"]
+            assert run(scope, Peer.SELECT)["error"] and peer.logins == connections and peer.fetches == 1
+            close_tab()
+
+            for operation in ("cancel", "cancelMode", "edit"):
+                peer.mode = "normal"
+                peer.checking_database.clear()
+                peer.resume_check.clear()
+                assert not run(scope, Peer.SELECT)["error"]
+                before = peer.executions
+                peer.disconnect("holdLogin" if operation == "cancel" else "holdMode")
+                job = call("start", **scope, sql=Peer.SELECT.decode())["job"]
+                try:
+                    assert peer.checking_database.wait(4)
+                    if operation.startswith("cancel"):
+                        call("cancel", job=job)
+                        assert call("page", job=job, observed=0, waitMs=1000, typed=True)["done"]
+                    else:
+                        call("update", id=saved["id"], revision=0, viewRevision=0, accessRevision=0,
+                             profile=dict(readonly=True), reuse=True, expectedMCP=False)
+                finally:
+                    peer.resume_check.set()
+                page = call("page", job=job, observed=0, waitMs=1000, typed=True)
+                assert page["done"] and page["sessionLost"] and not page.get("outcomeUnknown")
+                assert peer.executions == before
+                close_tab()
+            peer.mode = "normal"
+            assert not run(scope, Peer.SELECT)["error"]
+            peer.disconnect()
+            connections = peer.logins
+            assert run(scope, Peer.SELECT)["sessionLost"] and peer.logins == connections
+        call("start", ok=False, **scope, sql=Peer.SELECT.decode())
+        print("Workspace: same-lease read recovery, target checks, transaction protection, no replay, cancel and edit OK")
+
+    with Peer(home, "valid") as peer:
         profile = dict(name="Transaction flags", host="127.0.0.1", user="fixture",
                        port=peer.port, tls=True, ca=trusted, remember=False)
         saved = call("save", profile=profile, password="")
-        scope = dict(id=saved["id"], revision=0, session="flags")
+        with bind(home, saved) as old, bind(home, saved) as new:
+            scope = dict(id=old, revision=0, session="flags")
 
-        def check(sql, active, auto, *, measure=False):
-            reply = run(scope, sql, confirmed=True, editor=True, measure=measure)
-            assert reply["error"] is None, reply["error"]
-            assert reply.get("transactionActive") is active and reply.get("autoCommit") is auto, sql
+            def check(sql, active, auto, *, measure=False):
+                reply = run(scope, sql, confirmed=True, editor=True, measure=measure)
+                assert reply["error"] is None, reply["error"]
+                assert reply.get("transactionActive") is active and reply.get("autoCommit") is auto, sql
 
-        check(b"UPDATE t SET n=3", False, True)
-        check(b"START TRANSACTION", True, True)
-        # The profiling commands deliberately end in 0x02, unlike the SELECT.
-        check(Peer.SELECT, True, True, measure=True)
-        check(b"COMMIT AND CHAIN", True, True)
-        check(b"COMMIT; START TRANSACTION", True, True)
-        change = dict(id=saved["id"], revision=0, viewRevision=0, accessRevision=0,
-                      profile=dict(readonly=True), expectedMCP=False, reuse=True,
-                      tabs=[{k: scope[k] for k in ("id", "session", "lease")}])
-        call("reconnect", ok=False, **change)
-        check(b"ALTER TABLE t ADD n INT", False, True)
-        check(b"SET autocommit=0", False, False)
-        check(b"SELECT @fixture", False, False)
-        check(b"UPDATE t SET n=3", True, False)
-        error = run(scope, b"UPDATE t SET broken=0", confirmed=True, editor=True)
-        assert error["error"] and "transactionActive" not in error and "autoCommit" not in error
-        call("reconnect", ok=False, **change)
-        check(b"ROLLBACK", False, False)
-        check(b"SET autocommit=1", False, True)
-        partial = run(scope, b"UPDATE t SET n=3; UPDATE t SET broken=0", confirmed=True, editor=True)
-        assert partial["error"] and "transactionActive" not in partial and "autoCommit" not in partial
-        call("reconnect", ok=False, **change)
-        check(b"UPDATE t SET n=3", False, True)
-        assert call("reconnect", **change)["revision"] == 1
-        assert peer.connections == 1
+            check(b"UPDATE t SET n=3", False, True)
+            check(b"START TRANSACTION", True, True)
+            # The profiling commands deliberately end in 0x02, unlike the SELECT.
+            check(Peer.SELECT, True, True, measure=True)
+            check(b"COMMIT AND CHAIN", True, True)
+            check(b"COMMIT; START TRANSACTION", True, True)
+            change = dict(id=old, target=new, tabs=[{k: scope[k] for k in ("id", "session", "lease")}])
+            call("checkReconnect", ok=False, **change)
+            check(b"ALTER TABLE t ADD n INT", False, True)
+            check(b"SET autocommit=0", False, False)
+            check(b"SELECT @fixture", False, False)
+            check(b"UPDATE t SET n=3", True, False)
+            error = run(scope, b"UPDATE t SET broken=0", confirmed=True, editor=True)
+            assert error["error"] and "transactionActive" not in error and "autoCommit" not in error
+            call("checkReconnect", ok=False, **change)
+            check(b"ROLLBACK", False, False)
+            check(b"SET autocommit=1", False, True)
+            partial = run(scope, b"UPDATE t SET n=3; UPDATE t SET broken=0", confirmed=True, editor=True)
+            assert partial["error"] and "transactionActive" not in partial and "autoCommit" not in partial
+            call("checkReconnect", ok=False, **change)
+            check(b"UPDATE t SET n=3", False, True)
+            assert call("checkReconnect", **change)
+            call("close", **scope)
+            assert peer.connections == 1
         print("MySQL terminal status: automatic, manual, active, implicit commit, profiles and leases OK")
 
     with Peer(home, "valid") as peer:
@@ -640,28 +913,23 @@ def check(home, service):
                        tls=True, ca=trusted, readonly=False, remember=False)
         saved = call("save", profile=profile, password="")
         pid = saved["id"]
-        call("permission", id=pid, revision=0, enabled=True)
+        set_scope(call, pid, "read")
 
-        def tool(name, *, bridge=None, **args):
-            request = dict(jsonrpc="2.0", id=1, method="tools/call",
-                           params=dict(name=name, arguments=dict(connection=pid, **args)))
-            return call("mcp", bridgeProtocol=2, request=request, bridge=bridge or str(uuid.uuid4()))["result"]["structuredContent"]
-
-        assert tool("list_tables")["code"] == "database_required" and peer.connections == 0
-        assert tool("run_query", database="mcp_example", sql="SELECT DATABASE()")["rows"] == [["mcp_example"]]
-        page = tool("list_tables", database="mcp_example", offset=3, limit=1)
+        assert tool(pid, "list_tables")["code"] == "database_required" and peer.connections == 0
+        assert tool(pid, "run_query", database="mcp_example", sql="SELECT DATABASE()")["rows"] == [["mcp_example"]]
+        page = tool(pid, "list_tables", database="mcp_example", offset=3, limit=1)
         assert page["rows"] == [["four", "BASE TABLE"]] and page["nextOffset"] == 4
         # 释放当前客户端的元数据连接，再模拟另一个客户端不选默认库的登录。
         assert call("schemaTrim")
-        assert tool("run_query", sql="SELECT DATABASE()")["rows"] == [[None]]
+        assert tool(pid, "run_query", sql="SELECT DATABASE()")["rows"] == [[None]]
         assert peer.connections == 3 and all(peer.mode_changes)
         for _ in range(2):
-            again = tool("list_tables", bridge="18332d13-f198-4dfc-9c4a-bab167c200a1",
+            again = tool(pid, "list_tables", bridge="18332d13-f198-4dfc-9c4a-bab167c200a1",
                          database="mcp_example", offset=3, limit=1)
             assert again["rows"] == page["rows"] and again["nextOffset"] == 4
         assert peer.connections == peer.logins == 4 and peer.mode_changes == [True] * 4
         assert next(item for item in call("list") if item["id"] == pid)["database"] == ""
-        call("permission", id=pid, enabled=False)
+        set_scope(call, pid, "off")
         print("MCP loopback MySQL: isolated database choice, metadata paging and read-only sessions OK")
     assert Peer.CHANGE.decode() not in str(call("audit"))
     assert call("ping")["pid"] == service.pid

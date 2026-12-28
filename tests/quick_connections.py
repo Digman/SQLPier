@@ -62,7 +62,8 @@ def check(binary):
             identifier = opened["profile"]["id"]
             assert opened["profile"]["database"] == "main"
             assert rpc("list") == original and rpc("connectionLibrary") == library
-            rpc("permission", id=identifier, revision=0, enabled=True, reject=True)
+            rpc("permissions", scope="read", targets=[dict(
+                id=identifier, revision=0, viewRevision=0, accessRevision=0, expectedScope="off")], reject=True)
             rpc("update", id=identifier, revision=0, profile=profile, reject=True)
             rpc("remove", id=identifier, revision=0, reject=True)
             rpc("stop", reject=True)

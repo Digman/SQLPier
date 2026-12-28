@@ -158,7 +158,11 @@ extension QueryPane {
       } catch { notice(error.localizedDescription) }
       return
     case 3, 6:
-      guard !pk.isEmpty, (1...100).contains(chosen.count), !chosen.containsDeferred else {
+      guard !pk.isEmpty, !chosen.isEmpty, !chosen.containsDeferred else {
+        notice(L("row.needKey"))
+        return
+      }
+      guard i == 6 || RowBudget.changes.contains(chosen.count) else {
         notice(L("ui.select_1_100_rows_with_a"))
         return
       }

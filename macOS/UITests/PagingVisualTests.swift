@@ -179,6 +179,10 @@
         precondition(polling.next.isEnabled == done)
       }
 
+      polling.pageFailure(PierError("结果已过期，请重新执行", serverReply: true))
+      precondition(!polling.statusUnknown && !polling.sessionLost && !polling.running)
+      precondition(polling.summary.stringValue == L("query.cacheExpired"))
+
       let expired = QueryPane(ws, "Expired", sql: "SELECT 1")
       expired.lease = "expired"
       expired.closeRisk.willSend(confirmed: true)
@@ -192,6 +196,13 @@
       precondition(expired.editor.string == "SELECT 1" && expired.closeRisk.mayRollback)
       expired.run()
       precondition(starts == 1)
+      let changed = QueryPane(ws, "Switch", sql: "USE app")
+      changed.job = "switch"
+      changed.running = true
+      changed.showPage(["done": true, "error": "Cannot verify selected database", "sessionLost": true])
+      precondition(changed.sessionLost && changed.message == L("server.databaseUnknown"))
+      precondition(changed.queryReport.summary == changed.message && !changed.canRunEditor)
+
       let lost = QueryPane(ws, "Lost", sql: "UPDATE fixture SET n=1")
       lost.job = "lost"
       lost.running = true

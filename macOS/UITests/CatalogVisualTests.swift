@@ -447,21 +447,31 @@
       load()
       checkTitle("…")
       precondition(bar.total.toolTip?.contains(TableCount.minimum(101).title) == true)
+      precondition(bar.total.toolTip?.hasSuffix(L("counts.help")) == true)
       settle()
       precondition(calls.count == 2 && calls.last == TableCount.query(shape, exact: true))
       precondition(ws.counts.counting(node) && ws.counts.summary(node) == TableCount.estimate(304964).title)
       checkTitle(304964.formatted())
       precondition(bar.total.toolTip?.contains(L("counts.estimated")) == true)
-      precondition(bar.total.toolTip?.contains(L("counts.cancel")) == true)
+      precondition(bar.total.toolTip?.hasSuffix(L("counts.busy") + "\n" + L("counts.cancelHelp")) == true)
+      precondition(bar.total.accessibilityHelp() == L("counts.cancelHelp"))
+      precondition(ws.counts.tooltip(node, tree: true).hasSuffix(
+        L("counts.treeHelp", ["action": L("counts.cancel")])))
       snapshot(bar, "table-count", folder)
-      finish()
-      precondition(ws.counts.measurement(node)?.count == .exact(308001))
-      checkTitle(308001.formatted())
-      precondition(bar.total.toolTip?.contains(ws.counts.measurement(node)!.detail) == true)
+      finish(323020)
+      precondition(ws.counts.measurement(node)?.count == .exact(323020))
+      checkTitle(323020.formatted())
+      let detail = ws.counts.measurement(node)!.detail
+      precondition(bar.total.toolTip == detail + "\n" + L("counts.refreshHelp"))
+      precondition(bar.total.accessibilityHelp() == L("counts.refreshHelp"))
+      precondition(ws.counts.tooltip(node, tree: true) == detail + "\n"
+        + L("counts.treeHelp", ["action": L("ctx.count")]))
       bytes = "5242880"
       load()
       settle()
       precondition(calls.count == 3 && ws.counts.measurement(node)?.count == .estimate(304964))
+      precondition(bar.total.toolTip?.hasSuffix(L("counts.exactHelp")) == true)
+      precondition(bar.total.accessibilityHelp() == L("counts.exactHelp"))
       Preferences.countMode = .exact
       load()
       settle()
@@ -520,10 +530,13 @@
       checkTitle(250.formatted())
       finish(-1)
       checkTitle(250.formatted())
-      precondition(bar.total.toolTip?.contains(L("counts.retry")) == true)
+      precondition(bar.total.toolTip?.contains(L("counts.error") + "\n" + L("counts.retry")) == true)
+      precondition(bar.total.accessibilityHelp() == L("counts.retry"))
+      precondition(!ws.counts.tooltip(node, tree: true).contains(L("counts.retry")))
       bar.total.performClick(nil)
       finish(0)
       checkTitle(0.formatted())
+      precondition(bar.total.toolTip?.hasSuffix(L("counts.refreshHelp")) == true)
       for (width, count) in [(400, 71094), (1080, 9_999_999_999)] {
         bar.box(0, 0, CGFloat(width), 35)
         let before = frames()
@@ -534,6 +547,23 @@
         precondition(bar.total.frame.maxX < bar.filtering.button.frame.minX)
         precondition(!bar.total.frame.intersects(bar.filterArea))
       }
+      load()
+      ws.counts.exact(browser: true)
+      finish(250)
+      bar.total.performClick(nil)
+      finish(-1)
+      precondition(bar.total.accessibilityHelp() == L("counts.retry"))
+      let tail = TablePreview(
+        request: .init(shape: shape, revision: 1, refresh: ws.refreshID, offset: 200, limit: 100),
+        columns: ["id"], rows: [["201"], ["202"], ["203"]], more: false)
+      tab.tableSnapshot = tail
+      bar.show(tail.request, page: tail)
+      ws.counts.observe(tail)
+      precondition(ws.counts.measurement(node)?.count == .exact(203))
+      precondition(bar.total.title == 203.formatted())
+      precondition(bar.total.accessibilityHelp() == L("counts.refreshHelp"))
+      precondition(bar.total.toolTip?.contains(L("counts.error")) == false)
+      precondition(!ws.counts.tooltip(node, tree: true).contains(L("counts.error")))
       print("QA: stable count layout, smart, large, always, cancel, late counts, manual and retry OK")
     }
 
@@ -632,6 +662,27 @@
       precondition(
         second.database.isEmpty && second.databases.titleOfSelectedItem == L("ui.select_database"))
       second.stopBrowser()
+
+      let scoped = Workspace(["id": "use-fixture", "database": "shop", "mode": "Manual",
+                              "databases": ["shop", "logs"]], owner: window, restore: true)
+      scoped.newTab()
+      scoped.newTab()
+      let current = scoped.current!
+      current.tableName = "orders"
+      current.fields = [["id", "int", "NO", "PRI"]]
+      current.pk = [0]
+      current.running = true
+      current.job = "change-db"
+      current.showPage(["done": true, "error": NSNull(), "sessionDatabase": "sales$2026"])
+      precondition(scoped.database == "sales$2026" && scoped.databases.titleOfSelectedItem == scoped.database)
+      precondition(scoped.tabs.map(\.dbName) == ["shop", "sales$2026"])
+      precondition(current.tableName.isEmpty && current.fields.isEmpty && current.pk.isEmpty)
+      precondition(scoped.hint.stringValue == L("catalog.outsideScope") && !scoped.catalogBusy)
+      scoped.select(0)
+      precondition(scoped.database == "shop" && scoped.databases.titleOfSelectedItem == "shop")
+      scoped.select(1)
+      precondition(scoped.hint.stringValue == L("catalog.outsideScope"))
+      scoped.stopBrowser()
       let list = Connections([profile])
       let editor = ConnectionEditor(manager: list, path: "", source: profile, duplicate: false)
       editor.database.stringValue = ";"

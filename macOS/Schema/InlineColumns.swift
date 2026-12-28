@@ -71,7 +71,9 @@ final class InlineColumns {
     order = Array(rows.indices)
     nextID = rows.count
     metadata = rows
-    definitions = shape.lite ? [:] : MySQLColumn.definitions(ddl)
+    // 原列定义的转义模式未知，移动和 CHANGE COLUMN 不能沿用其中的转义。
+    // 单独改名仍可走不重写列定义的 RENAME COLUMN。
+    definitions = shape.lite ? [:] : MySQLColumn.definitions(ddl).filter { !$0.value.utf8.contains(92) }
     let version = sqliteVersion.split(separator: ".", omittingEmptySubsequences: false)
     if version.count == 3, let major = Int(version[0]), let minor = Int(version[1]),
       let patch = Int(version[2]), patch >= 0

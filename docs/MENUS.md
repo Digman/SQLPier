@@ -12,7 +12,7 @@
 
 ## 主菜单
 
-带 Sparkle 的发行版在「关于 SQLPier」下方提供「SQLPier → 检查更新…」（SQLPier → Check for Updates…）。也可在「设置 → 通用 → 软件更新」切换自动检查和测试版。
+启用更新的发行版和本机签名版在「关于 SQLPier」下方提供「SQLPier → 检查更新…」（SQLPier → Check for Updates…）。在「设置 → 通用 → 软件更新」切换自动检查和测试版，并查看上次检查时间。本机版仅提示手动更新，未配置时可点击检查入口查看原因。
 
 ### 窗口、连接与文件
 

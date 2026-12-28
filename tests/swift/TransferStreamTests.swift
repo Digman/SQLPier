@@ -118,10 +118,10 @@ final class TransferStreamTests: XCTestCase {
     XCTAssertTrue(try XCTUnwrap(sqlite.next()).sql.hasSuffix("END;"))
     XCTAssertEqual(try sqlite.next()?.sql, "SELECT 'a;b';")
     XCTAssertNil(try sqlite.next())
-    XCTAssertEqual(TransferJob.selectedDatabase("USE app;"), "app")
-    XCTAssertEqual(TransferJob.selectedDatabase("-- database\nUSE /* target */ app; # yes"), "app")
-    XCTAssertNil(TransferJob.selectedDatabase("USEFUL DATABASE;"))
-    XCTAssertNil(TransferJob.selectedDatabase("USE db; DROP TABLE x"))
+    XCTAssertTrue(SQLScript("USE app;", lite: false).selectsDatabase)
+    XCTAssertTrue(SQLScript("-- database\nUSE /* target */ app; # yes", lite: false).selectsDatabase)
+    XCTAssertFalse(SQLScript("USEFUL DATABASE;", lite: false).selectsDatabase)
+    XCTAssertFalse(SQLScript("USE db; DROP TABLE x", lite: false).selectsDatabase)
   }
 
   func testAmbiguousStreamIsNotDeliveredAsOneStatement() throws {
@@ -191,6 +191,38 @@ final class TransferStreamTests: XCTestCase {
     XCTAssertEqual(job.phase, .finished)
     XCTAssertTrue(job.cancelled)
     XCTAssertTrue(job.sessionClosed)
+  }
+
+  func testScriptUsesOnlyTheDatabaseConfirmedByItsOwnSession() throws {
+    for confirmed in [true, false] {
+      let file = try source(Data("USE /* target */ Sales; SELECT 1;".utf8))
+      let stream = TransferSource(script: file, encoding: .auto, lite: false)
+      var databases = [String]()
+      let job = TransferJob(stream, profile: ["id": "test", "revision": 1], database: "old") { frame, reply in
+        switch frame.str("op") {
+        case "start":
+          databases.append(frame.str("database"))
+          reply(.success(["job": "job-\(databases.count)", "lease": "held"]))
+        case "page":
+          var result: Object = ["done": true, "sets": 1, "affected": 0, "error": NSNull()]
+          if confirmed && databases.count == 1 { result["sessionDatabase"] = "sales" }
+          reply(.success(result))
+        case "release", "close": reply(.success(true))
+        default: XCTFail("unexpected operation")
+        }
+      }
+      let end = expectation(description: "closed")
+      job.onChange = {
+        if job.phase == .ready { job.start() }
+        else if job.phase == .finished { end.fulfill() }
+      }
+      job.prepare()
+      wait(for: [end], timeout: 5)
+      job.onChange = nil
+      XCTAssertEqual(databases, confirmed ? ["old", "sales"] : ["old"])
+      XCTAssertEqual(job.failure, confirmed ? nil : L("server.databaseUnknown"))
+      XCTAssertTrue(job.sessionClosed)
+    }
   }
 
   func testScriptNeedsACloseReceiptBeforeReportingSessionClosed() throws {
@@ -365,13 +397,22 @@ final class TransferStreamTests: XCTestCase {
         default: XCTFail("unexpected request")
         }
       }
-      let ready = expectation(description: "first batch"), next = expectation(description: "next batch")
+      let ready = expectation(description: "first batch")
       job.onChange = { if job.phase == .ready { ready.fulfill() } }
       job.prepare()
       wait(for: [ready], timeout: 5)
       job.onChange = nil
       job.start()
       job.check()
+      if legacy {
+        XCTAssertFalse(job.awaitingCommit)
+        XCTAssertEqual(commits, 0)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(job.phase, .finished)
+        XCTAssertEqual(job.failure, L("dataRun.unknown"))
+        continue
+      }
+      let next = expectation(description: "next batch")
       XCTAssertTrue(job.awaitingCommit)
       XCTAssertEqual(commits, 0)
       job.onChange = { if job.paused || job.phase == .finished { next.fulfill() } }

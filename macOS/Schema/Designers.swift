@@ -29,13 +29,10 @@ struct ColumnDraft: Equatable {
     "YEAR", "BIT", "BINARY(16)", "CHAR(32)", "VARCHAR(128)", "VARCHAR(191)", "DECIMAL(20,6)",
   ]
   static func validType(_ type: String) -> Bool { FieldSpec.valid(type) }
-  // MySQL DDL requires a literal here. Do not emit a CONVERT expression or
-  // guess whether the remote session uses NO_BACKSLASH_ESCAPES.
+  // 设计器预览使用 MySQL 默认转义。提交时服务在执行连接核实模式。
   static func literal(_ value: String, lite: Bool) throws -> String {
-    guard !value.utf8.contains(0), lite || !value.utf8.contains(92) else {
-      throw PierError(L("column.escape"))
-    }
-    return SQL.literal(value, lite: lite)
+    guard !value.utf8.contains(0) else { throw PierError(L("column.escape")) }
+    return FieldValue.quotedText(lite ? value : value.replacingOccurrences(of: "\\", with: "\\\\", options: .literal))
   }
   func definition(primaryIDs: Set<UUID>, lite: Bool, server: MySQLCatalog?, keys: TableKeys) throws -> String {
     let c = self

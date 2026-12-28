@@ -36,7 +36,7 @@ extension GridEditing {
     guard ready, canLeave(), let source = GridSource(tab) else { return }
     let selected = table.selectedRowIndexes
     let values = selected.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
-    guard !source.keys.isEmpty, (1...100).contains(values.count) else {
+    guard !source.keys.isEmpty, RowBudget.changes.contains(values.count) else {
       note(L("ui.select_1_100_rows_with_a"), problem: true)
       return
     }

@@ -182,6 +182,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       return L("structure.viewOnly")
     }
     if tab.sessionLost { return tab.lostCaption }
+    if browsing, let issue = tab.tableSnapshot?.metadataIssue { return issue }
     if (browsing && waitingFields) || (!browsing && tab.fetchingFields) {
       return L("row.checkFields")
     }
@@ -233,7 +234,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     }
     addRow.isEnabled = idle
     duplicate.isEnabled = idle && selection.count == 1
-    delete.isEnabled = idle && hasKeys && (1...100).contains(selection.count)
+    delete.isEnabled = idle && hasKeys && RowBudget.changes.contains(selection.count)
     revert.isEnabled = draft != nil && !saving
     save.isEnabled = ready && hasEdits && source != nil
     sql.isHidden = !hasEdits
@@ -268,7 +269,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     guard let ws = tab.workspace else { return }
     let request = page.request
     let editable = !request.shape.view && !tab.profile.flag("readonly") && page.typed
-    waitingFields = editable && page.fields.isEmpty
+    // Only retry a stale column layout. A denied metadata request stays read-only until refresh.
+    waitingFields = editable && page.fields.isEmpty && page.metadataIssue == nil
     requestedCell = nil
     let table = tab.preview.table
     table.setAccessibilityHelp(L("browse.read"))
@@ -284,7 +286,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     }
     let number = tab.requestNumber
     ws.readSchema(request.shape.editFieldsSQL) { [weak self] reply in
-      guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.request == request
+      guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.snapshotID == page.snapshotID
       else { return }
       self.waitingFields = false
       do {

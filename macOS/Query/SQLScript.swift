@@ -239,6 +239,19 @@ struct SQLScript {
     return directive + "\n" + source + reset
   }
 
+  /// 分隔符替换、选区或文本变化后只分析实际发送的字节。Swift 等值字符串可能编码不同。
+  func execution(_ sql: String) -> SQLScript {
+    (text as String).utf8.elementsEqual(sql.utf8) ? self : SQLScript(sql, lite: lite)
+  }
+
+  /// 这里只判断是否必须收到切库回执。不能把文本里的标识符当作服务器确认的库名。
+  var selectsDatabase: Bool {
+    guard !lite, !hasExecutableComment, statements.count == 1 else { return false }
+    let sql = withoutLeadingComments()
+    return sql.prefix(3).uppercased() == "USE"
+      && sql.dropFirst(3).first.map { $0.isWhitespace || $0 == "/" || $0 == "`" || $0 == "#" } == true
+  }
+
   private func withoutLeadingComments() -> String {
     var start = 0
     for span in spans {
@@ -251,8 +264,12 @@ struct SQLScript {
     return text.substring(from: start).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  static func plan(_ sql: String, lite: Bool, extended: Bool = false) throws -> String {
-    let parsed = SQLScript(sql, lite: lite)
+  static func plan(_ sql: String, lite: Bool, extended: Bool = false, source: SQLScript? = nil)
+    throws -> String
+  {
+    let parsed: SQLScript
+    if let source, source.lite == lite { parsed = source.execution(sql) }
+    else { parsed = SQLScript(sql, lite: lite) }
     guard !parsed.hasExecutableComment else {
       throw PierError(L("error.policy.executable_comment"), policy: true)
     }

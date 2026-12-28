@@ -70,7 +70,7 @@ struct RowMutation {
     var snapshots = [[FieldValue]]()
     var differing = IndexSet()
     if !additionalRows.isEmpty {
-      guard action == .update, let row, additionalRows.count < 100,
+      guard action == .update, let row, RowBudget.changes.contains(additionalRows.count + 1),
         additionalRows.allSatisfy({ $0.count == fields.count }), !additionalRows.containsDeferred
       else { throw Issue("row.batchLimit") }
       var seen = Set<[ComparedValue]>()
@@ -233,28 +233,18 @@ struct RowMutation {
       }
       guard let value = candidate else { continue }
       size += value.size(lite: lite) + SQL.ident(columns[i].name).utf8.count
-      guard size <= 8 << 20 else { throw Issue("field.sqlLimit", i) }
+      guard size <= RowBudget.bytes else { throw Issue("field.sqlLimit", i) }
       values.append((i, value))
     }
     let sql: String
     if updating {
       guard !values.isEmpty else { throw Issue("row.noChange") }
-      let whereColumns = keys + values.map(\.0).filter { !keys.contains($0) }
-      var checks = try whereColumns.map { i in
-        let c = columns[i]
-        guard let old = c.original else { throw Issue("row.stale") }
-        size += old.predicateSize(c.name, lite: lite, indexed: c.primary)
-        guard size <= 8 << 20 else { throw Issue("field.sqlLimit", i) }
-        return old.predicate(c.name, lite: lite, indexed: c.primary)
+      let row = try columns.map { column in
+        guard let old = column.original else { throw Issue("row.stale") }
+        return old
       }
-      let key = checks.prefix(keys.count).joined(separator: " AND ")
-      checks.append(uniqueRow(target, key: key, lite: lite))
-      let set = values.map {
-        SQL.ident(columns[$0.0].name) + " = " + $0.1.sql(lite: lite)
-      }
-      sql =
-        "UPDATE \(target)\nSET " + set.joined(separator: ",\n    ")
-        + "\nWHERE " + checks.joined(separator: "\n  AND ") + ";"
+      let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite)
+      sql = try plan.update(values, records: [row], allowKeyChange: true)
     } else if values.isEmpty {
       sql = "INSERT INTO \(target)" + (lite ? " DEFAULT VALUES;" : " () VALUES ();")
     } else {
@@ -262,7 +252,7 @@ struct RowMutation {
       let row = values.map { $0.1.sql(lite: lite) }.joined(separator: ", ")
       sql = "INSERT INTO \(target) (\(names))\nVALUES (\(row));"
     }
-    guard sql.utf8.count <= 8 << 20 else { throw Issue("field.sqlLimit") }
+    guard sql.utf8.count <= RowBudget.bytes else { throw Issue("field.sqlLimit") }
     return (sql, 1)
   }
 }

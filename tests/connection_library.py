@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 
+from mcp_access import set_scope
+
 BINARY = os.environ.get("SQLPIER_BIN", "target/debug/sqlpier")
 
 
@@ -123,7 +125,7 @@ def run():
     update = dict(token=match["token"], document=unique, indices=[], sync=[dict(index=0, id=net["id"])])
     rpc("importConnections", reject=True, credentials=[], **update)
     assert rpc("list")[1] == net
-    rpc("permission", id=net["id"], enabled=True)
+    set_scope(rpc, net["id"], "read")
     shared = rpc("previewConnections", document=unique)["rows"][0]
     assert shared["passwordState"] == "shared" and "targetID" not in shared
     rpc("importConnections", reject=True, credentials=[], **update)
@@ -134,14 +136,14 @@ def run():
     assert "line" in issue and "canary-private" not in issue
     rpc("save_locked", reject=True, profile=dict(name="lost", user="x"))
     assert len(rpc("list")) == 2 and library()["generation"] != generation
-    rpc("permission", id=net["id"], enabled=False)
+    set_scope(rpc, net["id"], "off")
     assert not rpc("list")[1]["mcp"]
     stop()
     assert library()["issue"] and len(rpc("list")) == 2
     file.write_text(before)
     wait_for(lambda: library()["issue"] is None)
     rpc("unlock", id=net["id"], revision=0, password="canary-private")
-    rpc("permission", id=net["id"], accessRevision=2, enabled=True)
+    set_scope(rpc, net["id"], "read")
     data = json.loads(file.read_text())
     data["connections"][0]["name"] = "Renamed"
     data["connections"][0]["environment"] = "Staging"

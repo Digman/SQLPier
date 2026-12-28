@@ -5,9 +5,11 @@ import sys
 from sparkle import BUNDLE_ID, FRAMEWORK, FRAMEWORK_SHA256, framework_digest, verify_update_settings
 
 
-def verify(app: Path, *, testing: bool = False) -> dict:
+def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
     base = app / "Contents"
     info = plistlib.loads((base / "Info.plist").read_bytes())
+    if info.get("SQLPierLocalBuild", False) is not local or (local and testing):
+        raise ValueError("Unexpected local build marker. A local build cannot be distributed.")
     if info.get("CFBundleIdentifier") != (BUNDLE_ID + ".uitests" if testing else BUNDLE_ID):
         raise SystemExit("Mismatched test and release application identifiers")
     files = {"Info.plist", "MacOS/SQLPier", "Helpers/sqlpier", "_CodeSignature/CodeResources"}
@@ -19,7 +21,7 @@ def verify(app: Path, *, testing: bool = False) -> dict:
     expected = {"Contents/" + f for f in files}
     updates = any(k.startswith("SU") for k in info)
     if updates:
-        verify_update_settings(info)
+        verify_update_settings(info, local=local)
         expected.add(FRAMEWORK)
     framework = app / FRAMEWORK
     actual, folders = set(), set()
@@ -54,4 +56,7 @@ def verify(app: Path, *, testing: bool = False) -> dict:
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), testing=sys.argv[2:] == ["--ui-tests"])
+    modes = sys.argv[2:]
+    info = verify(Path(sys.argv[1]), testing="--ui-tests" in modes, local="--local" in modes)
+    if modes and ("--updates" in modes) != ("SUFeedURL" in info):
+        raise SystemExit("Unexpected update mode")

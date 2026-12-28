@@ -333,7 +333,7 @@ impl State {
         };
         // 只消费原控制会话，不借用普通查询连接，也不允许断线后重连。
         let (mut link, original) = if let Some((statement, link, expires)) = expected {
-            if Instant::now() >= expires || !link.mcp_matches(&pass) || !link.mcp_socket_idle() {
+            if Instant::now() >= expires || !link.mcp_matches(&pass) || !link.socket_idle() {
                 return Err(Problem::Confirmation);
             }
             (*link, Some((statement, expires)))

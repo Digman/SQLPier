@@ -23,15 +23,15 @@ final class QueryReportTests: XCTestCase {
   }
 
   func testCaptureEligibility() {
-    XCTAssertTrue(QueryAnalysis.eligible("  SELECT id FROM orders; ", lite: false))
+    XCTAssertTrue(QueryAnalysis.eligible(SQLScript("  SELECT id FROM orders; ", lite: false)))
     XCTAssertTrue(
-      QueryAnalysis.eligible("with items as (select 1) select * from items", lite: true))
-    XCTAssertTrue(QueryAnalysis.eligible("SELECT ';' as s", lite: true))
+      QueryAnalysis.eligible(SQLScript("with items as (select 1) select * from items", lite: true)))
+    XCTAssertTrue(QueryAnalysis.eligible(SQLScript("SELECT ';' as s", lite: true)))
     for bad in [
       "", "EXPLAIN SELECT 1", "EXPLAIN ANALYZE SELECT 1", "SHOW TABLES", "DELETE FROM t",
       "SELECT 1;SELECT 2", "SELECTED 1",
     ] {
-      XCTAssertFalse(QueryAnalysis.eligible(bad, lite: false), bad)
+      XCTAssertFalse(QueryAnalysis.eligible(SQLScript(bad, lite: false)), bad)
     }
   }
 
@@ -56,7 +56,7 @@ final class QueryReportTests: XCTestCase {
       truncated: false, requested: true, analysis: nil)
     XCTAssertTrue(report.shouldCheckProfiler)
     var lost = report
-    lost.sessionLost = true
+    lost.disconnect = .afterQuery
     XCTAssertFalse(lost.shouldCheckProfiler)
     let truncated = QueryReport(
       sql: "SELECT 1", rows: 1, sets: 1, serviceMS: 1, totalMS: 3,
@@ -121,10 +121,18 @@ final class QueryReportTests: XCTestCase {
     XCTAssertEqual(try report(sample).table(.timeline).rows.count, 2)
   }
 
+  func testDatabaseVerificationFailureDoesNotClaimUnsentSQL() throws {
+    let page: Object = ["done": true, "sessionLost": true, "error": "Cannot verify selected database"]
+    let loss = try XCTUnwrap(QueryReport.Disconnect(page))
+    XCTAssertEqual(loss, .databaseUnknown)
+    XCTAssertEqual(loss.message(truncated: false), L("server.databaseUnknown"))
+    XCTAssertNil(QueryReport.Disconnect(["done": false, "sessionLost": true]))
+  }
+
   func testLostConnectionBeforeQueryNeverSuggestsRunningAgainOnLockedTab() {
     let report = QueryReport(
       sql: "", rows: 0, sets: 0, serviceMS: 0, totalMS: 0,
-      truncated: false, requested: false, analysis: nil, sessionLost: true)
+      truncated: false, requested: false, analysis: nil, disconnect: .beforeQuery)
     XCTAssertEqual(report.summary, L("perf.lostBefore"))
     XCTAssertEqual(report.table(.overview).note, report.summary)
     XCTAssertEqual(report.table(.plan).note, report.summary)
@@ -133,7 +141,7 @@ final class QueryReportTests: XCTestCase {
 
   func testLostAcknowledgementDoesNotClaimTheQueryWasNeverSent() {
     let report = QueryReport(sql: "", rows: 0, sets: 0, serviceMS: 1, totalMS: 2,
-      truncated: false, requested: false, analysis: nil, sessionLost: true, outcomeUnknown: true)
+      truncated: false, requested: false, analysis: nil, disconnect: .duringQuery)
     XCTAssertEqual(report.summary, L("query.lostDuring"))
     XCTAssertFalse(report.shouldCheckProfiler)
     XCTAssertFalse(report.table(.overview).note.contains(L("perf.lostBefore")))
@@ -142,7 +150,7 @@ final class QueryReportTests: XCTestCase {
   func testTruncationAndDisconnectBothReachPlainTextAndHTML() throws {
     let report = QueryReport(
       sql: "SELECT 2", rows: 2, sets: 1, serviceMS: 4, totalMS: 15,
-      truncated: true, requested: true, analysis: nil, sessionLost: true)
+      truncated: true, requested: true, analysis: nil, disconnect: .afterQuery)
     for text in [report.summary, report.plain, report.html] {
       XCTAssertTrue(text.contains(L("perf.partial")))
       XCTAssertTrue(text.contains(L("perf.lostAfter")))
@@ -155,7 +163,7 @@ final class QueryReportTests: XCTestCase {
     let stats = try XCTUnwrap(QueryAnalysis.decode(page(sample), lite: false))
     let report = QueryReport(
       sql: "SELECT 2", rows: 1, sets: 1, serviceMS: 5, totalMS: 14, truncated: false,
-      requested: true, analysis: stats, sessionLost: true)
+      requested: true, analysis: stats, disconnect: .afterQuery)
     XCTAssertEqual(report.summary, L("perf.lostAfter"))
     XCTAssertFalse(report.table(.overview).rows.isEmpty)
     XCTAssertTrue(report.plain.contains(report.summary))

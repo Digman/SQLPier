@@ -48,11 +48,25 @@ MySQL 驱动用本地 TLS 固定应答端核对指定 CA 成功、未知 CA、�
 
 ### B07
 
-`tests/idle_expiry.py` 使用两份独立查询结果和未提交事务。第 29 分钟只刷新一份结果，第 32 分钟检查另一份过期且事务阻止停服。第 62 分钟核对旧租约失效、事务回滚、文件锁释放和服务退出。
+Rust 单测推进回收时间，检查持有中的工作区不会因空闲丢失事务，结果仍单独过期，持有者退出后锁释放、旧租约不可用。`tests/transport.py` 使用本地 TLS 应答端检查读写编辑器和只读查询在预检断线时只发送一次，事务、会话变量、写入、目标变化、取消和已发出请求均不重放。
+
+运行 `python3 tests/idle_expiry.py` 默认执行快速测试。它直接向回收逻辑传入边界时刻，在独立 SQLite 文件上确认到期前仍持锁、到期后未提交记录回滚、其他连接可写且旧租约无效。常规 `cargo test` 和 `scripts/check_batch.sh` 已包含这些用例，无需重复运行。测试不改变系统时钟和生产超时。
+
+仅需验证真实心跳时，运行 `python3 tests/idle_expiry.py --heartbeat`，约 70 秒即可覆盖 TLS 保活、掉线、超时、重连与禁止重放，并主动回滚测试事务。
+
+仅在核实全部真实时间调度时运行 `python3 tests/idle_expiry.py --wall-clock`。该长测使用临时 SQLite 和 TLS 回环连接，耗时约 62 分钟。第 70 秒检查心跳断开、无响应、原事务、会话变量和实例标识变化，仅满足条件的下一次读取可重建连接。第 29 分钟只刷新一份结果，第 32 分钟检查其他结果过期。第 62 分钟核对绑定会话通过原生 Ping 保持一次登录，而无持有者的直接 RPC 租约过期、事务回滚、文件锁释放。
+
+补充回归覆盖以下路径。
+
+- `tests/transport.py` 记录模拟服务端的预检、登录和用户 SQL 次数。检查连续读取、普通错误、身份受限、验证末尾错误、凭据或配置变化、重连取消、切库回读和 DDL 字符集与模式。它能验证命令顺序和次数，不用于推断真实网络延迟。
+- `src/policy.rs` 和 `EditorAssistTests` 检查 MySQL、MariaDB 及 SQLite 的函数版本边界、维护分支回移和只读限制。桌面 SHOW 筛选不改变 MCP 权限。
+- `StartDeliveryTests`、`SessionCloseTests` 和 `TransferStreamTests` 核对请求定稿、回执丢失、终态类型和脚本切库。脚本只能沿用实际回读的库名。无有效库名时，后续语句不得送出。
+- `RowMutationTests` 和 `WorkbenchGridTests` 覆盖非空复合唯一键、元数据缺失、索引失效后出现重复记录、宽表末列并发变化、SQL 字节边界与超过 100 行的复制草稿。`GridVisualTests` 通过独立 SQLite 文件回读约束失败后的草稿、更改、撤销和分页。
+- `MCPAccessTests` 和 `ConnectionTransferTests` 区分降权、扩权、撤销、任务影响和钥匙串写入目标。行数统计用例检查旧错误不会遮住后来收到的精确结果。
 
 ### B08
 
-Rust 单测核对跨结果集、行与字节限额、空串、NULL 和二进制。AppKit 双语首尾页与百万行 4,000 页可读，tests/idle_expiry.py 使用实际 30 分钟与 60 分钟过期时间验证查询结果和租约各自释放。
+Rust 单测核对跨结果集、行与字节限额、空串、NULL 和二进制。AppKit 双语首尾页与百万行 4,000 页可读，`tests/idle_expiry.py` 分别验证结果缓存与无工作区绑定的租约回收，不以缓存是否过期推断数据库会话状态。
 
 ### B09
 
@@ -92,7 +106,7 @@ MCP 验证默认无权、单项和批量授权、撤权终止读任务、隔离�
 
 ### C06
 
-校验单项和整批开启的访问版本，同时检查配置版本及期望状态。用例覆盖旧授权重放、并行授权仅一次生效、持久化失败不生效、旧请求不能转向重新授权的目标。隔离服务两次重启分别确认开关保留及撤权保留。临时密码失效后独占的回环端口没有收到任何连接。
+`tests/integration.py` 校验单项、批量授权和撤权的连接版本、显示版本、授权版本及原授权范围。已移除的 `permission` 和 `reconnect` 请求必须被拒绝，连接库快照保持不变。`tests/workspace_connections.py` 和 `tests/transport.py` 检查工作区绑定、运行中的任务、事务和租约变更。用例覆盖旧授权重放、并行授权仅一次生效、持久化失败不生效、旧请求不能转向重新授权的目标。隔离服务两次重启分别确认开关保留及撤权保留。临时密码失效后独占的回环端口没有收到任何连接。
 
 ### C07
 
@@ -191,6 +205,8 @@ MCP 已从主窗口移至独立设置，实窗验证示例连接默认未授权�
 ### D20
 
 `scripts/check_package.py` 分别核对标准应用和界面测试应用的资源清单、动态依赖和签名。标准包排除项目文档与测试入口，内置使用指南通过语言包加载。
+
+`python3 tests/build_signing.py` 使用模拟身份检查本机签名、参数组合、身份变化和失败退出。解析固定版本的 Sparkle 后，在 macOS 图形会话中运行 `python3 tests/sparkle_updates.py --signed --probe`。测试以临时密钥和独立应用标识访问回环更新源，验证手动和自动检查、测试版、上次检查时间、相同和较低构建号、错误标识、清单篡改、404 和缺少配置。每次检查只请求清单，离线版不发请求。测试不代替真实证书和钥匙串授权验证。
 
 ### D21
 
@@ -602,7 +618,7 @@ macOS 27.3 arm64，隔离 Release 应用。`EditorVisualTests.swift` 对 SQLite 
 
 ### E14
 
-只读查询、无主键、视图、未知类型页、生成列和过期结果不能自动改写。中英文实窗验证草稿、取消及旧结果失效。对内存 SQLite 实际执行带原值的更新与删除，确认整数与文本、含 NUL 的文本与同字节 BLOB、浮点和最大整数主键均只命中本行，NOCASE 下改变大小写后原条件命中零行。MySQL 检查仅覆盖读写权限，未对业务表执行改删。
+只读查询、缺少可靠行键、视图、未知类型页、生成列和过期结果不能自动改写。中英文实窗验证草稿、取消及旧结果失效。对内存 SQLite 实际执行带原值的更新与删除，确认整数与文本、含 NUL 的文本与同字节 BLOB、浮点和最大整数主键均只命中本行，NOCASE 下改变大小写后原条件命中零行。MySQL 检查仅覆盖读写权限，未对业务表执行改删。
 
 ### E15
 
@@ -767,6 +783,8 @@ macOS 27.3 arm64。`FieldDesignVisualTests.swift` 注入 SHOW CREATE、列元数
 ### Q02
 
 `EditorAssistTests.testEngineVersionAndSignatures` 按 SQLite、MySQL 及 MariaDB 版本核对词条及签名，检查高亮与候选共用的词库。编辑窗口验证插入 COUNT() 后停在括号中。预置词库不尝试枚举用户安装的所有扩展函数。
+
+`EditorAssistTests.testVersionedFunctionsAndMaintenanceReleases` 检查 `JSON_STORAGE_SIZE`、`JSON_STORAGE_FREE` 和 `GROUPING` 的补全边界。`tests/transport.py` 用本地模拟握手分别验证桌面受限查询和 MCP `run_query`。核对支持版本只发送一次原语句，不支持版本不发送该语句，并检查 `ORDER BY` 的版本差异。函数计算结果由数据库实现，回环测试只验证接纳和传输。
 
 ### Q03
 

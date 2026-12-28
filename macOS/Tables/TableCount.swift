@@ -43,6 +43,13 @@ enum TableCount: Equatable {
     }
     return L(key, ["n": value.formatted()])
   }
+  var countHint: String {
+    switch self {
+    case .exact: return L("counts.refreshHelp")
+    case .estimate: return L("counts.exactHelp")
+    case .minimum: return L("counts.help")
+    }
+  }
   var compact: String {
     switch self {
     case .exact: return value.formatted()
@@ -213,12 +220,20 @@ final class TableCounter {
     }
     return besideMatches ? L("tableFilter.whole", ["n": count.compact]) : count.title
   }
-  func tooltip(_ node: Node) -> String {
-    let hint: String
-    if counting(node) { hint = L("counts.cancel") }
-    else if failedNode === node { hint = failure ?? L("counts.retry") }
-    else { hint = L("counts.help") }
-    return [measurement(node)?.detail, hint].compactMap { $0 }.joined(separator: "\n")
+  func actionHint(_ node: Node) -> String {
+    if counting(node) { return L("counts.cancelHelp") }
+    if failedNode === node { return L("counts.retry") }
+    return measurement(node)?.count.countHint ?? L("counts.help")
+  }
+
+  func tooltip(_ node: Node, tree: Bool = false) -> String {
+    let busy = counting(node)
+    let status = busy ? L("counts.busy") : failedNode === node ? L("counts.error") : nil
+    let hint = tree
+      ? L("counts.treeHelp", ["action": L(busy ? "counts.cancel" : "ctx.count")])
+      : actionHint(node)
+    return [measurement(node)?.detail, status, hint, failedNode === node ? failure : nil]
+      .compactMap { $0 }.joined(separator: "\n")
   }
 
   func label(_ node: Node, in cell: SchemaCell) {
@@ -228,7 +243,7 @@ final class TableCounter {
       cell.toolTip = node.title
       cell.detail.toolTip = nil
     } else {
-      cell.toolTip = node.title + "\n" + tooltip(node)
+      cell.toolTip = node.title + "\n" + tooltip(node, tree: true)
       cell.detail.toolTip = cell.toolTip
     }
     cell.needsLayout = true
@@ -248,13 +263,16 @@ final class TableCounter {
     }
   }
 
+  private func clearFailure(_ node: Node) {
+    guard failedNode === node else { return }
+    failedNode = nil
+    failure = nil
+  }
+
   func resetPage(_ node: Node) {
     scheduled = nil
     if wanted?.node === node { cancel() }
-    if failedNode === node {
-      failedNode = nil
-      failure = nil
-    }
+    clearFailure(node)
     set(nil, on: node)
     refresh(node)
   }
@@ -272,6 +290,7 @@ final class TableCounter {
         if case .exact = actual { cancel() }
         else { request.newerMinimum = max(request.newerMinimum, actual.value) }
       }
+      if case .exact = actual { clearFailure(node) }
       let result = actual.replacing(measurement(node)?.count)
       if result == actual { set(TableMeasurement(result), on: node) }
     } else if page.request.offset > 0 {
@@ -407,7 +426,7 @@ final class TableCounter {
       } catch {
         if request.exact {
           self.failedNode = request.node
-          self.failure = L("counts.retry") + "\n" + error.localizedDescription
+          self.failure = error.localizedDescription
         }
       }
     }

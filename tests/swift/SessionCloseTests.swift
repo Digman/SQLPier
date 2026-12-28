@@ -77,21 +77,21 @@ final class SessionCloseTests: XCTestCase {
     var state = SessionCloseRisk()
     for sql in ["SELECT 1", "SELECT * FROM t", "SHOW TABLES", "EXPLAIN SELECT 1"] {
       state.willSend(confirmed: false)
-      state.accepted(job: "read", sql: sql, confirmed: false)
+      state.accepted(job: "read")
       state.completed(job: "read", success: true)
-      XCTAssertFalse(state.mayRollback)
+      XCTAssertFalse(state.mayRollback, sql)
     }
   }
 
   func testUnknownWriteCannotBeClearedByReloadOrOldPage() {
     var state = SessionCloseRisk()
     state.willSend(confirmed: true)
-    state.accepted(job: "old", sql: "ROLLBACK", confirmed: true)
+    state.accepted(job: "old")
     state.willSend(confirmed: true)
     XCTAssertTrue(state.mayRollback)
     state.completed(job: "old", success: true)
     state.willSend(confirmed: false)
-    state.accepted(job: "reload", sql: "SELECT 1", confirmed: false)
+    state.accepted(job: "reload")
     state.completed(job: "reload", success: true)
     XCTAssertTrue(state.mayRollback)
   }
@@ -99,20 +99,20 @@ final class SessionCloseTests: XCTestCase {
   func testEngineStateOnlyAppliesToTheAcceptedJob() {
     var state = SessionCloseRisk()
     state.willSend(confirmed: true)
-    state.accepted(job: "a", sql: "BEGIN; UPDATE a SET b = 2", confirmed: true)
+    state.accepted(job: "a")
     state.completed(job: "a", success: true, transactionActive: true)
     XCTAssertTrue(state.mayRollback)
     state.willSend(confirmed: false)
-    state.accepted(job: "b", sql: "SELECT 1", confirmed: false)
+    state.accepted(job: "b")
     state.completed(job: "a", success: true, transactionActive: false)
     state.completed(job: "b", success: true, transactionActive: true)
     XCTAssertTrue(state.mayRollback)
     state.willSend(confirmed: true)
-    state.accepted(job: "c", sql: "END", confirmed: true)
+    state.accepted(job: "c")
     state.completed(job: "c", success: false, transactionActive: false)
     XCTAssertTrue(state.mayRollback)
     state.willSend(confirmed: true)
-    state.accepted(job: "d", sql: "END", confirmed: true)
+    state.accepted(job: "d")
     state.completed(job: "d", success: true, transactionActive: false)
     XCTAssertFalse(state.mayRollback)
   }
@@ -121,7 +121,7 @@ final class SessionCloseTests: XCTestCase {
     var risk = SessionCloseRisk()
     func perform(_ sql: String, _ active: Bool, _ auto: Bool, _ expected: SessionCloseRisk.Status) {
       risk.willSend(confirmed: true)
-      risk.accepted(job: sql, sql: sql, confirmed: true)
+      risk.accepted(job: sql)
       let page: Object = [
         "error": NSNull(), "done": true, "transactionActive": active, "autoCommit": auto,
         "manualCommit": true,
@@ -147,7 +147,7 @@ final class SessionCloseTests: XCTestCase {
     ] {
       var risk = SessionCloseRisk()
       risk.willSend(confirmed: true)
-      risk.accepted(job: "new", sql: "UPDATE t SET x=5", confirmed: true)
+      risk.accepted(job: "new")
       let valid: Object = ["done": true, "error": NSNull(), "autoCommit": true, "transactionActive": false]
       risk.completed(job: "stale", page: valid, lite: false)
       risk.completed(job: "new", page: ["done": false, "error": NSNull()], lite: false)
@@ -163,10 +163,10 @@ final class SessionCloseTests: XCTestCase {
   func testExpiredCommitCannotReuseThePreviousActiveStatus() {
     var risk = SessionCloseRisk()
     risk.willSend(confirmed: true)
-    risk.accepted(job: "begin", sql: "BEGIN", confirmed: true)
+    risk.accepted(job: "begin")
     risk.completed(job: "begin", success: true, transactionActive: true)
     risk.willSend(confirmed: true)
-    risk.accepted(job: "end", sql: "COMMIT", confirmed: true)
+    risk.accepted(job: "end")
     risk.completed(job: "end", success: false)
     XCTAssertEqual(risk.status, .unknown)
     XCTAssertTrue(risk.mayRollback)
@@ -179,7 +179,7 @@ final class SessionCloseTests: XCTestCase {
     ] {
       var risk = SessionCloseRisk()
       risk.willSend(confirmed: true)
-      risk.accepted(job: "end", sql: "COMMIT", confirmed: true)
+      risk.accepted(job: "end")
       var page = malformed
       page["done"] = true
       page["error"] = NSNull()
@@ -196,24 +196,24 @@ final class SessionCloseTests: XCTestCase {
     ] {
       var state = SessionCloseRisk()
       state.willSend(confirmed: true)
-      state.accepted(job: "a", sql: sql, confirmed: true)
+      state.accepted(job: "a")
       state.completed(job: "a", success: true)
       XCTAssertTrue(state.mayRollback, sql)
     }
     for sql in ["commit", "RollBack ; ", " \n COMMIT; \n"] {
       var state = SessionCloseRisk()
       state.willSend(confirmed: true)
-      state.accepted(job: "finish", sql: sql, confirmed: true)
+      state.accepted(job: "finish")
       state.completed(job: "finish", success: false)
       XCTAssertTrue(state.mayRollback, sql)
       state.completed(job: "finish", success: true)
       XCTAssertTrue(state.mayRollback, sql)
       state.willSend(confirmed: true)
-      state.accepted(job: "again", sql: sql, confirmed: true)
+      state.accepted(job: "again")
       state.completed(job: "other", success: true)
       XCTAssertTrue(state.mayRollback, sql)
       state.completed(job: "again", success: true)
-      XCTAssertFalse(state.mayRollback, sql)
+      XCTAssertTrue(state.mayRollback, sql)
     }
   }
 }

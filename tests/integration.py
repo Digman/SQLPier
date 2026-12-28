@@ -2,6 +2,8 @@
 import base64, concurrent.futures, contextlib, json, os, pathlib, secrets, socket
 import subprocess, sys, tempfile, time
 
+from mcp_access import access_target, current_target, set_scope
+
 BIN = str(pathlib.Path(os.environ.get("SQLPIER_BIN", "target/release/sqlpier")).resolve())
 ENV = os.environ.copy()
 
@@ -83,7 +85,7 @@ def smoke():
     assert len(rpc("list")) == 1
     assert mcp("list_connections")["structuredContent"]["connections"] == []
     assert mcp("run_query",connection="demo",sql="SELECT 1")["isError"]
-    rpc("permission", id="demo", enabled=True)
+    set_scope(rpc, "demo", "read")
     requests = [frame("initialize",protocolVersion="2025-11-25"),
                 {"jsonrpc":"2.0","method":"notifications/initialized"},
                 frame("tools/list"),frame("tools/call", name="run_query",
@@ -109,7 +111,7 @@ def smoke():
             assert mcp(tool, connection="demo", sql=f"SHOW CREATE {kind} `main`.`test`")["isError"]
     assert json.loads(mcp("run_query",connection="demo",sql="SELECT * FROM orders")["content"][0]["text"])["truncated"]
     extended(responses[1]["tools"])
-    rpc("permission", id="demo", enabled=False)
+    set_scope(rpc, "demo", "off")
     assert mcp("list_tables",connection="demo")["isError"]
     print("MCP / stdio, grant, revoke, 31 tools, masking boundary and pagination checked")
     started_job=rpc("start", id="demo",session="sets",confirmed=True,sql="SELECT NULL,'';SELECT '甲;乙';")
@@ -134,6 +136,7 @@ def smoke():
 def rejected(op,**args):
     msg=json.loads(run(BIN,"rpc",data=json.dumps(dict(op=op,**args))))
     assert not msg["ok"],op
+    return msg["error"]
 
 
 def schema_document(pid="demo"):
@@ -298,8 +301,6 @@ def synchronous_shutdown():
             pending = pool.submit(rejected, operation, id=saved["id"], revision=0, **options)
             client, _ = listener.accept()
             with client:
-                rejected("reconnect", id=saved["id"], revision=0, viewRevision=0,
-                         accessRevision=0, expectedMCP=False, profile={}, reuse=True, tabs=[])
                 reply = json.loads(run(BIN, "rpc", data=json.dumps(dict(op="stop"))))
                 assert not reply["ok"] and "后台仍在处理请求" in reply["error"]
                 assert rpc("ping")["pid"] == current
@@ -352,11 +353,11 @@ def extended(tools):
     assert data(own(a,"cancel_query",task=task))["stopRequested"]
     assert own(a,"get_query",task=task)["isError"]
     revoked=data(own(a,"start_query",sql=slow))["task"]
-    rpc("permission",id="demo",enabled=False)
+    set_scope(rpc, "demo", "off")
     assert own(a,"get_query_history")["isError"]
-    rejected("permission",id="demo",enabled=True)
-    current=next(p for p in rpc("list") if p["id"]=="demo")
-    rpc("permission",id="demo",enabled=True,accessRevision=current["accessRevision"])
+    current = current_target(rpc, "demo")
+    rejected("permissions", scope="read", targets=[dict(current, accessRevision=0)])
+    rpc("permissions", scope="read", targets=[current])
     assert own(a,"get_query",task=revoked)["isError"]
     assert data(own(a,"get_query_history"))["queries"]==[]
     request=json.dumps(frame("tools/call",name="run_query",arguments={"connection":"demo","sql":"SELECT 42"}))+"\n"
@@ -369,9 +370,6 @@ def extended(tools):
 def batch_access():
     def read():
         return {p["id"]: p for p in rpc("list")}
-
-    def target(p):
-        return {k:p[k] for k in ("id","revision","viewRevision","accessRevision")} | {"expectedScope":p["mcpScope"]}
 
     def visible():
         result = mcp("list_connections")
@@ -387,7 +385,7 @@ def batch_access():
     skipped = rpc("save_locked", profile=dict(name="unrelated", user="offline"))
     assert db["accessRevision"] == 0 and not db["mcp"]
     before = read()
-    a, b = target(before["demo"]), target(before[db["id"]])
+    a, b = access_target(before["demo"]), access_target(before[db["id"]])
     stored = pathlib.Path(ENV["SQLPIER_HOME"]) / "connection-state.json"
     original = stored.read_bytes()
     for bad in [[], [list(a.values())], [a,a], [a, b|{"id":"removed"}], [a, b|{"accessRevision":2}],
@@ -410,17 +408,17 @@ def batch_access():
     query = "SELECT count(*) FROM orders a CROSS JOIN orders b CROSS JOIN orders c"
     active = mcp("start_query",connection="demo",sql=query)
     task = json.loads(active["content"][0]["text"])["task"]
-    revoked = rpc("permissions",scope="off",targets=[target(shared[p["id"]]) for p in (a,b)])
+    revoked = rpc("permissions",scope="off",targets=[access_target(shared[p["id"]]) for p in (a,b)])
     assert all(not item["mcp"] for item in revoked) and not visible()
     assert mcp("get_query",connection="demo",task=task)["isError"]
     rejected("permissions",scope="read",targets=[a,b])
     after = read()
     assert not any(p["mcp"] for p in after.values())
-    rejected("permission",id="demo",enabled=True)
-    current=next(p for p in rpc("list") if p["id"]=="demo")
-    rpc("permission",id="demo",enabled=True,accessRevision=current["accessRevision"])
+    current = current_target(rpc, "demo")
+    rejected("permissions", scope="read", targets=[dict(current, accessRevision=0)])
+    rpc("permissions", scope="read", targets=[current])
     assert mcp("get_query",connection="demo",task=task)["isError"]
-    rpc("permission",id="demo",enabled=False)
+    set_scope(rpc, "demo", "off")
     assert read()["demo"]["accessRevision"] == a["accessRevision"] + 4
     for p in [db,skipped]:
         rpc("remove", id=p["id"], revision=0)
@@ -466,7 +464,7 @@ def presentation():
     saved = rpc("save",profile={**source,"viewRevision":500})
     pid = saved["id"]
     assert saved["viewRevision"] == 0
-    rpc("permission",id=pid,revision=0,enabled=True)
+    set_scope(rpc, pid, "read")
     execute(pid,"BEGIN",confirmed=True)
     assert execute(pid,"SELECT 1")["rows"] == [["1"]]
     lease = LEASES[pid,"main"]
@@ -492,8 +490,8 @@ def presentation():
     execute(pid,"ROLLBACK",confirmed=True)
     rpc("close",id=pid,session="main",lease=LEASES.pop((pid,"main")))
     rejected("remove",id=pid,revision=0)
-    rejected("permission",id=pid,revision=0,enabled=True)
-    rpc("permission",id=pid,enabled=False)
+    rejected("permissions", scope="off", targets=[dict(access_target(shown), viewRevision=0)])
+    set_scope(rpc, pid, "off")
     rejected("test",id=pid,revision=0,viewRevision=0,profile=source)
     rejected("update",id=pid,revision=0,profile=source)
     full = rpc("update",id=pid,revision=0,viewRevision=1,profile={**source,"viewRevision":300})
@@ -503,62 +501,77 @@ def presentation():
 
 
 def live_connections():
+    from workspace_connections import bind
+
     home = pathlib.Path(ENV["SQLPIER_HOME"])
     first, second = home / "active.sqlite", home / "other.sqlite"
     for f in (first, second):
         f.touch(exist_ok=False)
     profile = dict(name="live", sqlite=str(first), environment="Local", readonly=False)
-    pid = rpc("save", profile=profile)["id"]
-    rpc("permission", id=pid, revision=0, enabled=True)
-    other = rpc("start", id="demo", session="unrelated", sql="SELECT 6")
-    assert page(other["job"])["rows"] == [["6"]]
-    for name in ("one", "two"):
-        execute(pid, "SELECT 2", name)
-    tabs = [dict(id=pid, session=n, lease=LEASES[pid, n]) for n in ("one", "two")]
-    production = {**profile, "environment": "Production", "readonly": True}
+    saved = rpc("save", profile=profile)
+    pid = saved["id"]
+    production = dict(profile, environment="Production", readonly=True)
     change = dict(id=pid, revision=0, viewRevision=0, expectedMCP=True, accessRevision=1,
-                  profile=production, tabs=tabs)
+                  profile=production)
+
+    # These requests used to be valid. Neither may change the library or grant/revoke access.
+    state = home / "connection-state.json"
+    before = state.read_bytes()
+    assert rejected("permission", id=pid, revision=0, enabled=True) == "未知动作"
+    assert state.read_bytes() == before
+    set_scope(rpc, pid, "read")
+    before = state.read_bytes()
+    assert rejected("permission", id=pid, enabled=False) == "未知动作"
+    assert rejected("reconnect", **change, tabs=[]) == "未知动作"
+    assert state.read_bytes() == before
     rpc("test", id=pid, revision=0, viewRevision=0, profile=production)
-    execute(pid, "BEGIN", "two", True)
-    rejected("reconnect", **change)
-    assert execute(pid, "SELECT 4", "one")["rows"] == [["4"]]
-    execute(pid, "ROLLBACK", "two", True)
-    for bad in (dict(tabs=tabs[:1]), dict(tabs=tabs + [tabs[0]]),
-                dict(tabs=[tabs[0], dict(tabs[1], lease="stale")]),
-                dict(expectedMCP=False), dict(accessRevision=0), dict(viewRevision=1),
+    for bad in (dict(expectedMCP=False), dict(accessRevision=0), dict(viewRevision=1),
                 dict(profile=dict(production, readonly="false")),
                 dict(profile=dict(production, sqlite=str(home / "missing.sqlite")))):
-        rejected("reconnect", **{**change, **bad})
+        rejected("update", **{**change, **bad})
     current = next(row for row in rpc("list") if row["id"] == pid)
     assert current["revision"] == 0 and current["mcp"]
-    for tab in tabs:
-        assert execute(pid, "SELECT 3", tab["session"])["rows"] == [["3"]]
-    pending = rpc("start", **tabs[0], sql="WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
-                  "SELECT n+1 FROM x WHERE n<100000000) SELECT SUM(n) FROM x", confirmed=True)
-    rejected("reconnect", **change)
-    rpc("cancel", job=pending["job"])
-    assert page(pending["job"])["error"]
-    updated = rpc("reconnect", **change)
-    assert updated["revision"] == 1 and updated["readonly"] and not updated["mcp"]
-    assert updated["id"] == pid and updated["environment"] == "Production"
-    rejected("reconnect", **change)
-    rejected("page", job=pending["job"])
-    for tab in tabs:
-        LEASES.pop((pid, tab["session"]))
-        rejected("start", **tab, revision=1, sql="SELECT 1")
-    rejected("start", id=pid, session="fresh", revision=1, confirmed=True, sql="BEGIN")
-    live = rpc("start", id=pid, session="fresh", revision=1, sql="SELECT 7")
-    assert page(live["job"])["rows"] == [["7"]]
+
+    other = rpc("start", id="demo", session="unrelated", sql="SELECT 6")
+    assert page(other["job"])["rows"] == [["6"]]
+    with bind(home, saved) as old:
+        execute(old, "SELECT 2", "one")
+        execute(old, "BEGIN", "two", True)
+        tabs = [dict(id=old, session=n, lease=LEASES[old, n]) for n in ("one", "two")]
+        updated = rpc("update", **change)
+        assert updated["revision"] == 1 and updated["readonly"] and not updated["mcp"]
+        assert updated["id"] == pid and updated["environment"] == "Production"
+        with bind(home, updated) as new:
+            review = dict(id=old, target=new, tabs=tabs)
+            rejected("checkReconnect", **review)
+            assert rpc("checkReconnect", id=old, target=new, tabs=tabs[:1])
+            execute(old, "ROLLBACK", "two", True)
+            for bad in (tabs + [tabs[0]], [dict(tabs[0], id=new)],
+                        [dict(tabs[0], session="missing")], [dict(tabs[0], lease="stale")]):
+                rejected("checkReconnect", id=old, target=new, tabs=bad)
+            pending = rpc("start", **tabs[0], sql="WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+                          "SELECT n+1 FROM x WHERE n<100000000) SELECT SUM(n) FROM x", confirmed=True)
+            rejected("checkReconnect", **review)
+            rpc("cancel", job=pending["job"])
+            assert page(pending["job"])["error"]
+            assert rpc("checkReconnect", **review)
+            for tab in tabs:
+                rpc("close", **tab)
+                LEASES.pop((old, tab["session"]))
+                rejected("start", **tab, sql="SELECT 1")
+            rejected("page", job=pending["job"])
+            rejected("start", id=new, session="fresh", revision=1, confirmed=True, sql="BEGIN")
+            live = rpc("start", id=new, session="fresh", revision=1, sql="SELECT 7")
+            assert page(live["job"])["rows"] == [["7"]]
     visible = rpc("presentation", id=pid, revision=1, viewRevision=0, name="label",
                   mode="Manual", environment="Development")
     assert visible["readonly"] and visible["viewRevision"] == 1
     visible = rpc("presentation", id=pid, revision=1, viewRevision=1, name="label",
                   mode="Manual", environment="Production")
     assert visible["readonly"] and visible["environment"] == "Production"
-    move = dict(change, tabs=[dict(id=pid, session="fresh", lease=live["lease"])],
-                revision=1, viewRevision=2, expectedMCP=False, accessRevision=updated["accessRevision"],
+    move = dict(change, revision=1, viewRevision=2, expectedMCP=False, accessRevision=updated["accessRevision"],
                 profile=dict(profile, sqlite=str(second)))
-    reply = rpc("reconnect", **move)
+    reply = rpc("update", **move)
     assert reply["id"] == pid and reply["revision"] == 2 and not reply["readonly"]
     assert pathlib.Path(reply["sqlite"]).samefile(second)
     assert page(other["job"])["rows"] == [["6"]]
@@ -617,7 +630,7 @@ def local_file():
     assert execute(pid,"SELECT 8")["rows"]==[["8"]]
     rpc("close",id=pid,session="main",lease=LEASES[(pid,"main")])
     rejected("start",id=pid,session="main",sql="SELECT 2",lease=LEASES[(pid,"main")])
-    rpc("permission",id=pid,enabled=True)
+    set_scope(rpc, pid, "read")
     rejected("update",id=pid,revision=0,profile=p)
     rejected("update",id=pid,revision=0,expectedMCP=False,profile=p)
     assert next(q for q in rpc("list") if q["id"]==pid)["mcp"]
@@ -627,7 +640,7 @@ def local_file():
     rejected("start",id=pid,session="new",sql="SELECT 1",revision=0)
     rejected("update",id="demo",revision=0,profile=p)
     rejected("test",id=pid,revision=0,profile=p,password="")
-    rejected("permission",id=pid,revision=0,enabled=True)
+    rejected("permissions", scope="read", targets=[dict(access_target(changed), revision=0)])
     rejected("query",id=pid,revision=0,sql="SELECT 1")
     rejected("remove",id=pid,revision=0)
     rpc("remove",id=pid,revision=1)
@@ -870,11 +883,11 @@ def exercise(pid):
     assert send(check)["rows"]==expected
     assert send("SELECT 1; SELECT 2;")["sets"]==2
     assert send("SELECT CONNECTION_ID()")["rows"]!=execute(pid,"SELECT CONNECTION_ID()","second",True)["rows"]
-    rpc("permission",id=pid,enabled=True)
+    set_scope(rpc, pid, "read")
     assert not mcp("run_query",connection=pid,sql="SELECT 1")["isError"]
     assert mcp("run_query",connection=pid,sql=check)["isError"]
     mcp_analytics(pid)
-    rpc("permission",id=pid,enabled=False)
+    set_scope(rpc, pid, "off")
     for sid in ["main","second"]:rpc("close",id=pid,session=sid,lease=LEASES[(pid,sid)])
     print(pid[:8],"DDL, DML, rollback, multi-result, session and MCP isolation OK",flush=True)
 

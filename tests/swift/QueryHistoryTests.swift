@@ -267,7 +267,7 @@ final class QueryHistoryTests: XCTestCase {
     XCTAssertTrue(report.html.contains("href=\"#sql\""))
     XCTAssertFalse(report.html.contains("<img>"))
     var interrupted = report
-    interrupted.sessionLost = true
+    interrupted.disconnect = .afterQuery
     XCTAssertTrue(interrupted.table(.diagnostics).rows.isEmpty)
   }
 }

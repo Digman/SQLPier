@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from integration import BIN, ENV, frame, rejected, rpc
+from mcp_access import current_target, set_scope
 from transport import stop_fixture
 
 
@@ -97,17 +98,12 @@ def check_pages(call, pid, db, other):
     call("run_query", connection=pid, sql="SELECT 1 /*" + "x"*(1<<20) + "*/", error="invalid_arguments")
 
 
-def target(pid, *, via=rpc):
-    p = next(p for p in via("list") if p["id"] == pid)
-    return dict(id=pid, revision=p["revision"], viewRevision=p["viewRevision"],
-                accessRevision=p["accessRevision"], expectedScope=p["mcpScope"])
+def target(pid):
+    return current_target(rpc, pid)
 
 
-def change(pid, scope):
-    old = target(pid)
-    confirm = {"confirmWrite": True} if scope == "write" else {}
-    result = rpc("permissions", scope=scope, targets=[old], **confirm)
-    assert result == [dict(id=pid, mcp=scope!="off", mcpScope=scope, accessRevision=old["accessRevision"]+1)]
+def change(pid, scope, **confirmation):
+    old = set_scope(rpc, pid, scope, **confirmation)
     assert target(pid)["expectedScope"] == scope
     rejected("permissions", scope="read", targets=[old])
 
@@ -126,7 +122,7 @@ def check_connection_writes(call, other, pid, remote, home):
     assert "mcpScope" not in public and "mcpSqlWrite" not in public
     assert all("mcpSqlWrite" not in p for p in rpc("list"))
     assert target(pid)["expectedScope"] == target(remote)["expectedScope"] == "write"
-    rejected("permission", id=pid, enabled=True, accessRevision=target(pid)["accessRevision"])
+    rejected("permissions", scope="read", targets=[dict(target(pid), expectedScope="off")])
     for row in call("list_connections", via=other)["connections"]:
         assert row["scope"] == "write" and not row["readOnly"]
         assert "writeAllDatabases" not in row and "writeDatabases" not in row
@@ -154,7 +150,7 @@ def check_access(call, pid, token, home):
     call("server_info", connection=pid, error="scope_denied")
     assert call("list_views", connection=pid)["rows"] == [["view_things"]]
     call("sample_table", connection=pid, table="things", columns=["id"], error="scope_denied")
-    rejected("permission", id=pid, enabled=True, accessRevision=target(pid)["accessRevision"])
+    rejected("permissions", scope="read", targets=[dict(target(pid), expectedScope="off")])
     change(pid, "sample")
     for args in [{}, {"columns":["api_token"]}, {"columns":["id"], "limit":6}, {"columns":["id"], "offset":1}]:
         call("sample_table", connection=pid, table="things", error="scope_denied", **args)
@@ -177,7 +173,7 @@ def check_write(call, pid, db, other):
 
     create = "CREATE TABLE batch(n INTEGER UNIQUE, label TEXT)"
     execute(create, error="write_denied")
-    change(pid, "write")
+    change(pid, "write", confirmWrite=True)
     execute(create, database="other", error="database_unavailable")
     for bad in ("SELECT 1", "BEGIN", "PRAGMA foreign_keys=OFF", "ATTACH 'x' AS db", "VACUUM INTO 'x'",
                 "DELETE FROM batch; DROP TABLE batch", "CREATE TRIGGER t AFTER DELETE ON batch BEGIN SELECT 1; END",
@@ -232,7 +228,7 @@ def check_write(call, pid, db, other):
         assert plan["preview"] and not execute(ddl, confirmation=plan["confirmation"])["preview"]
     token = execute("DELETE FROM batch")["confirmation"]
     change(pid, "read")
-    change(pid, "write")
+    change(pid, "write", confirmWrite=True)
     execute("DELETE FROM batch", confirmation=token, error="confirmation_invalid")
     assert len(rows()) == 3
     plan = execute("DROP TABLE batch")
@@ -504,7 +500,7 @@ def check(send, other, home):
         assert mode["default"] == "literal" and mode["enum"] == ["literal", "all"]
     assert "database" in specs["start_query"]["inputSchema"]["properties"]
     assert "connections" in send(frame("tools/call", name="list_connections"))["result"]["structuredContent"]
-    for key in ["save", "importConnections", "connectionLibrary", "unlock", "permission"]:
+    for key in ["save", "importConnections", "connectionLibrary", "unlock", "permissions"]:
         assert send(frame("tools/call", name=key, arguments={}))["error"]["code"] == -32602
     assert call("list_connections")["connections"] == []
     call("run_query", connection="demo", sql="SELECT 1", error="not_shared")
@@ -556,7 +552,7 @@ def check(send, other, home):
     locked = rpc("save_locked", profile=dict(name="Remote", host="db.example.invalid",
                                              user="reader", database="reporting"))
     for p in [saved, locked]:
-        rpc("permission", id=p["id"], enabled=True, revision=0)
+        set_scope(rpc, p["id"], "read")
     check_connection_writes(call, other, pid, locked["id"], home)
     item = call("list_connections", keyword="analyt")["connections"][0]
     assert item == dict(id=pid, name="Analytics", engine="sqlite", readOnly=True, locked=False,
@@ -706,7 +702,7 @@ def check(send, other, home):
     check_exports(call, pid, home, other)
     check_write(call, pid, db, other)
     assert "do_not_log" not in str(rpc("audit"))
-    rpc("permission", id=pid, enabled=False)
+    set_scope(rpc, pid, "off")
     call("get_query", connection=pid, task=token, error="not_shared")
     assert rpc("list")[1]["database"] == saved["database"]
     print("31 MCP tools OK. 521+ table paging, field and FK search, database selection, masking, "

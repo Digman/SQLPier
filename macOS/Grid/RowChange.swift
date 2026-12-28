@@ -6,7 +6,7 @@ struct RowContext {
   let job: String, lease: String, target: String, session: String
   let revision: Int, generation: Int, request: Int, page: Int, set: Int
   let selection: IndexSet
-  let fields: [[FieldValue]]
+  let verification: RowVerification
   enum Snapshot: Equatable {
     case loaded(FieldValue)
     case deferred(DeferredCell)
@@ -31,7 +31,8 @@ struct RowContext {
     page = tab.page
     set = tab.set
     target = tab.target
-    fields = tab.fields.map { $0.map(FieldValue.init) }
+    let shape = TableShape(database: tab.dbName, table: tab.tableName, lite: tab.profile.lite, view: tab.isView)
+    verification = RowVerification(shape: shape, fields: tab.fields, keys: tab.pk)
     names = tab.cols
     selection = tab.grid.selectedRowIndexes
     selected = tab.selectedRows.map { $0.map(Snapshot.init) }
@@ -47,7 +48,7 @@ struct RowContext {
       names.elementsEqual(tab.cols, by: SQL.sameName),
       selection == tab.grid.selectedRowIndexes
     else { return false }
-    return fields == tab.fields.map { $0.map(FieldValue.init) }
+    return tab.pk == verification.keys && verification.matches(tab.fields, step: 0)
       && selected == tab.selectedRows.map { $0.map(Snapshot.init) }
   }
 }
@@ -96,7 +97,7 @@ extension QueryPane {
       notice(L("large.requiresRead"))
       return
     }
-    if action == .update && !(1...100).contains(chosen.count) {
+    if action == .update && !RowBudget.changes.contains(chosen.count) {
       notice(L("row.batchLimit"))
       return
     }
@@ -143,8 +144,9 @@ extension QueryPane {
       notice(L("row.stale"))
       return false
     }
+    let packet: RPC.Prepared
     do {
-      _ = try startRequest(sql, origin: .rowEditor)
+      packet = try startRequest(sql, origin: .rowEditor)
     } catch {
       notice(L("query.notSent"), error.localizedDescription)
       return false
@@ -159,37 +161,11 @@ extension QueryPane {
     let state = RowChange(
       target: target, expected: expected, filter: filter.stringValue,
       sort: sortIndex, ascending: ascending, columnFilter: columnFilter)
-    guard let ws = workspace, rowCheck == nil else { return false }
-    let check = CatalogReader(
-      profile: profile, database: dbName, sql: ws.columnSQL(tableName),
-      borrowing: (session, lease))
+    guard rowCheck == nil else { return false }
     let editor = rowSheet
-    rowCheck = check
-    pendingCancel = false
-    pendingStart = true
-    running = true
-    summary.stringValue = L("row.checkFields")
-    editor?.setChecking(true)
-    workspace?.updateRun()
-    var fields = [[FieldValue]]()
-    check.onFinish = { [weak self, weak check] error in
-      guard let self, let check, self.rowCheck === check else { return }
-      if check.lostLease { self.markDisconnected() }
-      self.rowCheck = nil
-      self.running = false
-      self.pendingStart = false
-      self.workspace?.updateRun()
-      editor?.setChecking(false)
-      if self.pendingCancel {
-        self.pendingCancel = false
-        self.summary.stringValue = error?.localizedDescription ?? L("row.cancelled")
-      }
-    }
-    check.start { [weak self] batch, done, error in
+    verifyRow(context, step: 0) { [weak self] error in
       guard let self else { return }
-      fields += batch.map { $0.map(FieldValue.init) }
-      guard done else { return }
-      guard error == nil, fields == context.fields, context.matches(self),
+      guard error == nil, context.matches(self),
         editor == nil
           || (self.rowSheet === editor && editor?.panel.sheetParent != nil
             && (try? editor?.model.statement())?.utf8.elementsEqual(sql.utf8) == true)
@@ -205,9 +181,48 @@ extension QueryPane {
         return
       }
       close()
-      self.runSQL(sql, origin: .rowEditor, change: state)
+      self.runSQL(sql, origin: .rowEditor, change: state, reviewed: packet)
     }
     return true
+  }
+
+  private func verifyRow(_ context: RowContext, step: Int, finish: @escaping (Error?) -> Void) {
+    let verification = context.verification
+    guard let query = verification.query(step) else { finish(nil); return }
+    let check = CatalogReader(
+      profile: profile, database: dbName, sql: query, borrowing: (session, lease))
+    let editor = rowSheet
+    rowCheck = check
+    pendingCancel = false
+    pendingStart = true
+    running = true
+    summary.stringValue = L("row.checkFields")
+    editor?.setChecking(true)
+    workspace?.updateRun()
+    var fields = Cells()
+    check.onFinish = { [weak self, weak check] error in
+      guard let self, let check, self.rowCheck === check else { return }
+      if check.lostLease { self.markDisconnected() }
+      self.rowCheck = nil
+      self.running = false
+      self.pendingStart = false
+      self.workspace?.updateRun()
+      editor?.setChecking(false)
+      if self.pendingCancel {
+        self.pendingCancel = false
+        self.summary.stringValue = error?.localizedDescription ?? L("row.cancelled")
+      }
+    }
+    check.start { [weak self] batch, done, error in
+      guard let self else { return }
+      fields += batch
+      guard done else { return }
+      guard error == nil, verification.matches(fields, step: step), context.matches(self) else {
+        finish(error ?? PierError(L("row.stale")))
+        return
+      }
+      self.verifyRow(context, step: step + 1, finish: finish)
+    }
   }
 
   func invalidatePreview() {

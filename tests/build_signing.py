@@ -55,15 +55,33 @@ class BuildSigningTests(unittest.TestCase):
         self.assertEqual("Built " in result.stdout, success)
         return self.log.read_text()
 
-    def test_local_signs_only_the_normal_bundle(self):
-        calls = self.build("out/Local.app", "--local")
+    def test_local_preserves_identity_with_and_without_updates(self):
+        for i, (args, key) in enumerate([
+            (("--local",), ""),
+            (("--local", "--updates"), ""),
+            (("--local", "--updates"), "fixture"),
+            (("--updates", "--local"), "fixture"),
+        ]):
+            with self.subTest(args=args, configured=bool(key)):
+                app = f"out/Local{i}.app"
+                calls = self.build(app, *args, SQLPIER_SPARKLE_PUBLIC_KEY=key)
+                self.assertIn("-DSQLPIER_LOCAL", calls)
+                self.assertEqual("Sparkle.framework" in calls, bool(key))
+                self.assertEqual("--scratch-path target/update-build" in calls, bool(key))
+                for script in ("resources.py", "check_package.py"):
+                    line, = (s for s in calls.splitlines() if f"scripts/{script}" in s)
+                    self.assertIn("--local", line)
+                    self.assertEqual("--updates" in line, bool(key))
+                self.assert_pin(calls, app)
+
+    def assert_pin(self, calls, app):
         self.assertNotIn("SQLPIER_UI_TESTS", calls)
         self.assertNotIn("--sign -", calls)
         signed = [line for line in calls.splitlines() if line.startswith("codesign --force")]
         self.assertEqual(len(signed), 2)
-        self.assertTrue(signed[0].endswith("out/Local.app/Contents/Helpers/sqlpier"))
+        self.assertTrue(signed[0].endswith(app + "/Contents/Helpers/sqlpier"))
         self.assertIn("--identifier app.sqlpier.helper", signed[0])
-        self.assertTrue(signed[1].endswith("out/Local.app"))
+        self.assertTrue(signed[1].endswith(app))
         for line in signed:
             self.assertIn(f"--sign {PIN} ", line)
         for identifier in ("app.sqlpier.helper", "app.sqlpier.desktop"):
@@ -79,10 +97,13 @@ class BuildSigningTests(unittest.TestCase):
 
     def test_rejects_wrong_mode_and_ci(self):
         for args in [("--local",), ("out.app", "--other"), ("out.app", "--ui-tests"),
-                     ("target/Test.app", "--local", "--ui-tests")]:
+                     ("target/Test.app", "--local", "--ui-tests"),
+                     ("target/Test.app", "--updates", "--ui-tests"),
+                     ("out.app", "--local", "--local"), ("out.app", "--updates", "--updates")]:
             self.assertEqual(self.build(*args, success=False), "")
         for flag in ["CI", "GITHUB_ACTIONS"]:
             self.assertEqual(self.build("out.app", "--local", success=False, **{flag: "true"}), "")
+            self.assertEqual(self.build("out.app", "--local", "--updates", success=False, **{flag: "true"}), "")
 
     def test_only_update_builds_embed_sparkle(self):
         self.assertEqual(self.build("empty.app", "--updates", success=False), "")

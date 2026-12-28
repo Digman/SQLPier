@@ -103,7 +103,7 @@ final class SyncTests: XCTestCase {
       XCTAssertThrowsError(try preview("\"new col\" \(invalid)"), invalid)
     }
     for valid in ["TEXT NOT NULL\tDEFAULT 0", "TEXT not  null default 'NULL'", "TEXT NULL DEFAULT NULL",
-                  "UNIQUE_ID", "NULL", "NOT NULL DEFAULT 1", "DEFAULT 'NOT NULL'"] {
+                  "UNIQUE_ID", "NULL", "NOT NULL DEFAULT 1", "DEFAULT 'NOT NULL'", "TEXT DEFAULT 'a\\'"] {
       let plan = try preview("\"new col\" \(valid)")
       XCTAssertTrue(plan.sql.contains(valid), valid)
       var db: OpaquePointer?

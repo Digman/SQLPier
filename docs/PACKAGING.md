@@ -20,7 +20,7 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 | --- | --- |
 | `Contents/MacOS/SQLPier` | AppKit 工作台 |
 | `Contents/Helpers/sqlpier` | Rust 服务、CLI、MCP |
-| `Contents/Frameworks/Sparkle.framework` | 仅随开启更新的发行版分发 |
+| `Contents/Frameworks/Sparkle.framework` | 仅随启用更新的发行版或本机签名版嵌入 |
 | `Contents/Info.plist` 与 `Contents/_CodeSignature/CodeResources` | 应用元数据与签名资源 |
 | `Contents/Resources/AppIcon.icns` | 应用图标 |
 | `Contents/Resources/StatusMark.svg` | 系统菜单栏单色图标 |
@@ -44,6 +44,16 @@ bash scripts/build.sh dist/local/SQLPier.app --local
 脚本先签名读取钥匙串的 `app.sqlpier.helper`，再签名 `app.sqlpier.desktop`，并分别核对签名身份。证书缺失、无效或签名失败时停止，不会降级到临时签名。首次从临时签名切换时，macOS 可能对已有连接逐项询问。确认是自己构建的程序后，可在系统弹窗中选择「始终允许」。更换证书或创建新凭据时可能需要再次授权。
 
 本机签名包含开发者身份，不用于分发或公证。`--local` 构建会在签名覆盖的 `Info.plist` 中写入布尔标记 `SQLPierLocalBuild`，归档脚本会拒绝将它打包为 DMG 或 ZIP。普通构建和 `--ui-tests` 保留临时签名，CI 禁止 `--local`。用临时签名的包覆盖自用版后，可能再次出现钥匙串授权提示。
+
+要让本机版检查更新，请从可信渠道核对发布者的 Sparkle 公钥，设置构建环境变量 `SQLPIER_SPARKLE_PUBLIC_KEY`，再执行以下命令。仅验签公钥写入包内，构建不需要更新私钥。
+
+```sh
+bash scripts/build.sh dist/local-updates/SQLPier.app --local --updates
+```
+
+本机版固定使用下文的 HTTPS 更新清单。配置完整时，可在「SQLPier → 检查更新…」手动检查，或在「设置 → 通用 → 软件更新」切换自动检查、测试版并查看上次检查时间。仅指定 `--local` 或组合构建缺少公钥时，不嵌入 Sparkle，菜单和设置保留入口并说明如何启用。提供格式错误的公钥会导致构建失败。清单不可用或验签失败时，手动检查会提示失败。
+
+本机版只获取并验证清单，发现兼容的新构建时提供发行说明链接，不下载或安装 DMG。公开包使用临时签名，无法保证应用和后台延续原钥匙串授权。请核对发行标签和源码，使用原 Apple Development 身份重新构建。即使启用了检查，本机包仍不得归档、分发或用于生成更新清单。
 
 ## 构建和归档
 
@@ -109,7 +119,7 @@ bash scripts/build.sh dist/updates/SQLPier.app --updates
 python3 tests/sparkle_updates.py --signed
 ```
 
-构建前将公钥放入环境变量 `SQLPIER_SPARKLE_PUBLIC_KEY`。默认构建、`--local` 和 `--ui-tests` 均不嵌入 Sparkle。用户首次手动安装带「检查更新…」菜单的发行版后，可在通用设置中关闭自动检查或接收测试版。安装需用户确认，退出时继续检查运行中的查询、未提交事务和未保存修改。升级不会重启独立的 `sqlpier serve`，有兼容性提示时按 MCP 设置页的指引重连。
+构建前将公钥放入环境变量 `SQLPIER_SPARKLE_PUBLIC_KEY`。默认构建、单独使用 `--local` 和 `--ui-tests` 均不嵌入 Sparkle。发行构建使用 `--updates` 时必须提供公钥。用户首次手动安装带「检查更新…」菜单的发行版后，可在通用设置中关闭自动检查或接收测试版。安装需用户确认，退出时继续检查运行中的查询、未提交事务和未保存修改。升级不会重启独立的 `sqlpier serve`，有兼容性提示时按 MCP 设置页的指引重连。
 
 上传或回读失败时，GitHub 上可能已存在草稿或已公开的版本。先检查 Release 状态、标签指向和附件，再决定如何处理。
 
