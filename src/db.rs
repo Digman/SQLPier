@@ -536,6 +536,14 @@ pub(crate) enum LinkUse {
     McpWrite,
 }
 
+/// Only interactive desktop commands may carry unchecked SQL. Reports must match the
+/// fixed command set on their own dedicated link; ordinary reads are checked before admission.
+pub(crate) enum DesktopSql {
+    Read(policy::ReadSql<'static>),
+    Report(String),
+    Interactive(String),
+}
+
 pub struct Job {
     pub store: Mutex<Store>,
     published: Condvar,
@@ -968,14 +976,24 @@ impl Link {
     /// 租约已由服务校验；连接在整个调用期间由当前标签独占。断线后不重连、不重放。
     pub(crate) fn execute_desktop(
         &mut self,
-        sql: &str,
+        statement: &DesktopSql,
         database: &str,
-        readonly: bool,
         job: &Job,
         collect: bool,
         editor: bool,
     ) -> Result<()> {
-        let interactive = editor && !readonly && self.usage == LinkUse::Session;
+        let sqlite = matches!(self.backend, Backend::Sample(_));
+        let (sql, readonly) = match (self.usage, statement) {
+            (LinkUse::Session, DesktopSql::Read(read)) => (read.for_engine(sqlite)?, true),
+            (LinkUse::Session, DesktopSql::Interactive(sql)) => (sql.as_str(), false),
+            (LinkUse::Report, DesktopSql::Report(sql))
+                if !collect && policy::desktop_report(sql, sqlite) =>
+            {
+                (sql.as_str(), true)
+            }
+            _ => bail!("Invalid desktop statement"),
+        };
+        let interactive = editor && !readonly;
         let result = (|| {
             if let Backend::My(server) = &mut self.backend {
                 let ready = std::mem::take(&mut server.diagnostics_ready);
@@ -999,7 +1017,7 @@ impl Link {
             {
                 job.store.lock().unwrap().manual_commit = true;
             }
-            self.execute(sql, readonly, job, collect)
+            self.execute(sql, readonly, job, collect, &[])
         })();
         if let Backend::My(server) = &mut self.backend {
             server.session_lost |= result.as_ref().is_err_and(connection_error);
@@ -1366,15 +1384,26 @@ impl Link {
         Ok(true)
     }
 
-    /// The caller owns the tab's session exclusively. Never replay a failed statement.
-    /// Diagnostics are allowed only for one checked, read-only SELECT on a
-    /// persistent desktop connection. A diagnostic failure is not a SQL failure.
-    pub fn execute(&mut self, sql: &str, readonly: bool, job: &Job, collect: bool) -> Result<()> {
-        self.execute_with_params(sql, readonly, job, collect, &[])
+    /// 仅接收策略层返回的 SQL，保留原生参数绑定和数据库只读模式。
+    pub(crate) fn execute_read(
+        &mut self,
+        read: &policy::ReadSql<'_>,
+        job: &Job,
+        params: &[serde_json::Value],
+    ) -> Result<()> {
+        let sql = read.for_engine(matches!(self.backend, Backend::Sample(_)))?;
+        ensure!(
+            matches!(
+                self.usage,
+                LinkUse::OneShot | LinkUse::Metadata | LinkUse::Mcp | LinkUse::McpSchema
+            ),
+            "Invalid read connection"
+        );
+        self.execute(sql, true, job, false, params)
     }
 
-    /// 参数仅用于经 MCP 校验的单条只读语句，不参与 SQL 文本拼接或桌面分析。
-    pub(crate) fn execute_with_params(
+    /// The caller owns the session exclusively. Never replay a failed statement.
+    fn execute(
         &mut self,
         sql: &str,
         readonly: bool,
@@ -1383,28 +1412,11 @@ impl Link {
         params: &[serde_json::Value],
     ) -> Result<()> {
         ensure!(
-            self.usage != LinkUse::McpWrite,
-            "Dedicated write connection"
-        );
-        ensure!(
             params.is_empty() || (self.usage == LinkUse::Mcp && readonly && !collect),
             "Invalid parameter scope"
         );
         policy::check_sql_size(sql)?;
         let sqlite = matches!(self.backend, Backend::Sample(_));
-        let checked;
-        let sql = if self.usage == LinkUse::Report {
-            ensure!(
-                readonly && !collect && policy::desktop_report(sql, sqlite),
-                "Invalid desktop report"
-            );
-            sql
-        } else if readonly {
-            checked = policy::desktop_read(sql, sqlite)?;
-            checked.as_ref()
-        } else {
-            sql
-        };
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
         let mut batch = Batch::new(job);
         // Profiling and the transaction fallback share one optional policy check.
@@ -1661,7 +1673,7 @@ mod binary_tests {
                 usage: LinkUse::Session,
             };
             let sql = format!("BEGIN; INSERT INTO t VALUES (1); COMMIT;{tail}");
-            job.finish_desktop_query(link.execute(&sql, false, &job, false));
+            job.finish_desktop_query(link.execute(&sql, false, &job, false, &[]));
             let page = job.store.lock().unwrap().read_page(2, 0, true)?;
             assert_eq!(page["sets"], 3);
             if tail.contains("DELETE") {
@@ -1697,6 +1709,7 @@ mod binary_tests {
             false,
             &job,
             false,
+            &[],
         )?;
         job.done(None);
         let mut store = job.store.lock().unwrap();
@@ -1707,6 +1720,23 @@ mod binary_tests {
         assert_eq!(counts, [0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 1, 0, 0]);
         assert_eq!(store.page(7, 0)?["count"], 2);
         assert_eq!(store.page(8, 0)?["count"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_reads_cannot_switch_dialects_or_enter_write_and_report_links() -> Result<()> {
+        let mut link = Link {
+            backend: Backend::Sample(Connection::open_in_memory()?),
+            usage: LinkUse::Mcp,
+        };
+        let job = Job::new("fixture".into(), "read".into(), 1)?;
+        let mysql = policy::mcp_read("SELECT 1", "db")?.into_owned();
+        assert!(link.execute_read(&mysql, &job, &[]).is_err());
+        let sqlite = policy::sqlite_read("SELECT 1", false)?;
+        for usage in [LinkUse::McpWrite, LinkUse::Report] {
+            link.usage = usage;
+            assert!(link.execute_read(&sqlite, &job, &[]).is_err());
+        }
         Ok(())
     }
 

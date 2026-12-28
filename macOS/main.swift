@@ -162,6 +162,9 @@ final class App: NSObject, NSApplicationDelegate {
   #endif
   func applicationDidFinishLaunching(_ n: Notification) {
     Preferences.refresh()
+    #if SQLPIER_UPDATES
+      SoftwareUpdates.shared.start()
+    #endif
     installMenus()
     if previewFolder == nil { statusMenu.install(Preferences.menuBar) }
     #if SQLPIER_UI_TESTS

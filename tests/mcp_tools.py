@@ -261,6 +261,16 @@ def check_reads(call, pid):
                COUNT(DISTINCT n) AS participants, SUM(CASE WHEN n<=? THEN 1 ELSE 0 END) AS grants
         FROM (SELECT n FROM seq WHERE n<=?) s GROUP BY day ORDER BY day, grants DESC""", params=[946684800, 5, 20])
     assert stats["rows"] == [["2000-01-01", "20", "5"]]
+    math = read("run_query", sql="""
+        SELECT sqrt(?) = 3, floor(3.25) = 3, pi() > 3, acos(1) = 0,
+               mod(7, 4) = 3, trunc(-3.5) = -3, pow(2, 3) = 8, sqrt(-1)""", params=[9])
+    assert math["rows"] == [["1"] * 7 + [None]]
+    doc = read("run_query", sql="SELECT json_group_array(value) FROM json_each(json_set('{}', '$.n', ?))", params=[7])
+    assert doc["rows"] == [["[7]"]]
+    for sql, reason in [("SELECT @@hostname", "variable"), ("SELECT CURRENT_USER()", "function"),
+                        ("SELECT CONNECTION_ID()", "function"), ("SELECT load_extension(?)", "function")]:
+        issue = read("run_query", sql=sql, error="read_rejected")
+        assert issue["reason"] == reason and issue["position"] == 8
     masked = read("run_query", sql="SELECT ? AS api_token", params=["do_not_log"])
     assert masked["rows"] == [["[redacted]"]] and "do_not_log" not in str(masked)
     read("run_query", sql="SELECT ?", params=[1, 2], error="invalid_arguments")

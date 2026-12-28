@@ -118,7 +118,7 @@ pub(super) const TOOLS: &[Tool] = &[
     ),
     tool(
         "list_connections",
-        "Find shared connections by name or default database. Returns IDs, engine, environment, default database and locked state. No host or credentials.",
+        "Find authorized connections by name or default database. Returns IDs, engine, environment, default database and locked state. No host or credentials.",
         &[],
         &["keyword", "limit", "offset"],
     ),
@@ -271,7 +271,7 @@ pub(super) const TOOLS: &[Tool] = &[
     ),
     tool(
         "run_query",
-        "Run one read. Bind ? values with params. Offset selects a starting row in the captured result. Continue with get_query on this client without rerunning SQL. Default 500 rows, up to 10000 per page. Up to 50000 rows or 64 MiB cached, 20 second timeout. Check hasMore and sourceTruncated.",
+        "Run one read. Bind ? values with params. On MySQL/MariaDB, SELECT @@hostname, @@port, DATABASE(), CURRENT_USER() describes this read session, not a later write. Offset selects a starting row in the captured result. Continue with get_query on this client without rerunning SQL. Default 500 rows, up to 10000 per page. Up to 50000 rows or 64 MiB cached, 20 second timeout. Check hasMore and sourceTruncated.",
         QUERY,
         &["database", "params", "limit", "offset", "compact", "timing"],
     ),
@@ -689,7 +689,7 @@ impl Problem {
             Self::WriteDenied => (
                 "write_denied",
                 "SQL writes are not authorized.",
-                "Check scope=write and readOnly=false in list_connections. Enable Allow writes in SQLPier settings.",
+                "Check scope=write and readOnly=false in list_connections. Turn on 'Allow writes' in SQLPier settings.",
             ),
             Self::WriteRejected => (
                 "write_rejected",
@@ -718,8 +718,8 @@ impl Problem {
             ),
             Self::NotShared => (
                 "not_shared",
-                "This connection is unavailable or its sharing changed.",
-                "Call list_connections again. Ask the user to share the intended connection in SQLPier settings if needed.",
+                "This connection is unavailable or its MCP access has changed.",
+                "Call list_connections again. If needed, ask the user to turn on 'Allow access' for this connection in SQLPier settings.",
             ),
             Self::Locked => (
                 "connection_locked",
@@ -785,7 +785,7 @@ impl Problem {
             Self::Interrupted => (
                 "interrupted",
                 "This read was cancelled or timed out.",
-                "Check sharing and use a narrower query or an indexed predicate.",
+                "Check MCP access and use a narrower query or an indexed predicate.",
             ),
             Self::Failed => (
                 "read_failed",

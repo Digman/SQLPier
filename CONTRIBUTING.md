@@ -88,7 +88,7 @@ python3 tests/engine_tools.py --app target/UITests.app --engines
 
 日常兼容性验证优先在已准备好的 `127.0.0.1:3306/sqlpier_lab` 进行，SQLite 另跑内存与文件回归。先用管理员提供的服务标识核对环境。远程业务库不参与。本机测试仅在显式调用时运行，不属于通常构建或发布步骤。
 
-`tests/local_lab.py` 预期专用样例库包含 `customers` 三行、`orders` 六行合计 590.90 及 `wide_metrics` 一行 131 列。测试会读取并截图样例行，不要放入个人或业务数据。服务端凭据通过系统安全提示或标准输入提供，禁止写入命令参数。测试程序固定查询目标和 SQL，使用独立临时目录，禁用凭据保存与 MCP 共享，结束时关闭服务。使用专用测试账号并限制权限。
+`tests/local_lab.py` 预期专用样例库包含 `customers` 三行、`orders` 六行合计 590.90 及 `wide_metrics` 一行 131 列。测试会读取并截图样例行，不要放入个人或业务数据。服务端凭据通过系统安全提示或标准输入提供，禁止写入命令参数。测试程序固定查询目标和 SQL，使用独立临时目录，不保存凭据，也不向 MCP 授权，结束时关闭服务。使用专用测试账号并限制权限。
 
 ```sh
 python3 tests/local_lab.py --app target/UITests.app \

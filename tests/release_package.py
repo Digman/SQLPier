@@ -9,8 +9,9 @@ import unittest
 from unittest import mock
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import package_release as release
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+from scripts import package_release as release
 
 
 class PackageReleaseTests(unittest.TestCase):
@@ -31,8 +32,14 @@ class PackageReleaseTests(unittest.TestCase):
         self.archive = self.output / (self.name + ".zip")
         self.checksum = self.output / (self.archive.name + ".sha256")
 
+    def stub_check(self):
+        def info(app):
+            return plistlib.loads((app / "Contents/Info.plist").read_bytes())
+
+        return mock.patch.object(release, "check_app", side_effect=info)
+
     def package(self):
-        with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app") as check:
+        with mock.patch.object(release, "ROOT", self.root), self.stub_check() as check:
             release.package(self.app, self.output, "beta.1")
             self.assertEqual(check.call_count, 2)
 
@@ -59,7 +66,7 @@ class PackageReleaseTests(unittest.TestCase):
             ("v0.5.0-beta.1", "", "0.5.0-beta.1"),
             ("v0.5.0", "", "0.5.0"),
         ]
-        with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \
+        with mock.patch.object(release, "ROOT", self.root), self.stub_check(), \
                 mock.patch.object(release, "make_dmg", side_effect=fake_dmg):
             for tag, suffix, version in cases:
                 with self.subTest(tag=tag):
@@ -75,7 +82,7 @@ class PackageReleaseTests(unittest.TestCase):
                         release.package(self.app, output, suffix, "dmg", tag)
 
     def test_invalid_tags_stop_before_image_creation(self):
-        with mock.patch.object(release, "check_app"), mock.patch.object(release, "make_dmg") as make_dmg:
+        with self.stub_check(), mock.patch.object(release, "make_dmg") as make_dmg:
             for tag in ["v0.5.1", "v0.5.00", "v0.5.0-", "v0.5.0-../x", "0.5.0", "v0.5.0-beta..1"]:
                 with self.subTest(tag=tag), self.assertRaises(ValueError):
                     release.package(self.app, self.output, "", "dmg", tag)
@@ -132,14 +139,14 @@ class PackageReleaseTests(unittest.TestCase):
         info.write_bytes((self.app / "Contents/Info.plist").read_bytes())
         files = {Path(name): self.root / name for name in release.NOTICES}
         files[Path("SQLPier.app/Contents/Info.plist")] = info
-        with self.assertRaisesRegex(ValueError, "version changed"):
+        with self.stub_check(), self.assertRaisesRegex(ValueError, "version changed"):
             release.verify_tree(self.root, files, "0.4.0")
 
     def test_local_build_cannot_be_distributed(self):
         info = self.app / "Contents/Info.plist"
         info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "0.5.0", "SQLPierLocalBuild": True}))
         for kind in ("dmg", "zip"):
-            with self.subTest(kind=kind), mock.patch.object(release, "check_app"), \
+            with self.subTest(kind=kind), self.stub_check(), \
                     mock.patch.object(release, "make_" + kind) as pack:
                 with self.assertRaisesRegex(ValueError, "local build"):
                     release.package(self.app, self.output, "", kind)
@@ -147,7 +154,7 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_interrupted_image_is_never_published(self):
-        with mock.patch.object(release, "ROOT", self.root), mock.patch.object(release, "check_app"), \
+        with mock.patch.object(release, "ROOT", self.root), self.stub_check(), \
                 mock.patch.object(release, "make_dmg", side_effect=OSError), self.assertRaises(OSError):
             release.package(self.app, self.output, "", "dmg", "v0.5.0")
         self.assertEqual(list(self.output.iterdir()), [])
@@ -157,7 +164,7 @@ class PackageReleaseTests(unittest.TestCase):
         for version, suffix in [("../0.5.0", ""), ("0.5.0", "../beta"), ("0.5.0", "rc\n1")]:
             with self.assertRaises(ValueError):
                 release.release_name(version, suffix)
-        with mock.patch.object(release, "check_app"), self.assertRaises(ValueError):
+        with self.stub_check(), self.assertRaises(ValueError):
             release.package(self.app, self.app / "output", "beta.1")
         self.assertFalse((self.app / "output").exists())
 

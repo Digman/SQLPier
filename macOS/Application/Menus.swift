@@ -149,6 +149,14 @@ extension App {
       app.addItem(CommandItem(title, block, key: key, flags: mods))
     }
     cmd(L("ui.about_sqlpier")) { NSApp.orderFrontStandardAboutPanel(nil) }
+    #if SQLPIER_UPDATES
+      MainActor.assumeIsolated {
+        let updates = SoftwareUpdates.shared
+        let check = CommandItem(L("updates.check")) { updates.check() }
+        check.available = { updates.canCheck }
+        app.addItem(check)
+      }
+    #endif
     cmd(L("settings.title") + "…", ",") { self.settings.present(self.settings.page) }
     app.divide()
     cmd(L("ui.hide"), "h") { NSApp.hide(nil) }

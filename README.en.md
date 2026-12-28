@@ -15,7 +15,9 @@ SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch se
 
 SQLPier requires **an Apple silicon Mac running macOS 13 or later**. Download the `macOS-arm64.dmg` file and its matching `.dmg.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). In the download directory, run `shasum -a 256 -c SQLPier-VERSION-macOS-arm64.dmg.sha256`, replacing `VERSION` with the version in the filename, including any prerelease suffix. If the check reports `OK`, open the disk image, drag `SQLPier.app` to Applications and eject the image. For older releases distributed as an app ZIP, verify the matching `.zip.sha256` file and unzip the archive first.
 
-The app has an ad hoc signature. The disk image is unsigned and the distribution has not been notarized by Apple. macOS may block the first launch. Verify the source of the download or build the app locally.
+The app uses ad hoc signing and has no Apple Developer ID signature or notarization. macOS may block the first launch. Verify the source of the download or build the app locally.
+
+For in-app updates, install a release with **SQLPier → Check for Updates…** once. Under **Settings → General → Software Update**, automatic checks are on by default and beta releases are opt-in. Sparkle verifies the signed feed and DMG. You decide when to install. Finish queries and review transactions and unsaved changes before quitting. A separately started MCP service keeps running. Local and UI test builds do not check the public feed. See [release setup](docs/PACKAGING.md#sparkle-应用内更新).
 
 ## Build and run
 
@@ -47,13 +49,13 @@ ORDER BY revenue DESC;
 
 **Breaking change** — The local HTTP MCP endpoint has been removed. Existing stdio configurations still work. For clients using the old endpoint, switch to `sqlpier mcp` using the [migration and connection guide](docs/USER_GUIDE.en.md#mcp-and-service).
 
-Open **Settings → MCP service → Connection access**. Turn on **Share** for reads. Enable **Allow writes** to run bulk changes and table DDL with `execute_sql`. All clients share these grants. Use account privileges for database-level restrictions. You can also limit reads to schema or samples. Copy the stdio configuration from **Client access**. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
+Open **Settings → MCP Service → Connection access**. Turn on **Allow access** for read-only queries. Turn on **Allow writes** to make bulk changes and edit table structures with `execute_sql`. These permissions apply to all MCP clients. Use account privileges for database-level restrictions. You can also limit reads to schema or samples. Copy the stdio configuration from **Client access**. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
 
 Without MCP, the **Query** menu lets you preview redacted context or import a draft from the clipboard. Drafts open in a new tab and wait for you to run them.
 
-Once a connection is shared and unlocked, MCP connects on demand through the running service. No database window or editor tab is required. Run `sqlpier serve` to keep a standalone service available independently of the desktop app.
+Once a connection is authorized and unlocked, MCP connects on demand through the running service. No database window or editor tab is required. Run `sqlpier serve` to keep a standalone service available independently of the desktop app.
 
-With MCP, start by listing shared connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
+With MCP, start by listing authorized connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
 
 ## Development and distribution
 

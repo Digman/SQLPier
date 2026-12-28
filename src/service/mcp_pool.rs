@@ -388,7 +388,7 @@ impl State {
         &self,
         t: &mcp::Ticket,
         snapshot: &Profile,
-        sql: &str,
+        sql: &ReadSql<'_>,
         params: &[Value],
     ) -> Result<Value> {
         let dispatched = Instant::now();
@@ -469,7 +469,7 @@ impl State {
             recheck()?;
             if t.query() || t.export() {
                 job.store.lock().unwrap().enable_mcp_pages()?;
-                link.execute_with_params(sql, true, job, false, params)?;
+                link.execute_read(sql, job, params)?;
                 if t.query() {
                     t.record_query(dispatched, timing);
                 }

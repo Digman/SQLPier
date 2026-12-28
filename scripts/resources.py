@@ -1,5 +1,6 @@
 """Build the app's resource tree and native Apple localization bundles from JSON."""
-import json, pathlib, plistlib, shutil, subprocess, sys
+import json, os, pathlib, plistlib, shutil, subprocess, sys
+from sparkle import BUNDLE_ID, update_settings
 source=pathlib.Path(__file__).resolve().parents[1]
 # Resolve the exact package Cargo used for the bundled helper and MCP server.
 manifest = source / "Cargo.toml"
@@ -31,7 +32,7 @@ for name in ("component.json","semantic.json","primitive.json"):
     shutil.copy(source/"design-system"/"tokens"/name,resources/name)
 shutil.copyfile(source/"design-system"/"logo"/"icon-ink.svg",resources/"StatusMark.svg")
 shutil.copyfile(source/"design-system"/"logo"/"icon-light.svg",resources/"BrandMark.svg")
-identifier="app.sqlpier.desktop.uitests" if sys.argv[2:]==["--ui-tests"] else "app.sqlpier.desktop"
+identifier=BUNDLE_ID + ".uitests" if sys.argv[2:]==["--ui-tests"] else BUNDLE_ID
 metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdentifier=identifier,
               CFBundleExecutable="SQLPier",CFBundleIconFile="AppIcon.icns",CFBundleInfoDictionaryVersion="6.0",
               CFBundlePackageType="APPL",CFBundleShortVersionString=version,CFBundleVersion=str(build),
@@ -39,4 +40,6 @@ metadata=dict(CFBundleName="SQLPier",CFBundleDisplayName="SQLPier",CFBundleIdent
               CFBundleDevelopmentRegion="en",CFBundleLocalizations=locales)
 if sys.argv[2:] == ["--local"]:
     metadata["SQLPierLocalBuild"] = True
+elif sys.argv[2:] == ["--updates"]:
+    metadata.update(update_settings(os.environ["SQLPIER_SPARKLE_PUBLIC_KEY"]))
 (app/"Contents/Info.plist").write_bytes(plistlib.dumps(metadata))

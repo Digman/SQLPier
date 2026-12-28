@@ -262,6 +262,57 @@ def write_transactions():
         print("MySQL：多行关联更新、绑定、DDL、警告、撤权、断连不重放通过")
 
 
+def environment_reads():
+    identity = "SELECT @@hostname, @@port, DATABASE(), CURRENT_USER()"
+    values = ["fixture-host", "3306", "fixture", "reader@fixture"]
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
+        sent = []
+
+        def respond(stream, query, readonly):
+            if query not in (identity.encode(), ("EXPLAIN " + identity).encode()):
+                return False
+            assert readonly
+            sent.append(query)
+            result(stream, [v.encode() for v in values])
+            return True
+
+        peer.metadata = respond
+        pid = saved["id"]
+        rpc("permission", id=pid, enabled=True)
+        for sql in ["SELECT @user", "SELECT @@global.secure_file_priv", "SELECT @@hostname, other()",
+                    "SELECT @@port FOR UPDATE", "SELECT @@hostname; DELETE FROM orders"]:
+            for tool in ("run_query", "start_query", "explain_query"):
+                call(client, saved, tool, sql=sql, error="read_rejected")
+            rpc("start", id=pid, session="denied", revision=0, confirmed=True, sql=sql, reject=True)
+        assert peer.logins == 0 and not sent
+        assert rpc("query", id=pid, revision=0, sql=identity)["rows"] == [values]
+        scope = dict(id=pid, session="environment", revision=0)
+        job = rpc("start", **scope, confirmed=False, sql=identity + ";")
+        page = rpc("page", job=job["job"], observed=0, waitMs=1000)
+        deadline = time.monotonic() + 5
+        while not page["done"]:
+            assert time.monotonic() < deadline
+            page = rpc("page", job=job["job"], observed=page["total"], waitMs=1000)
+        assert not page["error"] and page["rows"] == [values]
+        assert rpc("close", id=pid, session=scope["session"], lease=job["lease"])
+        assert call(client, saved, "run_query", sql=identity + ";")["rows"] == [values]
+        task = call(client, saved, "start_query", sql=identity)["task"]
+        for _ in range(100):
+            page = call(client, saved, "get_query", task=task)
+            if page["done"]:
+                break
+            time.sleep(.01)
+        assert page["done"] and page["rows"] == [values]
+        assert call(client, saved, "explain_query", sql=identity)["rows"] == [values]
+        assert sent == [identity.encode()] * 4 + [("EXPLAIN " + identity).encode()]
+        writable = rpc("save", profile=dict(saved, readonly=False), password="")
+        rpc("permissions", scope="write", confirmWrite=True, targets=[target(writable["id"], via=rpc)])
+        assert call(client, writable, "run_query", sql=identity)["rows"] == [values]
+        call(client, writable, "run_query", sql="UPDATE orders SET id=1", error="read_rejected")
+        assert len(sent) == 6
+        print("Desktop and MCP: same identity query, read-only session, async, plan and pre-login rejection OK")
+
+
 def query_hints():
     with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as client:
         peer.metadata = reads = Reads()
@@ -1517,6 +1568,7 @@ if __name__ == "__main__":
         benchmark(options.legacy)
     if not options.legacy:
         write_transactions()
+        environment_reads()
         query_hints()
         path_boundaries()
         isolation()

@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# Sign against the previous published feed and finish deploying it before the next tag.
+concurrency:
+  group: macos-${{ github.event_name == 'push' && 'releases' || github.run_id }}
+  queue: max
+
 jobs:
   build:
     name: Test and package for Apple silicon
@@ -24,6 +29,10 @@ jobs:
     timeout-minutes: 45
     outputs:
       commit: ${{ steps.checkout.outputs.commit }}
+      previous: ${{ steps.latest.outputs.asset }}
+      updates: ${{ steps.package.outputs.updates }}
+      image_hash: ${{ steps.package.outputs.image_hash }}
+      feed_url: ${{ steps.package.outputs.feed_url }}
     env:
       CARGO_BUILD_JOBS: "3"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -53,14 +62,45 @@ jobs:
           python3 tests/build_signing.py
           python3 tests/release_package.py
           bash scripts/check_batch.sh
+      - &latest-feed
+        name: Identify the latest published update across all channels
+        id: latest
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -er --arg tag "$GITHUB_REF_NAME" '
+              [.[][] | select(.draft == false) as $r | $r.assets[]
+               | select(.name == "appcast.xml")
+               | {id, digest, tag: $r.tag_name, published: $r.published_at}]
+              | max_by(.published, .id)
+              | "asset=\(.id // 0)\ncurrent=\(if .tag == $tag then .digest else "-" end)"' >> "$GITHUB_OUTPUT"
       - name: Build app and verify disk image
         id: package
         env:
           PRERELEASE: ${{ inputs.prerelease }}
+          PREVIOUS: ${{ steps.latest.outputs.asset }}
+          SQLPIER_SPARKLE_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.SPARKLE_PUBLIC_KEY || '' }}
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/sqlpier.XXXXXXXX")"
-          bash scripts/build.sh "$work/SQLPier.app"
+          if [[ -n "$SQLPIER_SPARKLE_PUBLIC_KEY" ]]; then
+            test "$GITHUB_REPOSITORY" = 'Digman/SQLPier'
+            bash scripts/build.sh "$work/SQLPier.app" --updates
+            python3 tests/sparkle_updates.py --signed
+            feed_url="$(plutil -extract SUFeedURL raw -o - "$work/SQLPier.app/Contents/Info.plist")"
+            printf 'updates=true\nfeed_url=%s\n' "$feed_url" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$GITHUB_EVENT_NAME" == push && "$PREVIOUS" != 0 ]]; then
+              echo '::error::Missing SPARKLE_PUBLIC_KEY for an existing update channel.'
+              exit 1
+            fi
+            bash scripts/build.sh "$work/SQLPier.app"
+            python3 tests/sparkle_updates.py
+            echo 'updates=false' >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             version=(--tag "$GITHUB_REF_NAME")
           else
@@ -74,55 +114,199 @@ jobs:
           image="${images[0]}"
           [[ -f "$image" && ! -L "$image" ]]
           [[ -f "$image.sha256" && ! -L "$image.sha256" ]]
-          shasum -a 256 -c "$image.sha256"
-          printf 'image=%s/%s\n' "$PWD" "$image" >> "$GITHUB_OUTPUT"
+          hash=$(shasum -a 256 "$image")
+          printf '%s\n' "$hash" | cmp - "$image.sha256"
+          printf 'image_hash=%s\nrelease=%s\n' "${hash%% *}" "$PWD" >> "$GITHUB_OUTPUT"
       - name: Store verified files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SQLPier-macOS-arm64
-          path: |
-            ${{ steps.package.outputs.image }}
-            ${{ steps.package.outputs.image }}.sha256
+          path: ${{ steps.package.outputs.release }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-  release:
-    name: Publish verified disk image
+  sign:
+    name: Sign the verified distribution on a clean runner
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    concurrency: release-${{ github.ref }}
+    if: github.event_name == 'push' && needs.build.outputs.updates == 'true'
+    runs-on: macos-26
+    timeout-minutes: 15
+    environment: sparkle-signing
+    outputs:
+      feed_hash: ${{ steps.sign.outputs.feed_hash }}
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - &download-dmg
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: SQLPier-macOS-arm64
           path: release
+      - name: Verify the artifact and fetch the pinned signer and previous feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.build.outputs.previous }}
+          IMAGE_HASH: ${{ needs.build.outputs.image_hash }}
+        run: |
+          set -euo pipefail
+          image="release/SQLPier-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
+          printf '%s  %s\n' "$IMAGE_HASH" "$image" | shasum -a 256 -c -
+          if [[ "$PREVIOUS" != 0 ]]; then
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$PREVIOUS" \
+              > "$RUNNER_TEMP/previous.xml"
+          fi
+          git log -1 --format=%s > "$RUNNER_TEMP/update-notes.txt"
+          SQLPIER_UPDATES=1 swift package --scratch-path target/update-build resolve
+      - name: Sign DMG and verify the update feed
+        id: sign
+        env:
+          SQLPIER_SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          PREVIOUS: ${{ needs.build.outputs.previous }}
+        run: |
+          set -euo pipefail
+          image="release/SQLPier-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
+          args=(--notes "$RUNNER_TEMP/update-notes.txt")
+          if [[ "$PREVIOUS" != 0 ]]; then
+            args+=(--previous "$RUNNER_TEMP/previous.xml")
+          fi
+          python3 -E -s -B scripts/update_feed.py "$image" "$GITHUB_REF_NAME" "${args[@]}"
+          unset SQLPIER_SPARKLE_PRIVATE_KEY
+          hash=$(shasum -a 256 release/appcast.xml)
+          printf 'feed_hash=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+      - name: Store signed feed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SQLPier-appcast
+          path: release/appcast.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish verified disk image
+    needs: [build, sign]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created &&
+      needs.build.result == 'success' &&
+      ((needs.build.outputs.updates == 'false' && needs.sign.result == 'skipped') ||
+       (needs.build.outputs.updates == 'true' && needs.sign.result == 'success' && needs.sign.outputs.feed_hash != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      asset: ${{ steps.publish.outputs.asset }}
+    permissions:
+      contents: write
+    steps:
+      - *download-dmg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.sign.outputs.feed_hash != ''
+        with:
+          name: SQLPier-appcast
+          path: release
+      - *latest-feed
       - name: Verify tag and publish release
+        id: publish
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+          EXPECTED_DMG: ${{ needs.build.outputs.image_hash }}
+          FEED_HASH: ${{ needs.sign.outputs.feed_hash }}
+          PREVIOUS: ${{ needs.build.outputs.previous }}
+          LATEST: ${{ steps.latest.outputs.asset }}
+          CURRENT: ${{ steps.latest.outputs.current }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           image="SQLPier-${tag#v}-macOS-arm64.dmg"
           image_hash=$(sha256sum "$image")
+          test "${image_hash%% *}" = "$EXPECTED_DMG"
           printf '%s\n' "$image_hash" | cmp - "$image.sha256"
           checksum_hash=$(sha256sum "$image.sha256")
+          assets=("$image" "$image.sha256")
+          if [[ -n "$FEED_HASH" ]]; then
+            printf '%s  appcast.xml\n' "$FEED_HASH" | sha256sum -c -
+            assets+=(appcast.xml)
+          else
+            test ! -e appcast.xml
+          fi
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
           test "$commit" = "$BUILD_COMMIT"
-          args=(--verify-tag --generate-notes --title "SQLPier ${tag#v}")
-          if [[ "$tag" == *-* ]]; then
-            args+=(--prerelease --latest=false)
+          if [[ -n "$LATEST" && "$LATEST" == "$PREVIOUS" ]]; then
+            args=(--verify-tag --generate-notes --title "SQLPier ${tag#v}")
+            if [[ "$tag" == *-* ]]; then
+              args+=(--prerelease --latest=false)
+            fi
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" "${args[@]}"
+          elif [[ "$GITHUB_RUN_ATTEMPT" -gt 1 && "$LATEST" -gt 0 && -n "$FEED_HASH" && "$CURRENT" == "sha256:$FEED_HASH" ]]; then
+            echo 'Found the signed feed for this tag. Rechecking the existing release without publishing again.'
+          else
+            echo '::error::The update feed changed after this build. Refusing to publish a stale release.'
+            exit 1
           fi
-          gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" "${args[@]}"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
-            jq -e --arg tag "$tag" --arg image "$image" \
-              --arg dmg "sha256:${image_hash%% *}" --arg checksum "sha256:${checksum_hash%% *}" '
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/published.json"
+          jq -e --arg tag "$tag" --arg image "$image" \
+              --arg feed "$FEED_HASH" --arg dmg "sha256:${image_hash%% *}" --arg checksum "sha256:${checksum_hash%% *}" '
               .tag_name == $tag and .draft == false and .prerelease == ($tag | contains("-")) and
-              (.assets | map(select(.state == "uploaded") | {key: .name, value: .digest}) | from_entries)
-                == {($image): $dmg, ($image + ".sha256"): $checksum}'
+              all(.assets[]; .state == "uploaded") and
+              (.assets | map({key: .name, value: .digest}) | from_entries)
+                == ({($image): $dmg, ($image + ".sha256"): $checksum}
+                  + (if $feed == "" then {} else {"appcast.xml": ("sha256:" + $feed)} end))' "$RUNNER_TEMP/published.json"
+          if [[ -n "$FEED_HASH" ]]; then
+            jq -er '.assets[] | select(.name == "appcast.xml") | "asset=\(.id)"' "$RUNNER_TEMP/published.json" >> "$GITHUB_OUTPUT"
+          fi
+
+  updates:
+    name: Deploy the verified Sparkle feed
+    needs: [build, sign, release]
+    if: needs.sign.outputs.feed_hash != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Stage the verified Release attachment for Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ needs.release.outputs.asset }}
+          FEED_HASH: ${{ needs.sign.outputs.feed_hash }}
+        run: |
+          set -euo pipefail
+          mkdir site
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET" > site/appcast.xml
+          printf '%s  site/appcast.xml\n' "$FEED_HASH" | sha256sum -c -
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+      - *latest-feed
+      - name: Reject stale deployment retries
+        env:
+          CURRENT: ${{ steps.latest.outputs.current }}
+          LATEST: ${{ steps.latest.outputs.asset }}
+          PUBLISHED: ${{ needs.release.outputs.asset }}
+          FEED_HASH: ${{ needs.sign.outputs.feed_hash }}
+        run: |
+          if [[ "$LATEST" != "$PUBLISHED" || "$CURRENT" != "sha256:$FEED_HASH" ]]; then
+            echo '::error::This tag and digest are no longer the latest published update.'
+            exit 1
+          fi
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: pages
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - name: Verify the client-facing feed
+        env:
+          FEED_URL: ${{ needs.build.outputs.feed_url }}
+          FEED_HASH: ${{ needs.sign.outputs.feed_hash }}
+        run: |
+          set -euo pipefail
+          curl --proto '=https' -fsSL --retry 3 --max-time 30 "$FEED_URL?sha=$FEED_HASH" -o appcast.xml
+          printf '%s  appcast.xml\n' "$FEED_HASH" | sha256sum -c -

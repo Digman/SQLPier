@@ -13,7 +13,9 @@
 
 ## Rust 与系统组件
 
-以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 117 个包，含构建期依赖。Swift 使用系统框架。`libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
+以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 117 个包，含构建期依赖。普通 Swift 构建仅使用系统框架。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
+
+`libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。项目的 [Cargo 配置](../.cargo/config.toml) 默认启用 [SQLite 内置数学函数](https://www.sqlite.org/lang_mathfunc.html)，供编辑器和 MCP 使用。若自行设置 `LIBSQLITE3_FLAGS`，请保留 `SQLITE_ENABLE_MATH_FUNCTIONS`。
 
 | 依赖 | 版本 | 许可表达式 |
 | --- | --- | --- |
@@ -147,6 +149,12 @@
 ## 独立 SSH 测试
 
 [测试模块](../tests/ssh/go.mod)使用 `golang.org/x/crypto v0.55.0` 和间接依赖 `golang.org/x/sys v0.47.0`。两份 BSD 许可见第三方声明。应用程序不包含该测试模块。
+
+## macOS 应用内更新
+
+仅 `--updates` 发行构建使用 [Sparkle 2.11.1](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1)。`Package.swift` 固定上游 SwiftPM 二进制包的版本和 SHA-256，普通构建无需下载。Sparkle 及其内含组件的许可见[第三方声明](../THIRD_PARTY_NOTICES.txt)。
+
+升级时与上游标签下的 `Package.swift` 核对下载地址和校验值，检查框架文件和链接，更新 `scripts/sparkle.py` 的框架摘要及许可文本。用[发行构建验证步骤](PACKAGING.md#sparkle-应用内更新)检查真实签名、旧清单兼容性和归档回读。
 
 ## 更新清单
 

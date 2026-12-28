@@ -2,12 +2,13 @@
 from pathlib import Path
 import plistlib
 import sys
+from sparkle import BUNDLE_ID, FRAMEWORK, FRAMEWORK_SHA256, framework_digest, verify_update_settings
 
 
-def verify(app: Path, *, testing: bool = False) -> None:
+def verify(app: Path, *, testing: bool = False) -> dict:
     base = app / "Contents"
     info = plistlib.loads((base / "Info.plist").read_bytes())
-    if info.get("CFBundleIdentifier") != ("app.sqlpier.desktop.uitests" if testing else "app.sqlpier.desktop"):
+    if info.get("CFBundleIdentifier") != (BUNDLE_ID + ".uitests" if testing else BUNDLE_ID):
         raise SystemExit("Mismatched test and release application identifiers")
     files = {"Info.plist", "MacOS/SQLPier", "Helpers/sqlpier", "_CodeSignature/CodeResources"}
     resources = {"AppIcon.icns", "StatusMark.svg", "BrandMark.svg", "component.json", "primitive.json", "semantic.json"}
@@ -16,12 +17,26 @@ def verify(app: Path, *, testing: bool = False) -> None:
                           f"{locale}.lproj/Localizable.strings"})
     files.update("Resources/" + f for f in resources)
     expected = {"Contents/" + f for f in files}
-    actual = {p.relative_to(app).as_posix() for p in app.rglob("*") if not p.is_dir() or p.is_symlink()}
-    if actual != expected or any(p.is_symlink() for p in app.rglob("*")):
+    updates = any(k.startswith("SU") for k in info)
+    if updates:
+        verify_update_settings(info)
+        expected.add(FRAMEWORK)
+    framework = app / FRAMEWORK
+    actual, folders = set(), set()
+    for path in app.rglob("*"):
+        if framework in path.parents:
+            continue
+        if path.is_symlink():
+            raise SystemExit("Unexpected application link")
+        group = folders if path.is_dir() and path != framework else actual
+        group.add(path.relative_to(app).as_posix())
+    if actual != expected:
         raise SystemExit(f"Bundle content mismatch. Extra={sorted(actual-expected)} missing={sorted(expected-actual)}")
     directories = {parent.as_posix() for path in expected for parent in Path(path).parents if parent != Path(".")}
-    if {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_dir()} != directories:
+    if folders != directories:
         raise SystemExit("Unexpected application directories")
+    if updates and framework_digest(framework) != FRAMEWORK_SHA256:
+        raise SystemExit("Sparkle.framework does not match the pinned distribution")
     mark = Path(__file__).resolve().parents[1]/"design-system"/"logo"/"icon-ink.svg"
     if (base/"Resources/BrandMark.svg").read_bytes() != (mark.parent/"icon-light.svg").read_bytes():
         raise SystemExit("Invalid welcome logo")
@@ -34,7 +49,8 @@ def verify(app: Path, *, testing: bool = False) -> None:
     if any(testing != (marker in binary) for marker in markers) or b"SQLPIER_TEST_ENGINE" in binary:
         raise SystemExit("Unexpected test entry points or missing UI test build")
     kind = "instrumented" if testing else "release"
-    print(f"Package OK: {len(files)} files, {kind}, no external links or repository documents")
+    print(f"Package OK: {kind}, updates={updates}, no external links or repository documents")
+    return info
 
 
 if __name__ == "__main__":

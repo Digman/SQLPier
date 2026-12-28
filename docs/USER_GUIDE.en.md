@@ -26,7 +26,7 @@ FROM orders GROUP BY region ORDER BY revenue DESC;
 
 ## Import and edit connections
 
-- Open **File → Import & Export Connections**. Import local favorites or use **Choose Connection File…** for an exported favorites plist or SQLPier JSON file. Filter by folder or keyword and review duplicates and skipped entries. SQLPier keeps the folder structure by default. Password transfer is optional and MCP sharing is off for new connections.
+- Open **File → Import & Export Connections**. Import local favorites or use **Choose Connection File…** for an exported favorites plist or SQLPier JSON file. Filter by folder or keyword and review duplicates and skipped entries. SQLPier keeps the folder structure by default. Password transfer is optional. New connections have no MCP access by default.
 - If macOS asks for access, choose the original `Favorites.plist` on this Mac. To bring over passwords, select the password transfer option when importing favorites. SQLPier checks the original local favorites before requesting Keychain access. You can skip this step and enter a password when you first connect.
 - Already imported the connections? Select the password option, review the selection, then click **Sync Passwords** to fill missing passwords. Saved passwords and folder assignments stay intact. If your selection also includes new connections, the same button reads **Import & Sync**.
 - When a connection matches exactly one local entry and one file entry, you can opt in to update its name, folder and metadata mode. Select the rows again after changing the action. Review the old and new names and destination folders before applying. This preserves passwords, access permissions and MCP grants. Sync missing passwords separately.
@@ -85,7 +85,7 @@ Connection icons and the environment name in the status bar use gray for Local, 
 
 A **Quick** connection supports queries, edits and transactions. To keep its settings, right-click the connection tab, choose **Save as Connection…**, review the settings and click **Save**. This creates a separate profile without copying the password or MCP permissions. Closing the last workspace releases the quick connection. Its queries are excluded from local history and workspace files. Save SQL separately to keep it.
 
-Choose **Save & connect** from the arrow beside **Connect** to open a new workspace. After a change to the host, default database, SQLite file, credentials or access, existing workspaces show **Settings updated**. New queries, metadata refreshes and duplicates (⇧⌘N) in those workspaces still use the original target and access. **Making a favorite read-only does not make existing writable workspaces read-only.** Open the favorite again to use the new settings. Connection changes revoke MCP sharing. Re-enable it in Settings if needed.
+Choose **Save & connect** from the arrow beside **Connect** to open a new workspace. After a change to the host, default database, SQLite file, credentials or access, existing workspaces show **Settings updated**. New queries, metadata refreshes and duplicates (⇧⌘N) in those workspaces still use the original target and access. **Making a favorite read-only does not make existing writable workspaces read-only.** Open the favorite again to use the new settings. Connection changes revoke MCP access. Turn on **Allow access** again in Settings if needed.
 
 To switch one workspace, right-click its connection tab, choose **Reconnect** and review the target and access. Finish its queries, resolve transactions and grid edits, and close related tools first. Reconnecting to the same target keeps SQL and selections, clears old results and pauses table pages. For a different target, save modified SQL first. The replacement opens a blank query. Canceling or failing to connect leaves the old workspace intact. Other workspaces are unaffected and SQL is never replayed.
 
@@ -220,8 +220,8 @@ Wait for running queries, writes, imports and exports to finish or stop them saf
 
 **Breaking change** — The `sqlpier http [port]` command has been removed. Existing stdio configurations still work. Use a matching helper and service, reconnect and refresh the tool list. If an older listener is running, verify outstanding writes and jobs before stopping it where it was started. Updating the app does not stop existing processes.
 
-1. Open SQLPier or run `sqlpier serve` for a standalone service. Both use the same private Unix socket for your account. Once a shared connection is unlocked, the service connects on demand. No open editor tab is required. Desktop transactions and temporary tables remain private to their sessions.
-2. Copy the configuration from **Settings → MCP service → Client access**. Replace the previous URL and authorization header with the absolute helper path and arguments. Leave out database passwords and old tokens.
+1. Open SQLPier or run `sqlpier serve` for a standalone service. Both use the same private Unix socket for your account. Once an authorized connection is unlocked, the service connects on demand. No open editor tab is required. Desktop transactions and temporary tables remain private to their sessions.
+2. Copy the configuration from **Settings → MCP Service → Client access**. Replace the previous URL and authorization header with the absolute helper path and arguments. Leave out database passwords and old tokens.
 3. Reconnect this client and refresh its tools. Use `list_connections` to check access. Give each client its own stdio process. Tasks cannot move between processes.
 
 For an app in Applications, the server entry looks like this. Use the path in Settings if the app is elsewhere.
@@ -232,7 +232,7 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 
 ### Check access after an upgrade
 
-**Upgrading from single-row writes.** `execute_sql` replaces `write_row`. Update scripts to send one SQL statement with bound parameters. Reconnect the client, refresh the tool list, and check the shared connections. Existing single-row grants retain read access only. If you return to a service using the older grant format, connections granted SQL writes appear unshared there. Check access again after upgrading.
+**Upgrading from single-row writes.** `execute_sql` replaces `write_row`. Update scripts to send one SQL statement with bound parameters. Reconnect the client, refresh the tool list, and review the authorized connections. Existing single-row grants retain read access only. If you switch back to an older service, connections granted SQL writes appear as unauthorized there. Check access again after upgrading.
 
 **Test MCP Connection** starts a fresh bundled helper and checks negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
 
@@ -242,7 +242,7 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 | External service lacks features | Save work and finish transactions. Restart the service with the updated helper where it was started. The app can restart only its own service. |
 | Protocol mismatch | Check the configured helper path and running service. Update the incompatible component and reconnect. |
 | Tools changed | Refresh the client’s tools with `tools/list`. Reconnect if the client cannot refresh them. |
-| No shared connections or locked credentials | Share a connection in **Connection access**, or open it in SQLPier and enter its password. |
+| No authorized connections or locked credentials | Turn on **Allow access** under **Connection access**, or open the connection in SQLPier and enter its password. |
 | Service restarted or write outcome unknown | Old tasks expire on restart. Read back the affected data and verify any outstanding writes. Never replay SQL automatically. |
 
 ### Work with AI from the desktop
@@ -254,15 +254,15 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 
 ### Grant and use MCP access
 
-Open **Settings → MCP service → Connection access**. Connections start private. Turn on **Share** for read-only queries. Turn on **Allow writes** for data and table changes. Enabling writes also shares the connection. Turning off writes keeps reads; turning off sharing revokes access. Read-only profiles and the demo cannot enable writes.
+Open **Settings → MCP Service → Connection access**. New connections are not authorized by default. Turn on **Allow access** and confirm to allow read-only queries. Turn on **Allow writes** to change data and table structures. This also turns on **Allow access**. Turning off **Allow writes** keeps read-only access. Turning off **Allow access** revokes all MCP permissions for that connection. Read-only connections and the demo cannot allow writes.
 
 **Batch access.** The checkboxes on the left select connections without changing access. Filter by environment, name or access status, choose **Select all shown**, select **Read only** or **Read and write**, click **Apply** and confirm once. Only listed changes are applied. Changing filters clears the selection. The app verifies saved grants. Refresh if another edit conflicts.
 
-**Restrict reads.** Advanced choices in the access menu allow schema only, or schema with up to five sample rows from named columns per call. Definitions and samples can contain private data. For a one-off SQL rewrite, copy AI context from the editor and leave sharing off.
+**Restrict reads.** Advanced choices in the access menu allow schema only, or schema with up to five sample rows from named columns per call. Definitions and samples can contain private data. For a one-off SQL rewrite, copy AI context from the editor and leave **Allow access** off.
 
 **Write data.** Use `execute_sql` for one statement, including multi-row inserts, conditional updates and deletes, and table or index DDL. You do not need individual primary keys. `run_query` and `start_query` remain read-only. Ordinary writes need no additional SQLPier dialog. Dropping or truncating a table, dropping columns, and updates or deletes without an outer WHERE require a preview. Have the client show the target, SQL and bound values, then submit after approval within 60 seconds. Even a filtered write can affect every row. DDL and nontransactional tables may not roll back. Verify uncertain outcomes; never replay automatically.
 
-**Scope.** All clients of the service share the grant. It covers current and future writable business databases, including hidden ones. A default database and sidebar filters do not constrain cross-database SQL. To limit access, use an account with appropriate database privileges. SQLite uses `main` only. Old single-row grants retain reads only. Select the connections and enable writes together if needed.
+**Scope.** The same permissions apply to all clients of the service. It covers current and future writable business databases, including hidden ones. A default database and sidebar filters do not constrain cross-database SQL. To limit access, use an account with appropriate database privileges. SQLite uses `main` only. Old single-row grants retain reads only. Select the connections and enable writes together if needed.
 
 Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry or a command.
 
@@ -272,10 +272,11 @@ Grants survive restarts. Unlock temporary passwords again after the service rest
 - **Export results.** `export_results` runs one restricted read. Choose JSON or CSV and optionally supply a new file name, not a directory. Files go to `Exports` inside the service’s private data directory. Existing files are never replaced. Narrow the query if it exceeds 50,000 rows or 64 MiB of cached data. CSV prefixes potential formulas with an apostrophe. Choose JSON to preserve text and NULLs.
 - **Confirm the operation.** Preview each stop or export. Have the client present the target, action and, for exports, the SQL, bound values and file name. After approval, submit on the same client within 60 seconds. Check the database process or file if the reply is lost. Never retry automatically. Revocation does not delete exported files.
 
-Choose **Client access → Copy Example Prompt** and identify the shared connection and database.
+Choose **Client access → Copy Example Prompt** and identify the authorized connection and database.
 
 - **Find tables and columns.** The default search keeps the phrase intact. Ask the assistant to use `match="all"` with `search_schema` or `search_columns` for ranked searches. In a column search for `user points change`, all three words must match the same result, but may be spread across the table name, column name and column comment. Stronger name matches rank higher. Comment search applies to MySQL and MariaDB.
 - **Trace joins.** Use `get_table_context` for tables, indexes and foreign keys in both directions. Supply two tables in the same database with `include_path=true` for one shortest path along declared foreign keys. Intermediate tables are discovered automatically. Use every column pair in each composite key. An empty path means no declared route was visible to the account. Incomplete or oversized metadata returns an error.
+- **Check the current connection.** In a read-only editor or MCP query on MySQL or MariaDB, run `SELECT @@hostname, @@port, DATABASE(), CURRENT_USER();` to check the reported host, port, default database and authenticated account. You can also read `@@version`, `@@read_only` and `@@session.time_zone`. Proxies may mask or forward addresses. The result describes this session, not the server a later write will reach. `@@read_only` does not describe account or MCP write permissions.
 - **Count rows or people.** Check the version with `server_info` and database time with `SELECT CURRENT_TIMESTAMP`. MySQL and MariaDB report estimates in `table_sizes`. For an exact table or view count, `count_rows` may scan the whole table. For a specific interval, bind the start and end in `run_query` with `params`. Include the start and exclude the end. Use `COUNT(DISTINCT user_id)` to count people in a table with multiple records per user.
 - **Check a rejected read.** Ordinary comments and OceanBase hints are preserved, including trace comments after the final semicolon of a read. Reads support CTEs, aggregates, window functions and MySQL `USE INDEX`, `FORCE INDEX` and `IGNORE INDEX` on supporting servers. For `read_rejected`, check the `hint` and the 1-based character `position` before editing a function, comment or locking clause.
 - **Run consecutive queries.** No editor tab or extra setting is needed. The service normally keeps one read-only connection per client and database. When consecutive queries keep waiting for session cleanup, a free slot can hold a second connection. Idle connections expire after 60 seconds. Every new query reaches the database.

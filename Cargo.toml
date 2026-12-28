@@ -6,7 +6,7 @@ rust-version = "1.89"
 license = "MIT"
 
 [package.metadata.sqlpier]
-build = 28
+build = 29
 
 [dependencies]
 anyhow = "1"

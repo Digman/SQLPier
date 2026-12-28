@@ -4,10 +4,11 @@ use super::{
 };
 use crate::{
     db::{McpScope, Profile},
+    policy::ReadSql,
     service::State,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use uuid::Uuid;
 
 /// All database choices are local to a single request. Neither the persisted
@@ -42,15 +43,15 @@ pub(super) fn select_database(
     Ok(())
 }
 
-pub(super) fn register(
+pub(super) fn register<'a>(
     s: &State,
     client: Uuid,
     p: &Profile,
     name: &str,
-    sql: &str,
-) -> Result<Arc<Ticket>, Problem> {
-    check_read(p.is_sqlite(), &p.database, name, sql)?;
-    s.admit_mcp(client, p, name)
+    sql: &'a str,
+) -> Result<(Arc<Ticket>, ReadSql<'a>), Problem> {
+    let read = check_read(p.is_sqlite(), &p.database, name, sql)?;
+    Ok((s.admit_mcp(client, p, name)?, read))
 }
 
 pub(super) fn check_read<'s>(
@@ -58,7 +59,7 @@ pub(super) fn check_read<'s>(
     database: &str,
     name: &str,
     sql: &'s str,
-) -> Result<std::borrow::Cow<'s, str>, Problem> {
+) -> Result<ReadSql<'s>, Problem> {
     // EXPLAIN 前缀由服务添加，不占用户的 SQL 配额和错误位置。
     let prefix = if name == "explain_query" {
         metadata::explain_prefix(sqlite).len()
@@ -139,7 +140,7 @@ pub(super) fn execute(
     s: &State,
     t: &Ticket,
     p: &Profile,
-    sql: &str,
+    sql: &ReadSql<'_>,
     params: &[Value],
 ) -> Result<Value, Problem> {
     let result = crate::service::run_background(|| s.read_mcp(t, p, sql, params))
@@ -235,28 +236,34 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
         if !profile.mcp.operations.export_results {
             return Err(Problem::OperationDenied);
         }
-        check_read(profile.is_sqlite(), &profile.database, name, sql)?;
-        return s.export_mcp(client, &profile, a, params);
+        let read = check_read(profile.is_sqlite(), &profile.database, name, sql)?;
+        return s.export_mcp(client, &profile, a, &read, params);
     }
     if matches!(name, "process_list" | "kill_query")
         || (name == "server_info" && !profile.is_sqlite())
     {
         return s.admin_mcp(client, &profile, name, a);
     }
-    let (sql, page) = metadata::query(name, a, profile.is_sqlite(), &profile.database)?;
-    let ticket = register(s, client, &profile, name, &sql)?;
+    let (sql, page) = if matches!(name, "run_query" | "start_query") {
+        (Cow::Borrowed(a["sql"].as_str().unwrap()), None)
+    } else {
+        let (sql, page) = metadata::query(name, a, profile.is_sqlite(), &profile.database)?;
+        (Cow::Owned(sql), page)
+    };
+    let (ticket, read) = register(s, client, &profile, name, &sql)?;
     if name == "start_query" {
+        let read = read.into_owned();
         let state = s.clone();
         let worker = ticket.clone();
         let params = params.to_vec();
         let launch = std::thread::Builder::new().spawn(move || {
-            let ok = execute(&state, &worker, &profile, &sql, &params).is_ok();
+            let ok = execute(&state, &worker, &profile, &read, &params).is_ok();
             state.log(&worker.job.profile, "background_read", ok);
             state.finish_mcp_task(worker);
         });
         return start_reply(&ticket, launch);
     }
-    let result = execute(s, &ticket, &profile, &sql, params)?;
+    let result = execute(s, &ticket, &profile, &read, params)?;
     if name == "run_query" {
         return ticket.page(metadata::Page::with_default(a, tools::QUERY_PAGE));
     }

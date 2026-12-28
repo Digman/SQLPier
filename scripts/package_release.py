@@ -1,11 +1,12 @@
 """Package a verified macOS app and its licenses, then check the extracted bundle."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -19,13 +20,14 @@ NOTICES = ("LICENSE", "THIRD_PARTY_NOTICES.txt")
 def check_app(app):
     if app.is_symlink() or not app.is_dir():
         raise ValueError("Expected a local application directory")
-    verify(app)
+    info = verify(app)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     for executable in ("MacOS/SQLPier", "Helpers/sqlpier"):
         binary = app / "Contents" / executable
         arch = subprocess.check_output(["xcrun", "lipo", "-archs", binary], text=True).strip()
         if arch != "arm64" or not os.access(binary, os.X_OK):
             raise ValueError(f"{executable} must be an executable for Apple silicon")
+    return info
 
 
 def release_name(version, prerelease):
@@ -36,6 +38,15 @@ def release_name(version, prerelease):
             raise ValueError("Invalid prerelease identifier")
         version += "-" + prerelease
     return f"SQLPier-{version}-macOS-arm64"
+
+
+def tag_suffix(version, tag):
+    if tag == f"v{version}":
+        return ""
+    prefix = f"v{version}-"
+    if not tag.startswith(prefix) or tag == prefix:
+        raise ValueError("The tag must match the app version")
+    return tag[len(prefix):]
 
 
 def publish(archive, checksum, output):
@@ -53,18 +64,26 @@ def publish(archive, checksum, output):
         raise
 
 
+def bundle_files(app):
+    # Keep framework aliases as links. check_app validates the complete tree before packing.
+    return {Path("SQLPier.app") / p.relative_to(app): p
+            for p in app.rglob("*") if p.is_symlink() or p.is_file()}
+
+
 def verify_tree(folder, inputs, version):
-    actual = {p.relative_to(folder) for p in (folder / "SQLPier.app").rglob("*") if p.is_file()}
+    actual = set(bundle_files(folder / "SQLPier.app"))
     actual.update(Path(p) for p in NOTICES if (folder / p).is_file())
     if actual != inputs.keys():
         raise ValueError("Archive file list does not match the distribution")
     for rel, source in inputs.items():
-        if (folder / rel).is_symlink() or source.read_bytes() != (folder / rel).read_bytes():
+        target = folder / rel
+        if source.is_symlink() or target.is_symlink():
+            if not (source.is_symlink() and target.is_symlink() and os.readlink(source) == os.readlink(target)):
+                raise ValueError(f"Archive link differs at {rel}")
+        elif source.read_bytes() != target.read_bytes():
             raise ValueError(f"Archive content differs at {rel}")
-    app = folder / "SQLPier.app"
-    if plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleShortVersionString"] != version:
+    if check_app(folder / "SQLPier.app")["CFBundleShortVersionString"] != version:
         raise ValueError("Application version changed during packaging")
-    check_app(app)
 
 
 def make_dmg(temp, inputs, archive, version):
@@ -73,11 +92,17 @@ def make_dmg(temp, inputs, archive, version):
     for rel, source in inputs.items():
         dest = stage / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, dest)
-        shutil.copymode(source, dest)
+        shutil.copy(source, dest, follow_symlinks=False)
     (stage / "Applications").symlink_to("/Applications")
     subprocess.run(["hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "UDZO",
                     "-volname", "SQLPier", "-srcfolder", stage, archive], check=True)
+    with mounted_image(archive) as mount:
+        verify_tree(mount, inputs, version)
+
+
+@contextmanager
+def mounted_image(archive):
+    """Mount a distribution read-only. Leave a failed detach visible for manual recovery."""
     subprocess.run(["hdiutil", "verify", "-quiet", archive], check=True)
     # Keep the mount separate from the packaging temp tree. Never recursively
     # clean a mount point after an interrupted attach or a failed detach.
@@ -90,7 +115,7 @@ def make_dmg(temp, inputs, archive, version):
             raise ValueError("Unexpected volume contents")
         if os.readlink(mount / "Applications") != "/Applications":
             raise ValueError("Invalid Applications shortcut")
-        verify_tree(mount, inputs, version)
+        yield mount
     finally:
         if mount.is_mount():
             subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
@@ -101,37 +126,38 @@ def make_dmg(temp, inputs, archive, version):
 def make_zip(temp, inputs, archive, name, version):
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
         for rel, source in sorted(inputs.items()):
-            bundle.write(source, str(Path(name) / rel))
+            path = str(Path(name) / rel)
+            if source.is_symlink():
+                entry = zipfile.ZipInfo(path)
+                entry.external_attr = (stat.S_IFLNK | 0o755) << 16
+                bundle.writestr(entry, os.readlink(source))
+            else:
+                bundle.write(source, path)
     unpacked = temp / "unpacked"
     subprocess.run(["ditto", "-x", "-k", "--norsrc", archive, unpacked], check=True)
-    if any(p.is_symlink() for p in unpacked.rglob("*")):
-        raise ValueError("Archive has symbolic links")
     folder = unpacked / name
-    extracted = {p.relative_to(folder) for p in folder.rglob("*") if p.is_file()}
-    if extracted != inputs.keys():
+    extracted = {p.relative_to(folder) for p in folder.rglob("*") if p.is_symlink() or p.is_file()}
+    if set(unpacked.iterdir()) != {folder} or folder.is_symlink() or extracted != inputs.keys():
         raise ValueError("Archive file list does not match the distribution")
     verify_tree(folder, inputs, version)
 
 
 def package(app, output, prerelease, kind="zip", tag=None):
-    check_app(app)
-    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    info = check_app(app)
     if info.get("SQLPierLocalBuild"):
         raise ValueError("Cannot distribute a local build. Rebuild without --local.")
     version = info["CFBundleShortVersionString"]
     if kind not in ("zip", "dmg"):
         raise ValueError("Choose zip or dmg")
     if tag is not None:
-        if prerelease or not (tag == f"v{version}" or tag.startswith(f"v{version}-")):
-            raise ValueError("The tag must match the app version and replaces --prerelease")
-        prerelease = tag[len(version) + 2:]
-        if tag.endswith("-") and not prerelease:
-            raise ValueError("Missing prerelease name")
+        if prerelease:
+            raise ValueError("The tag replaces --prerelease")
+        prerelease = tag_suffix(version, tag)
     name = release_name(version, prerelease)
     if output.resolve().is_relative_to(app.resolve()):
         raise ValueError("The output directory must be outside the app")
 
-    inputs = {Path("SQLPier.app") / p.relative_to(app): p for p in app.rglob("*") if p.is_file()}
+    inputs = bundle_files(app)
     for notice in NOTICES:
         path = ROOT / notice
         if path.is_symlink() or not path.is_file() or not path.read_bytes().strip():

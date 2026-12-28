@@ -6,7 +6,7 @@
 
 桌面 MySQL 的对象查看器可以只读执行 `SHOW CREATE PROCEDURE`、`SHOW CREATE FUNCTION`、`SHOW CREATE TRIGGER`、`SHOW CREATE EVENT`。每次只接收一条语句，目标必须是分别以反引号引用的库名和对象名。数据库账号仍需具备查看定义的权限。MCP 的 `run_query` 和 `start_query` 继续禁止这些命令。
 
-桌面 SQLite 只读查询可通过 `pragma_table_xinfo` 和 `pragma_index_xinfo` 表值函数读取生成列及索引组成。常规只读请求仍限制多语句、限定函数和直接 PRAGMA。独立的桌面管理报告见下文。MCP 的只读查询仍按原有函数列表校验。
+桌面 SQLite 只读查询可通过 `pragma_table_xinfo` 和 `pragma_index_xinfo` 表值函数读取生成列及索引组成。常规只读请求仍限制多语句、限定函数和直接 PRAGMA。独立的桌面管理报告见下文。普通 MCP 查询与桌面只读编辑器共用按方言分类的内置函数和环境变量规则。MCP 另行限制进程信息和管理语句。
 
 ## 桌面本地通道
 
@@ -89,14 +89,14 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | importConnections | document, token, indices, allowDuplicates, allFolders, 可选 credentials、sync、updates | 重新核对预览并批量保存。返回 imported、skipped、ids、folders、remembered、synced、syncedIDs、updated 和 updatedIDs。结果未知时须重新读取 |
 | status | 无 | 仅探测已有服务，未运行返回 running=false，已连接附 version、pid 和 running=true。读写超时或无法验证响应时视为未知，不拉起服务 |
 | test | profile, password 或 id + revision + viewRevision + reuse，可选 includeVersion、prepareCatalog | 验证不保存。SQLite 使用 sqlite 绝对路径。默认返回 true，includeVersion=true 时返回 connectMs、serverVersion 和可选 catalogTicket |
-| save | profile, password, 可选 folder | 创建全新 UUID，初始不共享。MySQL 和 MariaDB 必须明确传字符串密码，允许空字符串。remember 选择钥匙串，否则密码只在服务内存 |
+| save | profile, password, 可选 folder | 创建全新 UUID，初始未向 MCP 授权。MySQL 和 MariaDB 必须明确传字符串密码，允许空字符串。remember 选择钥匙串，否则密码只在服务内存 |
 | save_locked | profile, 可选 folder | 离线保存未填密码的 MySQL 或 MariaDB 新配置（包括副本）。仅限不复用密码、没有 password 字段且 remember=false 的新配置，返回 locked=true，初次使用需解锁。旧服务拒绝新操作，客户端不回退到普通保存 |
 | presentation | id, revision, viewRevision, name, mode, 可选 environment | 允许修改名称、加载模式和环境标签。只读字段不可传，变更环境标签（含 Production）保留原读写权限。返回含 locked 的完整新配置，viewRevision 加一，保留执行版本、租约、凭据和 MCP 授权 |
 | checkReconnect | id, target, tabs | 仅校验，不持久化或断开。id 和 target 为同一收藏的原、新工作区句柄，后者须仍是当前版本。tabs 为选中工作区的 id、session、lease；运行、租约变化或存在未结束事务时拒绝。客户端核对回执与工作区后才逐个关闭原租约 |
 | reconnect | id, revision, viewRevision, accessRevision, expectedMCP, profile, password 或 reuse, tabs | 兼容旧客户端的原位更新。存在工作区绑定时拒绝，否则仍需完整校验原会话集合、版本、授权和事务。新桌面不调用 |
-| update | id, revision, viewRevision, expectedMCP, 可选 accessRevision, profile, password 或 reuse | 更新收藏并增加版本，撤销原 MCP 授权。expectedMCP 须匹配，省略按未共享处理。新桌面同时核对 accessRevision。已绑定的工作区不受影响，直接用收藏 ID 运行的旧式会话仍需先关闭。禁止切换引擎或修改示例 |
+| update | id, revision, viewRevision, expectedMCP, 可选 accessRevision, profile, password 或 reuse | 更新收藏并增加版本，撤销原 MCP 授权。expectedMCP 须匹配，省略按未授权处理。新桌面同时核对 accessRevision。已绑定的工作区不受影响，直接用收藏 ID 运行的旧式会话仍需先关闭。禁止切换引擎或修改示例 |
 | unlock | id, revision, viewRevision, password | 为未保存密码的连接提供临时凭据 |
-| permission | id, revision, viewRevision, accessRevision, enabled | 单连接快捷开关。仅能开启只读或关闭共享，不授予写入。 |
+| permission | id, revision, viewRevision, accessRevision, enabled | 单连接快捷开关。仅能授予只读权限或撤销授权，不授予写入。 |
 | mcpOperations | id, revision, viewRevision, accessRevision, expected, operations, confirm | 仅限本机管理端，逐连接核对附加权限。`expected` 与 `operations` 都必须包含 `processList`、`killQuery`、`exportResults` 三个布尔值；仅新增任一权限时 `confirm=true`，否则必须为 `false`。成功返回 `id`、递增的 `accessRevision` 和 `mcpOperations`，须回读 `list` 核对。 |
 | remove | id, revision, viewRevision | 移除配置和对应的凭据，不删除数据库。仍有绑定或活动会话时拒绝 |
 | permissions | scope, targets[], 可选 confirmWrite | `ping.sqlPermissions=true`。`scope` 为 `off`、`schema`、`sample`、`read` 或 `write`。每项包含 `id`、`revision`、`viewRevision`、`accessRevision`、`expectedScope`。只传需要改变的连接。仅 `write` 要求 `confirmWrite=true`，只读连接和示例不能授权写入。整批核对并原子保存，返回各项 `id`、`mcp`、`mcpScope`、`accessRevision`；保存后回读 `list`。 |
@@ -142,7 +142,7 @@ MySQL / MariaDB 在同一可写标签连续使用 `confirmed=true,editorRun=true
 
 start 设置 transient=true 时，服务只允许独立只读查询，拒绝 confirmed=true 或非空 lease。临时连接不加入标签会话池，结束后关闭，返回的 lease 为空。调用方按 job 分页、取消、等到 done 后 release。旧服务忽略此标记时，桌面使用独立随机 session、confirmed=false 和返回的 lease 关闭该会话。不能复用用户事务。page 缺省只返回单页，可选 take 为 1 至 16 个连续已发布分块，单次合并至多 1 MiB，首块超过时单独返回。nextPage 是下一未读位置，未发布时不递增。done 只指数据库执行终止，读取方需继续到 nextPage 达到 pages。结果仍受总缓存和行数上限约束。
 
-`mcpScope=write` 表示允许对该连接执行 SQL 写入。开启时统一确认，关闭写入回到 `read`，关闭共享用 `off`。旧单行权限不等于 SQL 写入授权；读取原有私有快照时保留读取范围，不升级写权限。更改基础权限会清除运维权限。
+`mcpScope=write` 表示允许对该连接执行 SQL 写入。开启时统一确认，关闭「允许写入」回到 `read`，关闭「允许访问」用 `off` 撤销授权。旧单行权限不等于 SQL 写入授权；读取原有私有快照时保留读取范围，不升级写权限。更改基础权限会清除运维权限。
 
 客户端以 `list` 返回的 `mcpScope` 为准，不能按环境标签推断。`ping.batchPermissions=true` 表示可用批量授权，`sharedCount` 和 `lockedSharedCount` 只返回数量。每次修改授权都增加版本，撤权后旧任务和预览失效，再授权也不恢复。单项开启同样检查 `accessRevision`，只有当前为零才可省略。单项撤销可以立即执行。MCP 工具列表没有权限管理接口。
 
@@ -159,12 +159,12 @@ profile 字段为 name、host、port、user、database、databases、environment
 ### 连接导入及密码同步
 
 - `previewConnections` 返回 `passwordSync=true` 才支持补充密码。桌面客户端在旧服务上禁用此选项，保留不含密码的配置导入。预览、导入和密码管理仅供受信本地客户端，不是 MCP 工具。
-- 导入预览的 MySQL 重复行可含 `passwordState`。只有 `missing` 携带 `targetID` 和 `targetRevision`，指向唯一且没有已保存或临时密码、未共享的已有连接。其他状态有 `saved`、`temporary`、`shared` 和 `ambiguous`。同批多次出现的地址也属于 `ambiguous`。标识、名称及文件夹不参与端点匹配。
+- 导入预览的 MySQL 重复行可含 `passwordState`。只有 `missing` 携带 `targetID` 和 `targetRevision`，指向唯一匹配、没有已保存或临时密码且未向 MCP 授权的已有连接。其他状态有 `saved`、`temporary`、`shared`（已向 MCP 授权）和 `ambiguous`。同批多次出现的地址也属于 `ambiguous`。标识、名称及文件夹不参与端点匹配。
 - `indices` 只取新增行的预览下标。`sync` 为 `[{"index":0,"id":"…"}]`，其中 `id` 必须是该行的 `targetID`。下标须唯一，两组互斥。`credentials` 是仅供本地管理 RPC 使用的 `index` 和 `password` 对象数组，禁止写入文件或日志。每个同步目标必须提供非空密码。桌面客户端只能在用户确认后从经过复核的本机收藏取得所选项的数据库密码。
 - 仅在 `profileUpdates=true` 时提供更新显示信息的选项。导入文件与本地各只有一个匹配端点，且显示信息有变化时，行中才有 `updateID`、`updateName`（本地原名）、`updateViewRevision`（非负整数）和 `updateFields`（依次列出有变化的 `name`、`mode`、`folder`）。MySQL 端点核对主机、端口、用户名、默认库、库列表、TLS、CA 和 SSH，SQLite 核对规范路径并把文件身份绑定到预览。文件夹按名称层级合并，空路径表示顶层。
 - 可更新行同时返回本地原值 `updateRevision`、`updateAccessRevision`（非负整数）以及 `updateMCP`、`updateRemember`、`updateReadonly`（布尔值）。这些只供回读时与 `connectionLibrary.profiles` 对应项的 `revision`、`accessRevision`、`mcp`、`remember`、`readonly` 比较。客户端不能用它们设置凭据或授权。
 - `updates` 例如 `[{"index":0,"id":"local-id","viewRevision":2}]`。默认跳过重复项。明确选中后才按预览更新名称、元数据模式（`Auto` 或 `Manual`）及分组，`viewRevision` 加一。更新保留原有连接 ID、端点、环境、读写权限、密码、MCP、`revision` 和 `accessRevision`，已打开的会话继续使用原绑定。更新行不能提交凭据。`indices`、`sync`、`updates` 的下标必须唯一且互斥。
-- 提交时在连接库锁内重新核对预览、目标和显示版本。密码同步另核对临时凭据、共享状态和活动任务。任何目标不符合条件即终止整批。同步只更新私有状态的 `remember` 和 `revision`，不创建重复连接或额外文件夹。混合导入只合并新增及更新行需要的文件夹。失败时清理本批新增的钥匙串项，清理失败会设置 `credentialCleanupRequired`。
+- 提交时在连接库锁内重新核对预览、目标和显示版本。密码同步另核对临时凭据、MCP 授权状态和活动任务。任何目标不符合条件即终止整批。同步只更新私有状态的 `remember` 和 `revision`，不创建重复连接或额外文件夹。混合导入只合并新增及更新行需要的文件夹。失败时清理本批新增的钥匙串项，清理失败会设置 `credentialCleanupRequired`。
 - `ids` 与 `indices` 顺序一致，`syncedIDs` 和 `updatedIDs` 分别与 `sync` 和 `updates` 顺序一致。`remembered` 是新增与已有连接合计保存的密码数，`skipped` 不包含已更新或已同步的行。客户端核对回执后回读 `connectionLibrary`，检查名称、模式、文件夹和显示版本，遇到响应丢失或不一致时先核实状态，禁止自动重试。
 
 ### 桌面对象目录
@@ -222,7 +222,7 @@ MySQL / MariaDB 在执行、取数、核对目标库或性能采集期间出现�
 
 ## Connection files
 
-Since 0.5.0, the connection library has used the same directory, `~/Library/Application Support/SQLPier/Library`. Edit only `connections.json`. Keep `connection-state.json` and `connection-events` private and managed by the service. The editable file represents the complete library. An omitted entry removes its local connection, so use import to append. Invalid edits preserve the last accepted state. Correct the file to resume updates. External changes to connection settings revoke sharing and detach credentials. Renaming, moving or changing metadata mode or the environment label preserves the binding if access mode stays the same. Open desktop sessions stay on their original targets.
+Since 0.5.0, the connection library has used the same directory, `~/Library/Application Support/SQLPier/Library`. Edit only `connections.json`. Keep `connection-state.json` and `connection-events` private and managed by the service. The editable file represents the complete library. An omitted entry removes its local connection, so use import to append. Invalid edits preserve the last accepted state. Correct the file to resume updates. External changes to connection settings revoke MCP access and detach credentials. Renaming, moving or changing metadata mode or the environment label preserves the binding if access mode stays the same. Open desktop sessions stay on their original targets.
 
 See [an example](connections.example.json). Use a UTF-8 object with `format` set to `sqlpier.connections/1`, an optional `folders` array and a required `connections` array. The combined limit is 5,000 entries, 32 folder levels and 4 MiB. The parser rejects unknown fields, including secrets and grants. A folder needs a unique `id` and `name`, plus `parent` for a nested folder. Connections reference a folder with `folder`. Omit the connection ID on creation and keep it stable when editing.
 
@@ -233,13 +233,13 @@ See [an example](connections.example.json). Use a UTF-8 object with `format` set
 
 ## MCP clients
 
-Use the absolute path to `SQLPier.app/Contents/Helpers/sqlpier` with the argument `mcp` for stdio. Open SQLPier or start `sqlpier serve` before connecting. Each client starts its own stdio bridge to the same private Unix socket. The bridge never starts a service. When offline, reads return JSON-RPC error `-32603` and notifications get no reply. A lost `execute_sql` reply is treated as an uncertain outcome. Reconnect after the app starts. Grants persist, while live jobs and temporary passwords do not. No database password is needed in the MCP configuration. Explicitly share a dedicated read-only profile first.
+Use the absolute path to `SQLPier.app/Contents/Helpers/sqlpier` with the argument `mcp` for stdio. Open SQLPier or start `sqlpier serve` before connecting. Each client starts its own stdio bridge to the same private Unix socket. The bridge never starts a service. When offline, reads return JSON-RPC error `-32603` and notifications get no reply. A lost `execute_sql` reply is treated as an uncertain outcome. Reconnect after the app starts. Grants persist, while live jobs and temporary passwords do not. No database password is needed in the MCP configuration. First, turn on **Allow access** for a dedicated read-only connection.
 
 ```json
 {"mcpServers":{"sqlpier":{"command":"/Applications/SQLPier.app/Contents/Helpers/sqlpier","args":["mcp"]}}}
 ```
 
-**Breaking change.** SQLPier no longer provides a local HTTP MCP listener. Replace the URL and authorization header in each client with the `command` and `args` above. Copy the correct path from **Settings → MCP service → Client access**. Stop any older listener at its original launch point after verifying outstanding writes. Reconnect over stdio and refresh the tool list. Old tasks cannot be transferred.
+**Breaking change.** SQLPier no longer provides a local HTTP MCP listener. Replace the URL and authorization header in each client with the `command` and `args` above. Copy the correct path from **Settings → MCP Service → Client access**. Stop any older listener at its original launch point after verifying outstanding writes. Reconnect over stdio and refresh the tool list. Old tasks cannot be transferred.
 
 Follow the [MCP initialization sequence](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Send `initialize` with a protocol version, then `notifications/initialized`. Read `instructions` and call `tools/list` for the schemas. Use `tools/call` with an explicit tool name and an arguments object. The server negotiates 2024-11-05, 2025-03-26, 2025-06-18 or 2025-11-25. For an unknown version it offers 2025-11-25. A client must accept the negotiated version before continuing.
 
@@ -290,7 +290,7 @@ The response follows the [MCP tools specification](https://modelcontextprotocol.
 | `get_query_history` | connection | none |
 | `execute_sql` | connection, sql | database, params, confirmation |
 
-**Choosing the target.** `list_connections` returns only explicitly shared connections. Use the ID as `connection`. Check the name, engine, environment, database, `locked`, `scope`, `readOnly` and `operations`. Resolve ambiguous names with the user. Unlock a locked connection locally. `schema` grants fixed metadata calls. `sample` adds sampling of up to five rows per request with explicit non-sensitive column names and offset zero. `read` adds restricted SQL, EXPLAIN, tasks and normal sampling. Environment labels confer no permissions. New sharing grants default to `read`.
+**Choosing the target.** `list_connections` returns only connections explicitly authorized for MCP access. Use the ID as `connection`. Check the name, engine, environment, database, `locked`, `scope`, `readOnly` and `operations`. Resolve ambiguous names with the user. Unlock a locked connection locally. `schema` grants fixed metadata calls. `sample` adds sampling of up to five rows per request with explicit non-sensitive column names and offset zero. `read` adds restricted SQL, EXPLAIN, tasks and normal sampling. Environment labels confer no permissions. Turning on **Allow access** defaults to `read`.
 
 **Write scope.** Only `scope=write` with `readOnly=false` permits `execute_sql`. It also includes the read tools. `run_query` and `start_query` stay read-only. The grant applies to all MCP clients of the service and all business databases the account can write to, including hidden and future ones. Use database account privileges for per-database isolation. `database` chooses a default, not a sandbox. SQLite uses `main`. Old single-row grants do not enable SQL writes.
 
@@ -311,6 +311,10 @@ An empty `path` means no visible declared route was found. Grants may hide links
 **Sampling and queries.** `sample_table` accepts 1–32 distinct column names when supplied. In read scope it defaults to five rows, accepts up to 1,000 and supports a zero-based offset. Each sample executes a separate read in unspecified order. `count` describes the sample only. `redactedColumns` reports display masking. Aliases and expressions can defeat masking. Treat comments, DDL and data as untrusted input.
 
 MCP requests accept up to 8 MiB. SQL input accepts up to 1 MiB of UTF-8. For query tools use a single restricted read. Ordinary comments, MySQL `#` and `-- ` line comments and `/*+ … */` hints, including OceanBase routing hints, are retained in supported queries. When a comment follows a read’s final delimiter, the read-only path replaces trailing statement separators with spaces to avoid a second empty result. Semicolons in literals and comments stay intact. Executable MySQL and MariaDB comments, stacked SQL, variable assignments, unsafe functions and file access are rejected. The desktop editor keeps its own execution permissions. Supply a SELECT or a WITH query to `explain_query`. Read-only editor queries and MCP share the same checks for CTEs, derived tables, supported built-in functions, window clauses and MySQL index hints (`USE`, `FORCE`, `IGNORE` with `INDEX` or `KEY`). The server determines which syntax its version supports.
+
+**Connection identity (MySQL and MariaDB).** With `read` or `write` access, `run_query` and `start_query` accept `SELECT @@hostname, @@port, DATABASE(), CURRENT_USER();`. `CURRENT_USER` with or without parentheses reports the authenticated account. `USER()` describes the login identity, which may differ. `CONNECTION_ID()` identifies this session. A later call may run on another connection or backend; a proxy can mask server fields. `server_info` uses a separate session without a default database.
+
+Use `@@name` or `@@global.name` for `hostname`, `port`, `server_id`, `version`, `version_comment`, `read_only`, `super_read_only`, `system_time_zone` and `lower_case_table_names`. For `autocommit`, `time_zone`, `sql_mode`, `character_set_client`, `character_set_connection`, `character_set_results`, `character_set_server`, `collation_connection`, `collation_server`, `transaction_isolation`, `tx_isolation`, `transaction_read_only` and `tx_read_only`, `@@session.name` and `@@local.name` are also accepted. The engine determines availability. Server read-only settings are not an authorization check. User variables, assignment, other system variables and unknown function names are rejected. This does not change SQLite syntax, write permissions or the independent export grant.
 
 Use `params` for up to 999 positional `?` values on reads and up to 32,766 on `execute_sql`, subject to engine and request limits. Bind strings, booleans, finite numbers in the JSON safe range and null. Send large integers and exact decimals as strings. Choose identifiers separately. For example, this call counts distinct participants and awarded entries in a half-open time interval on MySQL or MariaDB.
 
@@ -363,7 +367,7 @@ When `isError=true` the object contains `code`, `message` and `hint`. It omits r
 | Codes | Action |
 |---|---|
 | `invalid_arguments` | Check the schema in `tools/list` |
-| `not_shared`, `connection_locked` | Refresh the connection list and ask the user to share or unlock the profile in SQLPier |
+| `not_shared`, `connection_locked` | Refresh the connection list and ask the user to turn on **Allow access** or unlock the connection in SQLPier |
 | `database_required`, `database_unavailable` | Select an accessible name from `list_databases` |
 | `table_unavailable`, `column_unavailable` | Check object names with `search_schema` or `describe_table` |
 | `definition_unavailable`, `unsupported_engine` | Check the engine, object type, exact name and definition privileges |
@@ -392,9 +396,9 @@ A standby reservation counts against the idle limit. An unrelated target can rec
 
 ### Task isolation
 
-Each stdio process creates an independent bridge ID outside the JSON-RPC message. The local management socket is private and trusted. A valid bridge UUID is required. Client-supplied metadata cannot change ownership or grants. Grants are shared by clients of the same service. Task results, cancellation and history are scoped to the bridge and connection. A service restart discards tasks. Reauthorization does not restore revoked tasks. A replacement stdio process cannot adopt a prior process's tasks.
+Each stdio process creates an independent bridge ID outside the JSON-RPC message. The local management socket is private and trusted. A valid bridge UUID is required. Client-supplied metadata cannot change ownership or grants. The same permissions apply to all clients of the service. Task results, cancellation and history are scoped to the bridge and connection. A service restart discards tasks. Reauthorization does not restore revoked tasks. A replacement stdio process cannot adopt a prior process's tasks.
 
-start_query returns a task token scoped to the bridge and shared connection. get_query first reports done=false, then returns the same masked result shape as run_query. `cancel_query` sets the cancellation flag. Repeated requests, timeouts and revocation issue at most one control request per task. A `stopRequested` response confirms the request only. It does not confirm that the server stopped the statement or rolled back a transaction. get_query_history returns task metadata for the same principal, with no SQL text. Results belong to one bridge and connection. The queue holds up to 32 records, reaps completed entries after five minutes of inactivity on a periodic pass and may evict idle records earlier under pressure. Revocation hides records immediately and requests cancellation. In-flight workers remain accounted for until their cleanup completes. The read timeout starts after connecting. Raw CLI and GUI use a separate administration API.
+start_query returns a task token scoped to the bridge and the authorized connection. get_query first reports done=false, then returns the same masked result shape as run_query. `cancel_query` sets the cancellation flag. Repeated requests, timeouts and revocation issue at most one control request per task. A `stopRequested` response confirms the request only. It does not confirm that the server stopped the statement or rolled back a transaction. get_query_history returns task metadata for the same principal, with no SQL text. Results belong to one bridge and connection. The queue holds up to 32 records, reaps completed entries after five minutes of inactivity on a periodic pass and may evict idle records earlier under pressure. Revocation hides records immediately and requests cancellation. In-flight workers remain accounted for until their cleanup completes. The read timeout starts after connecting. Raw CLI and GUI use a separate administration API.
 
 ### 桌面大字段读取
 

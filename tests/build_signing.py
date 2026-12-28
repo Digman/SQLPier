@@ -37,6 +37,8 @@ class BuildSigningTests(unittest.TestCase):
             "xcrun": 'case $1 in --sdk) printf "15.0\\n";; vtool) printf "minos 13.0\\nsdk 15.0\\n";; strip) touch "$4";; esac',
             "swift": 'touch SQLPier; chmod +x SQLPier; printf "%s\\n" "$PWD"',
             "sips": 'touch "${!#}"',
+            "ditto": 'mkdir -p "$2"',
+            "otool": 'echo "@rpath/Sparkle.framework/Versions/B/Sparkle"',
             "iconutil": ":",
             "plutil": ":",
         }
@@ -81,6 +83,19 @@ class BuildSigningTests(unittest.TestCase):
             self.assertEqual(self.build(*args, success=False), "")
         for flag in ["CI", "GITHUB_ACTIONS"]:
             self.assertEqual(self.build("out.app", "--local", success=False, **{flag: "true"}), "")
+
+    def test_only_update_builds_embed_sparkle(self):
+        self.assertEqual(self.build("empty.app", "--updates", success=False), "")
+        self.env.update(SQLPIER_SPARKLE_PUBLIC_KEY="fixture", SQLPIER_UPDATES="1")
+        calls = self.build("release/Update.app", "--updates")
+        self.assertIn("--scratch-path target/update-build", calls)
+        self.assertIn("Update.app/Contents/Frameworks/Sparkle.framework", calls)
+        self.assertNotIn("security ", calls)
+        for args in [("plain.app",), ("self.app", "--local"), ("target/UI.app", "--ui-tests")]:
+            with self.subTest(args=args):
+                calls = self.build(*args)
+                self.assertNotIn("Sparkle.framework", calls)
+                self.assertNotIn("target/update-build", calls)
 
     def test_invalid_configuration_stops_before_signing(self):
         def reject():

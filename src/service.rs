@@ -11,8 +11,9 @@ pub(crate) use transport::diagnostic;
 
 use crate::{
     catalog::Catalogs,
-    db::{Job, Link, LinkUse, McpScope, Profile},
+    db::{DesktopSql, Job, Link, LinkUse, McpScope, Profile},
     mcp,
+    policy::ReadSql,
     store::{logical, projection},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -870,19 +871,20 @@ impl State {
         );
         ensure!(!j.cancel.load(Ordering::Acquire), "Access revoked");
         p.readonly = true;
+        let read = crate::policy::desktop_read(sql, p.is_sqlite())?;
         let mut link = Link::open(&p, pass, LinkUse::OneShot)?;
-        Self::read_rows(&mut link, &j, sql, false, &[])
+        Self::read_rows(&mut link, &j, &read, false, &[])
     }
 
     fn read_rows(
         link: &mut Link,
         j: &Job,
-        sql: &str,
+        sql: &ReadSql<'_>,
         detailed_schema: bool,
         params: &[Value],
     ) -> Result<Value> {
         j.store.lock().unwrap().rows_only()?;
-        link.execute_with_params(sql, true, j, false, params)?;
+        link.execute_read(sql, j, params)?;
         j.done(None);
         let mut s = j.store.lock().unwrap();
         // Fixed schema queries include index attributes beyond the first eight columns.
@@ -983,7 +985,7 @@ impl State {
         } else {
             field(r, "session")?.to_owned()
         };
-        let sql = field(r, "sql")?.to_owned();
+        let sql = field(r, "sql")?;
         // Only the holder of the original lease can keep using its live link after
         // an external edit. It cannot reconnect it with new or saved credentials.
         let lease = r["lease"].as_str().unwrap_or("");
@@ -1023,11 +1025,15 @@ impl State {
             && r["profileQuery"] == true
             && (r["confirmed"] != true || r["editorRun"] == true);
         let sqlite = p.is_sqlite();
-        let report = transient && crate::policy::desktop_report(&sql, sqlite);
+        let report = transient && crate::policy::desktop_report(sql, sqlite);
         let editor = !transient && r["editorRun"] == true;
-        if ro && !report {
-            crate::policy::desktop_read(&sql, sqlite)?;
-        }
+        let sql = if report {
+            DesktopSql::Report(sql.to_owned())
+        } else if ro {
+            DesktopSql::Read(crate::policy::desktop_read(sql, sqlite)?.into_owned())
+        } else {
+            DesktopSql::Interactive(sql.to_owned())
+        };
         let token = Uuid::new_v4().to_string();
         let j = Job::new(id.clone(), session.clone(), 2_000_000)?;
         if r["deferCells"] == true {
@@ -1129,7 +1135,7 @@ impl State {
                         *slot = Some(Link::open(&p, pass, usage)?)
                     }
                     let conn = slot.as_mut().unwrap();
-                    conn.execute_desktop(&sql, &p.database, ro, &j, collect, editor)
+                    conn.execute_desktop(&sql, &p.database, &j, collect, editor)
                 });
                 // Until the worker drops the link it is protected against expiry.
                 // Measure idle time from completion, including failed statements.

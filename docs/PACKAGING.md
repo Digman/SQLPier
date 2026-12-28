@@ -10,7 +10,7 @@ shasum -a 256 -c SQLPier-VERSION-macOS-arm64.dmg.sha256
 
 结果为 `OK` 时，打开 DMG，将 `SQLPier.app` 拖入「应用程序」，然后推出映像。若下载的是旧版应用 ZIP，将命令中的 `.dmg.sha256` 换为 `.zip.sha256`，校验后解压安装。校验失败时请停止安装，核对文件和下载来源。GitHub 自动提供的 `Source code` 归档用于获取源码。
 
-SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校验和也可能变化。应用和后台使用临时签名，DMG 未签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动。
+SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校验和也可能变化。应用和后台使用临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动。启用更新后，Sparkle 另行验证更新清单和 DMG 的 Ed25519 签名。
 
 ## 交付边界
 
@@ -20,6 +20,7 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 | --- | --- |
 | `Contents/MacOS/SQLPier` | AppKit 工作台 |
 | `Contents/Helpers/sqlpier` | Rust 服务、CLI、MCP |
+| `Contents/Frameworks/Sparkle.framework` | 仅随开启更新的发行版分发 |
 | `Contents/Info.plist` 与 `Contents/_CodeSignature/CodeResources` | 应用元数据与签名资源 |
 | `Contents/Resources/AppIcon.icns` | 应用图标 |
 | `Contents/Resources/StatusMark.svg` | 系统菜单栏单色图标 |
@@ -28,7 +29,7 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 | `Contents/Resources/locales/<语言>.json` | 每个语言包中的界面文案与使用指南 |
 | `Contents/Resources/<语言>.lproj/{InfoPlist,Localizable}.strings` | 每个语言的原生字符串 |
 
-应用包含 10 个固定文件，每种语言再增加 3 个文件。简体中文与英文合计 16 个文件。`scripts/check_package.py` 校验应用清单，拒绝未列入的文档、测试入口和符号链接。构建会重映射 Rust 源码路径并移除 Swift 调试信息。
+基础应用包含 10 个固定文件，每种语言再增加 3 个文件。简体中文与英文合计 16 个文件。`scripts/check_package.py` 单独核对更新框架的文件内容、路径和链接目标，拒绝框架外的符号链接、未列入的文件和测试入口。构建会重映射 Rust 源码路径并移除 Swift 调试信息。
 
 ## 本机自用签名
 
@@ -77,7 +78,38 @@ python3 scripts/package_release.py "$app" --format dmg --tag "v$version-beta.1"
 
 标签格式为 `vX.Y.Z` 或 `vX.Y.Z-后缀`，其中 `X.Y.Z` 必须与应用版本一致。后缀由英文字母、数字和连字符组成，可用点分段。一次推送一个新标签。修改或删除已有标签不会发布。
 
-构建任务只读取仓库，运行测试并验证 DMG。只有标签触发的发布任务获得仓库内容写权限。它下载同一次构建的产物，复核校验和与标签指向的提交，自动生成发布说明并附上 DMG 和校验文件。发布后核对版本类型和两份附件的 SHA-256。已有发布不会被覆盖。
+构建任务只读取仓库，运行测试并验证 DMG。只有标签触发的发布任务获得仓库内容写权限。它下载同一次构建的产物，复核校验和与标签指向的提交，自动生成发布说明并附上 DMG 和校验文件。发布后核对版本类型和每份附件的 SHA-256。已有发布不会被覆盖。
+
+## Sparkle 应用内更新
+
+发行版使用同一份 DMG 供首次安装和应用内更新。更新清单的固定地址为 `https://digman.github.io/SQLPier/appcast.xml`。签名清单包含应用标识、版本、构建号、最低系统版本、提交标题，以及指向指定标签下 DMG 的下载地址、长度和签名。清单只保留最新正式版和比它新的最近一份预发布版。测试版开关默认关闭，开启后仍可收到后续正式版。
+
+### 首次启用
+
+1. 确认项目的 GitHub Pages 站点可专用于更新清单。工作流会部署整个站点，部署包只含 `appcast.xml`。如已有官网，请先独立规划站点和清单地址。选择 **Settings → Pages → Source → GitHub Actions**，允许 `github-pages` 环境从受信任的发布标签部署。
+2. 使用 [Sparkle 官方工具](https://sparkle-project.org/documentation/) 的 `generate_keys --account SQLPier` 创建并妥善备份专用密钥。后续发版沿用同一密钥。通过受保护的方式导出，私钥不得进入仓库、命令行参数、构建日志和产物。
+3. 在 **Settings → Environments** 创建 `sparkle-signing` 环境，只允许受保护的发布标签部署。限制标签创建权限，仅发布已审查的可信提交。将匹配的单行 Base64 私钥保存为该环境的 Secret `SPARKLE_PRIVATE_KEY`。无需将本机 Apple Development 证书上传到 GitHub。
+4. 在 **Settings → Secrets and variables → Actions → Variables** 中设置仓库变量 `SPARKLE_PUBLIC_KEY`。它是启用更新构建的开关。只有签名任务在独立的运行器上使用私钥，构建和测试任务只使用公钥。
+5. 修改 `Cargo.toml` 中的版本与 `package.metadata.sqlpier.build`，同步 `Cargo.lock`，推送匹配的新标签。每次发布的构建号都要大于上一份清单中的所有构建号，包括同版本从 beta 转正式的情况。建议先用一个测试标签验证分发链路。
+
+未配置公钥且从未发布签名清单时，标签发布沿用 DMG 和 SHA-256 流程。手动构建仍只生成这两个文件。公钥已配置后，缺少私钥、公私钥不匹配、上一份清单签名无效或构建号未递增会阻止新 Release。已有清单时，移除公钥也会阻止发布。密钥遗失或轮换前应先规划现有客户端的信任迁移。
+
+### 发布和验证
+
+工作流从最近一次带有 `appcast.xml` 附件的 Release 读取并验签历史清单。签名任务只读挂载校验过的 DMG，用其中的应用公钥独立验证磁盘映像签名。创建 Release 前再次检查历史清单是否变化。上传后核对所有附件摘要，并在部署前复核最新清单的标签、附件 ID 和 SHA-256，避免重跑旧任务导致更新回退。
+
+若带签名清单的 Release 已发布，回读时中断，可在同一次运行中重跑失败的发布任务。只有最新清单仍属于该标签、清单摘要与签名任务一致时，才会复用已有发布。工作流重新核对提交、发布类型、附件状态和全部摘要，不重复创建或覆盖 Release。已有更新版本或内容不一致时停止。
+
+Pages 任务从已核验的 Release 下载清单，校验摘要、部署并回读公开地址。如果准备站点、上传或部署时失败，排除原因后仅重跑最新版本的 Pages 任务。它会重新读取原附件，保留已发布的标签、DMG 和签名清单。
+
+已配置公钥的隔离构建可按下列方式检查。第二条命令使用临时随机密钥运行签名正反例，无需发布私钥。
+
+```sh
+bash scripts/build.sh dist/updates/SQLPier.app --updates
+python3 tests/sparkle_updates.py --signed
+```
+
+构建前将公钥放入环境变量 `SQLPIER_SPARKLE_PUBLIC_KEY`。默认构建、`--local` 和 `--ui-tests` 均不嵌入 Sparkle。用户首次手动安装带「检查更新…」菜单的发行版后，可在通用设置中关闭自动检查或接收测试版。安装需用户确认，退出时继续检查运行中的查询、未提交事务和未保存修改。升级不会重启独立的 `sqlpier serve`，有兼容性提示时按 MCP 设置页的指引重连。
 
 上传或回读失败时，GitHub 上可能已存在草稿或已公开的版本。先检查 Release 状态、标签指向和附件，再决定如何处理。
 

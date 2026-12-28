@@ -215,6 +215,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     for (i, title) in ["", L("access.name"), L("access.target"), L("access.state"), L("access.shareColumn"), L("access.writeColumn")].enumerated() {
       let col = NSTableColumn(identifier: .init(String(i)))
       col.headerCell = ColumnTitle(textCell: title)
+      if i == 4 || i == 5 { col.headerCell.alignment = .center }
       col.title = title
       col.isEditable = false
       col.minWidth = 30
@@ -245,15 +246,16 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     scroll.box(0, 64, w, h - 167)
     let available = floor(scroll.contentSize.width)
     let left = floor(available * 0.22)
-    let targetWidth = available - 34 - left - stateWidth - 64 - 90
-    for (column, width) in zip(list.tableColumns, [34, left, targetWidth, stateWidth, 64, 90]) {
+    let switchWidth: CGFloat = 94
+    let targetWidth = available - 34 - left - stateWidth - 2 * switchWidth
+    for (column, width) in zip(list.tableColumns, [34, left, targetWidth, stateWidth, switchWidth, switchWidth]) {
       column.width = width
     }
     empty.box(8, scroll.frame.midY - 20, w - 16, 24)
     operations.box(w - 150, 35, 150, 28)
     message.box(1, 37, w - 158, 23)
     message.lineBreakMode = .byTruncatingTail
-    revoke.box(0, 2, 126, 31)
+    revoke.box(0, 2, 180, 31)
     level.box(w - 366, 2, 202, 30)
     grant.box(w - 158, 2, 158, 31)
   }

@@ -314,7 +314,6 @@ pub(super) fn query(
             }
             return Ok((sql,None));
         }
-        "start_query" | "run_query" => return Ok((a["sql"].as_str().unwrap().to_owned(), None)),
         "explain_query" => {
             return Ok((
                 format!("{}{}", explain_prefix(lite), a["sql"].as_str().unwrap()),
@@ -370,7 +369,7 @@ mod tests {
                 let (sql, page) = query(name, &args, lite, "fixture").unwrap();
                 let checked = super::super::dispatch::check_read(lite, "fixture", name, &sql)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-                assert_eq!(checked, sql, "{name}");
+                assert_eq!(checked.for_engine(lite).unwrap(), sql, "{name}");
                 assert_eq!(sql.ends_with(" LIMIT 21 OFFSET 30"), page.is_some());
                 if name == "sample_table" {
                     assert_eq!(

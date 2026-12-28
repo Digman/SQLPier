@@ -62,7 +62,7 @@ impl ReadIssue {
                 "Executable comments are not allowed. Ordinary comments and optimizer hints are supported."
             }
             Reason::Variable => {
-                "Session and system variables are restricted. Use server_info for version details or SELECT CURRENT_TIMESTAMP for time."
+                "Use supported MySQL or MariaDB environment variables such as @@hostname or @@session.time_zone. User variables and assignments are not allowed."
             }
             Reason::Symbol => "Check this character and quote special identifiers.",
             Reason::ProcessData => {
@@ -79,7 +79,7 @@ impl ReadIssue {
                 "Only unqualified, approved built-in functions are allowed."
             }
             Reason::Function => {
-                "Check the function at the indicated position. Only supported built-in functions are allowed."
+                "Use a read-only built-in for this database engine. Stored functions and extensions are not allowed."
             }
             Reason::IndexHint => "Check the MySQL index hint and its list of index names.",
             Reason::Cte => {
@@ -98,9 +98,49 @@ impl std::error::Error for ReadIssue {}
 
 type Checked<T> = std::result::Result<T, ReadIssue>;
 
+/// 只公开会话和服务器的常规诊断值。不从前缀推断权限，插件配置、路径等默认不可读。
+fn mysql_environment(name: &str) -> bool {
+    let (scope, name) = name
+        .split_once('.')
+        .map_or((None, name), |(s, n)| (Some(s), n));
+    match name {
+        "HOSTNAME"
+        | "PORT"
+        | "SERVER_ID"
+        | "VERSION"
+        | "VERSION_COMMENT"
+        | "READ_ONLY"
+        | "SUPER_READ_ONLY"
+        | "SYSTEM_TIME_ZONE"
+        | "LOWER_CASE_TABLE_NAMES" => {
+            matches!(scope, None | Some("GLOBAL"))
+        }
+        "AUTOCOMMIT"
+        | "TIME_ZONE"
+        | "SQL_MODE"
+        | "CHARACTER_SET_CLIENT"
+        | "CHARACTER_SET_CONNECTION"
+        | "CHARACTER_SET_RESULTS"
+        | "CHARACTER_SET_SERVER"
+        | "COLLATION_CONNECTION"
+        | "COLLATION_SERVER"
+        | "TRANSACTION_ISOLATION"
+        | "TX_ISOLATION"
+        | "TRANSACTION_READ_ONLY"
+        | "TX_READ_ONLY" => {
+            matches!(scope, None | Some("SESSION" | "LOCAL" | "GLOBAL"))
+        }
+        _ => false,
+    }
+}
+
 /// 校验副本把注释替换成等长空格，避免注释两侧的词合并，
 /// 同时保留 OceanBase 路由、优化器提示和跟踪信息。
-fn read_statement(input: &str, sqlite: bool) -> Checked<(Cow<'_, str>, Vec<u8>, bool)> {
+fn statement(
+    input: &str,
+    sqlite: bool,
+    allow_environment: bool,
+) -> Checked<(Cow<'_, str>, Vec<u8>, bool)> {
     if let Some(i) = input.find('\0') {
         return Err(ReadIssue::at(input, i, Reason::Symbol));
     }
@@ -165,6 +205,18 @@ fn read_statement(input: &str, sqlite: bool) -> Checked<(Cow<'_, str>, Vec<u8>, 
                 upper[i..end].fill(b' ');
                 last_comment = end;
             }
+            '@' if allow_environment && !sqlite && tail.starts_with("@@") => {
+                chars.next(); // 第二个 @
+                while chars.next_if(|&(_, ch)| word(ch) || ch == '.').is_some() {}
+                let end = chars.peek().unwrap().0;
+                let name =
+                    std::str::from_utf8(&upper[i + 2..end]).map_err(|_| issue(Reason::Variable))?;
+                if !mysql_environment(name) || input[end..].starts_with(":=") {
+                    return Err(issue(Reason::Variable));
+                }
+                // 保留一个独立的值标记和原始位置；GLOBAL 等限定词不是管理命令。
+                upper[i + 1..end].fill(b' ');
+            }
             '@' => return Err(issue(Reason::Variable)),
             _ if c.is_alphanumeric()
                 || c.is_ascii_whitespace()
@@ -216,15 +268,36 @@ fn read_tokens(upper: &str, sqlite: bool) -> impl Iterator<Item = Token<'_>> + C
     })
 }
 
+/// 只读校验和实际执行绑定到同一份规范化 SQL。跨线程仅转移所有权，不重新解释语句。
+#[derive(Debug, PartialEq)]
+pub(crate) struct ReadSql<'a> {
+    sql: Cow<'a, str>,
+    sqlite: bool,
+}
+
+impl ReadSql<'_> {
+    pub(crate) fn for_engine(&self, sqlite: bool) -> Result<&str> {
+        ensure!(self.sqlite == sqlite, "Read dialect mismatch");
+        Ok(&self.sql)
+    }
+
+    pub(crate) fn into_owned(self) -> ReadSql<'static> {
+        ReadSql {
+            sql: Cow::Owned(self.sql.into_owned()),
+            sqlite: self.sqlite,
+        }
+    }
+}
+
 /// Supplements database grants. Use a dedicated SELECT-only account.
 /// Only unqualified, explicitly recognized functions are accepted.
-pub fn read(sql: &str) -> Checked<Cow<'_, str>> {
+pub fn read(sql: &str) -> Checked<ReadSql<'_>> {
     checked_read(sql, false, false, None)
 }
 
 /// MCP 只能通过固定报表查看进程。即使开启报表，也不能借通用入口读取地址或 SQL 正文。
 /// 检查直接引用，不展开视图；间接访问仍须由数据库权限限制。
-pub(crate) fn mcp_read<'a>(sql: &'a str, database: &str) -> Checked<Cow<'a, str>> {
+pub(crate) fn mcp_read<'a>(sql: &'a str, database: &str) -> Checked<ReadSql<'a>> {
     checked_read(sql, false, false, Some(database))
 }
 
@@ -311,7 +384,7 @@ pub(crate) struct WritePlan<'a> {
 /// 只开放业务表 DML 和表、索引 DDL。库名是默认库，不是授权边界。
 /// 额外确认针对语法上没有外层 WHERE 的修改，不推测谓词实际会命中多少行。
 pub(crate) fn write<'a>(input: &'a str, sqlite: bool, database: &str) -> Option<WritePlan<'a>> {
-    let (sql, upper, _) = read_statement(input, sqlite).ok()?;
+    let (sql, upper, _) = statement(input, sqlite, false).ok()?;
     let tokens = read_tokens(std::str::from_utf8(&upper).ok()?, sqlite);
     let system = |name: &str| {
         ["mysql", "information_schema", "performance_schema", "sys"]
@@ -474,60 +547,101 @@ pub(crate) fn desktop_report(sql: &str, sqlite: bool) -> bool {
 }
 
 /// SQLite 的 -- 无须后接空格，# 不是行注释。仅固定结构工具允许内省生成列。
-pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Checked<Cow<'_, str>> {
+pub(crate) fn sqlite_read(sql: &str, schema: bool) -> Checked<ReadSql<'_>> {
     checked_read(sql, true, schema, None)
 }
 
 /// Desktop metadata extensions are engine-specific. SQLite can inspect
 /// generated columns and index terms. MySQL can inspect a fully qualified stored object or
 /// the process list, variables and status visible to the connected account.
-/// User-supplied MCP statements first pass the narrower engine-specific check.
-pub fn desktop_read(sql: &str, sqlite: bool) -> Checked<Cow<'_, str>> {
+/// User-supplied MCP reads use their own additional restrictions on the same base policy.
+pub fn desktop_read(sql: &str, sqlite: bool) -> Checked<ReadSql<'_>> {
     checked_read(sql, sqlite, true, None)
 }
 
-// 只有内置函数可跨越只读边界。函数与方言匹配，避免把未知存储函数视为内置函数。
+/// 按方言和用途判定可读内置函数。补全还包含锁、等待、会话写入等操作，不能作为授权依据。
 fn builtin(name: &str, sqlite: bool, extended: bool) -> bool {
     match name {
-        "COUNT" | "MIN" | "MAX" | "AVG" | "SUM" | "GROUP_CONCAT" | "IFNULL" | "NULLIF"
-        | "COALESCE" | "CONCAT" | "CONCAT_WS" | "SUBSTR" | "SUBSTRING" | "UPPER" | "LOWER"
-        | "LENGTH" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE" | "INSTR" | "CHAR" | "ROUND"
-        | "ABS" | "DATE" | "TIME" | "CURRENT_TIMESTAMP" | "HEX" | "CAST" | "JSON_EXTRACT"
-        | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_VALID" | "JSON_TYPE" | "ROW_NUMBER" | "RANK"
+        // 聚合与窗口
+        "COUNT" | "MIN" | "MAX" | "AVG" | "SUM" | "GROUP_CONCAT" | "ROW_NUMBER" | "RANK"
         | "DENSE_RANK" | "NTILE" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
         | "PERCENT_RANK" | "CUME_DIST" => true,
-        "SQLITE_VERSION"
-        | "DATETIME"
-        | "STRFTIME"
-        | "JULIANDAY"
-        | "UNIXEPOCH"
-        | "IIF"
-        | "TOTAL"
-        | "PRINTF"
-        | "TYPEOF"
-        | "UNICODE"
-        | "JSON"
-        | "JSON_ARRAY_LENGTH"
-        | "JSON_GROUP_ARRAY"
-        | "JSON_GROUP_OBJECT"
-        | "PRAGMA_TABLE_INFO"
+        // 标量、字符串与数学运算
+        "CAST" | "IFNULL" | "NULLIF" | "COALESCE" | "CONCAT" | "CONCAT_WS" | "SUBSTR"
+        | "SUBSTRING" | "UPPER" | "LOWER" | "LENGTH" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
+        | "INSTR" | "CHAR" | "HEX" | "UNHEX" | "QUOTE" | "FORMAT" | "OCTET_LENGTH" | "DATE"
+        | "TIME" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "CURRENT_TIME" => true,
+        "ABS" | "ROUND" | "SIGN" | "MOD" | "FLOOR" | "CEIL" | "CEILING" | "POW" | "POWER"
+        | "SQRT" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" | "PI" | "DEGREES" | "RADIANS"
+        | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "ATAN2" => true,
+        // JSON_SET 等只返回新文档，不更新表数据。
+        "JSON_EXTRACT" | "JSON_ARRAY" | "JSON_OBJECT" | "JSON_VALID" | "JSON_TYPE"
+        | "JSON_INSERT" | "JSON_REPLACE" | "JSON_SET" | "JSON_REMOVE" | "JSON_QUOTE"
+        | "JSON_PRETTY" => true,
+        // SQLite 固定元数据和普通表达式的权限不同。
+        "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO" => sqlite && extended,
+        "PRAGMA_TABLE_INFO"
         | "PRAGMA_INDEX_LIST"
         | "PRAGMA_FOREIGN_KEY_LIST"
         | "PRAGMA_INDEX_INFO" => sqlite,
-        "PRAGMA_TABLE_XINFO" | "PRAGMA_INDEX_XINFO" => sqlite && extended,
-        "DATE_FORMAT" | "NOW" | "VERSION" | "DATABASE" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
-        | "JSON_UNQUOTE" | "JSON_LENGTH" | "JSON_KEYS" | "JSON_CONTAINS" | "JSON_ARRAYAGG"
-        | "JSON_OBJECTAGG" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "UTC_TIMESTAMP" | "UTC_DATE"
-        | "UTC_TIME" | "CURDATE" | "CURTIME" | "CURRENT_DATE" | "CURRENT_TIME" | "CONVERT_TZ"
-        | "DATEDIFF" | "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "TIMESTAMP"
-        | "TIMESTAMPDIFF" | "TIMESTAMPADD" | "TIMEDIFF" | "LAST_DAY" | "YEAR" | "QUARTER"
-        | "MONTH" | "WEEK" | "WEEKDAY" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
-        | "YEARWEEK" | "WEEKOFYEAR" | "STR_TO_DATE" | "TIME_FORMAT" | "TIME_TO_SEC"
-        | "SEC_TO_TIME" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "EXTRACT" | "IF"
-        | "FLOOR" | "CEIL" | "CEILING" | "GREATEST" | "LEAST" | "MOD" | "POWER" | "SQRT"
-        | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+        "SQLITE_VERSION" | "DATETIME" | "STRFTIME" | "JULIANDAY" | "UNIXEPOCH" | "IIF"
+        | "TOTAL" | "PRINTF" | "TYPEOF" | "UNICODE" | "LIKELY" | "UNLIKELY" | "LIKELIHOOD"
+        | "TRUNC" | "GLOB" | "RANDOM" | "STRING_AGG" | "LIKE" | "ACOSH" | "ASINH" | "ATANH"
+        | "COSH" | "SINH" | "TANH" => sqlite,
+        "JSON"
+        | "JSON_ARRAY_LENGTH"
+        | "JSON_GROUP_ARRAY"
+        | "JSON_GROUP_OBJECT"
+        | "JSON_EACH"
+        | "JSON_TREE"
+        | "JSON_PATCH"
+        | "JSON_ERROR_POSITION" => sqlite,
+        "JSONB" | "JSONB_ARRAY" | "JSONB_OBJECT" | "JSONB_EXTRACT" | "JSONB_GROUP_ARRAY"
+        | "JSONB_GROUP_OBJECT" | "JSONB_INSERT" | "JSONB_PATCH" | "JSONB_REMOVE"
+        | "JSONB_REPLACE" | "JSONB_SET" => sqlite,
+        _ if sqlite => false,
+        // MySQL / MariaDB 会话身份、字符集和聚合
+        "VERSION" | "DATABASE" | "SCHEMA" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER"
+        | "USER" | "CONNECTION_ID" | "CHARSET" | "COLLATION" | "COERCIBILITY" | "IF" | "ISNULL"
+        | "BIT_AND" | "BIT_OR" | "BIT_XOR" | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+        | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => true,
+        "DATE_FORMAT" | "NOW" | "UNIX_TIMESTAMP" | "FROM_UNIXTIME" | "UTC_TIMESTAMP"
+        | "UTC_DATE" | "UTC_TIME" | "CURDATE" | "CURTIME" | "LOCALTIME" | "LOCALTIMESTAMP"
+        | "CONVERT_TZ" | "DATEDIFF" | "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE"
+        | "TIMESTAMP" | "TIMESTAMPDIFF" | "TIMESTAMPADD" | "TIMEDIFF" | "LAST_DAY" | "YEAR"
+        | "QUARTER" | "MONTH" | "WEEK" | "WEEKDAY" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK"
+        | "DAYOFYEAR" | "YEARWEEK" | "WEEKOFYEAR" | "STR_TO_DATE" | "TIME_FORMAT"
+        | "TIME_TO_SEC" | "SEC_TO_TIME" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND"
+        | "EXTRACT" | "DAYNAME" | "MONTHNAME" | "TO_DAYS" | "FROM_DAYS" | "TO_SECONDS"
+        | "ADDTIME" | "SUBTIME" | "MAKEDATE" | "MAKETIME" | "PERIOD_ADD" | "PERIOD_DIFF"
+        | "GET_FORMAT" => true,
+        "CHAR_LENGTH" | "CHARACTER_LENGTH" | "GREATEST" | "LEAST" | "TRUNCATE" | "COT" | "CONV"
         | "SUBSTRING_INDEX" | "LEFT" | "RIGHT" | "LPAD" | "RPAD" | "LOCATE" | "FIELD"
-        | "FIND_IN_SET" | "FORMAT" | "OCTET_LENGTH" | "CONVERT" => !sqlite,
+        | "FIND_IN_SET" | "CONVERT" | "ASCII" | "BIN" | "BIT_COUNT" | "BIT_LENGTH" | "CRC32"
+        | "ELT" | "LCASE" | "UCASE" | "MID" | "OCT" | "ORD" | "POSITION" | "REPEAT" | "REVERSE"
+        | "SPACE" | "STRCMP" | "TO_BASE64" | "FROM_BASE64" | "INET_ATON" | "INET_NTOA"
+        | "INET6_ATON" | "INET6_NTOA" | "REGEXP_INSTR" | "REGEXP_REPLACE" | "REGEXP_SUBSTR" => true,
+        "IS_IPV4" | "IS_IPV6" | "IS_IPV4_COMPAT" | "IS_IPV4_MAPPED" | "MAKE_SET" | "EXPORT_SET"
+        | "WEIGHT_STRING" | "SOUNDEX" | "SYSDATE" | "ROW" | "RAND" | "MD5" | "SHA" | "SHA1"
+        | "SHA2" => true,
+        "JSON_UNQUOTE"
+        | "JSON_LENGTH"
+        | "JSON_KEYS"
+        | "JSON_CONTAINS"
+        | "JSON_ARRAYAGG"
+        | "JSON_OBJECTAGG"
+        | "JSON_ARRAY_APPEND"
+        | "JSON_ARRAY_INSERT"
+        | "JSON_CONTAINS_PATH"
+        | "JSON_DEPTH"
+        | "JSON_MERGE_PATCH"
+        | "JSON_MERGE_PRESERVE"
+        | "JSON_SEARCH"
+        | "JSON_VALUE"
+        | "JSON_OVERLAPS"
+        | "JSON_MERGE" => true,
+        "POINT" | "ST_X" | "ST_Y" | "ST_ASTEXT" | "ST_ASBINARY" | "ST_ASGEOJSON" | "ST_AREA"
+        | "ST_CONTAINS" | "ST_DISTANCE" | "ST_INTERSECTS" | "ST_LENGTH" | "ST_WITHIN" => true,
         _ => false,
     }
 }
@@ -599,9 +713,13 @@ fn checked_read<'s>(
     sqlite: bool,
     extended: bool,
     mcp_database: Option<&str>,
-) -> Checked<Cow<'s, str>> {
+) -> Checked<ReadSql<'s>> {
     let desktop_mysql = extended && !sqlite;
-    let (s, upper, comments) = read_statement(sql, sqlite)?;
+    let (normalized, upper, comments) = statement(sql, sqlite, true)?;
+    let read = ReadSql {
+        sql: normalized,
+        sqlite,
+    };
     let text = std::str::from_utf8(&upper).map_err(|_| ReadIssue::at(sql, 0, Reason::Symbol))?;
     let mut words = read_tokens(text, sqlite).peekable();
     let first_byte = words.peek().map_or(0, |t| t.0);
@@ -616,7 +734,7 @@ fn checked_read<'s>(
         ["SHOW", "PROCESSLIST" | "STATUS" | "VARIABLES"] | ["SHOW", "FULL", "PROCESSLIST"]
             if desktop_mysql =>
         {
-            return Ok(s);
+            return Ok(read);
         }
         [
             "SHOW",
@@ -625,7 +743,7 @@ fn checked_read<'s>(
             "QUOTED ID",
             ".",
             "QUOTED ID",
-        ] if desktop_mysql => return Ok(s),
+        ] if desktop_mysql => return Ok(read),
         ["SHOW", "CREATE", "TABLE" | "VIEW", ..] => {}
         [
             "SHOW",
@@ -734,7 +852,8 @@ fn checked_read<'s>(
                 }
             }
             _ if alias_position && aliases.contains(&t) => {}
-            "REPLACE" if matches!(words.peek(), Some((_, "("))) => {}
+            // 此处只区分关键字和函数调用；是否可用仍由下方的方言检查决定。
+            "REPLACE" | "TRUNCATE" if matches!(words.peek(), Some((_, "("))) => {}
             "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER"
             | "TRUNCATE" | "HANDLER" | "CALL" | "DO" | "PREPARE" | "EXECUTE" | "DEALLOCATE"
             | "ATTACH" | "DETACH" | "PRAGMA" | "GRANT" | "REVOKE" | "INTO" | "OUTFILE"
@@ -779,7 +898,7 @@ fn checked_read<'s>(
         last_byte = pos;
         previous = [last, t];
     }
-    Ok(s)
+    Ok(read)
 }
 
 #[cfg(test)]
@@ -954,9 +1073,8 @@ mod tests {
         ] {
             assert!(desktop_report(sql, sqlite), "{sql}");
             assert!(!desktop_report(sql, !sqlite), "{sql}");
-            // Preserve both pre-existing scopes. A normal SQLite version
-            // SELECT was already permitted in the standard read policy.
-            let version = sql == "SELECT sqlite_version() AS version";
+            // 两种引擎的版本查询也属于普通读取；管理报告本身始终要求整句匹配。
+            let version = sql.starts_with("SELECT ");
             let standard = |sql: &str| {
                 if sqlite {
                     sqlite_read(sql, false).is_ok()
@@ -1129,7 +1247,7 @@ mod tests {
             ("app", "SELECT * FROM `sys.session`"),
             ("app", "SELECT * FROM information_schema.TABLES"),
         ] {
-            assert_eq!(mcp_read(sql, db).unwrap(), sql, "{sql}");
+            assert_eq!(mcp_read(sql, db).unwrap().sql, sql, "{sql}");
         }
         assert!(desktop_read("SELECT * FROM performance_schema.threads", false).is_ok());
         assert!(sqlite_read("SELECT * FROM sys.session", false).is_ok());
@@ -1149,7 +1267,7 @@ mod tests {
             assert!(read(q).is_ok(), "{q}")
         }
         assert_eq!(
-            read(" ; select 'a;''b', `c``d` ;; ").unwrap(),
+            read(" ; select 'a;''b', `c``d` ;; ").unwrap().sql,
             "select 'a;''b', `c``d`"
         );
         assert!(read("SELECT 1,2,3,4,5,6,7,8,9,10 FOR UPDATE").is_err());
@@ -1172,8 +1290,8 @@ mod tests {
             "SELECT TIMESTAMPDIFF(DAY,DATE_SUB(CURDATE(),INTERVAL 1 DAY),NOW())",
             "EXPLAIN SELECT 1 AS /* comment */ grants",
         ] {
-            assert_eq!(read(sql).unwrap(), sql);
-            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+            assert_eq!(read(sql).unwrap().sql, sql);
+            assert_eq!(desktop_read(sql, false).unwrap().sql, sql);
         }
         let lite = "SELECT strftime('%Y-%m-%d',datetime(?, 'unixepoch'))";
         assert!(sqlite_read(lite, false).is_ok());
@@ -1190,7 +1308,7 @@ mod tests {
             "SELECT 1 AS grants FOR UPDATE",
             "SELECT IF(1,GET_LOCK('a',1),0)",
             "SELECT 1 AS grants()",
-            "SELECT 1 AS grants, @@hostname",
+            "SELECT 1 AS grants, @@datadir",
             "SELECT * FROM (SELECT GET_LOCK('a', 1)) a",
             "SELECT * FROM t JOIN (SELECT 1 INTO OUTFILE 'f') a ON 1=1",
             "SELECT db.FROM(SELECT 1)",
@@ -1211,6 +1329,129 @@ mod tests {
     }
 
     #[test]
+    fn shared_editor_functions_have_a_read_policy() {
+        // 补全词条只在测试里用于发现遗漏，不能给运行中的客户端扩权。
+        let vocabulary = include_str!("../macOS/Query/SQLVocabulary.swift");
+        let (common, specific) = vocabulary.split_once("if db.lite {").unwrap();
+        let names = |s: &'static str| {
+            s.lines()
+                .filter_map(|line| line.split_once("fn(\"")?.1.split_once('"').map(|s| s.0))
+                .flat_map(str::split_ascii_whitespace)
+        };
+        assert!(names(common).any(|n| n == "COUNT"));
+        for name in names(common) {
+            for sqlite in [true, false] {
+                assert!(
+                    desktop_read(&format!("SELECT {name}(?)"), sqlite).is_ok(),
+                    "{name} sqlite={sqlite}"
+                );
+            }
+        }
+        for name in [
+            "DATABASE",
+            "CURRENT_USER",
+            "USER",
+            "CONNECTION_ID",
+            "VERSION",
+            "SESSION_USER",
+            "SYSTEM_USER",
+            "SCHEMA",
+        ] {
+            assert!(names(specific).any(|n| n == name), "{name}");
+            let sql = format!("SELECT {name}()");
+            assert!(
+                mcp_read(&sql, "app").is_ok() && sqlite_read(&sql, false).is_err(),
+                "{name}"
+            );
+        }
+        for name in [
+            "SLEEP",
+            "BENCHMARK",
+            "GET_LOCK",
+            "RELEASE_LOCK",
+            "LAST_INSERT_ID",
+            "NEXTVAL",
+        ] {
+            assert!(
+                vocabulary.contains(name) && !builtin(name, false, false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_environment_reads_are_expressions_not_statement_exceptions() {
+        for sql in [
+            "SELECT @@hostname, @@port, DATABASE(), CURRENT_USER()",
+            "SELECT @@GLOBAL.hostname AS server_hostname, @@PORT AS server_port, DATABASE() AS current_database, CURRENT_USER() AS authenticated_user",
+            "SELECT CURRENT_USER, CURRENT_USER(), USER(), SESSION_USER(), SYSTEM_USER(), CONNECTION_ID(), SCHEMA()",
+            "SELECT @@version, @@version_comment, @@global.read_only, @@session.time_zone, @@system_time_zone",
+            "SELECT @@session.autocommit, @@local.tx_isolation, @@transaction_isolation, @@session.transaction_read_only, @@tx_read_only",
+            "SELECT @@character_set_client, @@character_set_connection, @@collation_connection, @@sql_mode",
+            "SELECT @@session.character_set_server, @@session.collation_server, @@global.time_zone",
+            "/* route */ WITH env AS (SELECT @@HoStNaMe AS host) SELECT host, COALESCE(@@port, ?) FROM env",
+            "EXPLAIN SELECT @@port WHERE @@global.port = ?",
+            "SELECT 'x@y', '@@datadir', `user@host`, CURRENT_USER /* note */ ()",
+        ] {
+            assert_eq!(desktop_read(sql, false).unwrap().sql, sql);
+            assert_eq!(mcp_read(sql, "app").unwrap().sql, sql);
+            assert!(sqlite_read(sql, false).is_err(), "{sql}");
+        }
+        for expr in [
+            "@user",
+            "@x:=1",
+            "@@",
+            "@@hostname_extra",
+            "@@port.name",
+            "@@global.",
+            "@@datadir",
+            "@@global.secure_file_priv",
+            "@@session.init_connect",
+            "@@global.general_log_file",
+            "@@session.hostname",
+            "@@unknown.time_zone",
+            "@@global.`hostname`",
+            "@@port:=42",
+        ] {
+            let sql = format!("/* 中文 */ SELECT {expr}");
+            let issue = mcp_read(&sql, "app").unwrap_err();
+            assert_eq!(issue, desktop_read(&sql, false).unwrap_err());
+            assert_eq!(
+                issue.position,
+                "/* 中文 */ SELECT ".chars().count() + 1,
+                "{expr}"
+            );
+            assert_eq!(issue.reason, Reason::Variable, "{expr}");
+        }
+        for sql in [
+            "SELECT @@port, app.current_user()",
+            "SELECT @@hostname, unknown_fn()",
+            "SELECT @@port, GET_LOCK('t', 1)",
+            "SELECT @@version INTO OUTFILE 'file'",
+            "SELECT @@read_only; UPDATE t SET a=1",
+            "SELECT @@port FOR UPDATE",
+            "SELECT @@hostname, LAST_INSERT_ID(1)",
+            "SELECT @@port, @@global.datadir",
+            "SELECT @@port, @user:=42",
+            "SELECT @@port, `other`(?)",
+            "SELECT @@port, SLEEP(1)",
+        ] {
+            assert!(desktop_read(sql, false).is_err(), "{sql}");
+            assert!(mcp_read(sql, "app").is_err(), "{sql}");
+        }
+        assert!(mcp_read("SELECT @@port FROM performance_schema.threads", "app").is_err());
+        assert!(write("INSERT INTO t SELECT @@hostname", false, "app").is_none());
+        assert!(
+            write(
+                "UPDATE t SET a=@@session.time_zone WHERE id=?",
+                false,
+                "app"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn editor_and_mcp_read_the_same_analytics_without_rewriting() {
         for sql in [
             "SELECT DATABASE() AS db_name, NOW() AS db_time, UNIX_TIMESTAMP() AS db_epoch",
@@ -1220,12 +1461,16 @@ mod tests {
             "EXPLAIN FORMAT=JSON WITH t(x) AS (SELECT COUNT(*) FROM a FORCE INDEX FOR JOIN (ix)) SELECT x FROM t",
             "SELECT ROW_NUMBER() OVER (PARTITION BY uid ORDER BY created), REPLACE(label, 'x','y'), TRIM(CAST(v AS CHAR(24))) FROM t",
             "SELECT DATE_ADD(?, INTERVAL 1 HOUR), TIME_FORMAT(TIMEDIFF(NOW(), ?), '%H:%i')",
+            "SELECT TRUNCATE(AVG(value), 2), BIT_OR(flags), LOG10(100), POW(2,3) FROM t",
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(JSON_SET('{}', '$.n', 1), '$.n')), JSON_DEPTH('{}')",
+            "SELECT REVERSE(HEX(UNHEX('61'))), REGEXP_REPLACE('abc', 'a', 'A'), DAYNAME(CURDATE())",
+            "SELECT ST_AsText(POINT(1,2)), ST_Distance(POINT(1,2), POINT(3,4))",
             "SELECT t.plan, COUNT(*) FROM t GROUP BY t.plan WITH ROLLUP",
             "EXPLAIN FORMAT=TREE SELECT t.tree, SUM(n) FROM t GROUP BY t.tree WITH ROLLUP",
             "WITH quoted(quoted) AS (SELECT 42) SELECT quoted FROM quoted",
         ] {
-            assert_eq!(read(sql).unwrap(), sql);
-            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+            assert_eq!(read(sql).unwrap().sql, sql);
+            assert_eq!(desktop_read(sql, false).unwrap().sql, sql);
         }
         for sql in [
             r#"WITH "recent" AS (SELECT 1 AS n) SELECT n FROM "recent""#,
@@ -1233,10 +1478,12 @@ mod tests {
             "WITH [with]([group]) AS (SELECT 42) SELECT [group] FROM [with]",
             "SELECT [a;-- DELETE] FROM [测试]",
             "WITH x(v) AS NOT MATERIALIZED (SELECT 1) SELECT sum(v) FILTER (WHERE v>0) FROM x",
+            "SELECT json_group_array(value) FROM json_each(json_set('{}', '$.n', 2))",
+            "SELECT sqlite_version(), quote('x'), printf('%d', 1), typeof(1), likelihood(1, 0.5)",
             "SELECT 'C:\\files\\data', sqlite_version(), printf('%d', 1), typeof(1)",
         ] {
-            assert_eq!(sqlite_read(sql, false).unwrap(), sql);
-            assert_eq!(desktop_read(sql, true).unwrap(), sql);
+            assert_eq!(sqlite_read(sql, false).unwrap().sql, sql);
+            assert_eq!(desktop_read(sql, true).unwrap().sql, sql);
             assert!(read(sql).is_err());
         }
     }
@@ -1305,8 +1552,8 @@ mod tests {
             "SELECT 1 /* ordinary */ + 2 -- OK",
             "SELECT 1--2",
         ] {
-            assert_eq!(read(sql).unwrap(), sql);
-            assert_eq!(desktop_read(sql, false).unwrap(), sql);
+            assert_eq!(read(sql).unwrap().sql, sql);
+            assert_eq!(desktop_read(sql, false).unwrap().sql, sql);
         }
         for (sql, expected) in [
             (
@@ -1319,9 +1566,9 @@ mod tests {
             ),
             ("SELECT 1 -- a;\n;# b;", "SELECT 1 -- a;\n # b;"),
         ] {
-            assert_eq!(read(sql).unwrap(), expected);
-            assert_eq!(desktop_read(sql, false).unwrap(), expected);
-            assert_eq!(read(expected).unwrap(), expected);
+            assert_eq!(read(sql).unwrap().sql, expected);
+            assert_eq!(desktop_read(sql, false).unwrap().sql, expected);
+            assert_eq!(read(expected).unwrap().sql, expected);
         }
         assert!(sqlite_read("SELECT 1--note ;\n + 2", false).is_ok());
         assert!(sqlite_read("SELECT 1 # note", false).is_err());

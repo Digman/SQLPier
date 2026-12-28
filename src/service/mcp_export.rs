@@ -150,6 +150,7 @@ impl State {
         client: Uuid,
         p: &Profile,
         args: &Value,
+        sql: &ReadSql<'_>,
         params: &[Value],
     ) -> Result<Value, Problem> {
         let format = args["format"].as_str().unwrap_or("json");
@@ -164,7 +165,7 @@ impl State {
             return Ok(result);
         }
         let ticket = self.admit_mcp(client, p, "export_results")?;
-        let result = run_background(|| Ok(self.run_export(client, p, args, params, &ticket)))
+        let result = run_background(|| Ok(self.run_export(client, p, args, sql, params, &ticket)))
             .unwrap_or(Err(Problem::OperationUnknown));
         ticket
             .job
@@ -177,6 +178,7 @@ impl State {
         client: Uuid,
         p: &Profile,
         args: &Value,
+        sql: &ReadSql<'_>,
         params: &[Value],
         ticket: &mcp::Ticket,
     ) -> Result<Value, Problem> {
@@ -202,7 +204,6 @@ impl State {
             return Err(Problem::OperationFailed);
         }
 
-        let sql = args["sql"].as_str().unwrap();
         let read = self.read_mcp(ticket, p, sql, params);
         ticket.check_read()?;
         read.map_err(|e| mcp::read_problem(&e))?;

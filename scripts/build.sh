@@ -5,7 +5,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 app=${1-dist/SQLPier.app}
 mode=${2:-}
 if [[ $# -gt 2 || $app == -* || $app != *.app || ( $# -eq 2 && -z $mode ) ]]; then
-    printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local | --ui-tests]]' >&2
+    printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local | --ui-tests | --updates]]' >&2
     exit 2
 fi
 
@@ -41,8 +41,13 @@ PY
 }
 
 identity=-
+unset SQLPIER_UPDATES
 case "$mode" in
     '') ;;
+    --updates)
+        : "${SQLPIER_SPARKLE_PUBLIC_KEY:?Set the Sparkle public key for distribution builds}"
+        export SQLPIER_UPDATES=1
+        ;;
     --ui-tests) [[ $app =~ ^target/[A-Za-z0-9_-]+\.app$ ]] || {
         printf '%s\n' 'UI test bundles must use target/<name>.app --ui-tests' >&2
         exit 2
@@ -81,6 +86,8 @@ sdk=$(xcrun --sdk macosx --show-sdk-version)
 build=(swift build -c release)
 if [[ $mode == --ui-tests ]]; then
     build+=(-Xswiftc -DSQLPIER_UI_TESTS --scratch-path target/ui-build)
+elif [[ $mode == --updates ]]; then
+    build+=(--scratch-path target/update-build)
 fi
 "${build[@]}" -Xlinker -platform_version -Xlinker macos \
     -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk"
@@ -98,6 +105,12 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 # Swift's debug map contains absolute paths. Remove it before signing the bundle.
 xcrun strip -S -o "$app/Contents/MacOS/SQLPier" "$bin/SQLPier"
 cp "target/$host/release/sqlpier" "$app/Contents/Helpers/sqlpier"
+if [[ $mode == --updates ]]; then
+    mkdir "$app/Contents/Frameworks"
+    ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+    /usr/bin/codesign --verify --deep --strict "$app/Contents/Frameworks/Sparkle.framework"
+    otool -L "$app/Contents/MacOS/SQLPier" | grep -F '@rpath/Sparkle.framework/'
+fi
 python3 scripts/resources.py "$app" "${2:-}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/sqlpier-icons.XXXXXXXX")
 trap 'rm -f "$work"/AppIcon.iconset/icon_*.png; rmdir "$work/AppIcon.iconset" "$work"' EXIT

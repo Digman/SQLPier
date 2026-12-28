@@ -38,8 +38,8 @@ impl Reader<'_> {
 
     fn run(&mut self, p: &Profile, sql: &str) -> Result<Value, Problem> {
         self.check()?;
-        let ticket = dispatch::register(self.state, self.client, p, self.tool, sql)?;
-        let mut data = dispatch::execute(self.state, &ticket, p, sql, &[])?;
+        let (ticket, read) = dispatch::register(self.state, self.client, p, self.tool, sql)?;
+        let mut data = dispatch::execute(self.state, &ticket, p, &read, &[])?;
         self.first.get_or_insert(ticket);
         if data["truncated"] != false || !data["rows"].is_array() {
             return Err(Problem::TooLarge);

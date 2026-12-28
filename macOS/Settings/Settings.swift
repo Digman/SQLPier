@@ -311,9 +311,19 @@ final class Settings: NSWindowController, NSWindowDelegate {
       }
     }
   }
-  private func section(_ title: String, top: CGFloat) {
+  private func section(_ title: String, top: CGFloat, action: NSButton? = nil) {
+    let y = body.bounds.height - top - 20
+    var width = body.bounds.width
+    if let action {
+      action.bezelStyle = .inline
+      action.sizeToFit()
+      action.frame.origin = NSPoint(x: width - action.frame.width, y: y)
+      action.autoresizingMask = [.minXMargin, .minYMargin]
+      body.add(action)
+      width -= action.frame.width + SettingLayout.gap
+    }
     let caption = label(L(title), 13, .semibold)
-    caption.box(0, body.bounds.height - top - 20, body.bounds.width, 20)
+    caption.box(0, y, width, 20)
     caption.autoresizingMask = [.width, .minYMargin]
     body.add(caption)
   }
@@ -443,6 +453,16 @@ final class Settings: NSWindowController, NSWindowDelegate {
       footer.autoresizingMask = [.width, .minYMargin]
       body.add(footer)
       minimumHeight = body.bounds.height - footer.frame.minY + 6
+      #if SQLPIER_UPDATES
+        let updates = SoftwareUpdates.shared
+        let top = minimumHeight + 16
+        section("updates.title", top: top, action: updates.checkButton())
+        minimumHeight = group(top: top + 32) { panel in
+          panel.row("updates.automatic", toggle("updates.automatic", updates.automatic), width: 40)
+          panel.row("updates.beta", toggle("updates.beta", updates.includesBeta), width: 40)
+          panel.row("updates.lastCheck", updates.lastCheckLabel(), width: body.bounds.width - 163)
+        } + 6
+      #endif
     case 1:
       let layout = Preferences.editorLayout
       let end = group(top: 4) { card in
@@ -469,13 +489,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
           target: self, action: #selector(showQueryHistoryPreferences(_:)))
         card.row("history.preferences", history, width: 166, height: 36)
       }
-      section("settings.sample", top: end + 9)
       let reset = NSButton(title: L("editor.resetLayout"), target: self, action: #selector(resetEditorLayout))
-      reset.bezelStyle = .inline
-      reset.sizeToFit()
-      reset.frame.origin = NSPoint(x: body.bounds.width - reset.frame.width, y: body.bounds.height - end - 29)
-      reset.autoresizingMask = [.minXMargin, .minYMargin]
-      body.add(reset)
+      section("settings.sample", top: end + 9, action: reset)
       previewTop = end + 36
       minimumHeight = previewTop + 126
       let text = Editor()
@@ -641,6 +656,10 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
     let enabled = control.state == .on
     switch key {
+    #if SQLPIER_UPDATES
+      case "updates.automatic": SoftwareUpdates.shared.automatic = enabled
+      case "updates.beta": SoftwareUpdates.shared.includesBeta = enabled
+    #endif
     case "editor.wrap": Preferences.editorLayout.wraps = enabled
     case "showNumbers": Preferences.editorLayout.numbers = enabled
     case "editor.highlightLine": Preferences.editorLayout.highlightsLine = enabled
