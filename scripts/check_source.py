@@ -59,7 +59,7 @@ def check_docs(files):
 
 
 def check_files():
-    files = git_files("--cached", "--others")
+    files = git_files("--cached", "--others") - git_files("--deleted")
     if REQUIRED - files:
         raise ValueError("Missing source files: " + ", ".join(sorted(REQUIRED - files)))
     if git_files("--cached", "--ignored"):

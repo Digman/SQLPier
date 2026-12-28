@@ -174,7 +174,9 @@ final class TableCounter {
 
   private weak var workspace: Workspace?
   private var wanted: Request?
-  private var scheduled: Timer?
+  private var scheduled: (snapshot: UUID, timer: Timer)? {
+    willSet { scheduled?.timer.invalidate() }
+  }
   private var reader: CatalogReader?
   private weak var failedNode: Node?
   private var failure: String?
@@ -194,6 +196,16 @@ final class TableCounter {
     tab.localMeasurement = count.map { (node, ws.refreshID, tab.generation, $0) }
   }
   func counting(_ node: Node) -> Bool { wanted?.node === node && wanted?.exact == true }
+  func toolbarTitle(_ node: Node, loading: Bool) -> String {
+    switch measurement(node)?.count {
+    case .exact(let n), .estimate(let n): return n.formatted()
+    // A page with more rows gives a lower bound, not a total.
+    case .minimum, nil:
+      // Keep the loading title through the debounce, only on the page that requested it.
+      let pending = scheduled.map { $0.snapshot == workspace?.current?.tableSnapshot?.snapshotID } ?? false
+      return loading || pending || wanted?.node === node ? "…" : "—"
+    }
+  }
   func summary(_ node: Node, besideMatches: Bool = false) -> String {
     guard let count = measurement(node)?.count else {
       if counting(node) { return L("counts.busy") }
@@ -202,9 +214,11 @@ final class TableCounter {
     return besideMatches ? L("tableFilter.whole", ["n": count.compact]) : count.title
   }
   func tooltip(_ node: Node) -> String {
-    if counting(node) { return L("counts.cancel") }
-    if failedNode === node { return failure ?? L("counts.retry") }
-    return [measurement(node)?.detail, L("counts.help")].compactMap { $0 }.joined(separator: "\n")
+    let hint: String
+    if counting(node) { hint = L("counts.cancel") }
+    else if failedNode === node { hint = failure ?? L("counts.retry") }
+    else { hint = L("counts.help") }
+    return [measurement(node)?.detail, hint].compactMap { $0 }.joined(separator: "\n")
   }
 
   func label(_ node: Node, in cell: SchemaCell) {
@@ -235,7 +249,7 @@ final class TableCounter {
   }
 
   func resetPage(_ node: Node) {
-    scheduled?.invalidate()
+    scheduled = nil
     if wanted?.node === node { cancel() }
     if failedNode === node {
       failedNode = nil
@@ -246,7 +260,7 @@ final class TableCounter {
   }
 
   func observe(_ page: TablePreview) {
-    scheduled?.invalidate()
+    scheduled = nil
     cancelIfStale()
     guard page.request.filter.isEmpty, let ws = workspace, let node = ws.browserNode,
       let shape = ws.browserShape,
@@ -267,7 +281,7 @@ final class TableCounter {
         set(nil, on: node)
       }
     }
-    refresh(node)
+    defer { refresh(node) }
     let mode = Preferences.countMode
     guard page.request.offset == 0, page.more, ws.current?.isolatesCount == false,
       ws.loadMode == "Auto", wanted == nil,
@@ -276,14 +290,19 @@ final class TableCounter {
     let snapshot = page.snapshotID
     let generation = ws.refreshID
     let revision = page.request.revision
-    scheduled = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self, weak ws, weak node] _ in
-      guard let self, let ws, let node, ws.browserNode === node, self.wanted == nil,
+    let timer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self, weak ws, weak node] _ in
+      guard let self else { return }
+      self.scheduled = nil
+      guard let ws, let node, ws.browserNode === node, self.wanted == nil else { return }
+      defer { if self.wanted == nil { self.refresh(node) } }
+      guard
         ws.refreshID == generation, ws.profile.num("revision") == revision,
         ws.current?.tableSnapshot?.snapshotID == snapshot, ws.current?.previewLoading == false,
         mode.automaticRead(for: shape, current: node.measurement?.count) == read
       else { return }
       self.start(exact: read == .exact, browser: true, automatic: mode)
     }
+    scheduled = (snapshot, timer)
   }
 
   func exact(browser: Bool = false) { start(exact: true, browser: browser) }
@@ -294,11 +313,13 @@ final class TableCounter {
   }
 
   func cancel() {
-    scheduled?.invalidate()
+    let pending = scheduled != nil
+    scheduled = nil
     let old = wanted
     wanted = nil
     reader?.cancel()
     if let old { refresh(old.node) }
+    else if pending { workspace?.current?.tableBar.updateCount() }
   }
 
   private func start(exact: Bool, browser: Bool, automatic: TableCountMode? = nil) {
@@ -307,7 +328,7 @@ final class TableCounter {
     else {
       return
     }
-    scheduled?.invalidate()
+    scheduled = nil
     if wanted?.node === request.node && wanted?.exact == exact { return }
     let old = wanted?.node
     let error = failedNode

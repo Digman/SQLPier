@@ -1,6 +1,5 @@
 """Exercise stdio upgrades and disconnects with disposable service homes only."""
 
-import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
@@ -12,8 +11,8 @@ import subprocess
 import tempfile
 import uuid
 
-from integration import BIN, ENV, frame, rejected, rpc
-from mcp_tools import stdio, target
+from integration import BIN, ENV, frame, rpc
+from mcp_tools import stdio
 from transport import stop_fixture
 
 SERVICE = "io.github.digman.sqlpier/service"
@@ -23,7 +22,7 @@ INIT = frame("initialize", protocolVersion=VERSION, capabilities={}, clientInfo=
 READY = dict(jsonrpc="2.0", method="notifications/initialized")
 TOOLS = frame("tools/list")
 LIST = frame("tools/call", name="list_connections", arguments={})
-WRITE = frame("tools/call", name="write_row", arguments={"connection": "demo"})
+WRITE = frame("tools/call", name="execute_sql", arguments={"connection": "demo"})
 
 
 def retired_command(home):
@@ -100,7 +99,7 @@ def check_restarts(home):
             assert init["_meta"][HELPER] == info["mcpHelper"]
             assert info["mcp"]["toolCount"] == len(listing["tools"])
             assert init["serverInfo"]["version"] == info["version"]
-            assert "write_row" in init["instructions"] and "write_row" in contracts(listing)
+            assert "execute_sql" in init["instructions"] and "execute_sql" in contracts(listing)
             assert first(dict(WRITE, id=None))["error"]["code"] == -32600
             assert first(LIST)["result"]["structuredContent"]["connections"] == []
             rpc("permission", id="demo", enabled=True)
@@ -121,33 +120,24 @@ def check_restarts(home):
             assert call(first, "get_query", task=job)["code"] == "unknown_task"
             assert call(second, "run_query", sql="SELECT 3")["rows"] == [["3"]]
             assert call(first, "get_query_history")["queries"] == []
-            # Simulate an old helper and incompatible envelopes on the real socket.
-            assert rpc("mcp", request=LIST)["result"]["structuredContent"]["connections"]
+            # Only the current envelope and a real bridge ID may call the service.
             owner = uuid.uuid4().hex
-            legacy = rpc("mcp", request=INIT, bridge=owner)["result"]
-            read = rpc("mcp", request=TOOLS, bridge=owner)["result"]
-            assert "read-only" in legacy["instructions"] and "write_row" not in legacy["instructions"]
-            assert "write_row" not in contracts(read)
-            assert legacy["_meta"][SERVICE] == read["_meta"][SERVICE]
-            assert len(read["tools"]) == legacy["_meta"][SERVICE]["toolCount"] == len(listing["tools"]) - 4
-            extras = {"process_list", "kill_query", "export_results"}
-            row_only = rpc("mcp", request=TOOLS, bridge=owner, bridgeProtocol=1)["result"]
-            assert set(contracts(row_only)) == set(contracts(listing)) - extras
-            for name in extras:
-                req = frame("tools/call", name=name, arguments={"connection":"demo"})
-                for fields in ({}, {"bridgeProtocol":1}):
-                    assert rpc("mcp", request=req, bridge=owner, **fields)["error"]["data"]["code"] == "bridge_incompatible"
-            assert legacy["_meta"][SERVICE]["toolset"] != info["mcp"]["toolset"]
-            for fields in [dict(bridge=owner), dict(bridgeProtocol=1), dict(bridge="bad", bridgeProtocol=1)]:
+            for fields in [dict(bridge=owner), dict(bridgeProtocol=2), dict(bridge="bad", bridgeProtocol=2),
+                           dict(bridge=owner, bridgeProtocol=1, operationOutcomes=True)]:
                 reply = rpc("mcp", request=WRITE, **fields)
                 assert reply["error"]["data"]["code"] == "bridge_incompatible"
+            legacy = dict(bridge=owner, bridgeProtocol=1, operationOutcomes=True)
+            reply = rpc("mcp", checkedRequest=dict(WRITE, id="legacy"), **legacy)
+            assert reply["id"] == "legacy" and reply["error"]["data"]["code"] == "bridge_incompatible"
+            assert rpc("mcp", checkedRequest=READY, **legacy) is None
+            assert first(frame("tools/call", name="write_row", arguments={}))["error"]["code"] == -32602
             for fields, code in [({"bridgeProtocol": 99}, "bridge_incompatible"),
                                  ({"negotiatedProtocol": "retired"}, "reinitialize"),
                                  ({"toolset": "old"}, "tools_changed")]:
                 stale = dict(WRITE, params=dict(WRITE["params"], _meta=info["mcp"]))
-                reply = rpc("mcp", bridge=owner, checkedRequest=stale, **{"bridgeProtocol": 1, **fields})
+                reply = rpc("mcp", bridge=owner, request=stale, **{"bridgeProtocol": 2, **fields})
                 assert reply["error"]["data"]["code"] == code and reply["id"] == stale["id"]
-                assert rpc("mcp", checkedRequest=READY, **{"bridgeProtocol": 1, **fields}) is None
+                assert rpc("mcp", bridge=owner, request=READY, **{"bridgeProtocol": 2, **fields}) is None
     print("Stdio ownership, cancellation, revocation, regrant, compatible restart and stale contracts OK")
 
 
@@ -161,22 +151,25 @@ def fixture(home, send):
         listener.listen(2)
         listener.settimeout(5)
 
-        def exchange(message, result, *, checked=False):
+        def exchange(message, result=None, *, reply=None):
             future = pool.submit(send, message)
             with listener.accept()[0] as conn:
                 conn.settimeout(5)
                 with conn.makefile("rb") as stream:
                     packet = json.loads(stream.readline())
                 assert packet["op"] == "mcp" and packet["bridge"]
-                assert packet["checkedRequest" if checked else "request"] == message
-                if checked:
-                    assert "request" not in packet
+                assert packet["bridgeProtocol"] == 2
+                if message["method"] == "initialize":
+                    assert packet["request"] == message
+                else:
+                    assert "request" not in packet and packet["checkedRequest"] == message
                 if result is not None:
-                    data = dict(id=message["id"], jsonrpc="2.0", result=result)
-                    conn.sendall((json.dumps(dict(ok=True, data=data)) + "\n").encode())
-            reply = future.result(timeout=6)
+                    reply = dict(id=message["id"], jsonrpc="2.0", result=result)
+                if reply is not None:
+                    conn.sendall((json.dumps(dict(ok=True, data=reply)) + "\n").encode())
+            response = future.result(timeout=6)
             assert not select([listener], [], [], 0)[0], "Unexpected extra request or replay"
-            return reply
+            return response
 
         try:
             yield exchange
@@ -191,27 +184,32 @@ def check_contract_changes(home):
         changed = previous["tools"]
         changed[0]["inputSchema"]["properties"]["retired"] = {"type": "string"}
     with stdio() as client:
-        # The same release can contain another tool contract. Also exercise
-        # a legacy server with no compatibility metadata.
         base = dict(protocolVersion=VERSION, serverInfo=dict(name="sqlpier", version=version), capabilities={})
         with fixture(home, client) as exchange:
-            result = exchange(INIT, base)["result"]
-            assert SERVICE not in result["_meta"] and HELPER in result["_meta"]
-            exchange(TOOLS, {"tools": changed})
+            assert exchange(INIT, base)["error"]["data"]["code"] == "bridge_incompatible"
+            missing = dict(base, _meta={SERVICE: {"bridgeProtocol": 2}})
+            assert exchange(INIT, missing)["error"]["data"]["code"] == "bridge_incompatible"
+            stale = {SERVICE: dict(info["mcp"], toolset="old")}
+            exchange(INIT, dict(base, _meta=stale))
+            exchange(TOOLS, {"tools": changed, "_meta": stale})
         with service(home):
             assert client(WRITE)["error"]["data"]["code"] == "tools_changed"
             assert client(TOOLS)["result"]["_meta"][SERVICE] == info["mcp"]
             assert "connections" in client(LIST)["result"]["structuredContent"]
         with fixture(home, client) as exchange:
             # Lose the reply after receipt. The helper must not repeat the write.
-            failed = exchange(WRITE, None, checked=True)["result"]
-            assert failed["isError"] and failed["structuredContent"]["code"] == "write_outcome_unknown"
-            assert "Do not retry" in failed["structuredContent"]["hint"]
+            legacy = dict(jsonrpc="2.0", id=None, error={"code": -32600, "message": "Invalid request"})
+            assert exchange(WRITE, reply=legacy)["error"]["data"]["code"] == "bridge_incompatible"
+            for response in [None, dict(jsonrpc="2.0", id="wrong", result={}),
+                             dict(jsonrpc="2.0", id=WRITE["id"])]:
+                failed = exchange(WRITE, reply=response)["result"]
+                assert failed["isError"] and failed["structuredContent"]["code"] == "write_outcome_unknown"
+                assert "Do not retry" in failed["structuredContent"]["hint"]
             for name in ["export_results", "kill_query"]:
                 preview = frame("tools/call", name=name, arguments={"connection":"demo"})
-                assert exchange(preview, None, checked=True)["error"]["data"]["code"] == "service_unavailable"
+                assert exchange(preview, None)["error"]["data"]["code"] == "service_unavailable"
                 packet = frame("tools/call", name=name, arguments={"connection":"demo", "confirmation":str(uuid.uuid4())})
-                failed = exchange(packet, None, checked=True)["result"]
+                failed = exchange(packet, None)["result"]
                 assert failed["isError"] and failed["structuredContent"]["code"] == "operation_outcome_unknown"
             exchange(INIT, dict(base, _meta={SERVICE: dict(info["mcp"], protocolVersions=["retired"])},
                                 protocolVersion="retired"))
@@ -222,78 +220,25 @@ def check_contract_changes(home):
     print("Same release with changed tools, explicit refresh, reconnect, one socket exchange and lost write reply OK")
 
 
-def check_scoped_binary(home, previous):
-    """An earlier bridge can refresh its tools. Its service cannot grant connection writes."""
-    with stdio(previous) as old, stdio() as new:
-        with service(home, previous) as old_info:
-            assert old_info["scopedPermissions"] and not old_info.get("connectionWritePermissions")
-            saved = rpc("save_locked", profile=dict(name="Locked", host="test.invalid", user="test"))
-            pid = saved["id"]
-            rejected("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(pid)])
-            rpc("permissionsScoped", scope="read", confirmWrite=True, targets=[target(pid, write=["warehouse"])])
-            for client in (old, new):
-                handshake(client)
-        with service(home) as info:
-            assert info["connectionWritePermissions"]
-            assert target(pid)["expectedWriteDatabases"] == ["warehouse"]
-            for client in (old, new):
-                assert client(LIST)["error"]["data"]["code"] == "tools_changed"
-                client(TOOLS)
-                assert client(LIST)["result"]["structuredContent"]["connections"][0]["writeDatabases"] == ["warehouse"]
-            rpc("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(pid)])
-            unsupported = subprocess.run([previous, "desktop-rpc"], env=ENV, input=b'{"op":"list"}',
-                                         capture_output=True, timeout=4, check=True)
-            reply = json.loads(unsupported.stdout)
-            assert not reply["ok"] and "Update SQLPier" in reply["error"] and "撤销" in reply["error"]
-            for client in (old, new):
-                row = client(LIST)["result"]["structuredContent"]["connections"][0]
-                assert row["writeAllDatabases"] and not row["readOnly"] and "writeDatabases" not in row
-        with service(home, previous):
-            assert target(pid)["expectedScope"] == "read" and not target(pid)["expectedWriteDatabases"]
-            for client in (old, new):
-                assert client(LIST)["error"]["data"]["code"] == "tools_changed"
-                client(TOOLS)
-                row = client(LIST)["result"]["structuredContent"]["connections"][0]
-                assert row["readOnly"] and "writeAllDatabases" not in row and "writeDatabases" not in row
-    print("Named grants preserved on upgrade, connection writes downgraded to reads, both bridges refreshed OK")
-
-
-def check_previous_binary(home, previous):
-    with stdio(previous) as old, stdio() as new:
-        with service(home, previous):
-            old_init, old_list = handshake(old)
-            assert "_meta" not in old_init
-            init, _ = handshake(new)
-            assert HELPER in init["_meta"] and SERVICE not in init["_meta"]
-            assert "connections" in new(LIST)["result"]["structuredContent"]
-        with service(home) as info:
-            init, read = handshake(old)
-            assert SERVICE in init["_meta"] and HELPER not in init["_meta"]
-            assert len(read["tools"]) == init["_meta"][SERVICE]["toolCount"]
-            assert read["_meta"][SERVICE] == init["_meta"][SERVICE]
-            assert "write_row" not in contracts(read)
-            assert old(WRITE)["error"]["data"]["code"] == "bridge_incompatible"
-            assert "connections" in old(LIST)["result"]["structuredContent"]
-            updated = new(LIST)
-            current = new(TOOLS)["result"]
-            if contracts(old_list) != contracts(current):
-                assert updated["error"]["data"]["code"] == "tools_changed"
-            else:
-                assert "result" in updated
-            assert current["_meta"][SERVICE] == info["mcp"]
-            assert "result" in new(LIST)
-        with service(home, previous):
-            assert new(WRITE)["error"]["data"]["code"] == "bridge_incompatible"
-            handshake(new)
-            assert "result" in new(LIST)
-    print("Legacy and current binaries in both directions, including downgrade before dispatch OK")
+def check_old_grants(home):
+    with service(home):
+        for name in ["all", "named"]:
+            p = rpc("save_locked", profile=dict(name=name, host="test.invalid", user="fixture"))
+            rpc("permission", id=p["id"], enabled=True)
+    snapshot = home / "connection-state.json"
+    stored = json.loads(snapshot.read_text())
+    stored["items"][1]["mcpWriteAll"] = True
+    stored["items"][2]["mcpWriteDatabases"] = ["fixture"]
+    snapshot.write_text(json.dumps(stored))
+    with service(home), stdio() as client:
+        handshake(client)
+        rows = client(LIST)["result"]["structuredContent"]["connections"]
+        assert len(rows) == 2 and all(r["scope"] == "read" and r["readOnly"] for r in rows)
+        assert all(p["mcpScope"] == "read" for p in rpc("list")[1:])
+    print("旧全库和指定库写入授权仅保留读取能力，未自动扩权")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--legacy", type=Path, help="Optional trusted, pre-diagnostics SQLPier helper")
-    parser.add_argument("--scoped-only", type=Path, help="Optional trusted helper supporting only named write grants")
-    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="pier-compat-") as root:
         ENV.clear()
         ENV.update(HOME=root, SQLPIER_HOME=root, TMPDIR=root, PATH="/usr/bin:/bin", LANG="en_US.UTF-8")
@@ -301,11 +246,6 @@ if __name__ == "__main__":
         retired_command(home)
         check_restarts(home)
         check_contract_changes(home)
-    if args.legacy:
-        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="pier-previous-") as root:
-            ENV.update(HOME=root, SQLPIER_HOME=root, TMPDIR=root)
-            check_previous_binary(Path(root), str(args.legacy.resolve(strict=True)))
-    if args.scoped_only:
-        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="pier-grant-") as root:
-            ENV.update(HOME=root, SQLPIER_HOME=root, TMPDIR=root)
-            check_scoped_binary(Path(root), str(args.scoped_only.resolve(strict=True)))
+    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="pier-grants-") as root:
+        ENV.update(HOME=root, SQLPIER_HOME=root, TMPDIR=root)
+        check_old_grants(Path(root))

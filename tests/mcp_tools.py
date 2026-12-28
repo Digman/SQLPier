@@ -97,95 +97,45 @@ def check_pages(call, pid, db, other):
     call("run_query", connection=pid, sql="SELECT 1 /*" + "x"*(1<<20) + "*/", error="invalid_arguments")
 
 
-def target(pid, *, via=rpc, write=None):
-    p = next(p for p in via("list", connectionWritePermissions=True) if p["id"] == pid)
+def target(pid, *, via=rpc):
+    p = next(p for p in via("list") if p["id"] == pid)
     return dict(id=pid, revision=p["revision"], viewRevision=p["viewRevision"],
-                accessRevision=p["accessRevision"], expectedMCP=p["mcp"], expectedScope=p["mcpScope"],
-                expectedWriteDatabases=p["mcpWriteDatabases"], writeDatabases=write or [])
-
-
-def check_batch_writes(first, second):
-    # The desktop sends different database lists in one request. The second
-    # connection is locked, so this test never opens it or contacts its host.
-    a = target(first, write=["main"])
-    b = target(second, write=["reporting", "archive"])
-    assert not a["expectedWriteDatabases"] and not b["expectedWriteDatabases"]
-
-    def save(*entries, expand=False):
-        args = {"confirmWrite": True} if expand else {}
-        return rpc("permissionsScoped", scope="read", targets=list(entries), **args)
-
-    rejected("permissionsScoped", scope="read", targets=[a, b])
-    rejected("permissionsScoped", scope="read", confirmWrite=True,
-             targets=[a, dict(b, accessRevision=b["accessRevision"]+1)])
-    assert target(first, write=["main"]) == a and target(second, write=b["writeDatabases"]) == b
-    receipt = save(a, b, expand=True)
-    assert [(row["id"], row["mcpWriteDatabases"]) for row in receipt] == [
-        (first, ["main"]), (second, ["reporting", "archive"])]
-    reduced = target(first)
-    expanded = target(second, write=["archive", "orders"])
-    assert reduced["expectedWriteDatabases"] == ["main"]
-    assert expanded["expectedWriteDatabases"] == ["reporting", "archive"]
-    rejected("permissionsScoped", scope="read", targets=[reduced, expanded])
-    assert target(first) == reduced
-    save(reduced, expanded, expand=True)
-    assert not target(first)["expectedWriteDatabases"]
-    assert target(second)["expectedWriteDatabases"] == ["archive", "orders"]
-    rejected("permissionsScoped", scope="read", confirmWrite=True, targets=[a, b])
-    save(target(second))
-    assert not target(second)["expectedWriteDatabases"]
-    print("MCP batch writes: distinct targets, stale batch rejected, mixed changes and removal OK")
+                accessRevision=p["accessRevision"], expectedScope=p["mcpScope"])
 
 
 def change(pid, scope):
     old = target(pid)
-    result = rpc("permissionsScoped", scope=scope, targets=[old])
-    assert result == [dict(id=pid, mcp=scope!="off", mcpScope=scope, mcpWriteDatabases=[],
-                           accessRevision=old["accessRevision"]+1)]
+    confirm = {"confirmWrite": True} if scope == "write" else {}
+    result = rpc("permissions", scope=scope, targets=[old], **confirm)
+    assert result == [dict(id=pid, mcp=scope!="off", mcpScope=scope, accessRevision=old["accessRevision"]+1)]
     assert target(pid)["expectedScope"] == scope
-    rejected("permissionsScoped", scope="read", targets=[old])
+    rejected("permissions", scope="read", targets=[old])
 
 
 def check_connection_writes(call, other, pid, remote, home):
-    assert rpc("status")["connectionWritePermissions"] is True
+    assert rpc("status")["sqlPermissions"] is True
     a, b = target(pid), target(remote)
-    rejected("permissionsScoped", scope="writeAll", targets=[a, b])
-    for invalid in [target("demo"), dict(b, writeDatabases=["orders"]),
-                    dict(b, expectedScope="writeAll"), dict(b, accessRevision=b["accessRevision"]+1)]:
-        rejected("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[a, invalid])
+    rejected("permissions", scope="write", targets=[a,b])
+    for invalid in [target("demo"), dict(b, writeDatabases=["orders"]), dict(b, expectedScope="write"),
+                    dict(b, accessRevision=b["accessRevision"] + 1)]:
+        rejected("permissions", scope="write", confirmWrite=True, targets=[a, invalid])
         assert target(pid) == a and target(remote) == b
-    receipt = rpc("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[a, b])
-    assert [(p["mcpScope"], p["mcpWriteDatabases"]) for p in receipt] == [("writeAll", [])] * 2
-    rejected("list")
-    rejected("list", connectionWritePermissions=1)
-    profiles = json.loads(subprocess.check_output([BIN, "list"], env=ENV))
-    assert [p["mcpScope"] for p in profiles if p["id"] in (pid, remote)] == ["writeAll", "writeAll"]
-    assert "mcpWriteAll" not in (home / "connections.json").read_text()
-    assert target(pid)["expectedScope"] == target(remote)["expectedScope"] == "writeAll"
-    rejected("permissionsScoped", scope="read", targets=[dict(target(pid), expectedScope="read")])
+    receipt = rpc("permissions", scope="write", confirmWrite=True, targets=[a,b])
+    assert [p["mcpScope"] for p in receipt] == ["write", "write"]
+    public = (home / "connections.json").read_text()
+    assert "mcpScope" not in public and "mcpSqlWrite" not in public
+    assert all("mcpSqlWrite" not in p for p in rpc("list"))
+    assert target(pid)["expectedScope"] == target(remote)["expectedScope"] == "write"
     rejected("permission", id=pid, enabled=True, accessRevision=target(pid)["accessRevision"])
     for row in call("list_connections", via=other)["connections"]:
-        if row["id"] in (pid, remote):
-            assert row["scope"] == "read" and not row["readOnly"]
-            assert row["writeAllDatabases"] and "writeDatabases" not in row
-    assert call("run_query", connection=pid, sql="SELECT 1")["rows"] == [["1"]]
-    legacy = rpc("mcp", bridge="12208dd1-31f0-4159-8943-8384140460ab",
-                 request=frame("tools/call", name="list_connections", arguments={"keyword": "Analytics"}))
-    old = legacy["result"]["structuredContent"]["connections"][0]
-    assert old["readOnly"] and "writeAllDatabases" not in old and "writeDatabases" not in old
-    key = dict(a="test", b=17)
-    row = dict(connection=pid, table="parents", operation="insert", values=key)
-    call("write_row", **row, database="attached", error="write_denied")
-    assert call("write_row", **row, database="main")["committed"]
-    assert call("write_row", via=other, connection=pid, table="parents", database="main",
-                operation="delete", primaryKey=key)["affectedRows"] == 1
-    restricted = target(remote, write=["reporting"])
-    rpc("permissionsScoped", scope="read", targets=[target(pid), restricted])
-    assert target(remote)["expectedWriteDatabases"] == ["reporting"]
-    change(remote, "read")
-    assert all(p["mcpScope"] != "writeAll" for p in rpc("list"))
-    call("write_row", **row, database="main", error="write_denied")
-    print("MCP connection writes: explicit confirmation, atomic batch, old bridge, cross-client use and downgrade OK")
+        assert row["scope"] == "write" and not row["readOnly"]
+        assert "writeAllDatabases" not in row and "writeDatabases" not in row
+    sql = "INSERT INTO parents (a,b) VALUES (?,?)"
+    assert call("execute_sql", connection=pid, sql=sql, params=["test",17])["affectedRows"] == 1
+    assert call("execute_sql", via=other, connection=pid, sql="DELETE FROM parents WHERE a='test'")["affectedRows"] == 1
+    rpc("permissions", scope="read", targets=[target(pid), target(remote)])
+    call("execute_sql", connection=pid, sql=sql, params=["test",17], error="write_denied")
+    print("SQL 写入授权：整批核对、跨客户端共享、降级和撤权通过")
 
 
 def check_access(call, pid, token, home):
@@ -217,75 +167,87 @@ def check_access(call, pid, token, home):
     call("get_query", connection=pid, task=token, error="unknown_task")
 
 
-def check_write(call, pid, home, db):
-    def write(operation, table="parents", database="main", **args):
-        return call("write_row", connection=pid, database=database, table=table, operation=operation, **args)
+def check_write(call, pid, db, other):
+    def execute(sql, **args):
+        return call("execute_sql", connection=pid, sql=sql, **args)
 
-    key = dict(a="x", b=1)
-    write("insert", values=key, error="write_denied")
-    grant = target(pid, write=["main"])
-    rejected("permissionsScoped", scope="read", targets=[grant])
-    rejected("permissionsScoped", scope="sample", confirmWrite=True, targets=[grant])
-    for wrong in [["other"], ["main","main"], [""]]:
-        rejected("permissionsScoped", scope="read", confirmWrite=True, targets=[target(pid, write=wrong)])
-    rejected("permissionsScoped", scope="read", confirmWrite=True,
-             targets=[grant, target("demo", write=["main"])])
-    assert not target(pid)["expectedWriteDatabases"]
-    receipt = rpc("permissionsScoped", scope="read", confirmWrite=True, targets=[grant])
-    assert receipt[0]["mcpWriteDatabases"] == ["main"] == target(pid)["expectedWriteDatabases"]
-    assert "mcpWriteDatabases" not in (home / "connections.json").read_text()
-    info = call("list_connections", keyword="Analytics")["connections"][0]
-    assert not info["readOnly"] and info["writeDatabases"] == ["main"]
-    # A pre-diagnostics bridge cannot preserve lost write acknowledgements.
-    # Even a live grant must remain read-only on that transport.
-    legacy = "ad0d7d13-56c5-4cc5-9001-822ae5d0b04a"
-    request = frame("tools/call", name="list_connections", arguments={"keyword": "Analytics"})
-    old = rpc("mcp", bridge=legacy, request=request)["result"]["structuredContent"]["connections"][0]
-    assert old["readOnly"] and "writeDatabases" not in old
-    request = frame("tools/call", name="write_row", arguments=dict(
-        connection=pid, database="main", operation="insert", table="parents", values=key))
-    request["bridgeProtocol"] = 1
-    assert rpc("mcp", bridge=legacy, request=request)["error"]["data"]["code"] == "bridge_incompatible"
-    write("insert", database="other", values=key, error="write_denied")
-    write("insert", table="view_things", values=dict(id=10), error="write_target_unavailable")
-    write("insert", values=key, primaryKey=key, error="invalid_arguments")
-    write("insert", values={"id":{}}, error="invalid_arguments")
-    for number in [2**53, -(2**53), 2**80, 123456789.0123456]:
-        write("delete", primaryKey=dict(a="x", b=number), error="invalid_arguments")
-        write("insert", values=dict(a="x", b=number), error="invalid_arguments")
-    large = dict(a=str(2**80), b=1)
-    assert write("insert", values=large)["affectedRows"] == 1
-    assert write("delete", primaryKey=large)["affectedRows"] == 1
-    write("update", values={"a":"y"}, error="invalid_arguments")
-    write("delete", primaryKey={"a":None}, error="invalid_arguments")
-    write("delete", primaryKey={}, error="invalid_arguments")
-    write("delete", table="plain", primaryKey=dict(id=1), error="primary_key_required")
-    call("run_query", connection=pid, sql="DELETE FROM parents", error="read_rejected")
-    assert write("insert", values=key) == dict(committed=True, affectedRows=1)
-    write("insert", values=key, error="write_failed")
-    write("delete", primaryKey={"a":"x"}, error="primary_key_required")
-    write("update", values={"a":"y"}, primaryKey=dict(**key, extra=0), error="primary_key_required")
-    write("update", values={"a` = 'bad' WHERE 1; --":"bad"}, primaryKey=key, error="write_failed")
-    payload = "do_not_log'; DROP TABLE parents; --"
-    assert write("update", values={"a":payload}, primaryKey=key)["affectedRows"] == 1
-    with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("SELECT a,b FROM parents").fetchall() == [(payload,1)]
-    assert write("delete", primaryKey=dict(a=payload,b=1))["affectedRows"] == 1
-    assert call("run_query", connection=pid, sql="SELECT * FROM parents")["rows"] == []
-    assert "do_not_log" not in str(rpc("activity")) and "do_not_log" not in str(rpc("audit"))
-    p = rpc("list")[1]
-    p["name"] = "copy"
-    copy = rpc("save", profile=p)
-    assert not copy["mcp"] and not copy["mcpWriteDatabases"]
-    assert not target(copy["id"])["expectedWriteDatabases"] and not target(copy["id"])["expectedMCP"]
-    readonly = rpc("save", profile=dict(sqlite=str(db), name="Readonly", readonly=True))
-    rejected("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(readonly["id"])])
-    rejected("permissionsScoped",scope="read",confirmWrite=True,targets=[target(readonly["id"],write=["main"])])
-    rpc("presentation", id=pid, revision=0, viewRevision=0, name="Analytics", mode="Auto", environment="Production")
-    assert target(pid)["expectedWriteDatabases"] == ["main"]
+    def rows():
+        with closing(sqlite3.connect(db)) as conn:
+            return conn.execute("SELECT n, label FROM batch ORDER BY n").fetchall()
+
+    create = "CREATE TABLE batch(n INTEGER UNIQUE, label TEXT)"
+    execute(create, error="write_denied")
+    change(pid, "write")
+    execute(create, database="other", error="database_unavailable")
+    for bad in ("SELECT 1", "BEGIN", "PRAGMA foreign_keys=OFF", "ATTACH 'x' AS db", "VACUUM INTO 'x'",
+                "DELETE FROM batch; DROP TABLE batch", "CREATE TRIGGER t AFTER DELETE ON batch BEGIN SELECT 1; END",
+                "UPDATE batch SET n=0 RETURNING *", "GRANT ALL ON *.* TO test", "KILL QUERY 42"):
+        execute(bad, error="write_rejected")
+    for params in ([[1]], [2**53], [None]*32767):
+        execute(create, params=params, error="invalid_arguments")
+    assert execute(create) == dict(preview=False, database="main", affectedRows=0, warnings=0)
+    for schema in ("temp", "`temp`", '"TeMp"', "[temp]"):
+        execute(f"CREATE TABLE {schema}.copy AS SELECT * FROM main.batch", error="write_rejected")
+    execute("CREATE INDEX batch_label ON batch(label)")
+    execute("ALTER TABLE batch ADD COLUMN note TEXT")
+    execute("ALTER TABLE batch RENAME COLUMN note TO memo")
+    execute("ALTER TABLE batch RENAME COLUMN memo TO note")
+    values = [v for n in range(1000) for v in (n,"pending")]
+    bulk = "INSERT INTO batch(n,label) VALUES " + ",".join(["(?,?)"]*1000)
+    assert execute(bulk, params=values)["affectedRows"] == 1000
+    assert execute("UPDATE batch SET label=? WHERE n<?",params=["done",500])["affectedRows"] == 500
+    assert rows() == [(n, "done" if n < 500 else "pending") for n in range(1000)]
+    assert execute("DELETE FROM batch WHERE n>=0")["affectedRows"] == 1000
+    payload = "do_not_log'; DROP TABLE batch; --"
+    insert = "INSERT INTO batch(n,label) VALUES (?,?),(?,?),(?,?)"
+    execute(insert, params=[0], error="invalid_arguments")
+    assert execute(insert, params=[1,payload,2,"ok",3,None])["affectedRows"] == 3
+    assert rows() == [(1,payload),(2,"ok"),(3,None)]
+    execute("INSERT INTO batch(n) VALUES (4),(1)", error="write_failed")
+    assert len(rows()) == 3
+    assert execute("UPDATE batch SET label=upper(?) WHERE n IN (?,?)", params=["group",1,2])["affectedRows"] == 2
+    assert execute("INSERT INTO batch(n,label) SELECT n+10,label FROM batch")["affectedRows"] == 3
+    assert execute("DELETE FROM batch WHERE n>10")["affectedRows"] == 3
+    assert execute("INSERT INTO batch(n,label) VALUES(3,'up') ON CONFLICT(n) DO UPDATE SET label='new'")["affectedRows"] == 1
+    assert execute("REPLACE INTO batch(n,label) VALUES (1,'one')")["affectedRows"] == 1
+    assert execute("WITH ids AS (SELECT 2) UPDATE batch SET label='two' WHERE n IN (SELECT * FROM ids)")["affectedRows"] == 1
+    assert rows() == [(1,"one"),(2,"two"),(3,"new")]
+    for tool in ("run_query", "start_query"):
+        call(tool, connection=pid, sql="DELETE FROM batch", error="read_rejected")
+    sql = "UPDATE batch SET label=? /* WHERE */"
+    plan = execute(sql, params=[payload])
+    assert plan["preview"] and plan["expiresIn"] == 60 and len(rows()) == 3
+    assert rpc("audit")[0]["action"] == "preview_execute_sql"
+    token = plan["confirmation"]
+    execute(sql, params=[payload], confirmation=token, via=other, error="confirmation_invalid")
+    execute(sql, params=["different"], confirmation=token, error="confirmation_invalid")
+    execute(sql, params=[payload], confirmation=token, error="confirmation_invalid")
+    assert rows()[0] == (1,"one")
+    token = execute(sql, params=[payload])["confirmation"]
+    assert execute(sql, params=[payload], confirmation=token)["affectedRows"] == 3
+    execute(sql, params=[payload], confirmation=token, error="confirmation_invalid")
+    assert all(v == payload for _,v in rows())
+    for ddl in ("DROP INDEX batch_label", "ALTER TABLE batch DROP COLUMN note"):
+        plan = execute(ddl)
+        assert plan["preview"] and not execute(ddl, confirmation=plan["confirmation"])["preview"]
+    token = execute("DELETE FROM batch")["confirmation"]
     change(pid, "read")
-    write("insert", values=key, error="write_denied")
-    print("MCP exact grants, composite keys, parameter binding, read-only queries and revocation OK")
+    change(pid, "write")
+    execute("DELETE FROM batch", confirmation=token, error="confirmation_invalid")
+    assert len(rows()) == 3
+    plan = execute("DROP TABLE batch")
+    assert plan["preview"] and len(rows()) == 3
+    assert not execute("DROP TABLE batch", confirmation=plan["confirmation"])["preview"]
+    assert "do_not_log" not in str(rpc("activity")) and "do_not_log" not in str(rpc("audit"))
+    copy = rpc("save", profile={**rpc("list")[1], "name":"copy"})
+    assert copy["mcpScope"] == "off" and not copy["mcp"]
+    readonly = rpc("save", profile=dict(sqlite=str(db), name="Readonly", readonly=True))
+    rejected("permissions", scope="write", confirmWrite=True, targets=[target(readonly["id"])])
+    rpc("presentation", id=pid, revision=0, viewRevision=0, name="Analytics", mode="Auto", environment="Production")
+    assert target(pid)["expectedScope"] == "write"
+    change(pid, "read")
+    execute(create, error="write_denied")
+    print("SQLite：批量增删改、绑定、UPSERT、DDL、破坏性确认与权限失效通过")
 
 
 def check_reads(call, pid):
@@ -369,7 +331,7 @@ def check_reads(call, pid):
 
 
 def operations(pid, *, via=rpc, **values):
-    p = next(p for p in via("list", connectionWritePermissions=True) if p["id"] == pid)
+    p = next(p for p in via("list") if p["id"] == pid)
     old = p["mcpOperations"]
     return dict(id=pid,revision=p["revision"],viewRevision=p["viewRevision"],accessRevision=p["accessRevision"],
                 expected=old,operations={**old,**values}, confirm=any(v and not old[k] for k,v in values.items()))
@@ -502,13 +464,14 @@ def check(send, other, home):
         return data
 
     specs = {t["name"]: t for t in send(frame("tools/list"))["result"]["tools"]}
-    assert len(specs) == 31
+    assert len(specs) == 31 and "write_row" not in specs
     assert {"get_table_ddl", "count_rows", "table_sizes", "list_views", "list_functions", "list_procedures",
             "list_triggers", "get_routine_definition", "server_info", "process_list", "kill_query", "export_results"} <= specs.keys()
-    assert {n for n,t in specs.items() if not t["annotations"]["readOnlyHint"]} == {"write_row", "kill_query", "export_results"}
-    for name in ("run_query", "start_query", "explain_query", "export_results"):
+    assert {n for n,t in specs.items() if not t["annotations"]["readOnlyHint"]} == {"execute_sql", "kill_query", "export_results"}
+    for name in ("run_query", "start_query", "explain_query", "export_results", "execute_sql"):
         assert specs[name]["inputSchema"]["properties"]["params"]["type"] == "array"
-    assert specs["write_row"]["annotations"]["destructiveHint"]
+    assert specs["execute_sql"]["annotations"]["destructiveHint"]
+    assert specs["execute_sql"]["inputSchema"]["properties"]["params"]["maxItems"] == 32766
     for name in ("run_query", "get_query"):
         timing = specs[name]["outputSchema"]["properties"]["timing"]["properties"]
         assert set(timing["connectionState"]["enum"]) == {
@@ -584,7 +547,6 @@ def check(send, other, home):
                                              user="reader", database="reporting"))
     for p in [saved, locked]:
         rpc("permission", id=p["id"], enabled=True, revision=0)
-    check_batch_writes(pid, locked["id"])
     check_connection_writes(call, other, pid, locked["id"], home)
     item = call("list_connections", keyword="analyt")["connections"][0]
     assert item == dict(id=pid, name="Analytics", engine="sqlite", readOnly=True, locked=False,
@@ -732,7 +694,7 @@ def check(send, other, home):
     assert call("get_query_history", via=other, connection=pid)["queries"] == []
     check_access(call, pid, token, home)
     check_exports(call, pid, home, other)
-    check_write(call, pid, home, db)
+    check_write(call, pid, db, other)
     assert "do_not_log" not in str(rpc("audit"))
     rpc("permission", id=pid, enabled=False)
     call("get_query", connection=pid, task=token, error="not_shared")

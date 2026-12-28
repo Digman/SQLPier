@@ -266,7 +266,7 @@ fn process_source(db: &str, table: &str) -> bool {
     false
 }
 
-// 分词副本已抹去注释和引号内容。仅恢复数据库/表名候选，不能将字符串内容当 SQL 解析。
+// 分词副本已抹去注释和引号内容。只恢复标识符候选，不把字符串内容当 SQL 解析。
 // 双引号在 ANSI_QUOTES 下也可引用标识符，单引号始终是文本。
 fn mysql_name<'a>(sql: &'a str, (pos, t): Token<'a>) -> &'a str {
     if t != "QUOTED ID" && t != "QUOTED TEXT" {
@@ -299,6 +299,125 @@ fn process_reference<'a>(
         (database, Some(first))
     };
     table.is_some_and(|token| process_source(db, mysql_name(sql, token)))
+}
+
+/// 授权写入按语句类型分流，不使用只读函数白名单，由驱动预处理整条 SQL。
+pub(crate) struct WritePlan<'a> {
+    pub sql: Cow<'a, str>,
+    pub ddl: bool,
+    pub confirm: bool,
+}
+
+/// 只开放业务表 DML 和表、索引 DDL。库名是默认库，不是授权边界。
+/// 额外确认针对语法上没有外层 WHERE 的修改，不推测谓词实际会命中多少行。
+pub(crate) fn write<'a>(input: &'a str, sqlite: bool, database: &str) -> Option<WritePlan<'a>> {
+    let (sql, upper, _) = read_statement(input, sqlite).ok()?;
+    let tokens = read_tokens(std::str::from_utf8(&upper).ok()?, sqlite);
+    let system = |name: &str| {
+        ["mysql", "information_schema", "performance_schema", "sys"]
+            .iter()
+            .any(|db| name.eq_ignore_ascii_case(db))
+    };
+    if !sqlite && system(database) {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Clause {
+        Tables,
+        JoinSource,
+        Expression,
+        JoinCondition,
+    }
+    // 只看语句头及最外层子句。CTE、子查询、字符串和普通注释中的 WHERE 不算。
+    let mut words = tokens.clone().peekable();
+    let mut command = words.peek()?.1;
+    let mut clause = Clause::Tables;
+    let mut parents = Vec::new();
+    let mut previous = "";
+    let mut has_where = false;
+    let mut drops = false;
+    while let Some((pos, t)) = words.next() {
+        let next = words.peek().map(|w| w.1);
+        // 表达式中的两段列名可以使用同名别名。库.表.列和库.函数() 仍须拒绝。
+        if !sqlite
+            && next == Some(".")
+            && system(mysql_name(input, (pos, t)))
+            && (matches!(clause, Clause::Tables | Clause::JoinSource)
+                || matches!(words.clone().nth(2), Some((_, "." | "("))))
+        {
+            return None;
+        }
+        let outer = parents.is_empty();
+        if outer && command == "WITH" && previous == ")" && !matches!(t, "," | "AS") {
+            command = t;
+            if !matches!(command, "INSERT" | "UPDATE" | "DELETE" | "REPLACE") {
+                return None;
+            }
+        }
+        match t {
+            "(" => {
+                parents.push(clause);
+                if clause == Clause::JoinCondition {
+                    clause = Clause::Expression;
+                }
+            }
+            ")" => clause = parents.pop()?,
+            "WHERE" if previous != "." => {
+                has_where |= outer;
+                clause = Clause::Expression;
+            }
+            "SELECT" | "HAVING" if previous != "." => clause = Clause::Expression,
+            // 索引提示中的 FOR ORDER BY / FOR GROUP BY 仍属于表来源。
+            "ORDER" | "GROUP" if next == Some("BY") && !matches!(previous, "." | "FOR") => {
+                clause = Clause::Expression;
+            }
+            "SET" if outer && matches!(command, "UPDATE" | "INSERT" | "REPLACE") => {
+                clause = Clause::Expression;
+            }
+            "FROM" | "TABLE" | "INTO" | "USING" | "REFERENCES" => {
+                clause = Clause::Tables;
+            }
+            // JOIN 的 ON 条件后可以继续逗号连接，函数参数中的逗号则不切换子句。
+            "JOIN" | "STRAIGHT_JOIN" => clause = Clause::JoinSource,
+            "ON" if clause == Clause::JoinSource => clause = Clause::JoinCondition,
+            "," if clause == Clause::JoinCondition => clause = Clause::Tables,
+            "DROP" | "TRUNCATE" if outer && command == "ALTER" => drops = true,
+            "RETURNING" | "OUTFILE" | "DUMPFILE" => return None,
+            _ if next == Some("(")
+                && ["load_file", "load_extension", "readfile", "writefile"]
+                    .iter()
+                    .any(|name| mysql_name(input, (pos, t)).eq_ignore_ascii_case(name)) =>
+            {
+                return None;
+            }
+            _ if !sqlite && matches!(command, "ALTER" | "CREATE") => match t {
+                "DIRECTORY" if matches!(previous, "DATA" | "INDEX") => return None,
+                "CONNECTION" if matches!(next, Some("=" | "QUOTED TEXT")) => return None,
+                "TABLESPACE" | "IMPORT" | "DISCARD" | "FEDERATED" => return None,
+                _ => (),
+            },
+            _ => (),
+        }
+        previous = t;
+    }
+    if !parents.is_empty() {
+        return None;
+    }
+    let mut head = tokens.skip(1).map(|(_, t)| t);
+    let (ddl, confirm) = match command {
+        "INSERT" | "REPLACE" => (false, false),
+        "UPDATE" | "DELETE" => (false, !has_where),
+        "CREATE" => match head.next()? {
+            "TABLE" | "INDEX" => (true, false),
+            "UNIQUE" | "FULLTEXT" | "SPATIAL" if head.next()? == "INDEX" => (true, false),
+            _ => return None,
+        },
+        "ALTER" if head.next()? == "TABLE" => (true, drops),
+        "DROP" if matches!(head.next()?, "TABLE" | "INDEX") => (true, true),
+        "TRUNCATE" if !sqlite => (true, true),
+        _ => return None,
+    };
+    Some(WritePlan { sql, ddl, confirm })
 }
 
 /// 只接受不带参数、注释或附加语句的内置诊断。调用方仍须验证租约和目标库。
@@ -666,6 +785,104 @@ fn checked_read<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sql_writes_use_outer_statement_not_the_read_function_list() {
+        for sql in [
+            "INSERT INTO t(a,b) VALUES (?,?),(?,?) ON DUPLICATE KEY UPDATE b=VALUES(b)",
+            "INSERT INTO t SELECT * FROM s",
+            "REPLACE INTO t VALUES(?,?)",
+            "UPDATE t JOIN s USING(id) SET t.x=TRUNCATE(s.n,2) WHERE s.id IN (1,2)",
+            "UPDATE t SET directory=?,connection=? WHERE id=?",
+            "UPDATE orders AS sys SET sys.status=? WHERE sys.id=?",
+            "UPDATE orders AS sys SET sys.status=?, sys.note=COALESCE(sys.note,?) WHERE sys.id=?",
+            "UPDATE orders sys JOIN items i ON COALESCE(i.id,sys.id)=sys.id SET sys.n=1 WHERE (sys.n=0)",
+            "UPDATE orders AS sys SET n=(SELECT MAX(n) FROM items), note=sys.note WHERE sys.id=?",
+            "INSERT INTO audit_log SELECT sys.id FROM orders AS sys JOIN items i ON sys.id=i.order_id",
+            "CREATE TABLE items2 AS SELECT sys.id FROM orders sys JOIN items i ON sys.id=i.id",
+            "UPDATE t AS `mysql` SET a=`mysql`.b WHERE `mysql`.id=?",
+            "CREATE TABLE files (directory VARCHAR(100), connection VARCHAR(32))",
+            "CREATE INDEX idx ON files(directory, connection)",
+            "WITH c(n) AS (SELECT 1), d AS (SELECT 2) DELETE FROM t WHERE id IN (SELECT n FROM c)",
+            "/* fixture */ CREATE TABLE t(a INT)",
+            "CREATE UNIQUE INDEX i ON t(a)",
+            "ALTER TABLE t ADD COLUMN d DATE",
+            "DELETE FROM t WHERE n=?; -- end",
+        ] {
+            assert!(!write(sql, false, "app").unwrap().confirm, "{sql}");
+        }
+        for sql in [
+            "TRUNCATE TABLE t",
+            "DROP TABLE IF EXISTS t",
+            "DROP INDEX i ON t",
+            "ALTER TABLE t DROP COLUMN c",
+            "ALTER TABLE t TRUNCATE PARTITION p",
+            "DELETE FROM t /* WHERE id=1 */",
+            "UPDATE t SET a='WHERE; DROP'",
+            "UPDATE t SET n=(SELECT count(*) FROM s WHERE n>0)",
+            "WITH c AS (SELECT * FROM s WHERE n=1) DELETE FROM t",
+        ] {
+            assert!(write(sql, false, "app").unwrap().confirm, "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "START TRANSACTION",
+            "UPDATE t SET c=1; DELETE FROM s",
+            "/*! DELETE FROM t */ INSERT INTO t VALUES(1)",
+            "DROP DATABASE app",
+            "CREATE USER test",
+            "GRANT SELECT ON t TO user",
+            "CALL p()",
+            "CREATE TABLE t(n int) DATA DIRECTORY='/tmp'",
+            "ALTER TABLE t INDEX /* comment */ DIRECTORY '/tmp'",
+            "CREATE TABLE t(n int) CONNECTION='fixture'",
+            "ALTER TABLE t CONNECTION 'fixture'",
+            "CREATE INDEX i ON sys.t(n)",
+            "ALTER TABLE t RENAME TO mysql.t",
+            "UPDATE t SET a=mysql.f(?) WHERE id=?",
+            "UPDATE t SET a=1 WHERE sys.t.id=?",
+            "UPDATE t, mysql.user SET t.a=1 WHERE t.id=?",
+            "UPDATE t JOIN u ON t.id=u.id, sys.t AS other SET t.a=1 WHERE t.id=?",
+            "UPDATE t SET a=COALESCE((SELECT n FROM sys.t),0) WHERE id=?",
+            "INSERT INTO t SELECT * FROM (SELECT 1) s, mysql.user",
+            "INSERT INTO t SELECT n FROM orders o JOIN sys.t s ON s.id=o.id",
+            "INSERT INTO t SELECT n FROM orders o JOIN items i ON i.id=o.id, sys.t",
+            "INSERT INTO t SELECT LOAD_FILE(?)",
+            "INSERT INTO t VALUES (`LoAd_FiLe` /* comment */ (?))",
+            r#"UPDATE t SET x="LOAD_FILE"(?) WHERE id=?"#,
+            "UPDATE `mysql`.`user` SET n=3",
+            "INSERT INTO t SELECT * FROM `Performance_schema`.threads",
+            "CREATE TABLE t AS SELECT * FROM sys.session",
+            "DELETE FROM t RETURNING n",
+        ] {
+            assert!(write(sql, false, "app").is_none(), "{sql}");
+        }
+        assert!(write("DELETE FROM user", false, "mysql").is_none());
+        assert!(write("ATTACH 'x' AS db", true, "main").is_none());
+    }
+
+    #[test]
+    fn write_sort_and_group_distinguish_aliases_from_system_schemas() {
+        for sql in [
+            "INSERT INTO audit_log SELECT sys.id FROM orders AS sys ORDER BY sys.id",
+            "INSERT INTO audit_log SELECT `mysql`.id FROM orders AS `mysql` GROUP BY `mysql`.id",
+            "INSERT INTO t SELECT sys.id FROM orders sys JOIN items i ON i.id=sys.id ORDER BY i.n, sys.id",
+        ] {
+            assert!(
+                write(sql, false, "app").is_some_and(|p| !p.confirm),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "INSERT INTO t SELECT id FROM orders ORDER BY sys.t.id",
+            "INSERT INTO t SELECT id FROM orders GROUP BY mysql.f(id)",
+            "INSERT INTO t SELECT id FROM orders USE INDEX FOR ORDER BY (k), sys.t",
+            "INSERT INTO t SELECT id FROM orders FORCE KEY FOR GROUP BY (k), mysql.t",
+        ] {
+            assert!(write(sql, false, "app").is_none(), "{sql}");
+        }
+    }
+
     #[test]
     fn diagnostics_are_complete_fixed_requests_not_a_read_policy_exception() {
         assert_eq!(

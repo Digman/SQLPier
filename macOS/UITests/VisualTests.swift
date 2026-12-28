@@ -1034,7 +1034,8 @@
         precondition(self.settings.records.count == 1 && !self.settings.records[0].flag("mcp"))
         precondition(t.preview.rows.count == 100 && t.previewActive)
         precondition(t.workspace?.tableNode.flatMap { t.workspace?.counts.measurement($0)?.count } == .minimum(101))
-        precondition(t.tableBar.total.title == TableCount.minimum(101).title)
+        precondition(t.tableBar.total.title == "—")
+        precondition(t.tableBar.total.toolTip?.contains(TableCount.minimum(101).title) == true)
         let headers = ["classic.table_data", "classic.info"].map { t.outputMenu($0) }
         let previewMenu = t.previewMenu(row: 0, column: 2)
         let previewCommands = Set(previewMenu.items.compactMap { $0.identifier?.rawValue })

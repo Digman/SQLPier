@@ -78,7 +78,7 @@ final class TableBrowseBar: NSView {
   let size = popup(TablePreviewRequest.sizes.map { L("browse.perPage", ["n": String($0)]) })
   private(set) var request: TablePreviewRequest?
   private(set) var more = false
-  private(set) lazy var total = Button(L("counts.now"), "number", tip: L("counts.help")) {
+  private(set) lazy var total = Button("—", tip: L("counts.help")) {
     [weak self] in
     guard let self, let request, self.isCurrent(request), let ws = tab?.workspace,
       let node = ws.browserNode
@@ -128,8 +128,7 @@ final class TableBrowseBar: NSView {
     separate.font = .systemFont(ofSize: 11, weight: .medium)
     separate.setAccessibilityLabel(L("menu.stickyTab"))
     total.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-    total.contentTintColor = Design.muted
-    total.iconSize = 12
+    total.alignsLeading = true
     add(
       icon, target, separator, range, previous, next, size, refresh, separate, total,
       filtering.search, filtering.button, filtering.matches)
@@ -184,7 +183,7 @@ final class TableBrowseBar: NSView {
     isHidden = false
     let loading = page == nil && !failed
     filtering.update(value, page: page, sameObject: same)
-    updateCount()
+    updateCount(loading: loading)
     icon.image = NSImage(
       systemSymbolName: value.shape.view ? "eye" : "tablecells",
       accessibilityDescription: nil)
@@ -217,18 +216,17 @@ final class TableBrowseBar: NSView {
     size.isEnabled = available
     filtering.setAvailable(available)
   }
-  func updateCount() {
+  func updateCount(loading: Bool = false) {
     guard let request, isCurrent(request), let ws = tab?.workspace, let node = ws.browserNode else {
       return
     }
-    let busy = ws.counts.counting(node)
-    total.title = ws.counts.summary(node, besideMatches: !request.filter.isEmpty)
+    total.title = ws.counts.toolbarTitle(node, loading: loading)
     total.toolTip = ws.counts.tooltip(node)
-    let action = busy ? L("counts.busy") + " " + L("counts.cancel") : L("ctx.count")
-    total.setAccessibilityLabel(total.title + " · " + action)
-    total.symbol = busy ? "stop.circle.fill" : ""
+    let summary = ws.counts.summary(node, besideMatches: !request.filter.isEmpty)
+    let action =
+      ws.counts.counting(node) ? L("counts.busy") + " " + L("counts.cancel") : L("ctx.count")
+    total.setAccessibilityLabel(summary + " · " + action)
     total.needsDisplay = true
-    needsLayout = true
   }
 
   @objc private func changeSize() {
@@ -326,12 +324,12 @@ final class TableBrowseBar: NSView {
     let showMatches = request?.filter.isEmpty == false
     let matchesWidth =
       showMatches ? min(max(0, available - 82), matched.intrinsicContentSize.width) : 0
-    let totalRoom = max(0, available - 97 - matchesWidth)
-    let totalWidth =
-      totalRoom >= total.intrinsicContentSize.width ? total.intrinsicContentSize.width : 0
-    let nameWidth = max(
-      0,
-      min(available - totalWidth - matchesWidth - 54, ceil(target.intrinsicContentSize.width) + 12))
+    // Reserve space independently of the count. Use spare room for longer numbers.
+    let contentWidth = max(0, available - matchesWidth - 54)
+    let totalRoom = contentWidth - 43
+    var totalWidth = totalRoom >= 44 ? min(totalRoom, 92) : 0
+    let nameWidth = min(contentWidth - totalWidth, ceil(target.intrinsicContentSize.width) + 12)
+    if totalWidth > 0 && !showMatches { totalWidth = min(contentWidth - nameWidth, 120) }
     icon.box(13, 11, 14, 14)
     target.box(34, 8, nameWidth, 18)
     separator.isHidden = totalWidth + matchesWidth < 35

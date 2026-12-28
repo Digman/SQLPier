@@ -1,226 +1,118 @@
-//! 仅对一个已授权库执行一条参数化 DML。每次独占新连接，主键核对和写入在同一事务内。
-use super::{Backend, Job, Link, LinkUse, ident};
+//! 一条 SQL 独占一条连接。写入不走查询池，也不把数据库错误或绑定值返回给客户端。
+use super::{Backend, Job, Link, LinkUse};
+use crate::{mcp::Problem, policy::WritePlan};
 use mysql::prelude::Queryable;
-use serde_json::{Map, Value};
-use std::sync::atomic::Ordering;
+use serde_json::Value;
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum WriteError {
-    Target,
-    Key,
-    Revoked,
-    Failed,
-    Warning,
-    Unknown,
-}
-
-type Fields = Map<String, Value>;
-pub(crate) struct RowChange<'a> {
-    pub database: &'a str,
-    table: &'a str,
-    values: Option<&'a Fields>,
-    key: Option<&'a Fields>,
-}
-
-impl<'a> RowChange<'a> {
-    /// 请求的名称、类型和非空对象已由工具目录校验。三种操作各有唯一的参数组合。
-    pub(crate) fn parse(args: &'a Value) -> Option<Self> {
-        let values = args["values"].as_object();
-        let key = args["primaryKey"].as_object();
-        match (args["operation"].as_str()?, values, key) {
-            ("insert", Some(_), None)
-            | ("update", Some(_), Some(_))
-            | ("delete", None, Some(_)) => {}
-            _ => return None,
-        }
-        Some(Self {
-            database: args["database"].as_str()?,
-            table: args["table"].as_str()?,
-            values,
-            key,
-        })
-    }
-
-    fn target(&self) -> String {
-        format!("{}.{}", ident(self.database), ident(self.table))
-    }
-
-    fn validate_key(&self, columns: &[String]) -> Result<(), WriteError> {
-        if let Some(key) = self.key
-            && (key.len() != columns.len() || columns.iter().any(|c| !key.contains_key(c)))
-        {
-            return Err(WriteError::Key);
-        }
-        Ok(())
-    }
-
-    fn statement(&self, sqlite: bool) -> String {
-        let table = self.target();
-        let abort = if sqlite { " OR ABORT" } else { "" };
-        let pairs = |fields: &Fields, sep: &str| {
-            fields
-                .keys()
-                .map(|k| format!("{}=?", ident(k)))
-                .collect::<Vec<_>>()
-                .join(sep)
-        };
-        match (self.values, self.key) {
-            (Some(values), None) => {
-                let names = values
-                    .keys()
-                    .map(|name| ident(name))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let params = vec!["?"; values.len()].join(",");
-                format!("INSERT{abort} INTO {table} ({names}) VALUES ({params})")
-            }
-            (Some(values), Some(key)) => format!(
-                "UPDATE{abort} {table} SET {} WHERE {}",
-                pairs(values, ","),
-                pairs(key, " AND ")
-            ),
-            (None, Some(key)) => format!("DELETE FROM {table} WHERE {}", pairs(key, " AND ")),
-            _ => unreachable!(),
-        }
-    }
-
-    fn params(&self) -> impl Iterator<Item = &Value> {
-        [self.values, self.key]
-            .into_iter()
-            .flatten()
-            .flat_map(Fields::values)
-    }
-}
-
+// 参数类型和安全数值范围已由 MCP 工具校验，读写共用驱动原生绑定。
 pub(super) fn sqlite_value(v: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match v {
         Value::Null => Sql::Null,
         Value::Bool(b) => Sql::Integer(i64::from(*b)),
         Value::String(s) => Sql::Text(s.clone()),
-        Value::Number(n) => Sql::Integer(n.as_i64().unwrap()),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Sql::Integer)
+            .unwrap_or_else(|| Sql::Real(n.as_f64().unwrap())),
         _ => unreachable!(),
     }
 }
 
 pub(super) fn mysql_value(v: &Value) -> mysql::Value {
+    use mysql::Value as Sql;
     match v {
-        Value::Null => mysql::Value::NULL,
-        Value::Bool(b) => u8::from(*b).to_string().into(),
+        Value::Null => Sql::NULL,
+        Value::Bool(b) => Sql::Int(i64::from(*b)),
         Value::String(s) => s.as_str().into(),
-        Value::Number(n) => n.to_string().into(),
+        Value::Number(n) => n
+            .as_i64()
+            .map(Sql::Int)
+            .unwrap_or_else(|| Sql::Double(n.as_f64().unwrap())),
         _ => unreachable!(),
     }
 }
 
 impl Link {
-    /// 发送提交前再次核对授权。提交回执丢失时只能由调用方回读，不能重放语句。
-    pub(crate) fn write_row(
+    /// 返回数据库报告的直接影响行数和警告数。MySQL DDL 可能隐式提交，非事务表也不能保证回滚。
+    /// 即使没有参数也先预处理：一条语句只能有一次执行，不回退到多语句文本协议。
+    pub(crate) fn execute_write(
         &mut self,
-        change: &RowChange<'_>,
+        plan: &WritePlan<'_>,
+        params: &[Value],
         job: &Job,
-        authorized: impl Fn() -> bool,
-    ) -> Result<u64, WriteError> {
-        use WriteError::*;
-        let check = || {
-            if !job.cancel.load(Ordering::Acquire) && authorized() {
-                Ok(())
-            } else {
-                Err(Revoked)
-            }
-        };
+        check: impl Fn() -> Result<(), Problem>,
+    ) -> Result<(u64, u16), Problem> {
+        use Problem::{Arguments, OutcomeUnknown, WriteDenied, WriteFailed, WriteRejected};
         if self.usage != LinkUse::McpWrite {
-            return Err(Target);
+            return Err(WriteDenied);
         }
         check()?;
         match &mut self.backend {
             Backend::Sample(db) => {
-                if change.database != "main"
-                    || change.table.to_ascii_lowercase().starts_with("sqlite_")
-                {
-                    return Err(Target);
-                }
                 let cancel = job.cancel.clone();
-                db.progress_handler(1000, Some(move || cancel.load(Ordering::Acquire)))
-                    .map_err(|_| Failed)?;
-                let tx = db
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|_| Failed)?;
-                let table = ident(change.table);
-                let kind: String = tx
-                    .query_row(&format!("PRAGMA main.table_list({table})"), [], |r| {
-                        r.get(2)
-                    })
-                    .map_err(|_| Target)?;
-                if kind != "table" {
-                    return Err(Target);
-                }
-                if change.key.is_some() {
-                    let mut info = tx
-                        .prepare(&format!("PRAGMA main.table_xinfo({table})"))
-                        .map_err(|_| Target)?;
-                    let mut rows = info.query([]).map_err(|_| Failed)?;
-                    let mut key = Vec::new();
-                    while let Some(row) = rows.next().map_err(|_| Failed)? {
-                        if row.get::<_, i64>(5).map_err(|_| Failed)? > 0 {
-                            key.push(row.get(1).map_err(|_| Failed)?);
-                        }
+                db.progress_handler(
+                    1000,
+                    Some(move || cancel.load(std::sync::atomic::Ordering::Acquire)),
+                )
+                .map_err(|_| WriteFailed)?;
+                let tx = db.transaction().map_err(|_| WriteFailed)?;
+                let affected = {
+                    let mut stmt =
+                        tx.prepare(&plan.sql)
+                            .map_err(|err| match err.sqlite_error_code() {
+                                Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => {
+                                    WriteRejected
+                                }
+                                _ => WriteFailed,
+                            })?;
+                    if stmt.readonly() || stmt.column_count() != 0 {
+                        return Err(WriteRejected);
                     }
-                    change.validate_key(&key)?;
-                }
+                    if stmt.parameter_count() != params.len() {
+                        return Err(Arguments);
+                    }
+                    check()?;
+                    stmt.execute(rusqlite::params_from_iter(params.iter().map(sqlite_value)))
+                        .map_err(|_| WriteFailed)?
+                };
                 check()?;
-                let values = rusqlite::params_from_iter(change.params().map(sqlite_value));
-                let affected = tx
-                    .execute(&change.statement(true), values)
-                    .map_err(|_| Failed)?;
-                if affected > 1 {
-                    return Err(Key);
-                }
-                check()?;
-                tx.commit().map_err(|_| Unknown)?;
-                Ok(affected as u64)
+                tx.commit().map_err(|_| OutcomeUnknown)?;
+                Ok((affected as u64, 0))
             }
             Backend::My(server) => {
                 let _active = job.activate(server);
+                let stmt = server
+                    .conn
+                    .prep(plan.sql.as_ref())
+                    .map_err(|_| WriteFailed)?;
+                if stmt.num_columns() != 0 {
+                    return Err(WriteRejected);
+                }
+                if usize::from(stmt.num_params()) != params.len() {
+                    return Err(Arguments);
+                }
+                let values: Vec<_> = params.iter().map(mysql_value).collect();
+                let failure = |e| match e {
+                    mysql::Error::MySqlError(_) => WriteFailed,
+                    _ => OutcomeUnknown,
+                };
+                if plan.ddl {
+                    check()?;
+                    server.conn.exec_drop(stmt, values).map_err(failure)?;
+                    return Ok((server.conn.affected_rows(), server.conn.warnings()));
+                }
                 let mut tx = server
                     .conn
                     .start_transaction(mysql::TxOpts::default())
-                    .map_err(|_| Failed)?;
-                // 保持目标表的元数据锁至事务结束。非事务表和视图不能保证失败回滚。
-                tx.query_drop(format!("SELECT 1 FROM {} LIMIT 0", change.target()))
-                    .map_err(|_| Target)?;
-                let columns:Vec<(String,Option<String>)> = tx.exec(
-                    "SELECT e.TRANSACTIONS,k.COLUMN_NAME FROM information_schema.TABLES t \
-                     JOIN information_schema.ENGINES e ON t.ENGINE=e.ENGINE \
-                     LEFT JOIN information_schema.KEY_COLUMN_USAGE k ON BINARY k.TABLE_SCHEMA=BINARY t.TABLE_SCHEMA \
-                      AND BINARY k.TABLE_NAME=BINARY t.TABLE_NAME AND k.CONSTRAINT_NAME='PRIMARY' \
-                     WHERE BINARY t.TABLE_SCHEMA=BINARY ? AND BINARY t.TABLE_NAME=BINARY ? \
-                      AND t.TABLE_TYPE='BASE TABLE' ORDER BY k.ORDINAL_POSITION",
-                    (change.database,change.table)).map_err(|_|Target)?;
-                if columns.is_empty() || columns.iter().any(|(flag, _)| flag != "YES") {
-                    return Err(Target);
-                }
-                let key: Vec<_> = columns.into_iter().filter_map(|(_, name)| name).collect();
-                change.validate_key(&key)?;
-                let params: Vec<_> = change.params().map(mysql_value).collect();
+                    .map_err(|_| WriteFailed)?;
                 check()?;
-                tx.exec_drop(change.statement(false), params).map_err(|e| {
-                    if matches!(e, mysql::Error::MySqlError(_)) {
-                        Failed
-                    } else {
-                        Unknown
-                    }
-                })?;
-                let affected = tx.affected_rows();
-                if tx.warnings() != 0 {
-                    return Err(Warning);
-                }
-                if affected > 1 {
-                    return Err(Key);
-                }
-                check()?;
-                tx.commit().map_err(|_| Unknown)?;
-                Ok(affected)
+                tx.exec_drop(stmt, values).map_err(failure)?;
+                let counts = (tx.affected_rows(), tx.warnings());
+                // 非事务表可能已经生效，撤权时即使请求了回滚也不声称一定没写入。
+                check().map_err(|_| OutcomeUnknown)?;
+                tx.commit().map_err(|_| OutcomeUnknown)?;
+                Ok(counts)
             }
         }
     }

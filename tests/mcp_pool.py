@@ -136,16 +136,18 @@ def call(send, saved, name, /, *, error=None, **args):
 
 
 class Writes:
-    """Check COM_STMT_PREPARE vs COM_STMT_EXECUTE, without storing application values."""
+    """只接受预处理协议中的写入，记录执行次数，不记录实际值。"""
     def __init__(self):
         self.mode = ""
-        self.writes = self.commits = self.rollbacks = 0
+        self.checks = self.prepares = self.writes = self.commits = self.rollbacks = 0
         self.started, self.resume = threading.Event(), threading.Event()
+        self.update = "UPDATE orders o JOIN items i ON o.id=i.id SET o.name=? WHERE i.code=?"
+        self.ddl = "ALTER TABLE orders ADD COLUMN note TEXT"
 
     def __call__(self, stream, sql, readonly):
-        if sql == b"SELECT 1 FROM `other_fixture`.`orders` LIMIT 0":
-            assert not readonly
-            rows(stream, 1, [])
+        if sql == b"SELECT DATABASE(), @@SESSION.autocommit":
+            self.checks += 1
+            result(stream, [b"fixture" if self.mode == "wrong_db" else b"other_fixture", b"1"])
             return True
         if sql == b"COMMIT":
             self.commits += 1
@@ -156,6 +158,7 @@ class Writes:
             self.rollbacks += 1
         elif sql != b"START TRANSACTION":
             return False
+        assert not readonly
         packet(stream, 1, b"\0\0\0\x02\0\0\0")
         return True
 
@@ -164,26 +167,32 @@ class Writes:
         if req[0] == 0x19:
             return
         if req[0] == 0x16:
-            if req[1:].startswith(b"SELECT e.TRANSACTIONS,k.COLUMN_NAME"):
-                sid, columns = 11, 2
-            else:
-                assert req[1:] == b"UPDATE `other_fixture`.`orders` SET `name`=? WHERE `id`=?"
-                sid, columns = 12, 0
-            packet(stream, 1, struct.pack("<BIHHBH", 0, sid, columns, 2, 0, 0))
-            for i, data in enumerate([COL,COL,EOF] * (2 if columns else 1), 2):
-                packet(stream, i, data)
+            self.prepares += 1
+            assert req[1:] in (self.update.encode(), self.ddl.encode(), b"TRUNCATE TABLE orders")
+            count = 2 if req[1:] == self.update.encode() else 0
+            if self.mode == "preparing":
+                self.started.set()
+                assert self.resume.wait(5)
+            packet(stream, 1, struct.pack("<BIHHBH", 0, 12 if count else 13, 0, count, 0, 0))
+            if count:
+                for i, data in enumerate([COL,COL,EOF], 2):
+                    packet(stream, i, data)
             return
         sid, = struct.unpack("<I",req[1:5])
-        if sid == 11:
-            assert req[16:] == b"\rother_fixture\x06orders"
-            rows(stream, 2, [(b"NO" if self.mode == "unsafe" else b"YES", b"id")], binary=True)
-            return
-        assert sid == 12 and req[16:] == b"\x08a'\\?;--!\x0242"
+        if sid == 12:
+            assert req[16:] == b"\x08a'\\?;--!\x0242"
+        else:
+            assert sid == 13
         self.writes += 1
         if self.mode == "hold":
             self.started.set()
             assert self.resume.wait(5)
-        packet(stream, 1, b"\0\x01\0\x03\0" + struct.pack("<H", int(self.mode == "warning")))
+        if self.mode == "disconnect":
+            stream.shutdown(socket.SHUT_RDWR)
+        elif self.mode == "denied":
+            packet(stream, 1, b"\xff\x76\x04#42000Fixture denied")
+        else:
+            packet(stream, 1, b"\0\x0a\0\x03\0" + struct.pack("<H", int(self.mode == "warning")))
 
 
 def write_transactions():
@@ -193,71 +202,64 @@ def write_transactions():
         saved = rpc("save", profile={**original, "readonly":False}, password="")
         pid = saved["id"]
         def share():
-            rpc("permissionsScoped", scope="read", confirmWrite=True,
-                targets=[target(pid, via=rpc, write=["other_fixture"])])
+            rpc("permissions", scope="write", confirmWrite=True, targets=[target(pid, via=rpc)])
+
+        def execute(sql, **args):
+            return call(client, saved, "execute_sql", sql=sql, database="other_fixture", **args)
 
         def update(**args):
-            return call(client, saved, "write_row", operation="update", table="orders",
-                        values=dict(name="a'\\?;--!"), primaryKey={"id":42}, **args)
+            return execute(driver.update, params=["a'\\?;--!", "42"], **args)
 
-        share()
-        update(database="fixture",error="write_denied")
-        assert peer.logins == 0
-        assert update(database="other_fixture") == dict(committed=True,affectedRows=1)
-        assert driver.writes == driver.commits == 1 and peer.logins == 1
-        driver.mode = "unsafe"
-        update(database="other_fixture",error="write_target_unavailable")
-        assert driver.rollbacks == 1 and driver.writes == 1
-        driver.mode = "warning"
-        update(database="other_fixture",error="write_warning")
-        assert driver.writes == 2 and driver.rollbacks == 2 and driver.commits == 1
-        driver.mode = "lost"
-        update(database="other_fixture",error="write_outcome_unknown")
-        assert driver.writes == 3 and driver.commits == 2
-        driver.mode = "hold"
-        pending = pool.submit(update, database="other_fixture", error="write_denied")
-        try:
-            assert driver.started.wait(4)
-            rpc("permissionsScoped",scope="read",targets=[target(pid, via=rpc)])
-            share()
-        finally:
-            driver.resume.set()
-        pending.result(timeout=5)
-        assert driver.writes == 4 and driver.commits == 2 and driver.rollbacks == 3
-        restart()
-        assert target(pid, via=rpc)["expectedWriteDatabases"] == ["other_fixture"]
-        update(database="other_fixture",error="connection_locked")
-        print("MySQL row changes: binding, transaction, revocation before commit, lost reply and restart OK")
-
-
-def connection_writes():
-    with fixture(BIN) as (peer, rpc, original, env, restart), bridge(BIN, env) as client, ThreadPoolExecutor(1) as pool:
-        peer.metadata = driver = Writes()
-        peer.prepared = driver.prepared
-        saved = rpc("save", profile={**original, "readonly":False}, password="")
-        pid = saved["id"]
-        rpc("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(pid, via=rpc)])
-        restart()
-        assert target(pid, via=rpc)["expectedScope"] == "writeAll" and peer.logins == 0
-        rpc("unlock", id=pid, password="")
-        assert peer.logins == 0
-
-        def update(**args):
-            return call(client, saved, "write_row", database="other_fixture", table="orders",
-                        operation="update", values=dict(name="a'\\?;--!"), primaryKey={"id":42}, **args)
-
-        assert update() == dict(committed=True, affectedRows=1)
-        driver.mode = "hold"
-        pending = pool.submit(update, error="write_denied")
-        try:
-            assert driver.started.wait(4)
-            rpc("permissionsScoped", scope="read", targets=[target(pid, via=rpc, write=["fixture"])])
-        finally:
-            driver.resume.set()
-        pending.result(timeout=5)
+        rpc("permission",id=pid,enabled=True)
         update(error="write_denied")
-        assert driver.writes == 2 and driver.commits == driver.rollbacks == 1
-        print("Connection writes: no discovery, restart, non-default database and in-flight narrowing OK")
+        share()
+        restart()
+        assert target(pid, via=rpc)["expectedScope"] == "write"
+        update(error="connection_locked")
+        rpc("unlock", id=pid, password="")
+        for sql in ["GRANT SELECT ON test.* TO x", "KILL QUERY 12", "CREATE USER x", "SET NAMES gbk",
+                    "INSERT INTO t SELECT * FROM performance_schema.threads", "DROP DATABASE test",
+                    "UPDATE mysql.user SET x=1", "INSERT INTO t SELECT LOAD_FILE(?)", "DELETE FROM t; DELETE FROM x",
+                    "INSERT INTO t VALUES (`LoAd_FiLe` /* fixture */ (?))", 'INSERT INTO t SELECT "LOAD_FILE"(?)']:
+            execute(sql, error="write_rejected")
+        assert peer.logins == 0
+        assert update() == dict(preview=False,database="other_fixture",affectedRows=10,warnings=0)
+        assert driver.writes == driver.commits == peer.logins == len(peer.other_database) == 1
+        driver.mode = "wrong_db"
+        update(error="write_failed")
+        assert driver.checks == 2 and driver.prepares == driver.writes == driver.commits == 1
+        driver.mode = "warning"
+        assert update()["warnings"] == 1 and driver.commits == 2
+        driver.mode = "denied"
+        update(error="write_failed")
+        assert driver.rollbacks == 1 and driver.commits == 2
+        driver.mode = "lost"
+        update(error="write_outcome_unknown")
+        assert driver.writes == 4 and driver.commits == 3
+        driver.mode = ""
+        assert not execute(driver.ddl)["preview"]
+        before = peer.logins
+        plan = execute("TRUNCATE TABLE orders")
+        assert plan["preview"] and peer.logins == before
+        driver.mode = "disconnect"
+        execute("TRUNCATE TABLE orders", confirmation=plan["confirmation"], error="write_outcome_unknown")
+        execute("TRUNCATE TABLE orders", confirmation=plan["confirmation"], error="confirmation_invalid")
+        assert driver.writes == 6 and driver.commits == 3 and peer.logins == before + 1
+        for stage,code in [("preparing","write_denied"), ("hold","write_outcome_unknown")]:
+            driver.mode = stage
+            driver.started.clear()
+            driver.resume.clear()
+            pending = pool.submit(update, error=code)
+            try:
+                assert driver.started.wait(4)
+                rpc("permissions",scope="read",targets=[target(pid, via=rpc)])
+                share()
+            finally:
+                driver.resume.set()
+            pending.result(timeout=5)
+            assert driver.writes == (6 if stage=="preparing" else 7) and driver.commits == 3
+        assert not peer.resets
+        print("MySQL：多行关联更新、绑定、DDL、警告、撤权、断连不重放通过")
 
 
 def query_hints():
@@ -507,8 +509,8 @@ def isolation():
         assert peer.logins == before
         request = frame("tools/call", name="list_tables", arguments=dict(connection=saved["id"]))
         for unknown in (None, "invalid", "00000000-0000-0000-0000-000000000000"):
-            assert not rpc("mcp", bridge=unknown, request=request)["result"]["isError"]
-            released(reads.streams[-1])
+            assert rpc("mcp", bridgeProtocol=2, bridge=unknown, request=request)["error"]["data"]["code"] == "bridge_incompatible"
+            assert peer.logins == before
         assert read() is reused
         duplicate = rpc("save", profile=dict(saved, name="Second fixture"), password="")
         rpc("permission", id=duplicate["id"], enabled=True)
@@ -700,14 +702,14 @@ def adaptive_reads(idle=False):
                 return reads(stream, sql, readonly)
 
             def a(request):
-                return rpc("mcp", bridge=bridge_id, request=request)
+                return rpc("mcp", bridgeProtocol=2, bridge=bridge_id, request=request)
 
             def triggering_read(request):
                 # The one-shot worker writes the reply before preparation and closes
                 # this socket only after publishing or discarding the spare.
                 opening.settimeout(4)
                 opening.connect(str(Path(env["SQLPIER_HOME"], "pier.sock")))
-                opening.sendall(json.dumps(dict(op="mcp", bridge=bridge_id, request=request)).encode() + b"\n")
+                opening.sendall(json.dumps(dict(op="mcp", bridgeProtocol=2, bridge=bridge_id, request=request)).encode() + b"\n")
                 with opening.makefile("rb") as stream:
                     reply = json.loads(stream.readline())
                 assert reply["ok"], reply.get("error")
@@ -931,7 +933,7 @@ def process_read_boundaries():
         for table in ("PROCESSLIST", "threads"):
             assert call(client, saved, "sample_table", table=table, columns=["ID"])["rows"] == [["1"]]
         assert len(sent) == 2
-        rpc("permissionsScoped", scope="sample", targets=[target(pid, via=rpc)])
+        rpc("permissions", scope="sample", targets=[target(pid, via=rpc)])
         call(client, saved, "sample_table", database="information_schema", table="PROCESSLIST",
              columns=["ID"], error="operation_denied")
         assert len(sent) == 2
@@ -1048,7 +1050,7 @@ def admin_and_objects(idle=False):
         peer.metadata = handle
         rpc("permission", id=original["id"], enabled=True)
         rpc("mcpOperations", reject=True, **operations(original["id"], via=rpc, processList=True, killQuery=True))
-        rpc("permissionsScoped", scope="writeAll", confirmWrite=True, targets=[target(pid, via=rpc)])
+        rpc("permissions", scope="write", confirmWrite=True, targets=[target(pid, via=rpc)])
         call(a, saved, "process_list", error="operation_denied")
         call(a, saved, "kill_query", process_id=52, error="operation_denied")
         call(a, saved, "export_results", sql="SELECT 1", error="operation_denied")
@@ -1056,7 +1058,7 @@ def admin_and_objects(idle=False):
         assert call(a, saved, "server_info")["rows"][0][0] == "8.4"
         assert call(a, saved, "get_query_history")["queries"][0]["count"] == 1
         assert peer.default_database == [False]
-        current = next(p for p in rpc("list", connectionWritePermissions=True) if p["id"] == pid)
+        current = next(p for p in rpc("list") if p["id"] == pid)
         assert current["databases"] == ["fixture", "other_fixture"]
         for tool in ("list_views", "list_procedures", "list_functions", "list_triggers", "table_sizes"):
             assert call(a, saved, tool)["rows"] == [["item"]]
@@ -1310,10 +1312,10 @@ def invalidate():
         share()
         released(second)
         current = read()
-        target = dict(id=pid, revision=0, viewRevision=1, accessRevision=2, expectedMCP=True)
-        rpc("permissions", reject=True, targets=[dict(target, accessRevision=1)], enabled=False)
+        target = dict(id=pid, revision=0, viewRevision=1, accessRevision=2, expectedScope="read")
+        rpc("permissions", reject=True, targets=[dict(target, accessRevision=1)], scope="off")
         assert read() is current
-        rpc("permissions", targets=[target], enabled=False)
+        rpc("permissions", targets=[target], scope="off")
         released(current)
         call(client, saved, "list_tables", error="not_shared")
         share()
@@ -1375,7 +1377,7 @@ def in_flight(timeout):
         bridge_id = str(uuid4())
 
         def concurrent():
-            assert not rpc("mcp", bridge=bridge_id, request=request)["result"]["isError"]
+            assert not rpc("mcp", bridgeProtocol=2, bridge=bridge_id, request=request)["result"]["isError"]
 
         # Changing a temporary password preserves completed tasks. A later
         # cancellation must not attempt another login with the old credentials.
@@ -1415,10 +1417,9 @@ def in_flight(timeout):
             reads.resume.set()
         released(reads.streams[-1])
 
-        # A local request without a bridge cannot be pooled, but its fixed
-        # reads are still subject to the same credential changes.
+        # 独立客户端在途的固定读取同样受换密影响。
         reads.hold()
-        pending = pool.submit(rpc, "mcp", request=request)
+        pending = pool.submit(rpc, "mcp", bridgeProtocol=2, bridge=str(uuid4()), request=request)
         try:
             assert reads.started.wait(3)
             rpc("unlock", id=pid, password="changed")
@@ -1453,7 +1454,7 @@ def in_flight(timeout):
                     locked = rpc("save_locked", profile=dict(saved, name="Locked fixture"))
                     rpc("permission", id=locked["id"], enabled=True)
                     other = frame("tools/call", name="list_tables", arguments=dict(connection=locked["id"]))
-                    reply = rpc("mcp", bridge=bridge_id, request=other)["result"]
+                    reply = rpc("mcp", bridgeProtocol=2, bridge=bridge_id, request=other)["result"]
                     assert reply["structuredContent"]["code"] == "connection_locked"
                 elif operation == "trim":
                     assert rpc("schemaTrim")
@@ -1516,7 +1517,6 @@ if __name__ == "__main__":
         benchmark(options.legacy)
     if not options.legacy:
         write_transactions()
-        connection_writes()
         query_hints()
         path_boundaries()
         isolation()

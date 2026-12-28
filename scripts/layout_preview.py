@@ -46,7 +46,7 @@ PANELS = {
                      {"light": "table-direct-light", "dark": "table-direct-dark"}),
     "table-page": (("独立表标签", "Table tab"), 1164, None, {"light": "table-browser-page"}),
     "structure": (("表结构", "Structure"), 1164, None, {"light": "structure"}),
-    "default": (("字段默认值", "Column default"), 960, 616,
+    "default": (("字段默认值", "Column default"), 986, 628,
                 {"light": "default-light", "dark": "default-dark"}),
     "column-edit": (("行内改列", "Edit column"), 1164, None, {"light": "inline-column"}),
     "relationships": (("关系图", "Relationships"), 1094, None, {"dark": "relationships"}),

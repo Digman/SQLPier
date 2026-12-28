@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 pub(super) const META: &str = "io.github.digman.sqlpier/service";
 const HELPER: &str = "io.github.digman.sqlpier/bridge";
-const WIRE: u64 = 1;
+const WIRE: u64 = 2;
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub(super) fn negotiate(version: Option<&str>) -> &'static str {
@@ -17,8 +17,8 @@ pub(super) fn negotiate(version: Option<&str>) -> &'static str {
         .unwrap_or(VERSIONS[0])
 }
 
-pub(crate) fn capabilities(surface: tools::Surface) -> Value {
-    let catalog = tools::catalog(surface);
+pub(crate) fn capabilities() -> Value {
+    let catalog = tools::catalog();
     json!({"bridgeProtocol":WIRE,"protocolVersions":VERSIONS,"toolCount":catalog.schemas.len(),
         "toolset":catalog.fingerprint})
 }
@@ -43,13 +43,10 @@ fn incompatible(r: &Value) -> Value {
     )
 }
 
-/// Check the declared bridge and cached contracts before dispatch, on the
-/// same socket request. Legacy helpers send only `request`.
+/// 桥接版本不符时直接拒绝，不降级工具或猜测写入回执。
 pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
     let r = frame.get("checkedRequest").unwrap_or(&frame["request"]);
-    if frame.get("bridgeProtocol").is_some_and(|v| v != WIRE)
-        || (frame.get("checkedRequest").is_some() && frame["bridgeProtocol"] != WIRE)
-    {
+    if frame["bridgeProtocol"] != WIRE || client.is_nil() {
         return incompatible(r);
     }
     if let Some(protocol) = frame["negotiatedProtocol"].as_str()
@@ -62,30 +59,9 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
             "The service no longer supports this MCP protocol. Reconnect to negotiate again. No tool ran.",
         );
     }
-    // Older helpers report a lost write reply as a generic transport error.
-    // They retain reads, but cannot advertise or dispatch any write.
-    let surface = if frame["bridgeProtocol"] != WIRE || client.is_nil() {
-        tools::Surface::ReadOnly
-    } else if frame["operationOutcomes"] == true {
-        tools::Surface::Full
-    } else {
-        tools::Surface::RowWrites
-    };
-    if r["method"] == "tools/call"
-        && r["params"]["name"]
-            .as_str()
-            .is_some_and(|n| !tools::available(n, surface))
-    {
-        return error(
-            r,
-            -32001,
-            "bridge_incompatible",
-            "This operation requires the current SQLPier stdio helper. Reconnect. No operation ran.",
-        );
-    }
     if r["method"] == "tools/call"
         && let Some(cached) = frame["toolset"].as_str()
-        && cached != tools::catalog(surface).fingerprint
+        && cached != tools::catalog().fingerprint
     {
         return error(
             r,
@@ -94,14 +70,35 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
             "SQLPier tools changed. Refresh with tools/list or reconnect. No tool ran. Do not automatically replay SQL.",
         );
     }
-    respond(s, r, client, surface)
+    respond(s, r, client)
 }
 
 pub(super) struct Bridge {
     id: Uuid,
     protocol: Option<String>,
     toolset: Option<String>,
-    checked: bool,
+}
+
+fn lost_reply(r: &Value) -> Value {
+    let params = &r["params"];
+    let outcome = match (r["method"].as_str(), params["name"].as_str()) {
+        (Some("tools/call"), Some("execute_sql")) => Problem::OutcomeUnknown,
+        (Some("tools/call"), Some(name))
+            if tools::side_effect(name) && params["arguments"].get("confirmation").is_some() =>
+        {
+            Problem::OperationUnknown
+        }
+        _ => {
+            return error(
+                r,
+                -32603,
+                "service_unavailable",
+                "SQLPier service unavailable. Open SQLPier or start sqlpier serve.",
+            );
+        }
+    };
+    let result = super::tool_result(outcome.details(), true);
+    json!({"jsonrpc":"2.0","id":r["id"],"result":result})
 }
 
 impl Bridge {
@@ -110,7 +107,6 @@ impl Bridge {
             id: Uuid::new_v4(),
             protocol: None,
             toolset: None,
-            checked: false,
         }
     }
 
@@ -119,11 +115,14 @@ impl Bridge {
             return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
         };
         let initialize = r["method"] == "initialize";
-        // A service predating this envelope sees no request after a downgrade,
-        // so it cannot execute a call under a stale negotiated contract.
-        let checked = self.checked && !initialize;
-        let field = if checked { "checkedRequest" } else { "request" };
-        let mut frame = json!({"op":"mcp","bridge":self.id.to_string(),"bridgeProtocol":WIRE,"operationOutcomes":true,(field):r});
+        // 不识别版本协商的旧后台只分发 request。不能让它在降级后执行工具。
+        let field = if initialize {
+            "request"
+        } else {
+            "checkedRequest"
+        };
+        let mut frame =
+            json!({"op":"mcp","bridge":self.id.to_string(),"bridgeProtocol":WIRE,(field):r});
         if !initialize {
             frame["negotiatedProtocol"] = json!(self.protocol);
             frame["toolset"] = json!(self.toolset);
@@ -133,31 +132,10 @@ impl Bridge {
             return Value::Null;
         }
         let mut data = match reply {
-            Ok(mut v) if v["ok"] == true && v["data"].is_object() => v["data"].take(),
-            _ if r["method"] == "tools/call"
-                && r["params"]["name"].as_str().is_some_and(tools::side_effect)
-                && (r["params"]["name"] == "write_row"
-                    || r["params"]["arguments"].get("confirmation").is_some()) =>
-            {
-                let outcome = if r["params"]["name"] == "write_row" {
-                    Problem::OutcomeUnknown
-                } else {
-                    Problem::OperationUnknown
-                }
-                .details();
-                return json!({"jsonrpc":"2.0","id":r["id"],"result":{"content":[{"type":"text","text":outcome.to_string()}],
-                    "structuredContent":outcome,"isError":true}});
-            }
-            _ => {
-                return error(
-                    &r,
-                    -32603,
-                    "service_unavailable",
-                    "SQLPier service unavailable. Open SQLPier or start sqlpier serve.",
-                );
-            }
+            Ok(mut v) if v["ok"] == true => v["data"].take(),
+            _ => return lost_reply(&r),
         };
-        if checked
+        if !initialize
             && data["id"].is_null()
             && data["error"]["code"] == -32600
             && r["jsonrpc"] == "2.0"
@@ -166,21 +144,22 @@ impl Bridge {
         {
             return incompatible(&r);
         }
-        if (initialize || r["method"] == "tools/list")
-            && data["id"] == r["id"]
-            && data["result"].is_object()
+        if data["jsonrpc"] != "2.0"
+            || data["id"] != r["id"]
+            || data["result"].is_object() == data["error"].is_object()
         {
+            return lost_reply(&r);
+        }
+        if (initialize || r["method"] == "tools/list") && data["result"].is_object() {
             let result = &mut data["result"];
             let meta = &result["_meta"][META];
-            if !meta.is_null() && meta["bridgeProtocol"] != WIRE {
+            let Some(toolset) = meta["toolset"].as_str().filter(|s| !s.is_empty()) else {
+                return incompatible(&r);
+            };
+            if meta["bridgeProtocol"] != WIRE {
                 return incompatible(&r);
             }
-            self.checked = !meta.is_null();
-            self.toolset = meta["toolset"].as_str().map(str::to_owned).or_else(|| {
-                result["tools"]
-                    .as_array()
-                    .map(|v| tools::fingerprint(v.clone()))
-            });
+            self.toolset = Some(toolset.to_owned());
             if initialize {
                 self.protocol = result["protocolVersion"].as_str().map(str::to_owned);
                 result["_meta"][HELPER] = helper_info();

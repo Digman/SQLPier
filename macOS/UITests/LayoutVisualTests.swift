@@ -842,9 +842,7 @@
                   precondition(pane.tableBar.request?.filter.isEmpty == true)
                   precondition(pane.tableBar.request?.sort.terms.isEmpty == true)
                   precondition(pane.tableBar.filtering.search.stringValue.isEmpty)
-                  precondition(
-                    pane.tableBar.range.isHidden
-                      && pane.tableBar.total.title == TableCount.exact(4).title)
+                  precondition(pane.tableBar.range.isHidden && pane.tableBar.total.title == 4.formatted())
                   precondition(pane.grid.selectedRow == 3 && pane.job == job)
                   self.checkDemoEdit(pane) {
                     pane.showResult(pane.set)

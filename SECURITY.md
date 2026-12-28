@@ -1,10 +1,11 @@
 # 数据与隐私 / Data and privacy
 
-- 新建普通连接默认允许读写。连接远程服务器时请启用证书验证或已配置的 SSH 隧道。新选生产环境时默认勾选只读；取消勾选后可按账号权限写入，环境标识本身不限制写入。新连接不对 MCP 开放。启用共享时默认只读，写入需另行确认，可授权整个连接或指定数据库。建议服务器账号也仅授予实际需要的最小权限。
+- 新建普通连接默认允许读写。连接远程服务器时请启用证书验证或已配置的 SSH 隧道。新选生产环境时默认勾选只读；取消勾选后可按账号权限写入，环境标识本身不限制写入。新连接不对 MCP 开放。启用共享时默认只读，写入按连接单独授权。建议服务器账号也仅授予实际需要的最小权限。
 - `connections.json` 用于编辑和交换当前连接。`connection-state.json` 仅供服务使用，勿复制或提交。密码使用临时内存或可选的 macOS 钥匙串。导出与导入默认不带密码，导出文件仍含服务器、账号和本地路径。只有主动勾选并确认后才会查找本机原始收藏的钥匙串密码。外部 plist 只能用于比对连接，钥匙串地址取自经核对的本机原始收藏。已有连接只允许为唯一匹配、未共享且没有已保存或临时密码的目标补充密码。断开工作区不会清空服务的临时密码。停止服务前请先处理事务并断开全部客户端。
 - 收藏、工作区、SQL 文件、导出、截图和剪贴板可能包含敏感内容。分享前检查 SQL 中的字面量、注释、主机、库名和表名。服务报错可能含驱动或服务器返回的原文。
 - MCP 需要单独授权。只读和读写模式下，客户端可以读取该账号能访问的数据。「仅看结构」也能看到可能包含业务信息的定义和注释。「结构与样例」按列名启发式检查，无法识别所有敏感值。优先使用专用只读账号与 stdio。请勿将本地管理 socket 或管理 CLI 交给不受信任的工具。修改连接参数会撤销之前的 MCP 授权。只改名称、分组或加载方式会保留授权。文件校验失败时保留有效状态，包括原有授权。需要撤权请在设置中操作。
-- 开启 MCP 写入前，核对连接、账号和写入范围。「读写」覆盖账号当前及未来可写的库，包括侧栏隐藏的库。只开放指定库时，选「读写（指定数据库）」。SQLite 仅限 `main`。所有接入该后台的 MCP 客户端共用授权。`write_row` 仅参数化修改指定事务表的一行，更新与删除要求完整主键。触发器、级联和并发修改仍可能影响结果。客户端应在每次变更前获得用户同意。提交结果不明时禁止自动重试，撤权无法撤销已提交的数据。
+- 「允许写入」对所有接入该服务的 MCP 客户端生效，包含账号可写的现有和未来业务库。默认库和侧栏筛选不是权限边界。用专用账号限制库、表、函数和视图权限。SQLite 仅限 `main`。旧单行授权不自动升级。
+- `execute_sql` 在独立连接上执行一条参数化写入，可修改多行或表结构。普通写入不另弹窗。删除表或索引、清表、删列及无外层 WHERE 的更新和删除需要一次性确认。确认不预测行数：即使带 WHERE 也可能改动全表，触发器、函数或级联可能影响其他数据。只在可信数据库上使用。DDL 和非事务表不能保证回滚，结果未知时禁止自动重试。
 - 附加权限默认关闭，按连接授予。`process_list` 会显示账号和库名，不返回主机和 SQL 正文。通用工具拒绝直接读取已识别的进程系统表，但不会展开用户视图。请用最小权限账号限制间接读取、日志和其他监控数据。
 - `kill_query` 仅在预览的原控制会话上复核会话标记、服务端身份、进程可见性和活动语句。原会话丢失时拒绝提交，不重连。只对能保持会话绑定的数据库端点授权。复核和 MySQL 按进程号执行 `KILL QUERY` 并非原子操作，目标仍可能在此期间切换语句。
 - 导出使用私有 `Exports` 目录，不覆盖文件；按列名遮盖不等于脱敏保证。预览令牌只能核对请求和客户端，不能证明用户同意。只向可信客户端授权，并要求客户端每次先确认。撤权不会撤回已发送的命令或已生成的文件。
@@ -22,7 +23,9 @@ Only edit `connections.json`. Keep the service-owned `connection-state.json` pri
 
 New ordinary profiles allow writes and start with TLS disabled. Use a verified transport and least-privilege database accounts. Production defaults to read-only. Clearing Read only permits writes within the account’s privileges. MCP starts disabled and sharing defaults to read-only. Read and write modes expose databases the account can read. Schema access can reveal sensitive definitions or comments. Limited sampling relies on column names and cannot detect all private values. Keep management RPC private. Review saved queries, exported workspaces, clipboard contents and driver errors for sensitive data. Always verify the outcome of an interrupted write before attempting it again.
 
-Review the connection, account and write scope. **Read and write** covers current and future writable databases, including hidden ones. Choose **Read and write (selected)** for named databases only. SQLite writes are limited to `main`. All clients of the service share these grants. `write_row` uses bound parameters on a transactional base table, with the complete primary key required for updates and deletes. Triggers, cascades and concurrent changes can affect the outcome. Clients should obtain approval for each change. Never automatically retry an uncertain commit. Revoking access does not undo committed changes.
+**Allow writes** applies to all clients and all current and future business databases the account can write to, including hidden ones. The default database and sidebar filters do not limit access. Use dedicated accounts to restrict databases, tables, functions and views. SQLite is limited to `main`. Single-row grants do not upgrade to SQL writes.
+
+`execute_sql` runs one prepared statement on a dedicated connection and can change multiple rows or table definitions. Ordinary writes do not open another dialog. Dropping tables or indexes, truncating tables, dropping columns, and updates or deletes without an outer WHERE require one-use confirmation. A predicate does not bound the row count. Triggers, functions and cascades can affect additional data. Use trusted databases only. DDL and nontransactional changes may not roll back. Never retry an uncertain outcome automatically.
 
 Extra permissions default to off per connection. `process_list` shows accounts and database names, not hosts or SQL text. General tools block direct reads of recognized process tables but do not expand user views. Use least-privilege accounts to restrict indirect access, logs and other monitoring data.
 

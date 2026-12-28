@@ -710,7 +710,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.stringValue = L(offline ? "status.off" : "status.unavailable")
         version?.toolTip = message
         version?.textColor = Design.muted
-        showStatus?(.init(), nil, message)
+        showStatus?(.init(), message)
         if self.subpage == 0 { self.access.unavailable(message) }
         pending?.stringValue = message
         self.ready = true
@@ -730,12 +730,16 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.textColor = Design.text
         version?.toolTip = issue
       }
-      showStatus?(.init(helper: r["mcpHelper"] as? Object, service: r), owned,
+      showStatus?(.init(helper: r["mcpHelper"] as? Object, service: r),
         issue ?? MCPProbe.accessHint(shared: r.strictInt("sharedCount"), locked: r.strictInt("lockedSharedCount")))
       switch self.subpage {
       case 0:
-        self.access.load(scoped: r.strictFlag("scopedPermissions") == true,
-          connectionWrites: r.strictFlag("connectionWritePermissions") == true)
+        if let issue {
+          self.access.unavailable(issue)
+          self.ready = true
+        } else {
+          self.access.load()
+        }
       case 2:
         pending?.removeFromSuperview()
         self.audit(in: content, token: token)
@@ -793,7 +797,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
     return (scroll, field)
   }
 
-  private func configuration(in content: Panel) -> (MCPProbe.Components, Bool?, String?) -> Void {
+  private func configuration(in content: Panel) -> (MCPProbe.Components, String?) -> Void {
     let w = content.bounds.width, h = content.bounds.height
     let actionWidth: CGFloat = 213
     let actionsX = w - actionWidth
@@ -845,7 +849,6 @@ final class Settings: NSWindowController, NSWindowDelegate {
     check.autoresizingMask = [.minXMargin]
     check.showTip(L("mcpTest.help"))
     check.isEnabled = false
-    var owned: Bool?
     check.block = { [weak self, weak result, weak check, weak identity] in
       guard let self, let check, let result else { return }
       if let task = self.probe {
@@ -874,8 +877,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
             let status = try outcome.get()
             identity?.stringValue = status.components.label
             identity?.toolTip = identity?.stringValue
-            result.stringValue = status.guidance(owned: owned)
-            result.textColor = status.ready > 0 && !status.limited ? Design.positive : Design.text
+            result.stringValue = status.guidance
+            result.textColor = status.ready > 0 ? Design.positive : Design.text
           } catch {
             result.stringValue = (error as? PierError)?.localizedDescription ?? L("mcpTest.protocol")
             result.textColor = .systemRed
@@ -884,9 +887,8 @@ final class Settings: NSWindowController, NSWindowDelegate {
       }
     }
     content.add(mode, copy, preview.scroll, identity, result, example, check)
-    return { [weak identity, weak result, weak check] components, owner, hint in
+    return { [weak identity, weak result, weak check] components, hint in
       guard let identity, let result else { return }
-      owned = owner
       check?.isEnabled = true
       identity.stringValue = components.label
       identity.toolTip = identity.stringValue

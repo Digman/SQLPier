@@ -37,6 +37,7 @@ def check_desktop_service(owner_lost=False):
     path = home / "pier.sock"
     child = subprocess.Popen([binary, "desktop-serve"], env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert child.stdin is not None and child.stdout is not None
     try:
         assert select.select([child.stdout], [], [], 5)[0] and child.stdout.read(1) == b"1"
         owner = os.getpid()
@@ -217,9 +218,9 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
         assert secret not in cli("list") + cli("audit")
         def permission_target(p):
             return dict(id=p["id"], revision=p["revision"], viewRevision=p["viewRevision"],
-                        accessRevision=p["accessRevision"],expectedMCP=p["mcp"])
+                        accessRevision=p["accessRevision"],expectedScope=p["mcpScope"])
         initial = {p["id"]:p for p in rpc("list")}
-        changed = rpc("permissions", enabled=True,
+        changed = rpc("permissions", scope="read",
                       targets=[permission_target(initial[p]) for p in ("demo", plain["id"])])
         assert len(changed)==2 and rpc("status")["sharedCount"]==2
         assert rpc("status")["lockedSharedCount"] == 0
@@ -243,7 +244,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
         assert not tool("run_query",connection="demo",sql="SELECT 42")["isError"]
         assert tool("run_query",connection=plain["id"],sql="SELECT 42")["isError"]
         assert not select.select([sentinel], [], [], 0)[0], "Locked profile attempted a connection"
-        rpc("permissions", enabled=False, targets=[permission_target(kept),permission_target(records["demo"])])
+        rpc("permissions", scope="off", targets=[permission_target(kept),permission_target(records["demo"])])
         assert rpc("status")["sharedCount"] == 0
         assert kept["viewRevision"] == 1 and kept["name"] == "Renamed" and kept["mode"] == "Manual"
         for saved in (plain,secure):

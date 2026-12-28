@@ -57,13 +57,10 @@ struct MCPProbe {
   }
 
   struct Status: Equatable {
-    enum Missing { case bridge, service }
     let tools: Int
     let shared: Int
     let locked: Int
     var components = Components()
-    var missing: Missing?
-    var limited: Bool { missing != nil }
     var ready: Int { shared - locked }
 
     var summary: String {
@@ -71,11 +68,8 @@ struct MCPProbe {
                             "ready": String(ready), "locked": String(locked)])
     }
 
-    func guidance(owned: Bool?) -> String {
+    var guidance: String {
       var lines = [summary]
-      if let missing {
-        lines.append(missing == .bridge ? L("mcpTest.bridge") : MCPProbe.upgrade(owned: owned))
-      }
       if let hint = MCPProbe.accessHint(shared: shared, locked: locked) { lines.append(hint) }
       return lines.joined(separator: "\n")
     }
@@ -106,15 +100,11 @@ struct MCPProbe {
     if !compatible(state["mcpHelper"] as? Object, service) { return L("mcpTest.bridge") }
     if let supported = service?["protocolVersions"] as? [String],
       Set(supported).isDisjoint(with: protocols) { return L("mcpTest.version") }
-    return state.strictFlag("scopedPermissions") == true ? nil : upgrade(owned: owned)
+    return state.strictFlag("sqlPermissions") == true ? nil : upgrade(owned: owned)
   }
 
   static func compatible(_ helper: Object?, _ service: Object?) -> Bool {
-    // Old releases omit the metadata. Check observed capabilities instead
-    // of inferring incompatibility from a missing field or a version string.
-    guard let a = helper?.strictInt("bridgeProtocol"),
-      let b = service?.strictInt("bridgeProtocol") else { return true }
-    return a == b
+    helper?.strictInt("bridgeProtocol") == 2 && service?.strictInt("bridgeProtocol") == 2
   }
 
   /// This is a fresh client. Only counters, capability flags and display
@@ -158,8 +148,10 @@ struct MCPProbe {
     if let before = service?["toolset"] as? String, let after = current?["toolset"] as? String,
       before != after { throw PierError(L("mcpTest.changed")) }
     let tools = (listing["tools"] as? [Object] ?? []).map { $0.str("name") }
-    guard Set(tools).isSuperset(of: ["list_connections", "describe_table", "search_schema",
-      "start_query", "get_query", "cancel_query"]), !tools.contains(""), Set(tools).count == tools.count
+    let available = Set(tools)
+    guard available.isSuperset(of: ["list_connections", "describe_table", "search_schema",
+      "run_query", "start_query", "get_query", "cancel_query", "get_table_context", "execute_sql"]),
+      !available.contains(""), available.count == tools.count
     else { throw PierError(L("mcpTest.tools")) }
     var seen = Set<String>()
     var locked = 0
@@ -172,19 +164,12 @@ struct MCPProbe {
         data.strictInt("offset") == seen.count, data.strictInt("count") == rows.count
       else { throw PierError(L("mcpTest.connections")) }
       for row in rows {
-        if row["operations"] != nil {
-          guard let ops = MCPOperations(value: row["operations"]),
-            !ops.processList || (row.str("engine") == "mysql" && tools.contains("process_list")),
-            !ops.killQuery || tools.contains("kill_query"), !ops.exportResults || tools.contains("export_results"),
-            !(ops.processList || ops.exportResults) || row.str("scope") == "read"
-          else { throw PierError(L("mcpTest.connections")) }
-        }
-        let all = row.strictFlag("writeAllDatabases") == true
-        guard row["writeAllDatabases"] == nil || all && row["writeDatabases"] == nil,
-          let databases = (row["writeDatabases"] ?? [String]()) as? [String],
-          let readOnly = row.strictFlag("readOnly"), readOnly == (!all && databases.isEmpty),
-          readOnly || (row.str("scope") == "read" && tools.contains("write_row")
-            && databases.allSatisfy(MCPWriteSelection.valid)), let isLocked = row.strictFlag("locked"),
+        guard let scope = MCPLevel(rawValue: row.str("scope")), scope != .off,
+          row.strictFlag("readOnly") == (scope != .write),
+          let ops = MCPOperations(value: row["operations"]), ops.isEmpty || scope.supportsOperations,
+          !ops.processList || (row.str("engine") == "mysql" && available.contains("process_list")),
+          !ops.killQuery || available.contains("kill_query"), !ops.exportResults || available.contains("export_results"),
+          let isLocked = row.strictFlag("locked"),
           !row.str("id").isEmpty, seen.insert(row.str("id")).inserted else {
           throw PierError(L("mcpTest.connections"))
         }
@@ -195,11 +180,8 @@ struct MCPProbe {
         throw PierError(L("mcpTest.connections"))
       }
     }
-    let complete = tools.contains("get_table_context") && tools.contains("write_row")
-    let oldBridge = helper == nil && service?.strictInt("bridgeProtocol") != nil
     return Status(tools: tools.count, shared: seen.count, locked: locked,
-      components: Components(helper: helper, service: server),
-      missing: complete ? nil : oldBridge ? .bridge : .service)
+      components: Components(helper: helper, service: server))
   }
 
   static func run(executable: URL = RPC.engine, progress: Progress) throws -> Status {

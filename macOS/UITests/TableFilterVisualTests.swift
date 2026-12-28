@@ -115,7 +115,9 @@
             precondition(
               rows.allSatisfy { cellText($0[2]) == "Seattle" && cellText($0[4]) == "Refunded" })
             precondition(controls.matches.title == L("tableFilter.matches", ["n": "52"]))
-            precondition(bar.total.title == L("tableFilter.whole", ["n": "≥101"]))
+            precondition(bar.total.title == "—")
+            let whole = L("tableFilter.whole", ["n": TableCount.minimum(101).compact])
+            precondition(bar.total.accessibilityLabel()?.contains(whole) == true)
             table.selectRowIndexes([2], byExtendingSelection: false)
             self.captureLayout(w, "table-filtered", folder)
             pane.showResult(pane.set)

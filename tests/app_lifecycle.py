@@ -40,10 +40,11 @@ def verify(app: Path, home: Path, background=False):
         p = rows[0]
         assert p["mcp"] is not enable
         target = {k: p[k] for k in ("id", "revision", "viewRevision", "accessRevision")}
-        target["expectedMCP"] = p["mcp"]
-        response = run("rpc", json.dumps(dict(op="permissions", targets=[target], enabled=enable)))
+        target["expectedScope"] = p["mcpScope"]
+        scope = "read" if enable else "off"
+        response = run("rpc", json.dumps(dict(op="permissions", targets=[target], scope=scope)))
         assert response["ok"] and response["data"] == [
-            dict(id="demo", mcp=enable, accessRevision=p["accessRevision"] + 1)]
+            dict(id="demo", mcp=enable, mcpScope=scope, accessRevision=p["accessRevision"] + 1)]
         assert run("list")[0]["mcp"] is enable
 
     def launch():

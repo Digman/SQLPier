@@ -1,7 +1,7 @@
 //! 仅借出同桥接、同授权和同库的独占读取连接。用户查询执行后须先重置，失败即关闭。
 use super::*;
-use crate::db::{McpOpening, McpResetTiming, RowChange, WriteError};
-use mcp::{ConnectionState, ConnectionTiming, Problem};
+use crate::db::{McpOpening, McpResetTiming};
+use mcp::{ConnectionState, ConnectionTiming};
 use std::{
     net::TcpStream,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -274,68 +274,6 @@ impl Pool {
 }
 
 impl State {
-    /// 按精确库名核对写权限，同时登记任务。撤销、重连和换密会使旧任务失效。
-    /// 只有确认提交成功的回执才能返回成功，提交期间撤权不能证明事务已回滚。
-    pub(crate) fn write_mcp(
-        &self,
-        client: Uuid,
-        id: &str,
-        change: &RowChange<'_>,
-    ) -> Result<u64, Problem> {
-        let (ticket, mut profile, pass) = {
-            let store = self.profiles.lock().unwrap();
-            let p = store
-                .items
-                .iter()
-                .find(|p| p.id == id && p.mcp.enabled())
-                .ok_or(Problem::NotShared)?;
-            if !p.mcp_writable(change.database) {
-                return Err(Problem::WriteDenied);
-            }
-            let pass = keypass(p, &store).map_err(|_| Problem::Locked)?;
-            let ticket = self
-                .activity
-                .register(client, id, "write_row")
-                .map_err(|_| Problem::Busy)?;
-            (ticket, p.clone(), pass)
-        };
-        let job = &ticket.job;
-        if profile.sqlite.is_empty() {
-            profile.database = change.database.to_owned();
-            profile.databases.clear();
-        }
-        let authorized = || {
-            let store = self.profiles.lock().unwrap();
-            !job.cancel.load(Ordering::Acquire)
-                && store.items.iter().any(|p| {
-                    p.id == id
-                        && p.revision == profile.revision
-                        && p.access_revision == profile.access_revision
-                        && p.mcp_writable(change.database)
-                })
-        };
-        let result = run_background(|| {
-            timed(job, || {
-                let Ok(mut link) = Link::open(&profile, pass, LinkUse::McpWrite) else {
-                    return Ok(Err(Problem::WriteFailed));
-                };
-                Ok(link
-                    .write_row(change, job, authorized)
-                    .map_err(|err| match err {
-                        WriteError::Target => Problem::WriteTarget,
-                        WriteError::Key => Problem::PrimaryKey,
-                        WriteError::Failed => Problem::WriteFailed,
-                        WriteError::Warning => Problem::WriteWarning,
-                        WriteError::Revoked => Problem::WriteDenied,
-                        WriteError::Unknown => Problem::OutcomeUnknown,
-                    }))
-            })
-        })
-        .unwrap_or(Err(Problem::OutcomeUnknown));
-        job.done(result.is_err().then(|| "Write failed".into()));
-        result
-    }
-
     /// 修改收藏时已持有 profiles。调用方必须在解锁后再销毁取出的连接及其 SSH 子进程。
     pub(super) fn forget_mcp(&self, id: &str, closing: &mut Vec<Link>) {
         self.retire_previews(Some(id), false, closing);

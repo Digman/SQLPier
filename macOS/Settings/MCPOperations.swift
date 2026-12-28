@@ -1,6 +1,6 @@
 import AppKit
 
-/// 附加授权与单行写入分开。接口缺失、字段不完整或版本不一致时不发起变更。
+/// 运维权限独立于 SQL 写入，按当前版本一次保存并回读核对。
 struct MCPOperations: Equatable {
   var processList: Bool
   var killQuery: Bool
@@ -48,7 +48,7 @@ struct MCPOperations: Equatable {
     let rows = fresh.filter { $0.str("id") == p.str("id") }
     guard let ack = receipt as? Object, rows.count == 1, let row = rows.first,
       row.strictInt("revision") == p.strictInt("revision"), row.strictInt("viewRevision") == p.strictInt("viewRevision"),
-      MCPLevel.current(row) == MCPLevel.current(p), MCPChange.names(row).elementsEqual(MCPChange.names(p), by: SQL.sameName),
+      MCPLevel.current(row) == MCPLevel.current(p),
       Self.current(row) == self else { return false }
     let revision = p.num("accessRevision") + 1
     return ack.str("id") == p.str("id") && ack.strictInt("accessRevision") == revision

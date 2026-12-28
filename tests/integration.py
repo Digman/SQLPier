@@ -71,9 +71,12 @@ def frame(method, **params):
     return {"jsonrpc":"2.0","id":7,"method":method,"params":params}
 
 
+LOCAL_BRIDGE = secrets.token_hex(16)
+
+
 def mcp(name, **args):
     r = frame("tools/call", name=name, arguments=args)
-    return rpc("mcp",request=r)["result"]
+    return rpc("mcp",bridgeProtocol=2,bridge=LOCAL_BRIDGE,request=r)["result"]
 
 
 def smoke():
@@ -309,7 +312,7 @@ def extended(tools):
     assert len(tools)==31
     def own(bridge,name,**args):
         r=frame("tools/call",name=name,arguments=dict(connection="demo",**args))
-        return rpc("mcp",bridge=bridge,request=r)["result"]
+        return rpc("mcp",bridgeProtocol=2,bridge=bridge,request=r)["result"]
     def data(response):
         assert not response["isError"],response
         assert response["structuredContent"]==json.loads(response["content"][0]["text"])
@@ -368,7 +371,7 @@ def batch_access():
         return {p["id"]: p for p in rpc("list")}
 
     def target(p):
-        return {k:p[k] for k in ("id","revision","viewRevision","accessRevision")} | {"expectedMCP":p["mcp"]}
+        return {k:p[k] for k in ("id","revision","viewRevision","accessRevision")} | {"expectedScope":p["mcpScope"]}
 
     def visible():
         result = mcp("list_connections")
@@ -388,29 +391,29 @@ def batch_access():
     stored = pathlib.Path(ENV["SQLPIER_HOME"]) / "connection-state.json"
     original = stored.read_bytes()
     for bad in [[], [list(a.values())], [a,a], [a, b|{"id":"removed"}], [a, b|{"accessRevision":2}],
-                [a,b|{"revision":1}], [a,b|{"viewRevision":1}], [a,b|{"expectedMCP":True}],
+                [a,b|{"revision":1}], [a,b|{"viewRevision":1}], [a,b|{"expectedScope":"read"}],
                 [a,b|{"name":"unexpected"}], [a,{"id":db["id"]}]]:
-        rejected("permissions",enabled=True,targets=bad)
-    rejected("permissions",enabled=1,targets=[a,b])
+        rejected("permissions",scope="read",targets=bad)
+    rejected("permissions",scope=1,targets=[a,b])
     assert stored.read_bytes() == original and read() == before and not visible()
-    request = json.dumps(dict(op="permissions", enabled=True, targets=[a,b]))
+    request = json.dumps(dict(op="permissions", scope="read", targets=[a,b]))
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda _:json.loads(run(BIN,"rpc",data=request)),range(2)))
     assert sorted(r["ok"] for r in replies)==[False,True]
     changes = next(r["data"] for r in replies if r["ok"])
     shared = read()
     assert shared[skipped["id"]] == before[skipped["id"]]
-    assert changes == [dict(id=p["id"],mcp=True,accessRevision=p["accessRevision"]+1) for p in (a,b)]
+    assert changes == [dict(id=p["id"],mcp=True,mcpScope="read",accessRevision=p["accessRevision"]+1) for p in (a,b)]
     assert rpc("ping")["sharedCount"]==2 and visible()=={"demo",db["id"]}
     assert not mcp("run_query",connection=db["id"],sql="SELECT 42")["isError"]
     assert mcp("run_query",connection=db["id"],sql="DELETE FROM anything")["isError"]
     query = "SELECT count(*) FROM orders a CROSS JOIN orders b CROSS JOIN orders c"
     active = mcp("start_query",connection="demo",sql=query)
     task = json.loads(active["content"][0]["text"])["task"]
-    revoked = rpc("permissions",enabled=False,targets=[target(shared[p["id"]]) for p in (a,b)])
+    revoked = rpc("permissions",scope="off",targets=[target(shared[p["id"]]) for p in (a,b)])
     assert all(not item["mcp"] for item in revoked) and not visible()
     assert mcp("get_query",connection="demo",task=task)["isError"]
-    rejected("permissions",enabled=True,targets=[a,b])
+    rejected("permissions",scope="read",targets=[a,b])
     after = read()
     assert not any(p["mcp"] for p in after.values())
     rejected("permission",id="demo",enabled=True)

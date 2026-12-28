@@ -27,17 +27,19 @@ final class MCPAccessTests: XCTestCase {
     [
       "id": id, "mcp": on, "accessRevision": version, "revision": 1,
       "viewRevision": 4, "password": "never-sent", "name": "Same name", "readonly": false,
-      "mcpScope": on ? "read" : "off", "mcpWriteDatabases": [String](),
+      "mcpScope": on ? "read" : "off",
+      "mcpOperations": ["processList": false, "killQuery": false, "exportResults": false],
     ]
   }
   func testExtraAccessIsVisibleAndMissingSupportNeverEnablesEdits() throws {
     let pane = MCPAccess()
     var profile = row("a", true)
+    profile.removeValue(forKey: "mcpOperations")
     pane.sender = { request, reply in
       XCTAssertEqual(request.str("op"), "list")
       reply(.success([profile]))
     }
-    pane.load(scoped: true, connectionWrites: true)
+    pane.load()
     pane.toggle(0)
     XCTAssertFalse(pane.operations.isEnabled)
     XCTAssertEqual(pane.operations.toolTip, L("access.operationsUnavailable"))
@@ -54,8 +56,6 @@ final class MCPAccessTests: XCTestCase {
 
   func testExtraAccessChecksScopeAndBindsBothReceipts() throws {
     var p = row("a", true)
-    XCTAssertNil(MCPOperations.current(p))
-    p["mcpOperations"] = ["processList": false, "killQuery": false, "exportResults": false]
     let old = try XCTUnwrap(MCPOperations.current(p))
     XCTAssertNil(old.request(p))
     var next = old
@@ -95,20 +95,19 @@ final class MCPAccessTests: XCTestCase {
     let selected = [row("a"), row("b", true), row("c")]
     let change = try XCTUnwrap(MCPChange(selected, level: .read))
     let req = change.request
-    XCTAssertEqual(req.str("op"), "permissionsScoped")
+    XCTAssertEqual(req.str("op"), "permissions")
     let targets = try XCTUnwrap(req["targets"] as? [Object])
     XCTAssertEqual(targets.map { $0.str("id") }, ["a", "c"])
     for t in targets {
       XCTAssertEqual(
-        Set(t.keys), ["id", "revision", "viewRevision", "accessRevision", "expectedMCP", "expectedScope",
-                      "writeDatabases", "expectedWriteDatabases"])
-      XCTAssertFalse(t.flag("expectedMCP"))
+        Set(t.keys), ["id", "revision", "viewRevision", "accessRevision", "expectedScope"])
+      XCTAssertEqual(t.str("expectedScope"), "off")
     }
     XCTAssertNil(MCPChange([row("a"), row("a")], level: .read))
     XCTAssertNil(MCPChange([row("a", true)], level: .read))
     XCTAssertNil(MCPChange([["id": "a", "mcp": true]], level: .off))
     let off = try XCTUnwrap(MCPChange(selected, level: .off))
-    XCTAssertEqual(off.request.str("op"), "permissionsScoped")
+    XCTAssertEqual(off.request.str("op"), "permissions")
     XCTAssertEqual((off.request["targets"] as? [Object])?.map { $0.str("id") }, ["b"])
     let receipt: [Object] = [row("b",version:1)]
     XCTAssertFalse(off.verified(true, [row("b")]))
@@ -147,190 +146,35 @@ final class MCPAccessTests: XCTestCase {
     }
   }
 
-  func testWriteScopeIsExactAndNeedsConfirmationOnlyWhenExpanded() throws {
-    let before = row("a", true)
-    let write = try XCTUnwrap(MCPChange(writes: [.init(profile: before, databases: ["db", "db2"])]))
-    XCTAssertTrue(write.expandsWrite)
-    XCTAssertTrue(write.request.flag("confirmWrite"))
-    XCTAssertEqual(write.request.str("scope"), "read")
-    var now = row("a", true, version: 1)
-    XCTAssertFalse(write.verified([now], [now]))
-    now["mcpWriteDatabases"] = ["db", "db2"]
-    XCTAssertTrue(write.verified([now], [now]))
-    XCTAssertNil(MCPChange(writes: [.init(profile: now, databases: ["db", "db2"])]))
-    let reduced = try XCTUnwrap(MCPChange(writes: [.init(profile: now, databases: ["db"])]))
-    XCTAssertNil(reduced.request["confirmWrite"])
-    let changed = try XCTUnwrap(MCPChange(writes: [.init(profile: now, databases: ["DB"])]))
-    XCTAssertTrue(changed.expandsWrite)
-    XCTAssertTrue(try XCTUnwrap(MCPChange([now], level: .read)).removesWriteOnly)
-    // Elevating another connection to read access needs the full grant warning.
-    for scope in [MCPLevel.off, .schema, .sample] {
-      var other = row("b", scope != .off)
-      other["mcpScope"] = scope.rawValue
-      let mixed = try XCTUnwrap(MCPChange([now, other], level: .read))
-      XCTAssertFalse(mixed.removesWriteOnly)
-      XCTAssertEqual(mixed.targets.count, 2)
-    }
-    XCTAssertNil(MCPChange(writes: [before,now].map { .init(profile: $0, databases: ["db"]) }))
-    XCTAssertNil(MCPChange(writes: [.init(profile: row("demo"), databases: ["main"])]))
-    now["readonly"] = true
-    XCTAssertNil(MCPChange(writes: [.init(profile: now, databases: ["db"])]))
-    XCTAssertNotNil(MCPChange([now], level: .off))
-  }
-
-  func testConnectionWritesDoNotRequireDatabaseDiscoveryOrExpandOldGrants() throws {
-    let blank = row("a", true)
-    var limited = row("b", true), existing = row("c", true)
-    limited["mcpWriteDatabases"] = ["*"]
-    existing["mcpScope"] = "writeAll"
-    XCTAssertEqual(MCPLevel.current(blank), .read)
-    XCTAssertEqual(MCPLevel.current(limited), .write)
-    XCTAssertEqual(MCPLevel.current(existing), .writeAll)
-    let change = try XCTUnwrap(MCPChange([blank, limited, existing], level: .writeAll))
-    XCTAssertTrue(change.expandsWrite)
-    let args = change.request
-    XCTAssertEqual(args.str("scope"), "writeAll")
-    XCTAssertEqual(args.strictFlag("confirmWrite"), true)
-    let targets = try XCTUnwrap(args["targets"] as? [Object])
-    XCTAssertEqual(targets.map { $0.str("id") }, ["a", "b"])
-    XCTAssertTrue(targets.allSatisfy { $0["writeDatabases"] as? [String] == [] })
-    XCTAssertEqual(targets[1]["expectedWriteDatabases"] as? [String], ["*"])
-    var receipt = ["a", "b"].map { row($0, true, version: 1) }
-    XCTAssertFalse(change.verified(receipt, receipt))
-    for i in receipt.indices { receipt[i]["mcpScope"] = "writeAll" }
-    XCTAssertTrue(change.verified(receipt, receipt))
-    var malformed = existing
-    malformed["mcpWriteDatabases"] = ["orders"]
-    XCTAssertNil(MCPLevel.current(malformed))
-    var readonly = blank
+  func testOneConnectionWriteGrantHasOneExplicitConfirmationAndNoDatabaseList() throws {
+    let first = row("a"), second = row("b", true)
+    var existing = row("c", true)
+    existing["mcpScope"] = "write"
+    let write = try XCTUnwrap(MCPChange([first, second, existing], level: .write))
+    XCTAssertEqual(write.targets.map { $0.str("id") }, ["a", "b"])
+    XCTAssertEqual(write.request.strictFlag("confirmWrite"), true)
+    XCTAssertEqual(write.request.str("scope"), "write")
+    let targets = try XCTUnwrap(write.request["targets"] as? [Object])
+    XCTAssertEqual(targets.map { $0.str("expectedScope") }, ["off", "read"])
+    XCTAssertFalse(targets.contains { $0["password"] != nil || $0["writeDatabases"] != nil })
+    var saved = [row("a", true, version: 1), row("b", true, version: 1)]
+    for i in saved.indices { saved[i]["mcpScope"] = "write" }
+    XCTAssertTrue(write.verified(saved, saved + [existing]))
+    var wrong = saved
+    wrong[1]["mcpScope"] = "read"
+    XCTAssertFalse(write.verified(saved, wrong))
+    XCTAssertFalse(write.verified(wrong, saved))
+    let downgrade = try XCTUnwrap(MCPChange([existing], level: .read))
+    XCTAssertNil(downgrade.request["confirmWrite"])
+    XCTAssertNil(MCPChange([existing], level: .write))
+    XCTAssertNil(MCPChange([row("demo")], level: .write))
+    var readonly = second
     readonly["readonly"] = true
-    XCTAssertNil(MCPChange([readonly], level: .writeAll))
-    XCTAssertNil(MCPChange([row("demo")], level: .writeAll))
-    XCTAssertNil(MCPChange([existing], level: .writeAll))
-    XCTAssertNil(MCPChange([blank], level: .writeAll, scoped: false))
-  }
-
-  func testNarrowingConnectionGrantPreservesUntouchedConnections() throws {
-    var all = row("a", true)
-    all["mcpScope"] = "writeAll"
-    all["databases"] = ["orders", "archive"]
-    var other = all
-    other["id"] = "b"
-    let picker = MCPWriteSelection([all, other])
-    XCTAssertNil(picker.change)
-    picker.toggle(1)
-    let narrow = try XCTUnwrap(picker.change)
-    XCTAssertFalse(narrow.expandsWrite)
-    XCTAssertNil(narrow.request["confirmWrite"])
-    XCTAssertEqual(narrow.targets.map { $0.databases }, [["orders"]])
-    let items = try XCTUnwrap(narrow.request["targets"] as? [Object])
-    XCTAssertEqual(items.first?.str("expectedScope"), "writeAll")
-    XCTAssertTrue(try XCTUnwrap(MCPChange([all], level: .read)).removesWriteOnly)
-    XCTAssertNil(try XCTUnwrap(MCPChange([all], level: .off)).request["confirmWrite"])
-    picker.toggle(1)
-    XCTAssertNil(picker.change)
-  }
-
-  func testWritePickerStartsUncheckedAndComparesUTF8Bytes() {
-    var p = row("a")
-    p["database"] = "é"
-    p["databases"] = ["é", "e\u{301}"]
-    let picker = MCPWriteSelection([p])
-    XCTAssertNil(picker.change)
-    picker.toggle(1)
-    picker.toggle(2)
-    XCTAssertEqual(picker.change?.targets.first?.databases.count, 2)
-    picker.toggle(1)
-    XCTAssertEqual(picker.change?.targets.first?.databases.map { Data($0.utf8) }, [Data("e\u{301}".utf8)])
-    XCTAssertNil(MCPChange(writes: [.init(profile: p, databases: [" "])]))
-    XCTAssertNil(MCPChange(writes: [.init(profile: p, databases: ["name\nother"])]))
-    p["sqlite"] = "fixture.db"
-    XCTAssertNil(MCPChange(writes: [.init(profile: p, databases: ["other"])]))
-    XCTAssertNotNil(MCPChange(writes: [.init(profile: p, databases: ["main"])]))
-  }
-
-  func testBatchWritesBindEachDatabaseToItsOwnConnectionAndReceipt() throws {
-    var first = row("a", true)
-    first["mcpWriteDatabases"] = ["orders", "archive"]
-    var second = row("b", true)
-    second["mcpScope"] = "sample"
-    let selection: [MCPChange.Target] = [
-      .init(profile: first, databases: ["archive"]),
-      .init(profile: second, databases: ["orders"]),
-      .init(profile: row("off"), databases: []),
-      .init(profile: row("unchanged", true), databases: []),
-    ]
-    let change = try XCTUnwrap(MCPChange(writes: selection))
-    XCTAssertFalse(change.removesWriteOnly)
-    XCTAssertTrue(change.expandsWrite)
-    XCTAssertTrue(change.request.flag("confirmWrite"))
-    let sent = try XCTUnwrap(change.request["targets"] as? [Object])
-    XCTAssertEqual(sent.map { $0.str("id") }, ["a", "b"])
-    XCTAssertEqual(sent[0]["writeDatabases"] as? [String], ["archive"])
-    XCTAssertEqual(sent[0]["expectedWriteDatabases"] as? [String], ["orders", "archive"])
-    XCTAssertEqual(sent[1]["writeDatabases"] as? [String], ["orders"])
-    XCTAssertEqual(sent[1].str("expectedScope"), "sample")
-    var a = row("a", true, version: 1), b = row("b", true, version: 1)
-    a["mcpWriteDatabases"] = ["archive"]
-    b["mcpWriteDatabases"] = ["orders"]
-    let receipt = [a, b]
-    XCTAssertTrue(change.verified(receipt, [b, a]))
-    b["mcpWriteDatabases"] = ["archive"]
-    XCTAssertFalse(change.verified([a, b], receipt))
-    XCTAssertFalse(change.verified(receipt, [a, b]))
-    XCTAssertNil(MCPChange(writes: selection + [.init(profile: row("demo"), databases: ["main"])]))
-    XCTAssertNil(MCPChange(writes: selection + [.init(profile: row("c"), databases: ["x", "x"])]))
-    XCTAssertNil(MCPChange(writes: selection + [selection[1]]))
-    XCTAssertNil(MCPChange([first, second], level: .write))
-  }
-
-  func testBatchPickerOnlyChangesMatchingDatabasesAndPreservesSkippedProfiles() throws {
-    var first = row("a", true), second = row("b"), readOnly = row("c")
-    first["databases"] = ["orders", "archive"]
-    first["mcpWriteDatabases"] = ["archive"]
-    second["database"] = "orders"
-    readOnly["readonly"] = true
-    readOnly["database"] = "orders"
-    let picker = MCPWriteSelection([first, second, readOnly, row("demo")])
-    XCTAssertNil(picker.change)
-    picker.search.stringValue = "orders"
-    picker.filter()
-    XCTAssertEqual(picker.table.numberOfRows, 4)
-    picker.toggle(0)
-    let one = try XCTUnwrap(picker.change)
-    XCTAssertEqual(one.targets.count, 1)
-    XCTAssertEqual(one.targets.first?.profile.str("id"), "a")
-    XCTAssertEqual(one.targets.first?.databases, ["archive", "orders"])
-    picker.select.performClick(nil)
-    XCTAssertEqual(picker.change?.targets.map { $0.databases }, [["archive", "orders"], ["orders"]])
-    picker.select.performClick(nil)
-    XCTAssertNil(picker.change)
-    picker.search.stringValue = "missing"
-    picker.filter()
-    XCTAssertFalse(picker.select.isEnabled)
-    picker.search.stringValue = ""
-    picker.filter()
-    picker.toggle(1)
-    XCTAssertTrue(try XCTUnwrap(picker.change).removesWriteOnly)
-    XCTAssertFalse(try XCTUnwrap(picker.change).expandsWrite)
-  }
-
-  func testUnrepresentablePriorGrantIsPreservedWhenAnotherConnectionChanges() throws {
-    var legacy = row("legacy", true), other = row("new")
-    legacy["mcpWriteDatabases"] = ["before\u{200b}after", "orders"]
-    legacy["database"] = "orders"
-    other["database"] = "orders"
-    let profiles = [legacy, other, row("demo")]
-    XCTAssertEqual(profiles.filter(MCPWriteSelection.canEdit).map { $0.str("id") }, ["new"])
-    XCTAssertNil(MCPChange(writes: [.init(profile: legacy, databases: ["orders"])]))
-    XCTAssertTrue(try XCTUnwrap(MCPChange([legacy], level: .read)).removesWriteOnly)
-    let picker = MCPWriteSelection(profiles)
-    XCTAssertNil(picker.change)
-    picker.select.performClick(nil)
-    let change = try XCTUnwrap(picker.change)
-    XCTAssertEqual(change.targets.map { $0.profile.str("id") }, ["new"])
-    XCTAssertEqual(change.targets.first?.databases, ["orders"])
-    XCTAssertTrue(change.expandsWrite)
+    XCTAssertNil(MCPChange([first, readonly], level: .write))
+    var invalid = first
+    invalid["mcpScope"] = "writeAll"
+    XCTAssertNil(MCPLevel.current(invalid))
+    XCTAssertNil(MCPChange([invalid], level: .read))
   }
 
   func testEnvironmentFilterUsesProfileValuesAndOnlyTargetsVisibleConnections() throws {
@@ -348,7 +192,7 @@ final class MCPAccessTests: XCTestCase {
       calls.append(request.str("op"))
       reply(.success(rows))
     }
-    pane.load(scoped: true, connectionWrites: true)
+    pane.load()
     func toggle(_ name: String) throws {
       let i = try XCTUnwrap(environmentNames.firstIndex(of: name))
       pane.environmentOptions[i].performClick(nil)
@@ -362,7 +206,7 @@ final class MCPAccessTests: XCTestCase {
     try toggle("Testing")
     pane.toggleAll()
     let ids = rows.filter { ["Development", "Testing"].contains($0.str("environment")) }.map { $0.str("id") }
-    let change = try XCTUnwrap(MCPChange(pane.selected, level: .writeAll))
+    let change = try XCTUnwrap(MCPChange(pane.selected, level: .write))
     let targets = try XCTUnwrap(change.request["targets"] as? [Object])
     XCTAssertEqual(targets.map { $0.str("id") }, ids)
     XCTAssertEqual(change.request.strictFlag("confirmWrite"), true)
@@ -394,68 +238,5 @@ final class MCPAccessTests: XCTestCase {
     XCTAssertEqual(pane.allEnvironments.state, .on)
     XCTAssertEqual(pane.visible.count, 8)
     XCTAssertEqual(calls, ["list"])
-  }
-
-  func testBatchOf94ConnectionsFiltersByDatabaseWithoutGrantingSiblingNames() throws {
-    let profiles = (0..<94).map { i -> Object in
-      var p = row("profile-\(i)")
-      p["name"] = "Server \(i)"
-      p["database"] = "orders"
-      p["databases"] = ["orders", "archive_\(i)"]
-      p["readonly"] = i == 0
-      return p
-    }
-    let picker = MCPWriteSelection(profiles)
-    picker.search.stringValue = "orders"
-    picker.filter()
-    picker.select.performClick(nil)
-    let change = try XCTUnwrap(picker.change)
-    XCTAssertEqual(change.targets.count, 93)
-    XCTAssertTrue(change.targets.allSatisfy { $0.databases == ["orders"] })
-    picker.search.stringValue = "Server 93"
-    picker.filter()
-    XCTAssertEqual(picker.table.numberOfRows, 3)
-    picker.toggle(2)
-    let updated = try XCTUnwrap(picker.change)
-    XCTAssertEqual(updated.targets.last?.databases, ["orders", "archive_93"])
-    XCTAssertTrue(updated.targets.dropLast().allSatisfy { $0.databases == ["orders"] })
-    picker.search.stringValue = ""
-    picker.filter()
-    XCTAssertEqual(picker.table.numberOfRows, 280)
-    XCTAssertEqual(picker.select.state, .mixed)
-    picker.select.performClick(nil)
-    XCTAssertTrue(try XCTUnwrap(picker.change).targets.allSatisfy { $0.databases.count == 2 })
-    picker.select.performClick(nil)
-    XCTAssertNil(picker.change)
-  }
-
-  func testClearingOnlyExistingGrantsCannotPromoteOtherProfiles() throws {
-    var existing = row("a", true), lite = row("b"), schema = row("c", true)
-    existing["mcpWriteDatabases"] = ["archive"]
-    lite["sqlite"] = "fixture.db"
-    schema["mcpScope"] = "schema"
-    let selection: [MCPChange.Target] = [
-      .init(profile: existing, databases: []),
-      .init(profile: lite, databases: []),
-      .init(profile: schema, databases: []),
-    ]
-    let revoke = try XCTUnwrap(MCPChange(writes: selection))
-    XCTAssertEqual(revoke.targets.count, 1)
-    XCTAssertTrue(revoke.removesWriteOnly)
-    XCTAssertNil(revoke.request["confirmWrite"])
-    let both = try XCTUnwrap(MCPChange(writes: [selection[0], .init(profile: lite, databases: ["main"])]))
-    XCTAssertTrue(both.expandsWrite)
-    XCTAssertFalse(both.removesWriteOnly)
-    XCTAssertEqual(both.targets.map { $0.databases }, [[], ["main"]])
-  }
-
-  func testOldServicePermitsRevocationOnly() throws {
-    var p = row("a", true)
-    p.removeValue(forKey: "mcpScope")
-    p.removeValue(forKey: "mcpWriteDatabases")
-    XCTAssertNil(MCPChange([p], level: .sample, scoped: false))
-    let off = try XCTUnwrap(MCPChange([p], level: .off, scoped: false))
-    XCTAssertEqual(off.request.str("op"), "permissions")
-    XCTAssertEqual(off.request.strictFlag("enabled"), false)
   }
 }

@@ -157,7 +157,7 @@ def test(home, service):
     def mcp(name, **params):
         tool = dict(name=name, arguments=dict(connection="demo", **params))
         message = dict(jsonrpc="2.0", id=10, method="tools/call", params=tool)
-        return rpc("mcp", request=message, bridge=client)["result"]
+        return rpc("mcp", bridgeProtocol=2, request=message, bridge=client)["result"]
 
     t0 = time.monotonic()
     started = mcp("start_query", sql=large)

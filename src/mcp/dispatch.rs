@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// All database choices are local to a single read. Neither the persisted
+/// All database choices are local to a single request. Neither the persisted
 /// profile nor any desktop session is modified by an MCP request.
 pub(super) fn select_database(
     p: &mut Profile,
@@ -30,6 +30,7 @@ pub(super) fn select_database(
         p.databases.clear();
     } else if let Some(db) = requested {
         p.database = db.into();
+        p.databases.clear();
     } else if p.database.is_empty()
         && !matches!(
             name,
@@ -173,7 +174,7 @@ fn authorize(scope: McpScope, name: &str, args: &Value) -> Result<(), Problem> {
     if scope == McpScope::Off {
         return Err(Problem::NotShared);
     }
-    if scope == McpScope::Read || tools::is_metadata(name) {
+    if scope >= McpScope::Read || tools::is_metadata(name) {
         return Ok(());
     }
     if scope == McpScope::Sample
@@ -193,26 +194,18 @@ fn authorize(scope: McpScope, name: &str, args: &Value) -> Result<(), Problem> {
     Err(Problem::Scope)
 }
 
-pub(super) fn call(
-    s: &Arc<State>,
-    spec: &Tool,
-    a: &Value,
-    client: Uuid,
-    surface: super::Surface,
-) -> Result<Value, Problem> {
+pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Result<Value, Problem> {
     spec.check(a)?;
     let name = spec.name;
     if name == "list_connections" {
-        return Ok(metadata::Page::new(a).connections(s.mcp_connections(surface), a));
+        return Ok(metadata::Page::new(a).connections(s.mcp_connections(), a));
     }
     let id = a["connection"].as_str().unwrap();
-    if name == "write_row" {
-        let change = crate::db::RowChange::parse(a).ok_or(Problem::Arguments)?;
-        let affected = s.write_mcp(client, id, &change)?;
-        return Ok(json!({"committed":true,"affectedRows":affected}));
-    }
     let mut profile = s.shared_profile(id).map_err(|_| Problem::NotShared)?;
-    authorize(profile.mcp.read_scope(), name, a)?;
+    if name == "execute_sql" && !profile.mcp_writable() {
+        return Err(Problem::WriteDenied);
+    }
+    authorize(profile.mcp.scope(), name, a)?;
     if name == "get_query_history" {
         return Ok(json!({"queries":s.activity.list(Some((client,id)))}));
     }
@@ -228,6 +221,15 @@ pub(super) fn call(
         return super::context::read(s, &profile, client, name, a);
     }
     let params = a["params"].as_array().map_or(&[][..], Vec::as_slice);
+    if name == "execute_sql" {
+        let plan = crate::policy::write(
+            a["sql"].as_str().unwrap(),
+            profile.is_sqlite(),
+            &profile.database,
+        )
+        .ok_or(Problem::WriteRejected)?;
+        return s.write_mcp(client, &profile, a, &plan, params);
+    }
     if name == "export_results" {
         let sql = a["sql"].as_str().unwrap();
         if !profile.mcp.operations.export_results {

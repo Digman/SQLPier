@@ -21,6 +21,7 @@ const LIFETIME: Duration = Duration::from_secs(60);
 pub(super) enum Target {
     Statement(Statement, Box<Link>),
     Export(String),
+    Sql,
 }
 
 pub(super) struct Preview {
@@ -50,7 +51,7 @@ fn digest(p: &Profile, args: &Value) -> [u8; 32] {
 }
 
 impl State {
-    /// 独立于行写入的能力。提交时校验设置页看到的完整版本，新权限不能借旧接口开启。
+    /// 独立于 SQL 写入的能力。提交时校验设置页看到的完整版本，新权限不能借旧接口开启。
     pub(super) fn operation_permissions(&self, mut r: Value) -> Result<Value> {
         r.as_object_mut().unwrap().remove("op");
         let change: OperationChange = serde_json::from_value(r).context("授权请求无效")?;
@@ -72,7 +73,7 @@ impl State {
             "授权列表已变更，请刷新"
         );
         ensure!(
-            p.mcp.read_scope() == McpScope::Read
+            p.mcp.scope() >= McpScope::Read
                 && (!next.process_list || !p.is_sqlite())
                 && (!next.kill_query || (next.process_list && !p.readonly)),
             "授权请求无效"
@@ -208,6 +209,63 @@ impl State {
                 .any(|now| same_mcp_grant(now, p) && now.view_revision == p.view_revision)
     }
 
+    /// 普通写入直接执行。破坏性语句只在核对并消费一次性预览后执行。
+    /// 每次独占新连接；驱动发出命令后失联不能重发。
+    pub(crate) fn write_mcp(
+        &self,
+        client: Uuid,
+        p: &Profile,
+        args: &Value,
+        plan: &crate::policy::WritePlan<'_>,
+        params: &[Value],
+    ) -> Result<Value, Problem> {
+        if plan.confirm && args.get("confirmation").is_none() {
+            let mut result = json!({"database":p.database});
+            self.preview(client, p, args, Target::Sql, &mut result, None)?;
+            return Ok(result);
+        }
+        let ticket = self.admit_mcp(client, p, "execute_sql")?;
+        let job = &ticket.job;
+        let execute = || -> Result<Value, Problem> {
+            let expires = if args.get("confirmation").is_some() {
+                let (Target::Sql, expires) = self.consume(client, p, args, &ticket)? else {
+                    return Err(Problem::Confirmation);
+                };
+                Some(expires)
+            } else {
+                None
+            };
+            let check = |store: &Profiles| {
+                if !self.operation_current(store, p) || job.cancel.load(Ordering::Acquire) {
+                    return Err(Problem::WriteDenied);
+                }
+                if expires.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(Problem::Confirmation);
+                }
+                Ok(())
+            };
+            let pass = {
+                let store = self.profiles.lock().unwrap();
+                check(&store)?;
+                keypass(p, &store).map_err(|_| Problem::Locked)?
+            };
+            let mut link =
+                Link::open(p, pass, LinkUse::McpWrite).map_err(|_| Problem::WriteFailed)?;
+            // 代理可能在握手成功后选中其他默认库。核对之前不能预处理用户语句。
+            link.check_database(&p.database)
+                .map_err(|_| Problem::WriteFailed)?;
+            let (affected, warnings) =
+                link.execute_write(plan, params, job, || check(&self.profiles.lock().unwrap()))?;
+            Ok(
+                json!({"preview":false,"database":p.database,"affectedRows":affected,"warnings":warnings}),
+            )
+        };
+        let result = run_background(|| mcp_pool::timed(job, || Ok(execute())))
+            .unwrap_or(Err(Problem::OutcomeUnknown));
+        job.done(result.is_err().then(|| "Write failed".into()));
+        result
+    }
+
     /// 进程管理始终使用独立会话。进程 ID 只作查找键，提交必须再次匹配服务端、线程和事件。
     pub(crate) fn admin_mcp(
         &self,
@@ -226,7 +284,7 @@ impl State {
             "kill_query" => ops.process_list && ops.kill_query && !p.readonly,
             _ => false,
         };
-        if !allowed || p.mcp.read_scope() != McpScope::Read {
+        if !allowed || p.mcp.scope() < McpScope::Read {
             return Err(Problem::OperationDenied);
         }
         let action = mcp::action_name(name, args);

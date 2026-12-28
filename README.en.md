@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [User guide](docs/USER_GUIDE.en.md) · [Menus and shortcuts](docs/MENUS.md) · [Contributing](CONTRIBUTING.md)
 
-SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch servers in one window, run SQL, inspect query plans and edit tables. The Swift and AppKit interface connects to a Rust service that also provides schema inspection, queries and optional single-row changes for MCP clients.
+SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch servers in one window, run SQL, inspect query plans and edit tables. The Swift and AppKit interface connects to a Rust service that also provides schema inspection, queries and optional bulk writes and table changes for MCP clients.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-en-dark.png">
@@ -47,7 +47,7 @@ ORDER BY revenue DESC;
 
 **Breaking change** — The local HTTP MCP endpoint has been removed. Existing stdio configurations still work. For clients using the old endpoint, switch to `sqlpier mcp` using the [migration and connection guide](docs/USER_GUIDE.en.md#mcp-and-service).
 
-Open **Settings → MCP service → Connection access**. Connections start private and sharing defaults to read-only. Choose **Schema only** to inspect definitions without reading rows. **Schema + sample** also allows up to five rows per call from named columns. Choose **Read and write** for all databases the account can write to, including future ones. Choose **Read and write (selected)** to limit writes to named databases. Review and confirm new write grants. Use a dedicated account with minimal privileges. Copy the stdio configuration from **Client access**. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
+Open **Settings → MCP service → Connection access**. Turn on **Share** for reads. Enable **Allow writes** to run bulk changes and table DDL with `execute_sql`. All clients share these grants. Use account privileges for database-level restrictions. You can also limit reads to schema or samples. Copy the stdio configuration from **Client access**. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
 
 Without MCP, the **Query** menu lets you preview redacted context or import a draft from the clipboard. Drafts open in a new tab and wait for you to run them.
 

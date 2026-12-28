@@ -103,6 +103,8 @@ In Settings → Shortcuts, choose a command and record the new shortcut. Escape 
 
 ### Results and Table Data
 
+The count next to the table name shows digits and grouping separators. Hover for the source, whether the count is exact or estimated, and the time it was measured. An ellipsis means a count is pending. A dash means no total is available yet. Click to count exactly and click again to cancel.
+
 Open **Settings → Results → Table row counts**. For automatically loaded data, **Smart** shows the available count or an estimate first and runs `COUNT(*)` in the background on MySQL and MariaDB base tables with less than 5 MiB of data. **Always count exactly** includes larger tables and SQLite base tables. In manual mode, click the count to start or cancel. Use manual counts for views, filters and open transactions. Automatic counts use a separate read-only connection. A manual count during a transaction uses that tab’s session and can see its uncommitted changes.
 
 Turn on **Show IP location on hover** in **Settings → Results** (off by default). If no valid local copy is available, confirm the download of the ip2region IPv4 and IPv6 files from GitHub (about 46.2 MiB). You can cancel or turn the switch on again to retry. Turning it off keeps the files for offline reuse.
@@ -216,7 +218,7 @@ Wait for running queries, writes, imports and exports to finish or stop them saf
 
 ### Migrate from HTTP to stdio
 
-**Breaking change** — The `sqlpier http [port]` command has been removed. Existing stdio configurations still work. Older bridges retain read access on the new service. Reconnect with the current bundled helper to use authorized writes. If an older listener is running, verify outstanding writes and jobs before stopping it where it was started. Updating the app does not stop existing processes.
+**Breaking change** — The `sqlpier http [port]` command has been removed. Existing stdio configurations still work. Use a matching helper and service, reconnect and refresh the tool list. If an older listener is running, verify outstanding writes and jobs before stopping it where it was started. Updating the app does not stop existing processes.
 
 1. Open SQLPier or run `sqlpier serve` for a standalone service. Both use the same private Unix socket for your account. Once a shared connection is unlocked, the service connects on demand. No open editor tab is required. Desktop transactions and temporary tables remain private to their sessions.
 2. Copy the configuration from **Settings → MCP service → Client access**. Replace the previous URL and authorization header with the absolute helper path and arguments. Leave out database passwords and old tokens.
@@ -229,6 +231,8 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 ```
 
 ### Check access after an upgrade
+
+**Upgrading from single-row writes.** `execute_sql` replaces `write_row`. Update scripts to send one SQL statement with bound parameters. Reconnect the client, refresh the tool list, and check the shared connections. Existing single-row grants retain read access only. If you return to a service using the older grant format, connections granted SQL writes appear unshared there. Check access again after upgrading.
 
 **Test MCP Connection** starts a fresh bundled helper and checks negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
 
@@ -250,38 +254,19 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 
 ### Grant and use MCP access
 
-Open **Settings → MCP service → Connection access**. New connections start private. Sharing defaults to read-only.
+Open **Settings → MCP service → Connection access**. Connections start private. Turn on **Share** for read-only queries. Turn on **Allow writes** for data and table changes. Enabling writes also shares the connection. Turning off writes keeps reads; turning off sharing revokes access. Read-only profiles and the demo cannot enable writes.
 
-For a one-off SQL rewrite, preview and copy AI context from the editor and leave MCP off. To work with live data, choose **Read-only queries** to count orders or inspect plans, **Schema only** to inspect relationships, or **Schema + sample** to check a few real status values. Choose **Read and write** when a client needs to change records.
+**Batch access.** The checkboxes on the left select connections without changing access. Filter by environment, name or access status, choose **Select all shown**, select **Read only** or **Read and write**, click **Apply** and confirm once. Only listed changes are applied. Changing filters clears the selection. The app verifies saved grants. Refresh if another edit conflicts.
 
-| Access | What clients can do |
-| --- | --- |
-| Schema only | Inspect tables, columns, comments, indexes, keys and DDL. No data rows or custom SQL. Comments and definitions can still contain sensitive information |
-| Schema + sample | Also read up to five real rows per call from named columns. No custom SQL. Recognized sensitive names are blocked, but other columns can contain private data |
-| Read-only queries | Run restricted reads, inspect plans, sample and page data across databases the account can read, including databases hidden in the sidebar |
-| Read and write | Insert a row or update or delete one by full primary key across all databases the account can write to, including future and hidden ones. SQLite is limited to `main` |
-| Read and write (selected) | Allow the same single-row changes only in the named databases |
+**Restrict reads.** Advanced choices in the access menu allow schema only, or schema with up to five sample rows from named columns per call. Definitions and samples can contain private data. For a one-off SQL rewrite, copy AI context from the editor and leave sharing off.
 
-**Grant access by environment.** Open **All environments** and check one or more environments, such as **Development** and **Testing**. Narrow the list by access status or keyword. Choose **Select all shown**, select **Read-only queries** or **Read and write**, and review the changes. Changing any filter clears the connection selection. Choose **All environments** to reset the environment filter. Adding a connection or changing its environment never grants access automatically.
+**Write data.** Use `execute_sql` for one statement, including multi-row inserts, conditional updates and deletes, and table or index DDL. You do not need individual primary keys. `run_query` and `start_query` remain read-only. Ordinary writes need no additional SQLPier dialog. Dropping or truncating a table, dropping columns, and updates or deletes without an outer WHERE require a preview. Have the client show the target, SQL and bound values, then submit after approval within 60 seconds. Even a filtered write can affect every row. DDL and nontransactional tables may not roll back. Verify uncertain outcomes; never replay automatically.
 
-**Grant writes across a connection.** Select one or more connections, choose **Read and write**, then click **Apply**. Review the accounts, destinations and environments and confirm once. No database list is needed. For one connection, you can also check **Write** on its row. Unchecking it keeps read-only queries. Read-only connections and the demo are skipped.
+**Scope.** All clients of the service share the grant. It covers current and future writable business databases, including hidden ones. A default database and sidebar filters do not constrain cross-database SQL. To limit access, use an account with appropriate database privileges. SQLite uses `main` only. Old single-row grants retain reads only. Select the connections and enable writes together if needed.
 
-**Limit writes to named databases.** Choose **Read and write (selected)**, then **Choose Databases…**.
+Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry or a command.
 
-1. Existing named grants start checked. For a connection with full write access, selecting specific databases limits writes to those names. Untouched connections keep their access. The picker skips a connection if it cannot display a previously granted name.
-2. Search by connection or database name. A connection checkbox affects its listed matches. Select All affects the current results across connections. Changing the search keeps existing selections.
-3. Load missing databases for an individual connection or add an exact name. You can set grants while locked. Unlock the connection to load its list or use it. New database names are never added automatically to a named grant.
-4. Click **Review Changes…**, compare the old and new access by connection and confirm once. Clearing the last named database retains read-only queries. A stale revision rejects the entire batch.
-
-Upgrading preserves existing limits. If the service supports only named grants, update and restart that service to allow connection-wide writes. Use the updated desktop app to manage or revoke connection-wide grants. Older settings windows will prompt you to upgrade when such a grant exists, and their connection check may not recognize it. If the client reports a changed tool list, refresh the tools or reconnect.
-
-**Choosing writable databases only limits writes.** To limit reads, use an account that can read only the required databases. **After confirmation, every client with access to this MCP service can write to the authorized databases without further SQLPier prompts.** Triggers and cascades may affect other data. Share only with trusted clients and use least-privilege accounts. Turning off writing preserves reads. Disabling sharing revokes access. Neither action undoes committed changes. Verify uncertain outcomes against the database before taking further action. Never retry automatically.
-
-The app checks saved grants after each change. Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry or a command.
-
-**Extra Access.** Select one connection that permits queries in **Connection access**, then click **Extra Access…**. Viewing processes, stopping queries and exporting results are off by default, even with row writes enabled. All clients of the service share the grants. Changing base access or the writable database list clears them.
-
-A `+2` in the access column means two extra permissions are enabled. Hover over the connection or select it and open **Extra Access…** to see which ones. Older desktop versions can show only base access. Use the current desktop app to verify the running service’s permissions, especially for stopping queries and exporting results.
+**Advanced permissions.** Select one connection that permits queries, then click **Advanced…**. Process visibility, stopping queries and exports are off by default even with writes enabled. Changing base access clears them. A `+2` in the access column indicates two extra permissions. Hover to see which ones.
 
 - **Inspect or stop a query.** On MySQL and MariaDB, viewing processes enables only the fixed `process_list` report. It shows threads visible to the account, without hosts or SQL text. Queries, samples and exports cannot read restricted process tables directly. `kill_query` requires both process permissions and a writable profile. The service must verify the same active statement on the original control connection. If it disconnects, the database restarts or the target changes, inspect the target and preview again. To cancel your own background task, use `cancel_query` without extra permissions.
 - **Export results.** `export_results` runs one restricted read. Choose JSON or CSV and optionally supply a new file name, not a directory. Files go to `Exports` inside the service’s private data directory. Existing files are never replaced. Narrow the query if it exceeds 50,000 rows or 64 MiB of cached data. CSV prefixes potential formulas with an apostrophe. Choose JSON to preserve text and NULLs.

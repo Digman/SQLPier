@@ -66,7 +66,7 @@ def check(binary):
             rpc("update", id=identifier, revision=0, profile=profile, reject=True)
             rpc("remove", id=identifier, revision=0, reject=True)
             rpc("stop", reject=True)
-            mcp = rpc("mcp", request={"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+            mcp = rpc("mcp", bridgeProtocol=2, bridge=str(uuid.uuid4()), request={"jsonrpc": "2.0", "method": "tools/call", "id": 1,
                       "params": {"name": "run_query", "arguments": {"connection": identifier, "sql": "SELECT 1"}}})
             assert mcp["result"]["isError"]
             scope: dict[str, Any] = dict(id=identifier, revision=0, session="quick-one", lease="")

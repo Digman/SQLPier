@@ -27,7 +27,7 @@
       }
       w.nativeBar.displayMode = previousMode
       checkCatalogOrdering(w)
-      checkSmartCount()
+      checkSmartCount(folder)
       checkFieldIcons(w, folder)
       if backgroundTests {
         print("QA: background window. Native double-click tracking requires a foreground test.")
@@ -376,7 +376,7 @@
       ws.catalogSender = nil
     }
 
-    private func checkSmartCount() {
+    private func checkSmartCount(_ folder: String) {
       let window = MainWindow()
       let profile: Object = ["id": "count-fixture", "revision": 1, "mode": "Auto", "database": "shop"]
       let ws = Workspace(profile, owner: window, restore: true)
@@ -412,6 +412,21 @@
       let page = TablePreview(
         request: .init(shape: shape, revision: 1, refresh: ws.refreshID, offset: 0, limit: 100),
         columns: ["id"], rows: Array(repeating: ["1"], count: 100), more: true)
+      let bar = tab.tableBar
+      bar.show(page.request)
+      precondition(bar.total.title == "…")
+      bar.show(page.request, page: page)
+      bar.box(0, 0, 800, 35)
+      func frames() -> [NSRect] {
+        bar.layoutSubtreeIfNeeded()
+        precondition(!bar.total.isHidden && bar.total.alignsLeading)
+        precondition(bar.total.symbol.isEmpty && bar.total.image == nil)
+        return [bar.target.frame, bar.total.frame, bar.filterArea]
+      }
+      let initial = frames()
+      func checkTitle(_ title: String) {
+        precondition(bar.total.title == title && frames() == initial)
+      }
       func load() {
         ws.counts.resetPage(node)
         tab.tableSnapshot = page
@@ -426,11 +441,23 @@
       func settle() { RunLoop.current.run(until: Date().addingTimeInterval(0.42)) }
       load()
       precondition(calls.isEmpty)
+      checkTitle("…")
+      ws.counts.cancel()
+      checkTitle("—")
+      load()
+      checkTitle("…")
+      precondition(bar.total.toolTip?.contains(TableCount.minimum(101).title) == true)
       settle()
       precondition(calls.count == 2 && calls.last == TableCount.query(shape, exact: true))
       precondition(ws.counts.counting(node) && ws.counts.summary(node) == TableCount.estimate(304964).title)
+      checkTitle(304964.formatted())
+      precondition(bar.total.toolTip?.contains(L("counts.estimated")) == true)
+      precondition(bar.total.toolTip?.contains(L("counts.cancel")) == true)
+      snapshot(bar, "table-count", folder)
       finish()
       precondition(ws.counts.measurement(node)?.count == .exact(308001))
+      checkTitle(308001.formatted())
+      precondition(bar.total.toolTip?.contains(ws.counts.measurement(node)!.detail) == true)
       bytes = "5242880"
       load()
       settle()
@@ -439,18 +466,21 @@
       load()
       settle()
       precondition(calls.count == 4 && ws.counts.counting(node))
-      ws.counts.cancel()
+      checkTitle("…")
+      bar.total.performClick(nil)
       finish()
       precondition(ws.counts.measurement(node)?.count == .minimum(101))
+      checkTitle("—")
       load()
       tab.tableSnapshot = nil
       settle()
       precondition(calls.count == 4)
+      checkTitle("—")
       Preferences.countMode = .manual
       load()
       settle()
       precondition(calls.count == 4)
-      ws.counts.exact(browser: true)
+      bar.total.performClick(nil)
       finish()
       precondition(calls.count == 5 && ws.counts.measurement(node)?.count == .exact(308001))
       Preferences.countMode = .exact
@@ -486,7 +516,25 @@
         let expected: TableCount = total < 201 ? .minimum(201) : .exact(250)
         precondition(ws.counts.measurement(node)?.count == expected)
       }
-      print("QA: smart, large, always, cancel, late count after paging and manual row counts OK")
+      bar.total.performClick(nil)
+      checkTitle(250.formatted())
+      finish(-1)
+      checkTitle(250.formatted())
+      precondition(bar.total.toolTip?.contains(L("counts.retry")) == true)
+      bar.total.performClick(nil)
+      finish(0)
+      checkTitle(0.formatted())
+      for (width, count) in [(400, 71094), (1080, 9_999_999_999)] {
+        bar.box(0, 0, CGFloat(width), 35)
+        let before = frames()
+        bar.total.performClick(nil)
+        finish(count)
+        precondition(bar.total.title == count.formatted() && frames() == before)
+        precondition(bar.total.intrinsicContentSize.width <= bar.total.frame.width)
+        precondition(bar.total.frame.maxX < bar.filtering.button.frame.minX)
+        precondition(!bar.total.frame.intersects(bar.filterArea))
+      }
+      print("QA: stable count layout, smart, large, always, cancel, late counts, manual and retry OK")
     }
 
     func checkCatalogOrdering(_ window: MainWindow) {

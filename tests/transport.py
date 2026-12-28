@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from typing import Optional
 
 
@@ -200,6 +201,11 @@ class Peer:
             while True:
                 seq, request = receive(stream)
                 if request == b"\x01":
+                    return
+                if self.mode == "mcp" and request == b"\x1f":
+                    # TLS 夹具一次处理一条连接。显式拒绝重置，客户端必须丢弃该会话。
+                    assert seq == 0 and readonly and last_sql == b"SELECT DATABASE()"
+                    send(stream, 1, b"\xff\x17\x04#HY000Reset unavailable")
                     return
                 assert seq == 0 and request[:1] == b"\x03"
                 sql = request[1:].strip().rstrip(b";")
@@ -639,12 +645,14 @@ def check(home, service):
         def tool(name, *, bridge=None, **args):
             request = dict(jsonrpc="2.0", id=1, method="tools/call",
                            params=dict(name=name, arguments=dict(connection=pid, **args)))
-            return call("mcp", request=request, bridge=bridge)["result"]["structuredContent"]
+            return call("mcp", bridgeProtocol=2, request=request, bridge=bridge or str(uuid.uuid4()))["result"]["structuredContent"]
 
         assert tool("list_tables")["code"] == "database_required" and peer.connections == 0
         assert tool("run_query", database="mcp_example", sql="SELECT DATABASE()")["rows"] == [["mcp_example"]]
         page = tool("list_tables", database="mcp_example", offset=3, limit=1)
         assert page["rows"] == [["four", "BASE TABLE"]] and page["nextOffset"] == 4
+        # 释放当前客户端的元数据连接，再模拟另一个客户端不选默认库的登录。
+        assert call("schemaTrim")
         assert tool("run_query", sql="SELECT DATABASE()")["rows"] == [[None]]
         assert peer.connections == 3 and all(peer.mode_changes)
         for _ in range(2):

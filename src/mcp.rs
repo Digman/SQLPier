@@ -23,7 +23,7 @@ pub(crate) use compat::{capabilities, helper_info, route};
 pub(crate) use dispatch::read_problem;
 pub(crate) use metadata::Page;
 use tools::TOOLS;
-pub(crate) use tools::{Problem, Surface, valid_name};
+pub(crate) use tools::{Problem, valid_name};
 
 const REQUEST_BYTES: u64 = 8 << 20;
 const QUERY_ROWS: usize = 50_000;
@@ -86,9 +86,15 @@ fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
+fn tool_result(data: Value, failed: bool) -> Value {
+    let mut result = json!({"content":[{"type":"text","text":data.to_string()}],"isError":failed});
+    result["structuredContent"] = data;
+    result
+}
+
 /// The bridge identity is assigned by the transport. Only registered
 /// tools may run. Client-supplied IDs cannot address the local management RPC.
-fn respond(s: &Arc<State>, r: &Value, client: Uuid, surface: Surface) -> Value {
+fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}});
@@ -100,12 +106,12 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid, surface: Surface) -> Value {
         "initialize" => {
             let version = compat::negotiate(r["params"]["protocolVersion"].as_str());
             json!({"protocolVersion":version,"capabilities":{"tools":{},"prompts":{}},
-                "instructions":tools::instructions(surface),"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
-                "_meta":{(compat::META):capabilities(surface)}})
+                "instructions":tools::INSTRUCTIONS,"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
+                "_meta":{(compat::META):capabilities()}})
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":tools::catalog(surface).schemas,"_meta":{(compat::META):capabilities(surface)}})
+            json!({"tools":tools::catalog().schemas,"_meta":{(compat::META):capabilities()}})
         }
         "prompts/list" => prompts::list(),
         "prompts/get" => match prompts::get(&r["params"]) {
@@ -123,12 +129,18 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid, surface: Surface) -> Value {
             if tools::side_effect(spec.name) && !valid_id(id) {
                 return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"A request ID is required."}});
             }
-            let res = dispatch::call(s, spec, a, client, surface);
+            let res = dispatch::call(s, spec, a, client);
             let profile = a["connection"]
                 .as_str()
                 .filter(|x| *x == "demo" || Uuid::parse_str(x).is_ok())
                 .unwrap_or("mcp");
-            s.log(profile, action_name(spec.name, a), res.is_ok());
+            let action =
+                if spec.name == "execute_sql" && res.as_ref().is_ok_and(|v| v["preview"] == true) {
+                    "preview_execute_sql"
+                } else {
+                    action_name(spec.name, a)
+                };
+            s.log(profile, action, res.is_ok());
             let failed = res.is_err();
             let mut data = res.unwrap_or_else(|problem| problem.details());
             if !failed
@@ -139,13 +151,15 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid, surface: Surface) -> Value {
                     fields.remove(key);
                 }
             }
-            json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":failed})
+            tool_result(data, failed)
         }
         _ => {
             return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}});
         }
     };
-    json!({"jsonrpc":"2.0","id":id,"result":result})
+    let mut reply = json!({"jsonrpc":"2.0","id":id});
+    reply["result"] = result;
+    reply
 }
 pub fn stdio() -> Result<()> {
     let mut bridge = compat::Bridge::new();

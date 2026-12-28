@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [使用手册](docs/USER_GUIDE.md) · [菜单与快捷键](docs/MENUS.md) · [参与开发](CONTRIBUTING.md)
 
-SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 SQLite**。在同一窗口切换服务器，编写 SQL、查看执行计划、编辑数据和表结构。Swift 与 AppKit 负责界面，Rust 服务管理会话，也可以独立为 MCP 客户端提供结构查询、数据分析和单独授权的单行写入。
+SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 SQLite**。在同一窗口切换服务器，编写 SQL、查看执行计划、编辑数据和表结构。Swift 与 AppKit 负责界面，Rust 服务管理会话，也可以独立为 MCP 客户端提供结构查询、数据分析和按连接授权的批量写入和表结构修改。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-Hans-dark.png">
@@ -47,7 +47,7 @@ ORDER BY revenue DESC;
 
 **不兼容变更**　已移除本机 HTTP MCP 入口。原有 stdio 配置可以继续使用。使用旧 HTTP 入口的客户端请改为启动 `sqlpier mcp`，参见[迁移与接入检查](docs/USER_GUIDE.md#mcp-与服务)。
 
-在「设置 → MCP 服务 → 连接授权」中选择连接，再到「客户端接入」复制 stdio 配置。新连接默认不共享。开启共享时默认选择「只读查询」。只需查看字段和索引时，选「仅看结构」。需要查看指定字段的真实值时，选「结构与样例」，每次最多 5 行。「读写」覆盖账号当前和未来可写的全部库，无需加载库名。只开放部分库时选「读写（指定数据库）」。新增写权限需确认。建议使用专用账号并按需授予数据库权限。开启菜单栏图标后，关闭最后一个窗口仍可使用 MCP。按 ⌘Q 退出会停止本应用启动的服务。MCP 客户端不会自行唤醒它。
+在「设置 → MCP 服务 → 连接授权」打开「共享」即可只读查询。需要批量修改数据或表结构时，打开「允许写入」，由客户端使用 `execute_sql`。权限由所有接入客户端共用，按库限制请使用数据库账号权限。也可仅共享结构或少量样例。到「客户端接入」复制 stdio 配置。开启菜单栏图标后，关闭最后一个窗口仍可使用 MCP。按 ⌘Q 退出会停止本应用启动的服务。MCP 客户端不会自行唤醒它。
 
 不使用 MCP 时，可以在「查询」菜单预览脱敏上下文或从剪贴板导入 SQL 草稿。导入后会新建标签页，运行由你决定。
 

@@ -1149,7 +1149,7 @@ extension ConnectionTransferSheet {
       wait { test.title == L("mcpTest.startCheck") }
       let expected = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
       let fields = allViews(settings.root).compactMap { $0 as? NSTextField }
-      precondition(fields.contains { $0.stringValue == expected.guidance(owned: true) })
+      precondition(fields.contains { $0.stringValue == expected.guidance })
       precondition(fields.contains { $0.stringValue == expected.components.label })
       app.snapshot(settings.root, "transfer-mcp-diagnostics", folder)
       print("Connection transfer, selection, credential-free import and external edits OK")

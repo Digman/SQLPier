@@ -45,7 +45,8 @@
       let panel = Settings(), window = panel.window!
       let version = Bundle.main.infoDictionary!["CFBundleShortVersionString"] as! String
       let online: Object = ["running": true, "version": version, "pid": 4242, "desktopOwner": Int(getpid()),
-        "mcpHelper": ["version": version], "scopedPermissions": true, "sharedCount": 0]
+        "mcpHelper": ["version": version, "bridgeProtocol": 2] as Object,
+        "mcp": ["bridgeProtocol": 2], "sqlPermissions": true, "sharedCount": 0]
       typealias Reply = (Result<Any, Error>) -> Void
       var pending = [String: Reply]()
       panel.access.sender = { request, reply in
@@ -184,59 +185,6 @@
       print("QA: MCP tabs share header and margins at four sizes. Resize, formats, offline, delayed and failed replies OK")
     }
 
-    private func checkMCPDiscovery(_ example: Object, _ folder: String) {
-      let picker = MCPWriteSelection((0..<12).map { index in
-        var p = example
-        p["id"] = "fixture-\(index)"
-        p["name"] = "Warehouse \(index)"
-        p["database"] = "db_\(index)"
-        p["locked"] = false
-        p["mcpWriteDatabases"] = [String]()
-        return p
-      })
-      var pending = [String: (Result<Any, Error>) -> Void]()
-      picker.catalog = { request, callback in
-        precondition(request.str("sql") == "SHOW DATABASES")
-        pending[request.str("id")] = callback
-      }
-      RunLoop.main.perform(inModes: [.modalPanel]) {
-        guard let panel = NSApp.modalWindow, let dialog = panel.delegate as? FormDialog else { exit(175) }
-        let table = picker.table
-        precondition(pending.isEmpty && table.numberOfRows == 24)
-        for row in [0, 2, 18] {
-          table.scrollRowToVisible(row)
-          let cell = table.view(atColumn: 1, row: row, makeIfNecessary: true)!
-          (cell.subviews.first as! Button).performClick(nil)
-        }
-        precondition(pending.count == 3)
-        table.scrollRowToVisible(21)
-        picker.toggle(21)
-        precondition(table.selectedRow == 21)
-        pending["fixture-1"]!(.failure(PierError("offline")))
-        pending["fixture-9"]!(.success(["rows": [["extra"]], "truncated": true]))
-        pending["fixture-0"]!(.success(["rows": [["new"]]]))
-        precondition(table.numberOfRows == 26 && table.selectedRow == 23)
-        precondition(table.visibleRect.intersects(table.rect(ofRow: 23)))
-        precondition(picker.change?.targets.first?.databases == ["db_10"])
-        let space = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-          context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
-        table.keyDown(with: space)
-        precondition(table.selectedRow == 23 && !dialog.apply.isEnabled)
-        for (row, message) in [(19, "access.partial"), (3, "access.loadFailed")] {
-          table.scrollRowToVisible(row)
-          let view = table.view(atColumn: 0, row: row, makeIfNecessary: true)!
-          guard let note = view.subviews.compactMap({ $0 as? NSTextField }).first(where: { $0.stringValue == L(message) })
-          else { preconditionFailure("Missing database discovery message") }
-          precondition(note.intrinsicContentSize.width <= note.frame.width)
-        }
-        self.snapshot(panel.contentView!.superview!, "mcp-discovery", folder)
-        dialog.cancel.performClick(nil)
-      }
-      precondition(picker.run() == nil)
-      print("QA: per-connection discovery, partial list, failure, scroll position and focus OK")
-    }
-
     func checkMCPAccess(_ folder: String, done: @escaping () -> Void) {
       guard let window = settings.window, let view = window.contentView?.superview,
         ProcessInfo.processInfo.environment["SQLPIER_HOME"]?.hasPrefix("/tmp/sqlpier-visual.")
@@ -286,20 +234,19 @@
             callback(.failure(PierError("offline")))
           }
         }
-        mock.load(scoped: true)
+        mock.load()
         mock.toggleAll()
         reply(true)
         mock.confirm(true)
-        precondition(calls == ["list", "permissionsScoped", "list"])
+        precondition(calls == ["list", "permissions", "list"])
         precondition(!mock.loaded && !mock.busy && mock.records.isEmpty && !mock.grant.isEnabled)
         mock.sender = { r, callback in
           precondition(r.str("op") == "list")
           callback(.success(rows))
         }
-        mock.load(scoped: true)
+        mock.load()
         mock.toggleAll()
         precondition(mock.grant.isEnabled && !mock.revoke.isEnabled)
-        precondition(mock.level.item(withTitle: MCPLevel.writeAll.menuTitle)?.isEnabled == false)
         precondition(mock.level.item(withTitle: MCPLevel.write.menuTitle)?.isEnabled == true)
         print("QA: lost MCP reply and readback disable changes without retry. Fresh read restores controls.")
       }
@@ -331,9 +278,9 @@
         precondition(status.intrinsicContentSize.width <= status.frame.width)
       }
       func batchConnectionWrites() {
-        checkLockedStatus(.write)
+        checkLockedStatus(.read)
         pane.select.performClick(nil)
-        let title = MCPLevel.writeAll.menuTitle
+        let title = MCPLevel.write.menuTitle
         precondition(pane.level.item(withTitle: title)?.isEnabled == true)
         pane.level.selectItem(withTitle: title)
         pane.level.sendAction(pane.level.action, to: pane.level.target)
@@ -345,18 +292,17 @@
             else { exit(175) }
             precondition(form.apply.hasDestructiveAction && panel.defaultButtonCell === form.cancel.cell)
             precondition(text.string.contains(two) && text.string.contains(three))
-            precondition(text.string.contains(L("access.allDatabases")) && text.string.contains("warehouse"))
+            precondition(text.string.contains(L("access.write")) && text.string.contains("warehouse"))
             if !accept { self.snapshot(panel.contentView!.superview!, "mcp-all-review", folder) }
             (accept ? form.apply : form.cancel).performClick(nil)
           }
           pane.grant.performClick(nil)
         }
         review(false)
-        precondition(!pane.busy && pane.records.map(MCPLevel.current) == [.read, .write, .write, .off])
+        precondition(!pane.busy && pane.records.map(MCPLevel.current) == [.read, .read, .off, .off])
         next {
-          precondition(pane.records.map(MCPLevel.current) == [.read, .writeAll, .writeAll, .writeAll])
-          precondition(pane.records.allSatisfy { MCPChange.names($0).isEmpty })
-          checkLockedStatus(.writeAll)
+          precondition(pane.records.map(MCPLevel.current) == [.read, .write, .write, .write])
+          checkLockedStatus(.write)
           self.snapshot(view, "mcp-all-granted", folder)
           pane.select.performClick(nil)
           next(verifiedOff)
@@ -366,71 +312,15 @@
         }
         review(true)
       }
-      func batchWrite() {
-        self.checkMCPDiscovery(pane.visible[1], folder)
-        pane.select.performClick(nil)
-        precondition(pane.selected.count == 4)
-        precondition(pane.level.item(withTitle: MCPLevel.write.menuTitle)?.isEnabled == true)
-        pane.level.selectItem(withTitle: MCPLevel.write.menuTitle)
-        pane.level.sendAction(pane.level.action, to: pane.level.target)
-        precondition(pane.grant.isEnabled && pane.hint.stringValue == MCPLevel.write.help)
-        self.snapshot(view, "mcp-batch", folder)
-        func pick(_ accept: Bool) {
-          RunLoop.main.perform(inModes: [.modalPanel]) {
-            guard let panel = NSApp.modalWindow, let dialog = panel.delegate as? FormDialog,
-              let picker = mcpViews(dialog.root).compactMap({ ($0 as? AccessTable)?.delegate as? MCPWriteSelection }).first
-            else { exit(173) }
-            precondition(!dialog.apply.isEnabled && picker.table.numberOfRows == 7)
-            let item = picker.table.view(atColumn: 0, row: 2, makeIfNecessary: true)!
-            let write = item.subviews.first as! NSButton
-            write.performClick(nil)
-            precondition(dialog.apply.isEnabled && picker.select.state == .mixed)
-            picker.search.stringValue = "metrics"
-            picker.filter()
-            precondition(picker.table.numberOfRows == 2 && picker.select.state == .off)
-            picker.select.performClick(nil)
-            picker.search.stringValue = ""
-            picker.filter()
-            precondition(picker.change?.targets.map { $0.databases } == [["warehouse"], ["metrics"]])
-            if !accept {
-              self.snapshot(panel.contentView!.superview!, "mcp-write-picker", folder)
-              panel.appearance = NSAppearance(named: .darkAqua)
-              self.snapshot(panel.contentView!.superview!, "mcp-write-picker-dark", folder)
-              dialog.cancel.performClick(nil)
-              return
-            }
-            dialog.apply.performClick(nil)
-            // Dispatch after the picker has left its modal run loop.
-            let inspect = Timer(fire: Date(timeIntervalSinceNow: 0.05), interval: 0, repeats: false) { _ in
-              guard let review = NSApp.modalWindow, review !== panel,
-                let form = review.delegate as? FormDialog,
-                let text = mcpViews(form.root).compactMap({ $0 as? NSTextView }).first(where: { $0.string.contains(one) })
-              else { exit(174) }
-              precondition(form.apply.hasDestructiveAction && review.defaultButtonCell === form.cancel.cell)
-              precondition(text.string.contains(two) && !text.string.contains(three))
-              self.snapshot(review.contentView!.superview!, "mcp-batch-review", folder)
-              form.apply.performClick(nil)
-            }
-            RunLoop.main.add(inspect, forMode: .modalPanel)
-          }
-          pane.grant.performClick(nil)
-        }
-        pick(false)
-        precondition(!pane.busy && pane.selected.count == 4)
-        next {
-          precondition(pane.records.map(MCPChange.names) == [[], ["warehouse"], ["metrics"], []])
-          precondition(pane.records.map(MCPLevel.current) == [.read, .write, .write, .off])
-          print("QA: MCP batch picker, filtered selection, skip demo, cancellation, warning and per-connection readback OK")
-          batchConnectionWrites()
-        }
-        pick(true)
-        precondition(pane.busy)
-      }
       func quickWrite() {
-        func check(_ row: Int) -> NSButton {
-          let cell = pane.list.view(atColumn: 4, row: row, makeIfNecessary: true)!
-          return cell.subviews.first as! NSButton
+        func check(_ row: Int, column: Int = 5) -> NSSwitch {
+          let cell = pane.list.view(atColumn: column, row: row, makeIfNecessary: true)!
+          return cell.subviews.first as! NSSwitch
         }
+        precondition(check(1, column: 4).state == .on && check(2, column: 4).state == .off)
+        reply(false)
+        check(2, column: 4).performClick(nil)
+        precondition(!pane.busy && check(2, column: 4).state == .off)
         precondition(!check(0).isEnabled && check(1).state == .off && check(1).isEnabled)
         RunLoop.main.perform(inModes: [.modalPanel]) {
           guard let panel = NSApp.modalWindow, let dialog = panel.delegate as? FormDialog else { exit(172) }
@@ -442,26 +332,25 @@
         check(1).performClick(nil)
         precondition(!pane.busy && check(1).state == .off)
         next {
-          precondition(check(1).state == .on && MCPLevel.current(pane.visible[1]) == .writeAll)
-          precondition(MCPChange.names(pane.visible[1]).isEmpty)
+          precondition(check(1).state == .on && MCPLevel.current(pane.visible[1]) == .write)
           pane.toggle(1)
-          precondition(pane.level.title == MCPLevel.writeAll.menuTitle)
+          precondition(pane.level.title == MCPLevel.write.menuTitle)
           pane.toggle(2)
           precondition(pane.level.title == MCPLevel.read.menuTitle)
           pane.list.deselectAll(nil)
           pane.toggle(2)
           pane.toggle(1)
           precondition(pane.level.title == MCPLevel.read.menuTitle)
-          pane.level.selectItem(withTitle: MCPLevel.writeAll.menuTitle)
+          pane.level.selectItem(withTitle: MCPLevel.write.menuTitle)
           pane.level.sendAction(pane.level.action, to: pane.level.target)
           pane.toggle(3)
-          precondition(pane.level.title == MCPLevel.writeAll.menuTitle)
+          precondition(pane.level.title == MCPLevel.write.menuTitle)
           pane.list.deselectAll(nil)
           let status = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
           precondition(status.shared == 2 && status.locked == 1)
           next {
             precondition(check(1).state == .off && MCPLevel.current(pane.visible[1]) == .read)
-            batchWrite()
+            batchConnectionWrites()
           }
           reply(true)
           check(1).performClick(nil)
@@ -537,7 +426,7 @@
         pane.toggle(1)
         precondition(pane.select.state == .mixed && pane.grant.isEnabled)
         window.setContentSize(window.contentMinSize)
-        for scope in [MCPLevel.schema, .sample, .writeAll, .write, .read] {
+        for scope in [MCPLevel.schema, .sample, .write, .read] {
           pane.level.selectItem(withTitle: scope.menuTitle)
           pane.level.sendAction(pane.level.action, to: pane.level.target)
           precondition(pane.level.title == scope.menuTitle && pane.level.isEnabled)
@@ -557,8 +446,20 @@
         print("QA: bundled stdio preflight found 31 tools and confirmed revocation")
         next {
           precondition(pane.selected.isEmpty && !pane.busy)
-          next(mixed)
-          pane.load()
+          let share = pane.list.view(atColumn: 4, row: 1, makeIfNecessary: true)!.subviews.first as! NSSwitch
+          precondition(share.state == .on)
+          next {
+            precondition(MCPLevel.current(pane.records[1]) == .off)
+            let again = pane.list.view(atColumn: 4, row: 1, makeIfNecessary: true)!.subviews.first as! NSSwitch
+            next {
+              precondition(MCPLevel.current(pane.records[1]) == .read)
+              mixed()
+            }
+            reply(true)
+            again.performClick(nil)
+          }
+          reply(true)
+          share.performClick(nil)
         }
         reply(true)
         pane.grant.performClick(nil)
@@ -584,7 +485,7 @@
         precondition(pane.visible.map { $0.str("id") } == [one, two])
         pane.select.performClick(nil)
         precondition(pane.level.title == MCPLevel.read.menuTitle)
-        pane.level.selectItem(withTitle: MCPLevel.writeAll.menuTitle)
+        pane.level.selectItem(withTitle: MCPLevel.write.menuTitle)
         pane.level.sendAction(pane.level.action, to: pane.level.target)
         self.snapshot(view, "mcp-environment-batch", folder)
         func review(_ accept: Bool) {
@@ -600,7 +501,7 @@
         review(false)
         precondition(!pane.busy && pane.selected.count == 2)
         next {
-          precondition(pane.records.map(MCPLevel.current) == [.off, .writeAll, .writeAll, .off])
+          precondition(pane.records.map(MCPLevel.current) == [.off, .write, .write, .off])
           precondition(pane.visible.count == 2 && pane.selected.isEmpty)
           pane.select.performClick(nil)
           next {

@@ -1,7 +1,6 @@
 mod mcp_admin;
 pub(crate) use mcp_admin::Statement;
 mod mcp_write;
-pub(crate) use mcp_write::{RowChange, WriteError};
 
 pub(crate) fn ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
@@ -32,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 桌面授权按权限递增排序。Read 的指定库写入范围另行比较。
+/// 桌面授权按权限递增排序。只有显式授予 Write 才能执行写入 SQL。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum McpScope {
@@ -40,16 +39,10 @@ pub(crate) enum McpScope {
     Schema,
     Sample,
     Read,
-    WriteAll,
+    Write,
 }
 
-impl McpScope {
-    pub(crate) fn legacy(enabled: bool) -> Self {
-        if enabled { Self::Read } else { Self::Off }
-    }
-}
-
-/// 与行写入正交。只有桌面管理请求能授予，修改基础访问级别时一起撤销。
+/// 运维操作独立授权，修改基础访问级别时一起撤销。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct McpOperations {
@@ -64,36 +57,26 @@ impl McpOperations {
     }
 }
 
-/// 全连接写入单独持久化。旧后台忽略新字段时只获得读取能力，空库列表永远不代表全库。
+/// 私有快照中 mcp=true 仅表示可读。写权限单独存放，让旧后台仍能打开收藏并按未共享处理。
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct McpGrant {
     mcp: bool,
     #[serde(rename = "mcpScope", skip_serializing_if = "Option::is_none")]
-    restricted: Option<McpScope>,
-    #[serde(rename = "mcpWriteAll", skip_serializing_if = "std::ops::Not::not")]
-    write_all: bool,
-    #[serde(rename = "mcpWriteDatabases", skip_serializing_if = "Vec::is_empty")]
-    pub(crate) write_databases: Vec<String>,
+    level: Option<McpScope>,
+    #[serde(rename = "mcpSqlWrite", skip_serializing_if = "std::ops::Not::not")]
+    sql_write: bool,
     #[serde(rename = "mcpOperations", skip_serializing_if = "McpOperations::empty")]
     pub(crate) operations: McpOperations,
 }
 
 impl McpGrant {
     pub(crate) fn scope(&self) -> McpScope {
-        match (self.restricted, self.write_all) {
-            (None, true) if self.mcp && self.write_databases.is_empty() => McpScope::WriteAll,
-            (Some(McpScope::WriteAll), _) | (_, true) => McpScope::Off,
-            (Some(scope), false) => scope,
-            (None, false) => McpScope::legacy(self.mcp),
-        }
-    }
-
-    /// MCP 读取工具只关心读取级别，写入始终走独立的逐行授权检查。
-    pub(crate) fn read_scope(&self) -> McpScope {
-        match self.scope() {
-            McpScope::WriteAll => McpScope::Read,
-            scope => scope,
+        match (self.level, self.mcp, self.sql_write) {
+            (None, false, true) => McpScope::Write,
+            (Some(level), _, false) => level,
+            (None, true, false) => McpScope::Read,
+            _ => McpScope::Off,
         }
     }
 
@@ -105,10 +88,9 @@ impl McpGrant {
 impl From<McpScope> for McpGrant {
     fn from(scope: McpScope) -> Self {
         Self {
-            mcp: matches!(scope, McpScope::Read | McpScope::WriteAll),
-            restricted: matches!(scope, McpScope::Schema | McpScope::Sample).then_some(scope),
-            write_all: scope == McpScope::WriteAll,
-            write_databases: Vec::new(),
+            mcp: scope == McpScope::Read,
+            level: matches!(scope, McpScope::Schema | McpScope::Sample).then_some(scope),
+            sql_write: scope == McpScope::Write,
             operations: McpOperations::default(),
         }
     }
@@ -181,15 +163,8 @@ impl Profile {
         !self.readonly && self.id != "demo"
     }
 
-    /// 连接级写入包含以后可写的库。SQLite 始终限定为 main。
-    pub(crate) fn mcp_writable(&self, database: &str) -> bool {
-        self.allows_mcp_writes()
-            && (self.sqlite.is_empty() || database == "main")
-            && match self.mcp.scope() {
-                McpScope::WriteAll => true,
-                McpScope::Read => self.mcp.write_databases.iter().any(|db| db == database),
-                _ => false,
-            }
+    pub(crate) fn mcp_writable(&self) -> bool {
+        self.allows_mcp_writes() && self.mcp.scope() == McpScope::Write
     }
 
     // ':' is excluded from persistent connection and folder identifiers.
@@ -557,7 +532,7 @@ pub(crate) enum LinkUse {
     Mcp,
     /// 只供服务生成的 SQLite 结构查询使用，允许读取生成列与索引列。
     McpSchema,
-    /// Dedicated, unpooled connection for one parameterized row transaction.
+    /// 专用于一条写入 SQL，不进入查询池。
     McpWrite,
 }
 
@@ -1098,10 +1073,17 @@ impl Link {
 
     fn protect_sqlite(conn: &mut Connection, usage: LinkUse) -> Result<()> {
         conn.authorizer(Some(move |a: AuthContext<'_>| match a.action {
-            AuthAction::Pragma {
-                pragma_name: "table_list",
-                ..
-            } if usage == LinkUse::McpWrite => Authorization::Allow,
+            // 写入仅限 main。不能一概禁止 temp 访问，主库 ALTER 也会更新 SQLite 内部临时元数据。
+            AuthAction::CreateTempTable { .. } | AuthAction::CreateTempIndex { .. }
+                if usage == LinkUse::McpWrite =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::CreateTable { .. } | AuthAction::CreateIndex { .. }
+                if usage == LinkUse::McpWrite && a.database_name != Some("main") =>
+            {
+                Authorization::Deny
+            }
             AuthAction::Pragma {
                 pragma_name: "table_info" | "index_list" | "foreign_key_list" | "index_info",
                 ..
@@ -1222,7 +1204,7 @@ impl Link {
             .local_infile_handler(Some(LocalInfileHandler::new(|_, _| {
                 Err(std::io::Error::other("LOCAL INFILE disabled"))
             })));
-        if matches!(usage, LinkUse::Metadata | LinkUse::Mcp) {
+        if matches!(usage, LinkUse::Metadata | LinkUse::Mcp | LinkUse::McpWrite) {
             // 元数据和 MCP 单行最多 4 MiB，MCP 整个请求最多 8 MiB。
             // 客户端按包限制，分页结果不受整批大小影响，省去一次服务器变量探测。
             b = b.max_allowed_packet(Some(12 << 20));
@@ -1400,7 +1382,10 @@ impl Link {
         collect: bool,
         params: &[serde_json::Value],
     ) -> Result<()> {
-        ensure!(self.usage != LinkUse::McpWrite, "Row changes only");
+        ensure!(
+            self.usage != LinkUse::McpWrite,
+            "Dedicated write connection"
+        );
         ensure!(
             params.is_empty() || (self.usage == LinkUse::Mcp && readonly && !collect),
             "Invalid parameter scope"
@@ -1455,17 +1440,7 @@ impl Link {
                     let read = if params.is_empty() {
                         batch.mysql(&mut server.conn, sql, report.as_mut())
                     } else {
-                        let values: Vec<_> = params
-                            .iter()
-                            .map(|v| match v {
-                                serde_json::Value::Bool(b) => Value::Int(i64::from(*b)),
-                                serde_json::Value::Number(n) => n
-                                    .as_i64()
-                                    .map(Value::Int)
-                                    .unwrap_or_else(|| Value::Double(n.as_f64().unwrap())),
-                                _ => mcp_write::mysql_value(v),
-                            })
-                            .collect();
+                        let values: Vec<_> = params.iter().map(mcp_write::mysql_value).collect();
                         server
                             .conn
                             .exec_iter(sql, values)
@@ -1543,12 +1518,7 @@ impl Link {
                     }
                     batch.begin(names, 0)?;
                     let mut non_finite = false;
-                    let values = params.iter().map(|v| match v {
-                        serde_json::Value::Number(n) if n.is_f64() => {
-                            rusqlite::types::Value::Real(n.as_f64().unwrap())
-                        }
-                        _ => mcp_write::sqlite_value(v),
-                    });
+                    let values = params.iter().map(mcp_write::sqlite_value);
                     let mut result = stmt.query(rusqlite::params_from_iter(values))?;
                     while let Some(row) = result.next()? {
                         if let Some(stats) = report.as_mut() {
