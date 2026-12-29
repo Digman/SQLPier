@@ -1,5 +1,41 @@
 # 更新日志 / Changelog
 
+## 0.9.0 - 2026-12-29
+
+### zh-Hans
+
+#### MCP 客户端接入
+
+- 可开启本机 HTTP，让多个客户端共用同一后台。默认仍使用 stdio，两种方式可同时使用。
+- 可复制 Codex、Claude Code 或通用 JSON 格式的 HTTP 配置，并在 SQLPier 中测试接入。
+- 「客户端接入」可对比桌面与后台版本，查看正在运行的 stdio 桥接进程数和已登记的 HTTP 会话数。
+
+#### 任务与审计
+
+- 可查看 MCP 任务耗时，按时间、连接和状态筛选审计记录，并区分本地、stdio 和 HTTP 请求。
+- 审计记录保存在本机，重启后台后仍可查看。最多保留 30 天或 10 万条，以先达到的限制为准。
+
+#### 更新说明
+
+- GitHub 发布页同时提供简体中文和英文说明。应用内更新会按 macOS 语言偏好显示相应语言的说明。
+
+### en
+
+#### MCP client access
+
+- Enable local HTTP to let multiple clients share one background service. You can use it alongside stdio, which remains the default.
+- Copy HTTP settings for Codex, Claude Code or other clients that use JSON, then test the connection in SQLPier.
+- Client access shows the app and service versions side by side, along with counts of running stdio bridge processes and registered HTTP sessions.
+
+#### Activity and audit
+
+- View elapsed time for MCP tasks, filter audit records by time, connection and status, and distinguish local requests from stdio and HTTP requests.
+- Audit records stay on your Mac across service restarts. SQLPier keeps up to 30 days or 100,000 records, whichever limit comes first.
+
+#### Release notes
+
+- GitHub releases include notes in Simplified Chinese and English. In-app updates show the notes in your preferred macOS language.
+
 ## 0.8.1 - 2026-12-29
 
 ### zh-Hans
