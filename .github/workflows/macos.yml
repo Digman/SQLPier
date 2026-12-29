@@ -32,6 +32,7 @@ jobs:
       previous: ${{ steps.latest.outputs.asset }}
       updates: ${{ steps.package.outputs.updates }}
       image_hash: ${{ steps.package.outputs.image_hash }}
+      notes_hash: ${{ steps.notes.outputs.sha256 }}
       feed_url: ${{ steps.package.outputs.feed_url }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -44,6 +45,16 @@ jobs:
         id: checkout
         with:
           persist-credentials: false
+      - name: Validate release notes for the exact tag
+        id: notes
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 -B scripts/release_notes.py "$GITHUB_REF_NAME" > "$notes"
+          test -s "$notes"
+          hash=$(shasum -a 256 "$notes")
+          printf 'sha256=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
       - name: Check tools
         run: |
           set -euo pipefail
@@ -68,6 +79,7 @@ jobs:
           python3 scripts/check_source.py
           python3 tests/build_signing.py
           python3 tests/release_package.py
+          python3 tests/release_notes.py
           bash scripts/check_batch.sh
       - &latest-feed
         name: Identify the latest published update across all channels
@@ -123,6 +135,9 @@ jobs:
           [[ -f "$image.sha256" && ! -L "$image.sha256" ]]
           hash=$(shasum -a 256 "$image")
           printf '%s\n' "$hash" | cmp - "$image.sha256"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            cp "$RUNNER_TEMP/release-notes.md" release-notes.md
+          fi
           printf 'image_hash=%s\nrelease=%s\n' "${hash%% *}" "$PWD" >> "$GITHUB_OUTPUT"
       - name: Store verified files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -165,7 +180,6 @@ jobs:
             gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$PREVIOUS" \
               > "$RUNNER_TEMP/previous.xml"
           fi
-          git log -1 --format=%s > "$RUNNER_TEMP/update-notes.txt"
           SQLPIER_UPDATES=1 swift package --scratch-path target/update-build resolve
       - name: Sign DMG and verify the update feed
         id: sign
@@ -175,7 +189,7 @@ jobs:
         run: |
           set -euo pipefail
           image="release/SQLPier-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
-          args=(--notes "$RUNNER_TEMP/update-notes.txt")
+          args=(--notes release/release-notes.md)
           if [[ "$PREVIOUS" != 0 ]]; then
             args+=(--previous "$RUNNER_TEMP/previous.xml")
           fi
@@ -220,6 +234,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_COMMIT: ${{ needs.build.outputs.commit }}
           EXPECTED_DMG: ${{ needs.build.outputs.image_hash }}
+          EXPECTED_NOTES: ${{ needs.build.outputs.notes_hash }}
           FEED_HASH: ${{ needs.sign.outputs.feed_hash }}
           PREVIOUS: ${{ needs.build.outputs.previous }}
           LATEST: ${{ steps.latest.outputs.asset }}
@@ -227,6 +242,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
+          test -s release-notes.md
+          printf '%s  release-notes.md\n' "$EXPECTED_NOTES" | sha256sum -c -
           image="SQLPier-${tag#v}-macOS-arm64.dmg"
           image_hash=$(sha256sum "$image")
           test "${image_hash%% *}" = "$EXPECTED_DMG"
@@ -242,7 +259,7 @@ jobs:
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
           test "$commit" = "$BUILD_COMMIT"
           if [[ -n "$LATEST" && "$LATEST" == "$PREVIOUS" ]]; then
-            args=(--verify-tag --generate-notes --title "SQLPier ${tag#v}")
+            args=(--verify-tag --notes-file release-notes.md --title "SQLPier ${tag#v}")
             if [[ "$tag" == *-* ]]; then
               args+=(--prerelease --latest=false)
             fi
@@ -254,8 +271,10 @@ jobs:
             exit 1
           fi
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/published.json"
-          jq -e --arg tag "$tag" --arg image "$image" \
+          jq -e --arg tag "$tag" --arg image "$image" --rawfile notes release-notes.md \
               --arg feed "$FEED_HASH" --arg dmg "sha256:${image_hash%% *}" --arg checksum "sha256:${checksum_hash%% *}" '
+              def normalized: gsub("\r\n"; "\n") | rtrimstr("\n");
+              (.body | normalized) == ($notes | normalized) and
               .tag_name == $tag and .draft == false and .prerelease == ($tag | contains("-")) and
               all(.assets[]; .state == "uploaded") and
               (.assets | map({key: .name, value: .digest}) | from_entries)

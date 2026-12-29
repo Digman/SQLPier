@@ -9,6 +9,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from package_release import ROOT, check_app, mounted_image, release_name, tag_suffix
+from release_notes import load_notes
 from sparkle import BUNDLE_ID, verify_update_settings
 
 SIGN_UPDATE = ROOT / "target/update-build/artifacts" / ROOT.name.lower() / "Sparkle/bin/sign_update"
@@ -16,6 +17,7 @@ RELEASES = "https://github.com/Digman/SQLPier/releases"
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ET.register_namespace("sparkle", NS)
 S = "{" + NS + "}"
+LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 
 
 def signed(private_key, *args):
@@ -46,8 +48,22 @@ def previous_stable(previous, build, version, beta):
     return stable
 
 
-def generate(info, image, tag, previous, notes, private_key):
+def verify_notes(feed: Path, tag: str, notes: dict[str, str]):
+    """只核对本次发布的首个条目，不能用保留的历史正式版补齐译文。"""
+    item = ET.parse(feed).find("channel/item")
+    if item is None or item.findtext(S + "shortVersionString") != tag[1:]:
+        raise ValueError("Unexpected version in signed feed")
+    descriptions = item.findall("description")
+    if (len(descriptions) != len(notes)
+            or any(d.get(S + "format") != "plain-text" or len(d) for d in descriptions)
+            or {d.get(LANG): d.text for d in descriptions} != notes):
+        raise ValueError("Signed feed descriptions differ from CHANGELOG.md")
+
+
+def generate(info, image, tag, previous, notes: dict[str, str], private_key):
     verify_update_settings(info)
+    if not notes or any(not text.strip() for text in notes.values()):
+        raise ValueError("Missing localized release notes")
     public = info["SUPublicEDKey"]
     version, build = info["CFBundleShortVersionString"], int(info["CFBundleVersion"])
     suffix = tag_suffix(version, tag)
@@ -71,8 +87,8 @@ def generate(info, image, tag, previous, notes, private_key):
     ET.SubElement(item, S + "version").text = str(build)
     ET.SubElement(item, S + "shortVersionString").text = tag[1:]
     ET.SubElement(item, S + "minimumSystemVersion").text = info["LSMinimumSystemVersion"]
-    if notes:
-        ET.SubElement(item, "description", {S + "format": "plain-text"}).text = notes
+    for locale, text in sorted(notes.items()):
+        ET.SubElement(item, "description", {LANG: locale, S + "format": "plain-text"}).text = text
     ET.SubElement(item, "enclosure", {
         "url": f"{RELEASES}/download/{tag}/{image.name}", "type": "application/octet-stream",
         "length": str(size), S + "edSignature": signature,
@@ -88,6 +104,7 @@ def generate(info, image, tag, previous, notes, private_key):
         ET.ElementTree(rss).write(feed, encoding="utf-8", xml_declaration=True)
         signed(private_key, feed)
         signed(private_key, "--verify", feed)
+        verify_notes(feed, tag, notes)
         os.link(feed, image.parent / feed.name)
 
 
@@ -96,15 +113,17 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path)
     parser.add_argument("tag")
     parser.add_argument("--previous", type=Path)
-    parser.add_argument("--notes", type=Path)
+    parser.add_argument("--notes", type=Path, required=True, help="GitHub Markdown from the verified build")
     args = parser.parse_args()
     private = os.environ.pop("SQLPIER_SPARKLE_PRIVATE_KEY", "").strip()
     if not private:
         parser.error("Configure the SPARKLE_PRIVATE_KEY release secret")
     try:
+        markdown, notes = load_notes(args.tag)
+        if args.notes.read_bytes() != markdown.encode("utf-8"):
+            raise ValueError("Build release notes differ from CHANGELOG.md")
         with mounted_image(args.image) as mount:
             info = check_app(mount / "SQLPier.app")
-            generate(info, args.image, args.tag, args.previous,
-                     args.notes.read_text(encoding="utf-8").strip() if args.notes else "", private.encode())
+            generate(info, args.image, args.tag, args.previous, notes, private.encode())
     except (ValueError, OSError, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
