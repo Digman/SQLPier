@@ -19,6 +19,7 @@ xcuserdata/
 *.xcuserstate
 /.idea/
 /.vscode/
+/CLAUDE.md
 __pycache__/
 *.py[cod]
 .venv/
