@@ -324,6 +324,11 @@
         }
         precondition(controls.connection.frame.maxX < controls.warning.frame.minX)
         precondition(controls.next.frame.maxX <= list.root.bounds.width && scroll.frame.minY > controls.next.frame.maxY)
+        let page = controls.page
+        precondition(page.frame.height == ceil(page.intrinsicContentSize.height))
+        for arrow in [controls.previous, controls.next] {
+          precondition(abs(page.frame.midY - arrow.frame.midY) <= 0.5)
+        }
         if i == 1 || i == 3 { snapshot(panel.root, i == 1 ? "audit-dark" : "audit-light", folder) }
       }
       list.tableView(list.table, didClick: list.table.tableColumns[7])

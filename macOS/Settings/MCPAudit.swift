@@ -51,7 +51,8 @@ final class MCPAudit: NSObject {
   func layout(_ width: CGFloat) {
     period.box(0, 0, 126, 29)
     next.box(width - 28, 1, 28, 28)
-    page.box(next.frame.minX - 78, 2, 78, 24)
+    let pageHeight = ceil(page.intrinsicContentSize.height)
+    page.box(next.frame.minX - 78, next.frame.midY - pageHeight / 2, 78, pageHeight)
     previous.box(page.frame.minX - 28, 1, 28, 28)
     warning.box(previous.frame.minX - 104, 2, 100, 24)
     connection.box(134, 0, min(310, warning.frame.minX - 144), 29)
