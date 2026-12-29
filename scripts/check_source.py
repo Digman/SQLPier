@@ -15,7 +15,7 @@ REQUIRED = {
     "macOS/main.swift", "locales/en.json", "locales/zh-Hans.json",
     "README.md", "README.en.md", "docs/connections.example.json",
     "THIRD_PARTY_NOTICES.txt", "docs/DEPENDENCIES.md",
-    "scripts/check_batch.sh", "scripts/build.sh", "scripts/check_package.py",
+    "scripts/check_batch.sh", "scripts/build.sh", "scripts/sdk.sh", "scripts/check_package.py",
     "tests/ssh/go.mod", "tests/ssh/go.sum",
 }
 LINK = re.compile(r'\]\(([^()\s]+)\)|<(?:img|source)\b[^>]*?\b(?:src|srcset)="([^"]+)"')

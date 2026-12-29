@@ -32,6 +32,21 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 
 基础应用包含 12 个固定文件，每种语言再增加 3 个文件。简体中文与英文合计 18 个文件。发行版、本机签名版和界面测试版都随包提供两份许可文件。打包时从 `LICENSE` 提取版权行写入 `NSHumanReadableCopyright`，验包时核对版权及两份许可原文。映像根目录仍保留两份声明。`scripts/check_package.py` 单独核对更新框架的文件内容、路径和链接目标，拒绝框架外的符号链接、未列入的文件和测试入口。构建会重映射 Rust 源码路径并移除 Swift 调试信息。
 
+## macOS SDK 选择
+
+安装 DMG 中的应用无需 Xcode 或 SDK。源码构建由 [SDK 脚本](../scripts/sdk.sh) 为 Swift 和 Rust 选择同一套 macOS SDK，最低运行系统保持 macOS 13。
+
+| 场景 | SDK 选择 |
+| --- | --- |
+| 普通构建、界面测试、日常检查 | 当前 Xcode 的默认 SDK |
+| `--local`，包括 `--local --updates` | 优先 26.5，未安装时提示并使用默认 SDK |
+| 显式设置 `SQLPIER_SDK` | 优先级最高。按完整版本号依次检查当前 Xcode 和 Command Line Tools，找不到或版本不符时停止 |
+| GitHub 构建任务 | 指定 Xcode 26.6，并在编译前核对其默认 SDK 为 26.5 |
+
+例如，在安装了 SDK 26.5 的 Mac 上可以运行 `SQLPIER_SDK=26.5 bash scripts/build.sh dist/SDK26.app`。选择另一套完整 Xcode 时，可为该命令设置 `DEVELOPER_DIR`。两个变量都只需传给当前命令。切换 SDK 不会改变本机签名要求。
+
+使用非默认 SDK 时，脚本指定 SwiftPM 的 `native` 构建方式，避免 Swift Build 使用 Xcode 默认 SDK 编译源码。部分 SwiftPM 版本会提示该方式已弃用。发行验证优先使用自带目标 SDK 的完整 Xcode。
+
 ## 本机自用签名
 
 频繁重编并在同一台 Mac 上安装时，用同一张 **Apple Development** 证书签名。首次配置可用 `security find-identity -v -p codesigning` 查看有效身份。仅将所选证书的 40 位十六进制指纹单独写入 `~/.config/sqlpier/signing-identity`。目录和文件应由当前用户持有，目录建议设为 `0700`，不允许组或其他用户写入，文件权限必须为 `0600`。私钥留在钥匙串，不把证书或指纹写入仓库。
@@ -139,4 +154,4 @@ python3 tests/lifecycle.py --bench
 
 使用 `--ui-tests` 构建的界面测试程序具有独立标识，仅供本地验证。截图、菜单快照和预览页可能包含界面数据，发布前核对归档根目录与文件清单。
 
-构建脚本将部署目标和当前 SDK 版本分别传给链接器，然后用 `xcrun vtool -show-build` 核对结果。最低系统为 macOS 13。macOS 27 使用标题栏前置标签，旧系统使用独立的连接栏。
+构建脚本在签名前使用 `xcrun lipo -archs` 和 `xcrun vtool -show-build` 分别检查主程序和 helper。两者都必须是 arm64，目标为 macOS 13.0，链接 SDK 与选定版本一致。运行时 macOS 27 及以上使用标题栏连接标签，较早系统使用独立连接栏。两种布局的验证方法见[贡献指南](../CONTRIBUTING.md#集中界面验收)。

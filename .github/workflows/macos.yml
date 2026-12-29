@@ -34,6 +34,8 @@ jobs:
       image_hash: ${{ steps.package.outputs.image_hash }}
       feed_url: ${{ steps.package.outputs.feed_url }}
     env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SQLPIER_SDK: "26.5"
       CARGO_BUILD_JOBS: "3"
       PYTHONDONTWRITEBYTECODE: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -47,6 +49,11 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = arm64
           xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          if [[ "$sdk" != "$SQLPIER_SDK" ]]; then
+            echo "::error::Expected macOS SDK $SQLPIER_SDK, found $sdk."
+            exit 1
+          fi
           swift --version
           rustc --version
           python3 --version

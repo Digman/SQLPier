@@ -7,10 +7,11 @@ if [[ $# != 0 ]]; then
     printf '%s\n' 'Usage: bash scripts/check_batch.sh' >&2
     exit 2
 fi
-unset SQLPIER_HOME SQLPIER_RENDER SQLPIER_TEST_PORT SQLPIER_PREVIEW_BACKGROUND
-export MACOSX_DEPLOYMENT_TARGET=13.0
+unset SQLPIER_HOME SQLPIER_RENDER SQLPIER_TEST_PORT SQLPIER_PREVIEW_BACKGROUND SQLPIER_UPDATES
+source scripts/sdk.sh
+select_macos_sdk
 export CARGO_BUILD_JOBS=3
-export SQLPIER_BIN="$PWD/target/release/sqlpier"
+export SQLPIER_BIN="$CARGO_TARGET_DIR/release/sqlpier"
 python3 scripts/check_locales.py --self-test
 python3 scripts/check_plan.py --self-test
 python3 scripts/check_ui.py
@@ -24,8 +25,8 @@ swift_sources=()
 while IFS= read -r -d '' source; do
     swift_sources+=("$source")
 done < <(find macOS -type f -name '*.swift' -print0)
-nice -n 12 xcrun swiftc -typecheck -swift-version 5 -D SQLPIER_UI_TESTS "${swift_sources[@]}"
-nice -n 12 swift test -c release --jobs 3
+nice -n 12 xcrun swiftc -sdk "$SDKROOT" -typecheck -swift-version 5 -D SQLPIER_UI_TESTS "${swift_sources[@]}"
+nice -n 12 swift test -c release --jobs 3 "${swift_sdk[@]}" --scratch-path "target/sdk-$sdk/swift"
 suites=(
     integration lifecycle transport interruptions connection_library
     mcp_tools mcp_compat mcp_pool desktop_channel logical_pages catalog schema_metadata

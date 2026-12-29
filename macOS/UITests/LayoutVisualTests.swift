@@ -66,34 +66,42 @@
           exit(201)
         }
       }
-      if #available(macOS 27, *), !w.workbench.isHidden, let tabs = w.strip.documentView {
-        let title = w.strip.convert(w.strip.bounds, to: nil)
+      if !w.workbench.isHidden {
+        guard let tabs = w.strip.documentView else { preconditionFailure("Missing connection tabs") }
+        let strip = w.strip.convert(w.strip.bounds, to: nil)
         let picker = w.toolbarDB.convert(w.toolbarDB.bounds, to: nil)
-        guard title.minY >= picker.maxY, window.contentLayoutRect.maxY <= picker.minY else {
-          print("Connection tabs overlap toolbar", title, picker, window.contentLayoutRect)
+        if #available(macOS 27, *) {
+          guard strip.minY >= picker.maxY, window.contentLayoutRect.maxY <= picker.minY else {
+            print("Connection tabs overlap toolbar", strip, picker, window.contentLayoutRect)
+            exit(202)
+          }
+        } else if strip.maxY > picker.minY || w.tabBand.frame.minY < w.content.frame.maxY {
+          print("Connection bar overlaps toolbar or workspace", strip, picker, w.content.frame)
           exit(202)
         }
         if let db = w.active?.databases {
           let point = db.convert(NSPoint(x: db.bounds.midX, y: db.bounds.midY), to: frame)
           guard let hit = frame.hitTest(point), hit === db || hit.isDescendant(of: db) else {
-            print("Database picker obscured", title, picker, String(describing: frame.hitTest(point)))
+            print("Database picker obscured", strip, picker, String(describing: frame.hitTest(point)))
             exit(202)
           }
         }
         if w.workspaces.count > 1 {
-          let host = w.titleTabs.view.convert(w.titleTabs.view.bounds, to: frame)
           let tools = w.nativeBar.visibleItems?.compactMap { $0.view as? ToolButton } ?? []
-          var covered = 0
-          for button in tools {
+          precondition(!tools.isEmpty)
+          let centers = tools.map { button in
             let box = button.convert(button.bounds, to: frame)
             let center = NSPoint(x: box.midX, y: box.midY)
-            if host.contains(center) { covered += 1 }
             guard let hit = frame.hitTest(center), hit === button || hit.isDescendant(of: button) else {
-              print("Toolbar button obscured", button.accessibilityIdentifier(), box, host)
+              print("Toolbar button obscured", button.accessibilityIdentifier(), box)
               exit(203)
             }
+            return center
           }
-          precondition(!tools.isEmpty && (host.height <= w.connectionBarHeight || covered > 0))
+          if #available(macOS 27, *) {
+            let host = w.titleTabs.view.convert(w.titleTabs.view.bounds, to: frame)
+            precondition(host.height <= w.connectionBarHeight || centers.contains(where: host.contains))
+          }
         }
         let visible = tabs.subviews.filter { tabs.visibleRect.contains($0.frame) }
         precondition(!visible.isEmpty)

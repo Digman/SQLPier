@@ -26,6 +26,8 @@ python3 scripts/check_source.py
 
 ### 日常静默检查
 
+日常检查使用当前 Xcode 的默认 SDK，一次只跑一套。需要复现特定版本时运行 `SQLPIER_SDK=26.5 bash scripts/check_batch.sh`。Swift 测试、应用和界面测试按 SDK 与构建模式隔离，默认缓存在 `target/sdk-<版本>/`。详见[SDK 选择](docs/PACKAGING.md#macos-sdk-选择)。
+
 合并一批本地改动后运行一次 `bash scripts/check_batch.sh`。脚本执行静态检查、Rust 和 Swift 测试、界面测试源码的类型检查、临时服务、SQLite、连接文件往返、MCP 工具与连接池、元数据读取、回环传输与中断测试。资源检查不带应用参数。该命令不打开窗口，不读写系统剪贴板，不需要现有数据库、保存的连接或用户密码。编译使用低优先级，最多使用三个构建任务。首次运行需已装好构建工具。
 
 ### 测试版打包
@@ -54,6 +56,14 @@ python3 tests/schema_metadata.py --bench --idle
 使用下方的界面检查流程，以示例库和默认快捷键生成同一轮的中英文菜单快照。运行 `python3 scripts/menu_coverage.py target/ui-snapshots`，核对[菜单指南](docs/MENUS.md)中的常用命令、快捷键和右键入口。用 `python3 scripts/menu_coverage.py --self-test` 可单独检查校验器。快照可能包含系统服务、连接名和选中值，请留在本地。
 
 ### 集中界面验收
+
+连接栏或工具栏变化时，运行以下命令。它在当前 Xcode 和 Command Line Tools 中为 SDK 26、27 各选一个可用版本，优先覆盖发行版 26.5。缺少的版本显示 `SKIP`，两套均未找到时返回非零状态。指定 `SQLPIER_SDK` 可只验证一个确切版本。
+
+```sh
+bash scripts/sdk.sh --check-layout
+```
+
+每次运行在 `target/` 下生成独立的测试应用和截图目录，无需重跑数据库回归。分别在 macOS 26 和 27 核对连接标签、选库框和工具栏的实际点击区域，覆盖多连接、断开重连、窗口缩放及两种工具栏显示模式。保留 SDK 26.5 构建在 macOS 27 上运行的组合。切换 SDK 不会改变运行时的系统版本判断。
 
 下列命令启动应用，可能切换焦点、显示菜单和面板。集中安排在允许操作界面的时间段。设置后台预览标志仍会创建窗口。
 
@@ -99,6 +109,10 @@ python3 tests/local_lab.py --app target/UITests.app \
 测试顺序为后台身份、行数和宽表值，随后在中英文应用内测试连接、重连、对象树、订单、原始定义、索引顺序与前缀以及宽表末两列。测试只预览新索引，取消后退出。请用实际引擎与版本记录验证结果。
 
 ## English
+
+Use the current Xcode SDK for daily checks. Set `SQLPIER_SDK=26.5` on a single build or check command to select that exact SDK. An unavailable explicit version stops the build. Local signed builds prefer 26.5 and use the default SDK if it is absent. GitHub builds use Xcode 26.6 with SDK 26.5. The installed app needs no SDK.
+
+For toolbar changes, run `bash scripts/sdk.sh --check-layout` in a graphical session. It checks one available SDK from each of the 26 and 27 series, reports missing versions and keeps the test apps and snapshots under `target/`. Set `SQLPIER_SDK` to check just one version. Test on macOS 26 and 27, including the SDK 26.5 build on macOS 27. The database suite only needs to run once.
 
 Start with the [source layout](docs/DESIGN.md#从代码定位功能). Run `python3 scripts/check_source.py` to check tracked and unignored new files on disk. With Gitleaks and the toolchain installed, add `--verify` to scan, test and build a temporary copy. Review the staged diff separately, especially when staging only part of a change.
 

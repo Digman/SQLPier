@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-export MACOSX_DEPLOYMENT_TARGET=13.0
+cd -P "$(dirname "$0")/.."
 app=${1-dist/SQLPier.app}
 usage() {
     printf '%s\n' 'Usage: bash scripts/build.sh [path.app [--local] [--updates] | target/name.app --ui-tests]' >&2
@@ -78,6 +77,8 @@ if [[ -e "$app" || -L "$app" ]]; then
     printf 'Choose a new output path instead of replacing %s.\n' "$app" >&2
     exit 1
 fi
+source scripts/sdk.sh
+select_macos_sdk "$local_build"
 python3 scripts/check_locales.py --self-test
 # Rust embeds source file names in diagnostics, including paths to dependencies.
 # Keep the toolchain and registry locations out of distributed executables.
@@ -93,32 +94,47 @@ encoded=$(printf '%s\x1f' "${flags[@]}")
 host=$(rustc -vV | awk '/^host: / {print $2}')
 test -n "$host"
 CARGO_ENCODED_RUSTFLAGS="${encoded%$'\x1f'}" cargo build --release --locked --target "$host"
-# Swift Build may stamp the deployment target as the SDK. AppKit uses the
-# linked SDK to decide how to position title bar accessories on macOS 27.
-sdk=$(xcrun --sdk macosx --show-sdk-version)
-build=(swift build -c release)
-if (( local_build )); then build+=(-Xswiftc -DSQLPIER_LOCAL); fi
-if (( testing )); then
-    build+=(-Xswiftc -DSQLPIER_UI_TESTS --scratch-path target/ui-build)
-elif (( updates )); then
-    build+=(--scratch-path target/update-build)
+build=(swift build -c release "${swift_sdk[@]}")
+variant=app
+if (( local_build )); then
+    build+=(-Xswiftc -DSQLPIER_LOCAL)
+    variant=local
+elif (( testing )); then
+    build+=(-Xswiftc -DSQLPIER_UI_TESTS)
+    variant=ui
 fi
-"${build[@]}" -Xlinker -platform_version -Xlinker macos \
-    -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk"
+if (( updates )); then
+    # The feed signer and update probes use the same pinned tools across SDKs.
+    swift package --scratch-path target/update-build resolve
+    variant+=-updates
+fi
+build+=(--scratch-path "target/sdk-$sdk/$variant")
+# Swift Build can stamp the deployment target as the SDK, changing AppKit layout.
+# With an alternate SDK, keep the native linker's version and verify it below.
+if [[ $SDKROOT == "$default_sdk" ]]; then
+    build+=(-Xlinker -platform_version -Xlinker macos -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk")
+fi
+"${build[@]}"
 bin=$("${build[@]}" --show-bin-path)
-test -x "$bin/SQLPier"
-linked=$(xcrun vtool -show-build "$bin/SQLPier")
-printf '%s\n' "$linked" | awk -v target="$MACOSX_DEPLOYMENT_TARGET" -v sdk="$sdk" '
-    $1=="minos" && $2 == target { minimum=1 }
-    $1=="sdk" && $2 == sdk { current=1 }
-    END { if (!minimum || !current) exit 1 }'
-echo "AppKit minimum $MACOSX_DEPLOYMENT_TARGET, SDK $sdk"
+helper_bin="$CARGO_TARGET_DIR/$host/release/sqlpier"
+for binary in "$bin/SQLPier" "$helper_bin"; do
+    linked=$(xcrun vtool -show-build "$binary")
+    if [[ ! -x $binary || $(xcrun lipo -archs "$binary") != arm64 ]] ||
+        ! awk -v target="$MACOSX_DEPLOYMENT_TARGET" -v sdk="$sdk" '
+            $1=="platform" && $2=="MACOS" { mac=1 }
+            $1=="minos" && $2==target { minimum=1 }
+            $1=="sdk" && $2==sdk { current=1 }
+            END { exit !(mac && minimum && current) }' <<< "$linked"; then
+        printf 'Expected arm64 macOS %s, SDK %s for %s.\n%s\n' "$MACOSX_DEPLOYMENT_TARGET" "$sdk" "$binary" "$linked" >&2
+        exit 1
+    fi
+done
 mkdir -p "$(dirname "$app")"
 mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 # Swift's debug map contains absolute paths. Remove it before signing the bundle.
 xcrun strip -S -o "$app/Contents/MacOS/SQLPier" "$bin/SQLPier"
-cp "target/$host/release/sqlpier" "$app/Contents/Helpers/sqlpier"
+cp "$helper_bin" "$app/Contents/Helpers/sqlpier"
 if (( updates )); then
     mkdir "$app/Contents/Frameworks"
     ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
