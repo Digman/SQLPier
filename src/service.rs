@@ -7,6 +7,7 @@ mod mcp_pool;
 mod metadata;
 mod pressure;
 mod quick;
+mod stdio;
 mod transport;
 
 pub(crate) use audit::{
@@ -155,6 +156,7 @@ pub struct State {
     metadata: Mutex<metadata::Pool>,
     mcp_pool: Mutex<mcp_pool::Pool>,
     mcp_http: Mutex<mcp_http::Http>,
+    stdio: stdio::Bridges,
     previews: Mutex<Vec<mcp_operations::Preview>>,
     profiles: Mutex<Profiles>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
@@ -329,6 +331,7 @@ impl State {
             metadata: Mutex::default(),
             mcp_pool: Mutex::default(),
             mcp_http: Mutex::default(),
+            stdio: stdio::Bridges::default(),
             previews: Mutex::default(),
             profiles: Mutex::new(profiles),
             jobs: Mutex::default(),
@@ -1278,12 +1281,14 @@ impl State {
         match op {
             "ping" => {
                 let http = self.mcp_http.lock().unwrap().status();
+                let bridges = self.stdio.count();
                 let store = self.profiles.lock().unwrap();
                 let shared = store.items.iter().filter(|p| p.mcp.enabled());
                 let locked = shared.clone().filter(|p| store.locked(p)).count();
                 Ok(json!({
                     "connectionLibrary":true,"auditPage":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
                     "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(false), "mcpHttp":http,
+                    "stdioBridges":bridges,
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "desktopProtocol":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
                     "batchPermissions":true,"sqlPermissions":true,
@@ -1361,7 +1366,7 @@ impl State {
                     .as_str()
                     .and_then(|v| Uuid::parse_str(v).ok())
                     .unwrap_or_else(Uuid::nil);
-                Ok(mcp::route(self, &r, client))
+                Ok(mcp::route(self, &r, client, || self.stdio.observe(peer)))
             }
             "schemaTrim" => {
                 self.trim_mcp(true);

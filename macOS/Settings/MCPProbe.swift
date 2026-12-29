@@ -29,8 +29,7 @@ enum MCPConfiguration: Int, CaseIterable {
 }
 
 struct MCPProbe {
-  // Only data returned by the bundled helper is known. A client's already
-  // running stdio process cannot be inferred from a new probe or the socket.
+  // 版本号仅供比对。协议与工具兼容性仍由握手和能力标记决定。
   struct Components: Equatable {
     var helper: String?
     var service: String?
@@ -47,12 +46,32 @@ struct MCPProbe {
       self.service = Self.version(service?.str("version") ?? "")
     }
 
+    static var desktop: String? {
+      version(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+    }
+
     var label: String {
-      let info = Bundle.main.infoDictionary
-      let desktop = info?["CFBundleShortVersionString"] as? String ?? "—"
-      let build = (info?["CFBundleVersion"] as? String).map { " (\($0))" } ?? ""
-      return L("mcpTest.components", ["app": desktop + build, "helper": helper ?? "—",
-                                     "service": service ?? "—"]) + "\n" + L("mcpTest.external")
+      let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String).map { " (\($0))" } ?? ""
+      return L("mcpTest.components", ["app": (Self.desktop ?? "—") + build, "service": service ?? "—"])
+    }
+
+    func matches(_ desktop: String?) -> Bool? {
+      guard let desktop, let service else { return nil }
+      return service == desktop
+    }
+
+    static func bridges(_ state: Object?) -> String {
+      guard let count = state?.strictInt("stdioBridges"), count >= 0 else { return L("mcpTest.noCount") }
+      return L("mcpTest.bridges", ["count": String(count)])
+    }
+
+    static func launchInfo(_ state: Object) -> String {
+      let source: String
+      if state["desktopOwner"] is NSNull { source = L("mcpTest.independent") }
+      else if let owned = MCPProbe.owned(state) { source = L(owned ? "mcpTest.managed" : "mcpTest.other") }
+      else { source = L("mcpTest.ownerUnknown") }
+      guard let pid = state.strictInt("pid"), pid > 0 else { return source }
+      return source + "  ·  PID \(pid)"
     }
   }
 

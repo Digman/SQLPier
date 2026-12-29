@@ -44,7 +44,30 @@ final class MCPProbeTests: XCTestCase {
     XCTAssertEqual(status, .init(tools: tools.count, shared: 2, locked: 1))
     XCTAssertEqual(status.ready,1)
     XCTAssertTrue(status.guidance.contains(L("mcpTest.unlock")))
-    XCTAssertTrue(status.components.label.contains(L("mcpTest.external")))
+    XCTAssertFalse(status.components.label.contains(L("mcpTest.external")))
+    XCTAssertNil(status.components.matches("0.9.0"))
+  }
+
+  func testVersionsAndBridgeCountDoNotInferClientHealth() {
+    let versions = MCPProbe.Components(helper: ["version": "0.7.0"], service: ["version": "0.9.0"])
+    XCTAssertEqual(versions.matches("0.9.0"), true)
+    XCTAssertEqual(versions.matches("0.8.1"), false)
+    XCTAssertNil(versions.matches(nil))
+    XCTAssertEqual(versions.service, "0.9.0")
+    XCTAssertEqual(versions.helper, "0.7.0")
+    XCTAssertEqual(versions.label, MCPProbe.Components(service: ["version": "0.9.0"]).label)
+    for count in [0, 1, 31] {
+      XCTAssertEqual(MCPProbe.Components.bridges(["stdioBridges": count]),
+                     L("mcpTest.bridges", ["count": String(count)]))
+    }
+    for value in [false, -1, 1.5, "12", NSNull()] as [Any] {
+      XCTAssertEqual(MCPProbe.Components.bridges(["stdioBridges": value]), L("mcpTest.noCount"))
+    }
+    XCTAssertEqual(MCPProbe.Components.bridges([:]), L("mcpTest.noCount"))
+    XCTAssertTrue(MCPProbe.Components.launchInfo(["desktopOwner": NSNull(), "pid": 4242])
+      .contains(L("mcpTest.independent") + "  ·  PID 4242"))
+    XCTAssertTrue(MCPProbe.Components.launchInfo(["desktopOwner": Int(getpid())]).contains(L("mcpTest.managed")))
+    XCTAssertEqual(MCPProbe.Components.launchInfo([:]), L("mcpTest.ownerUnknown"))
   }
 
   func testCompatibilityUsesProtocolAndContractsInsteadOfReleaseNumbers() throws {

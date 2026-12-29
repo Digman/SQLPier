@@ -88,14 +88,33 @@ def call(send, name, **args):
     return reply["result"]["structuredContent"]
 
 
+def check_bridge_counts(home):
+    with service(home) as info:
+        assert info["stdioBridges"] == 0
+        with stdio() as first, stdio() as second:
+            assert rpc("status")["stdioBridges"] == 0
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert all(pool.map(handshake, [first, second]))
+            assert rpc("ping")["stdioBridges"] == 2
+            for _ in range(3):
+                first(TOOLS)
+            assert rpc("status")["stdioBridges"] == 2
+        assert rpc("status")["stdioBridges"] == 0
+    print("Stdio bridge count: only observed processes, concurrent launch, deduplication and exit OK")
+
+
 def check_restarts(home):
     with stdio() as first, stdio() as second:
         first(READY)
         assert first(INIT)["error"]["data"]["code"] == "service_unavailable"
         assert rpc("status") == {"running": False} and not list(home.iterdir())
         with service(home) as info:
+            assert info["stdioBridges"] == 0
             init, listing = handshake(first)
+            assert rpc("status")["stdioBridges"] == 1
             handshake(second)
+            assert rpc("status")["stdioBridges"] == 2
+            assert "stdioBridges" not in init["_meta"][SERVICE]
             assert init["_meta"][SERVICE] == info["mcp"] == listing["_meta"][SERVICE]
             assert init["_meta"][HELPER] == info["mcpHelper"]
             assert info["mcp"]["toolCount"] == len(listing["tools"])
@@ -116,9 +135,16 @@ def check_restarts(home):
             job = call(first, "start_query", sql="SELECT 2")["task"]
         assert first(LIST)["error"]["data"]["code"] == "service_unavailable"
         assert not (home / "pier.sock").exists()
-        with service(home):
+        with service(home) as restarted:
+            assert restarted["stdioBridges"] == 0
             assert call(first, "get_query", task=job)["code"] == "unknown_task"
+            assert rpc("status")["stdioBridges"] == 1
             assert call(second, "run_query", sql="SELECT 3")["rows"] == [["3"]]
+            assert rpc("status")["stdioBridges"] == 2
+            with stdio() as third:
+                handshake(third)
+                assert rpc("status")["stdioBridges"] == 3
+            assert rpc("status")["stdioBridges"] == 2
             assert call(first, "get_query_history")["queries"] == []
             # Only the current envelope and a real bridge ID may call the service.
             owner = uuid.uuid4().hex
@@ -232,7 +258,9 @@ def check_contract_changes(home):
             changed = dict(jsonrpc="2.0", id=batch["id"], error=dict(code=-32003, message="Refresh", data=dict(code="tools_changed")))
             assert exchange(batch, reply=changed) == changed
             missing_target = success()
-            del missing_target["structuredContent"]["database"]
+            content = missing_target["structuredContent"]
+            assert isinstance(content, dict)
+            del content["database"]
             for lost in (None, {}, dict(isError=False, structuredContent=dict(preview=False)),
                          missing_target, success(database=""), success(database="other"), failure(dict(rolled, database="other")),
                          success(failedAt=1), success(phase="rollback"), success(results=[failed_item]),
@@ -295,6 +323,7 @@ if __name__ == "__main__":
         home = Path(root)
         retired_command(home)
         check_restarts(home)
+        check_bridge_counts(home)
         check_contract_changes(home)
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="pier-grants-") as root:
         ENV.update(HOME=root, SQLPIER_HOME=root, TMPDIR=root)

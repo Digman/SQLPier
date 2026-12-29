@@ -1136,11 +1136,11 @@ extension ConnectionTransferSheet {
       settings.subpage = 1
       settings.display(3)
       func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
-      wait {
-        allViews(settings.root).contains {
-          ($0 as? NSTextField)?.stringValue.contains("PID") == true
-        }
-      }
+      wait { settings.ready }
+      let versions = allViews(settings.root).first { $0.identifier?.rawValue == "mcp.components" } as! NSTextField
+      let running = try! RPC.call(["op": "status"]) as! Object
+      precondition(running.strictFlag("running") == true && running.strictInt("pid") != nil)
+      precondition(versions.stringValue == MCPProbe.Components(service: running).label)
       let actions = allViews(settings.root).compactMap { $0 as? Button }
       let copy = actions.first { $0.title == L("settings.copy") }!
       let example = actions.first { $0.title == L("settings.copyExample") }!
@@ -1149,6 +1149,7 @@ extension ConnectionTransferSheet {
           && !copy.frame.intersects(example.frame))
       app.snapshot(settings.root, "transfer-client", folder)
       let test = actions.first { $0.title == L("mcpTest.startCheck") }!
+      precondition(test.isEnabled)
       test.performClick(nil)
       wait { test.title == L("mcpTest.startCheck") }
       let expected = try! MCPProbe.run(progress: Progress(totalUnitCount: -1))
@@ -1156,6 +1157,90 @@ extension ConnectionTransferSheet {
       precondition(fields.contains { $0.stringValue == expected.guidance })
       precondition(fields.contains { $0.stringValue == expected.components.label })
       app.snapshot(settings.root, "transfer-mcp-diagnostics", folder)
+
+      // 页面停留在离线快照，接入测试则连到当前隔离服务。只有手动刷新才整体更新状态。
+      let send = settings.access.sender
+      settings.access.sender = { request, reply in
+        precondition(request.str("op") == "status")
+        reply(.success(["running": false]))
+      }
+      settings.display(3)
+      settings.access.sender = send
+      func text(_ id: String) -> String {
+        let field = allViews(settings.root).first { $0.identifier?.rawValue == id } as! NSTextField
+        return field.stringValue
+      }
+      let keys = ["mcp.components", "mcp.comparison", "mcp.stdio", "mcp.httpStatus"]
+      let offline = keys.map(text)
+      precondition(settings.ready && text("mcp.httpStatus") == L("mcpHttp.offline"))
+      let buttons = allViews(settings.root).compactMap { $0 as? Button }
+      let retry = buttons.first { $0.title == L("mcpTest.startCheck") }!
+      retry.performClick(nil)
+      wait { retry.title == L("mcpTest.startCheck") }
+      precondition(text("mcp.diagnosis") == L("mcpTest.refreshStatus") && keys.map(text) == offline)
+      buttons.first { $0.title == L("ui.refresh") }!.performClick(nil)
+      wait { settings.ready }
+      precondition(text("mcp.components") == expected.components.label)
+      precondition(text("mcp.comparison").contains(L("mcpTest.matches")))
+      precondition(text("mcp.httpStatus") == L("mcpHttp.off") && text("mcp.stdio") == L("mcpTest.bridges", ["count": "0"]))
+      print("MCP: successful probe preserves offline snapshot until full manual refresh OK")
+
+      // 只模拟关闭，不访问钥匙串。相同版本的新后台拒绝旧 revision，回读必须替换整个页面。
+      func snapshot(_ pid: Int, bridges: Int, sessions: Int, owner: Any) -> Object {
+        var state = running
+        state["pid"] = pid
+        state["desktopOwner"] = owner
+        state["stdioBridges"] = bridges
+        state["mcpHttp"] = ["revision": UUID().uuidString, "enabled": true, "running": true,
+                            "port": 49152, "sessions": sessions] as Object
+        return state
+      }
+      let a = snapshot(4242, bridges: 1, sessions: 2, owner: Int(getpid()))
+      let b = snapshot(5252, bridges: 0, sessions: 0, owner: NSNull())
+      var requests = [String]()
+      settings.access.sender = { request, reply in
+        let op = request.str("op")
+        requests.append(op)
+        switch requests.count {
+        case 1: precondition(op == "status"); reply(.success(a))
+        case 2, 4:
+          let prior = requests.count == 2 ? a : b
+          precondition(op == "configureMcpHttp" && request.strictFlag("enabled") == false)
+          precondition(request.str("revision") == (prior["mcpHttp"] as! Object).str("revision"))
+          reply(.failure(PierError("HTTP settings changed")))
+        case 3: precondition(op == "status"); reply(.success(b))
+        case 5: precondition(op == "status"); reply(.failure(PierError("offline")))
+        default: preconditionFailure("Unexpected extra HTTP request")
+        }
+      }
+      settings.display(3)
+      let controls = allViews(settings.root)
+      let toggle = controls.compactMap { $0 as? NSSwitch }.first!
+      let restart = controls.compactMap { $0 as? Button }.first { $0.title == L("profiles.relaunch") }!
+      precondition(restart.isEnabled && toggle.isEnabled && toggle.state == .on)
+      precondition(text("mcp.stdio") == L("mcpTest.bridges", ["count": "1"]))
+      precondition(text("mcp.httpStatus") == L("mcpHttp.sessions", ["count": "2"]))
+      toggle.sendAction(toggle.action, to: toggle.target)
+      wait { !settings.access.busy }
+      precondition(requests == ["status", "configureMcpHttp", "status"])
+      precondition(!restart.isEnabled && restart.toolTip == L("status.externalHelp"))
+      precondition(text("mcp.httpStatus") == L("mcpHttp.sessions", ["count": "0"]))
+      precondition(text("mcp.stdio") == L("mcpTest.bridges", ["count": "0"]))
+      precondition(text("mcp.diagnosis") == L("mcpHttp.rechecked"))
+      let details = controls.compactMap { $0 as? Button }.first { $0.title == L("mcpTest.details") }!
+      details.performClick(nil)
+      let popover = settings.clients!.popover
+      let popup = popover.contentViewController!.view
+      precondition(allViews(popup).contains { ($0 as? NSTextField)?.stringValue == MCPProbe.Components.launchInfo(b) })
+      popover.close()
+      toggle.sendAction(toggle.action, to: toggle.target)
+      wait { !settings.access.busy }
+      settings.access.sender = send
+      precondition(requests == ["status", "configureMcpHttp", "status", "configureMcpHttp", "status"])
+      precondition(!restart.isEnabled && !toggle.isEnabled && text("mcp.comparison").isEmpty)
+      precondition(text("mcp.stdio") == L("mcpTest.noCount") && text("mcp.httpStatus") == L("mcpHttp.unavailable"))
+      precondition(text("mcp.diagnosis") == L("mcpHttp.saveFailed"))
+      print("MCP: HTTP readback replaces service identity and both counts, failure clears stale state, no replay OK")
       print("Connection transfer, selection, credential-free import and external edits OK")
     }
   }

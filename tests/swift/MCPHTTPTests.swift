@@ -83,15 +83,16 @@ final class MCPHTTPTests: XCTestCase {
     disabled["sessions"] = 0
     let stopped = try XCTUnwrap(MCPHTTP(disabled))
     let lost: Result<Any, Error> = .failure(PierError("response unavailable"))
-    let status: Object = ["running": true, "mcpHttp": disabled]
-    let cases: [(Result<Any, Error>, Result<Any, Error>, MCPHTTP?, String?)] = [
-      (.success(disabled), lost, stopped, nil),
-      (lost, .success(status), stopped, "mcpHttp.rechecked"),
-      (.success(sample), .success(["running": true, "mcpHttp": sample] as Object), live, "mcpHttp.rechecked"),
-      (lost, lost, nil, "mcpHttp.saveFailed"),
-      (lost, .success(["running": false]), nil, "mcpHttp.saveFailed"),
+    let status: Object = ["running": true, "pid": 4242, "stdioBridges": 0, "mcpHttp": disabled]
+    let replacement: Object = ["running": true, "pid": 5252, "stdioBridges": 3, "mcpHttp": sample]
+    let cases: [(Result<Any, Error>, Result<Any, Error>, MCPAccess.HTTPChange)] = [
+      (.success(disabled), lost, .confirmed(stopped)),
+      (lost, .success(status), .readback(status)),
+      (.success(sample), .success(replacement), .readback(replacement)),
+      (lost, lost, .readback(nil)),
+      (lost, .success(["running": false]), .readback(["running": false])),
     ]
-    for (receipt, readback, expected, warning) in cases {
+    for (receipt, readback, expected) in cases {
       let done = expectation(description: "listener change")
       var calls = [String]()
       access.sender = { [weak access] request, reply in
@@ -108,14 +109,20 @@ final class MCPHTTPTests: XCTestCase {
         }
       }
       // Disabling skips the keychain. The sender is a fixture for both calls.
-      access.configureHTTP(live) { current, message in
+      access.configureHTTP(live) { result in
         XCTAssertFalse(access.busy)
-        XCTAssertEqual(current, expected)
-        XCTAssertEqual(message, warning.map { L($0) })
+        switch (result, expected) {
+        case let (.confirmed(endpoint), .confirmed(wanted)):
+          XCTAssertEqual(endpoint, wanted)
+          XCTAssertEqual(calls, ["configureMcpHttp"])
+        case let (.readback(state), .readback(wanted)):
+          XCTAssertEqual(state as NSDictionary?, wanted as NSDictionary?)
+          XCTAssertEqual(calls, ["configureMcpHttp", "status"])
+        default: XCTFail("Unexpected HTTP change result")
+        }
         done.fulfill()
       }
       wait(for: [done], timeout: 3)
-      XCTAssertEqual(calls, warning == nil ? ["configureMcpHttp"] : ["configureMcpHttp", "status"])
     }
   }
 

@@ -138,6 +138,8 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 - `status` 为 `success`、`failed`、`accepted`、`preview`、`committed`、`rolled_back`、`rejected` 或 `unknown`。`start_query` 成功为 `accepted`，异步完成另记 `background_read`。预览不表示执行；结果未知时禁止自动重试。
 - 私有目录的 `audit.sqlite3` 在首次记录时创建，启动和运行期间清理超过 30 天的记录，按写入顺序最多保留 100000 条。`degraded: true` 表示持久化不可用，仅返回本次降级后的内存记录，重启后消失。审计与业务执行分开，审计失败不重放请求、不改变业务回执。
 
+本机管理 `ping` 和 `status` 的 `stdioBridges` 是当前后台自启动以来收到过兼容桥接请求且仍在运行的进程数。用 Unix 套接字对端身份去重，进程退出或替换可执行映像后移除；后台重启后重新统计，旧桥接进程再次发来请求才计入。不扫描进程表，统计只保留在内存，不返回桥接 PID、命令行或身份列表。无法可靠统计时返回 null，旧后台可能缺少该字段，两者都不是 0。该数字不代表独立客户端数或连接健康状态，不参与授权，也不加入 MCP 握手或工具。
+
 运行中的后台通过 `ping` 和 `status` 返回 `mcpHttp`。缺少该对象时无法管理 HTTP。字段 `enabled` 表示已保存启用，`running` 表示实际监听，`port` 首次启用前为 0，`sessions` 表示已登记的会话数，后台定期回收过期项，访问过期会话时立即失效，`problem` 为 null、`bind`（无法监听）或 `settings`（配置异常）。`revision` 是每次成功变更或重启后更新的 UUID。状态不含令牌、摘要或会话 ID。未收到变更回执时读取最新状态，禁止自动重发。
 
 ping 额外报告 databaseFilter、transientRead、presentation、objectCatalog、desktopChannel、resultProjection 和 catalogPreflight 能力。`sqlpier status` 与本地 `rpc` 的 `status` 复用已有套接字上的 ping，未运行时不会启动后台。databases 是可选的有序数据库名数组，只控制桌面显示与元数据加载，不能限制服务器权限。留空的 database 和数组表示列举全部库。单库只需 database。多库时第一个名字必须等于 database，名字不得重复或为空。旧的单库字符串按字面读取。GUI 对新输入用分号分隔，提交前检测多库能力。MCP 仍使用 database 和该账号的实际可见权限。

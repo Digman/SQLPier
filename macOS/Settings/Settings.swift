@@ -151,7 +151,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
   var page = 0, subpage = 0, epoch = 0
   private(set) var restarting = false
   let access = MCPAccess()
-  private var clients: MCPClientPane?
+  private(set) var clients: MCPClientPane?
   private(set) var activity: MCPActivityPane? {
     didSet { oldValue?.invalidate() }
   }
@@ -732,9 +732,6 @@ final class Settings: NSWindowController, NSWindowDelegate {
         self.ready = true
       }
     }
-    if subpage == 1 {
-      clients = MCPClientPane(in: content, preview: report(L("settings.access")), access: access)
-    }
     let pending = subpage == 2 ? NSTextField(wrappingLabelWithString: L("ui.loading_2")) : nil
     if let pending {
       pending.font = InterfaceType.actionFont
@@ -743,9 +740,10 @@ final class Settings: NSWindowController, NSWindowDelegate {
       pending.autoresizingMask = [.width, .minYMargin]
       content.add(pending)
     }
-    access.sender(["op": "status"]) { [weak self, weak version, weak restart, weak content, weak pending] response in
+    let applyStatus: (Object?) -> Void = { [weak self, weak version, weak restart, weak content, weak pending] state in
       guard let self, self.epoch == token, let content else { return }
-      let state = (try? response.get()) as? Object
+      restart?.isEnabled = false
+      restart?.showTip(L("profiles.relaunch"))
       guard let r = state, r.strictFlag("running") == true,
         let release = MCPProbe.Components.version(r.str("version")), let pid = r.strictInt("pid")
       else {
@@ -754,7 +752,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.stringValue = L(offline ? "status.off" : "status.unavailable")
         version?.toolTip = message
         version?.textColor = Design.muted
-        self.clients?.status(nil, .init(), message)
+        self.clients?.status(nil, issue: message, offline: offline)
         if self.subpage == 0 { self.access.unavailable(message) }
         pending?.stringValue = message
         self.ready = true
@@ -765,7 +763,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
       if owned == false { restart?.showTip(L("status.externalHelp")) }
       let origin = L(owned == true ? "settings.active" : owned == false ? "status.external" : "settings.service")
       version?.stringValue = "●  " + origin
-        + " · SQLPier \(release) · PID \(pid)"
+        + (self.subpage == 1 ? "" : " · SQLPier \(release) · PID \(pid)")
       version?.textColor = Design.positive
       version?.toolTip = owned == false ? L("status.externalHelp") : version?.stringValue
       let issue = MCPProbe.upgradeHint(r, owned: owned)
@@ -774,8 +772,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.textColor = Design.text
         version?.toolTip = issue
       }
-      self.clients?.status(r, .init(helper: r["mcpHelper"] as? Object, service: r),
-        issue ?? MCPProbe.accessHint(shared: r.strictInt("sharedCount"), locked: r.strictInt("lockedSharedCount")))
+      self.clients?.status(r, issue: issue)
       switch self.subpage {
       case 0:
         if let issue {
@@ -796,6 +793,10 @@ final class Settings: NSWindowController, NSWindowDelegate {
       default: self.ready = true
       }
     }
+    if subpage == 1 {
+      clients = MCPClientPane(in: content, preview: report(L("settings.access")), access: access, applyStatus: applyStatus)
+    }
+    access.sender(["op": "status"]) { response in applyStatus((try? response.get()) as? Object) }
   }
   @objc func onSubpage(_ sender: NSSegmentedControl) {
     guard !access.busy else {

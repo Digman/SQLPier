@@ -594,9 +594,14 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     }
   }
 
-  /// Keep navigation and quit blocked through the single change and any status
-  /// readback. A missing receipt never permits a replay or reuse of stale state.
-  func configureHTTP(_ endpoint: MCPHTTP, completion: @escaping (_ current: MCPHTTP?, _ warning: String?) -> Void) {
+  enum HTTPChange {
+    case confirmed(MCPHTTP)
+    case keychainFailure
+    case readback(Object?)
+  }
+
+  /// 开关只提交一次。回执不确定时交回完整状态，后台可能已被替换，不能只更新 HTTP 端点。
+  func configureHTTP(_ endpoint: MCPHTTP, completion: @escaping (HTTPChange) -> Void) {
     guard !busy else { return }
     busy = true
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -605,7 +610,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
         guard let self else { return }
         guard let change = try? request.get() else {
           self.busy = false
-          completion(endpoint, L("mcpHttp.keychain"))
+          completion(.keychainFailure)
           return
         }
         self.sender(change) { [weak self] reply in
@@ -614,14 +619,12 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
             live.enabled != endpoint.enabled, live.running == live.enabled, live.revision != endpoint.revision
           {
             self.busy = false
-            completion(live, nil)
+            completion(.confirmed(live))
             return
           }
           self.sender(["op": "status"]) { [weak self] response in
             self?.busy = false
-            let state = (try? response.get()) as? Object
-            let current = state?.strictFlag("running") == true ? MCPHTTP(state?["mcpHttp"] as? Object) : nil
-            completion(current, L(current == nil ? "mcpHttp.saveFailed" : "mcpHttp.rechecked"))
+            completion(.readback((try? response.get()) as? Object))
           }
         }
       }

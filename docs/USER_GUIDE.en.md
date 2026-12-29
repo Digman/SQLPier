@@ -269,7 +269,11 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 
 **Upgrading from single-row writes.** `execute_sql` replaces `write_row`. Update scripts to use `sql` or `statements` with bound parameters. Reconnect the client, refresh the tool list, and review the authorized connections. Existing single-row grants retain read access only. If you switch back to an older service, connections granted SQL writes appear as unauthorized there. Check access again after upgrading.
 
-**Test MCP Connection** uses a fresh stdio helper or a temporary HTTP session to check negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
+**Client access** compares the desktop and running service versions. **Technical details** shows the bundled helper version, service PID and how it started. The helper is the app’s command-line executable, not an extra background service. Matching version numbers do not guarantee identical protocols or tools. Compatible UI-only updates require no reconnect.
+
+Open the page or click **Refresh** to update the counts. HTTP shows registered sessions. The stdio count includes running bridge processes that have contacted the service since it started. After a restart, existing bridges count again on their next request. Older services and unavailable counts show **Count unavailable**. Neither number measures distinct clients or connection health. SQLPier does not scan the process table or read client command lines.
+
+**Test MCP Connection** uses a fresh stdio helper or a temporary HTTP session to check negotiation, tools and grants without running SQL or changing access. This tests only the new connection, not existing clients such as Claude or Codex. If the service has changed, click **Refresh** to update its version, PID and counts together.
 
 | Status | Action |
 | --- | --- |

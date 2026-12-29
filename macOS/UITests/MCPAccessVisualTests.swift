@@ -48,7 +48,7 @@
         "mcpHelper": ["version": version, "bridgeProtocol": 2] as Object,
         "mcpHttp": ["enabled": false, "running": false, "sessions": 0, "port": 0,
           "revision": UUID().uuidString] as Object,
-        "mcp": ["bridgeProtocol": 2], "sqlPermissions": true, "sharedCount": 0]
+        "mcp": ["bridgeProtocol": 2], "sqlPermissions": true, "sharedCount": 0, "stdioBridges": 31]
       typealias Reply = (Result<Any, Error>) -> Void
       var pending = [String: Reply]()
       panel.access.sender = { request, reply in
@@ -107,7 +107,7 @@
         let status = header.subviews.compactMap { $0 as? NSTextField }.first!
         let actions = header.subviews.compactMap { $0 as? Button }
         let content = header.subviews.compactMap { $0 as? Panel }.first!
-        precondition(actions.count == 2 && status.stringValue.contains("4242"))
+        precondition(actions.count == 2 && status.stringValue.contains("4242") == (tab != 1))
         let texts = reports()
         precondition(texts.count == (tab == 1 ? 1 : 0))
         for (i, size) in sizes.enumerated() {
@@ -135,7 +135,21 @@
           }
           if tab == 1 {
             let buttons = content.subviews.compactMap { $0 as? Button }
-            precondition(buttons.count == 3 && buttons.allSatisfy { $0.frame.maxX == content.bounds.maxX })
+            precondition(buttons.count == 4 && buttons.allSatisfy { $0.frame.maxX == content.bounds.maxX })
+            let fields = content.subviews.compactMap { $0 as? NSTextField }
+            let versions = fields.first { $0.identifier?.rawValue == "mcp.components" }!
+            let comparison = fields.first { $0.identifier?.rawValue == "mcp.comparison" }!
+            let bridges = fields.first { $0.identifier?.rawValue == "mcp.stdio" }!
+            let http = fields.first { $0.identifier?.rawValue == "mcp.httpStatus" }!
+            precondition(versions.stringValue.contains(version) && !versions.stringValue.contains("PID"))
+            precondition(comparison.stringValue.contains(L("mcpTest.matches")))
+            precondition(bridges.stringValue == L("mcpTest.bridges", ["count": "31"]))
+            precondition(http.stringValue == L("mcpHttp.off"))
+            precondition(versions.frame.maxX < comparison.frame.minX && comparison.frame.maxX < button("mcpTest.details").frame.minX)
+            precondition(bridges.frame.maxX < http.frame.minX)
+            for field in [versions, comparison, bridges, http] {
+              precondition(field.intrinsicContentSize.width <= field.frame.width + 1, field.stringValue)
+            }
             let controls = content.subviews.filter { $0 is NSSegmentedControl || $0 is NSSwitch || $0 is Button }
             for control in controls {
               precondition(content.bounds.contains(control.frame))
@@ -179,6 +193,40 @@
           precondition(mcpViews(panel.root).contains { ($0 as? NSSwitch)?.state == .on })
           window.setContentSize(window.contentMinSize)
           snapshot(panel.root, "mcp-http", folder)
+          func text(_ id: String) -> String {
+            mcpViews(panel.root).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == id }!.stringValue
+          }
+          precondition(text("mcp.httpStatus") == L("mcpHttp.sessions", ["count": "28"]))
+          precondition(text("mcp.stdio") == L("mcpTest.bridges", ["count": "31"]))
+          button("mcpTest.details").performClick(nil)
+          let popover = panel.clients!.popover
+          let detail = popover.contentViewController!.view
+          let lines = mcpViews(detail).compactMap { ($0 as? NSTextField)?.stringValue }
+          precondition(lines.contains(L("mcpTest.helper", ["helper": version])))
+          precondition(lines.contains { $0.contains("PID 4242") && $0.contains(L("mcpTest.managed")) })
+          precondition(lines.contains { $0.contains(L("mcpTest.external")) })
+          precondition(!lines.joined().contains("Bearer"))
+          snapshot(detail, "mcp-technical-details", folder)
+          popover.close()
+          var legacy = online
+          legacy["version"] = "0.7.0"
+          legacy["desktopOwner"] = NSNull()
+          legacy["stdioBridges"] = nil
+          legacy["mcpHttp"] = nil
+          choose(1)
+          take("status")(.success(legacy))
+          precondition(text("mcp.stdio") == L("mcpTest.noCount"))
+          precondition(text("mcp.comparison") == L("mcpTest.differs"))
+          precondition(text("mcp.httpStatus") == L("mcpHttp.unsupported"))
+          precondition(text("mcp.diagnosis") == L("mcpHttp.upgrade"))
+          precondition(!mcpViews(panel.root).contains { ($0 as? NSSwitch)?.isEnabled == true })
+          snapshot(panel.root, "mcp-legacy", folder)
+          legacy["mcp"] = ["bridgeProtocol": 1]
+          legacy["version"] = version
+          choose(1)
+          take("status")(.success(legacy))
+          precondition(text("mcp.comparison").isEmpty && text("mcp.diagnosis") == L("mcpTest.bridge"))
+          precondition(pending.isEmpty)
         }
         window.setContentSize(normal)
       }

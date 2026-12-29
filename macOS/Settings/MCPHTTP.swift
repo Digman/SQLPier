@@ -29,7 +29,7 @@ struct MCPHTTP: Equatable {
 
   var summary: String {
     if running { return L("mcpHttp.sessions", ["count": String(sessions)]) }
-    return L(problem.isEmpty ? "mcpHttp.enable" : "mcpHttp.unavailable")
+    return L(problem.isEmpty && !enabled ? "mcpHttp.off" : "mcpHttp.unavailable")
   }
 
   var help: String {

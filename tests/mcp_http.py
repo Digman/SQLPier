@@ -119,6 +119,7 @@ def check_owners(port):
         for client in (first, second):
             assert handshake(client)[1]["tools"] == catalog["tools"]
         assert first.session != second.session and status()["sessions"] == 2
+        assert rpc("status")["stdioBridges"] == 1
         assert first(LIST)["result"]["structuredContent"]["connections"] == []
         assert call(first, "run_query", sql="SELECT 1")["code"] == "not_shared"
         set_scope(rpc, "demo", "read")
@@ -268,6 +269,7 @@ def run(home):
         assert TOKEN not in file.read_text() and TOKEN not in str(rpc("status"))
         check_headers(port)
         first = check_owners(port)
+        assert rpc("status")["stdioBridges"] == 0
         check_writes(home, first)
         job = call(first, "start_query", sql="SELECT 3")["task"]
         with ThreadPoolExecutor(max_workers=8) as pool:

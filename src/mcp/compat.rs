@@ -60,7 +60,7 @@ fn incompatible(r: &Value) -> Value {
 }
 
 /// 桥接版本不符时直接拒绝，不降级工具或猜测写入回执。
-pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
+pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid, observe: impl FnOnce()) -> Value {
     let r = frame.get("checkedRequest").unwrap_or(&frame["request"]);
     if frame["bridgeProtocol"] != WIRE || client.is_nil() {
         return incompatible(r);
@@ -86,6 +86,7 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
             "SQLPier tools changed. Refresh with tools/list or reconnect. No tool ran. Do not automatically replay SQL.",
         );
     }
+    observe();
     respond(s, r, super::AuditOrigin::Stdio(client))
 }
 

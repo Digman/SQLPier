@@ -13,8 +13,18 @@ final class MCPClientPane: NSObject {
   private let preview: NSTextView
   private let copy = Button(L("settings.copy"), "doc.on.doc") {}
   private let check = Button(L("mcpTest.startCheck"), "checkmark.circle") {}
-  private let identity = NSTextField(wrappingLabelWithString: MCPProbe.Components().label)
+  private let identity = label("")
+  private let comparison = label("", InterfaceType.body, .medium)
+  private let bridges = label("")
+  private let details = Button(L("mcpTest.details"), "info.circle") {}
+  let popover = NSPopover()
+  private let applyStatus: (Object?) -> Void
   private let result = NSTextField(wrappingLabelWithString: L("settings.usage"))
+  private var components = MCPProbe.Components()
+  private var serviceInfo = ""
+  private var httpStatus = L("mcpHttp.unavailable")
+  private var httpHelp: String?
+  private var incompatible = false
   private var endpoint: MCPHTTP?
   private var hint: String?
   private var probe: Progress?
@@ -22,9 +32,11 @@ final class MCPClientPane: NSObject {
   private var copying = false
   private var http: Bool { transport.selectedSegment == 1 }
 
-  init(in content: Panel, preview: (scroll: NSScrollView, text: NSTextView), access: MCPAccess) {
+  init(in content: Panel, preview: (scroll: NSScrollView, text: NSTextView), access: MCPAccess,
+       applyStatus: @escaping (Object?) -> Void) {
     self.preview = preview.text
     self.access = access
+    self.applyStatus = applyStatus
     super.init()
     let w = content.bounds.width, h = content.bounds.height
     let actionWidth: CGFloat = 213, actionsX = w - actionWidth
@@ -33,7 +45,14 @@ final class MCPClientPane: NSObject {
     transport.identifier = .init("mcp.transport")
     let size = toggle.intrinsicContentSize
     toggle.box(w - size.width - 2, h - 23 - floor(size.height / 2), size.width, size.height)
-    summary.box(194, h - 35, toggle.frame.minX - 204, 23)
+    bridges.identifier = .init("mcp.stdio")
+    bridges.textColor = Design.muted
+    bridges.toolTip = L("mcpTest.countHelp")
+    bridges.setAccessibilityHelp(bridges.toolTip)
+    bridges.box(196, h - 35, 178, 23)
+    bridges.autoresizingMask = [.minYMargin]
+    summary.identifier = .init("mcp.httpStatus")
+    summary.box(380, h - 35, toggle.frame.minX - 390, 23)
     summary.alignment = .right
     summary.autoresizingMask = [.width, .minYMargin]
     toggle.target = self
@@ -58,9 +77,15 @@ final class MCPClientPane: NSObject {
     preview.scroll.box(0, 136, w, h - 222)
     preview.scroll.autoresizingMask = [.width, .height]
     identity.identifier = .init("mcp.components")
-    identity.font = .systemFont(ofSize: InterfaceType.body)
-    identity.box(0, 84, w, 42)
-    identity.autoresizingMask = [.width]
+    identity.textColor = Design.muted
+    identity.stringValue = L("ui.loading_2")
+    identity.box(0, 96, w - 160, 21)
+    comparison.identifier = .init("mcp.comparison")
+    details.box(w - 154, 92, 154, 29)
+    details.autoresizingMask = [.minXMargin]
+    details.block = { [weak self] in self?.showDetails() }
+    details.isEnabled = false
+    popover.behavior = .transient
     result.identifier = .init("mcp.diagnosis")
     result.font = .systemFont(ofSize: InterfaceType.body)
     result.box(0, 2, actionsX - 12, 76)
@@ -77,20 +102,69 @@ final class MCPClientPane: NSObject {
     check.box(actionsX, 8, actionWidth, 30)
     check.autoresizingMask = [.minXMargin]
     check.block = { [weak self] in self?.test() }
-    content.add(transport, summary, toggle, mode, copy, preview.scroll, identity, result, example, check)
+    content.add(transport, bridges, summary, toggle, mode, copy, preview.scroll, identity, comparison,
+                details, result, example, check)
     render()
   }
 
-  private func showComponents(_ components: MCPProbe.Components) {
-    identity.stringValue = components.label
+  private func showComponents(_ value: MCPProbe.Components) {
+    components = value
+    identity.stringValue = value.label
     identity.toolTip = identity.stringValue
+    comparison.stringValue = ""
+    if !incompatible, let same = value.matches(MCPProbe.Components.desktop) {
+      comparison.stringValue = same ? "✓ " + L("mcpTest.matches") : L("mcpTest.differs")
+      comparison.textColor = same ? Design.positive : .systemOrange
+    }
+    let width = min(320, ceil(identity.intrinsicContentSize.width) + 4)
+    identity.box(0, 96, width, 21)
+    comparison.box(width + 10, 96, 126, 21)
+    details.isEnabled = true
   }
 
-  func status(_ state: Object?, _ components: MCPProbe.Components, _ message: String?) {
+  private func showDetails() {
+    if popover.isShown { popover.performClose(nil); return }
+    let info = label(L("mcpTest.helper", ["helper": components.helper ?? "—"]), InterfaceType.body, .semibold)
+    let service = label(serviceInfo)
+    let help = NSTextField(wrappingLabelWithString: L("mcpTest.countHelp") + "\n\n" + L("mcpTest.external"))
+    help.font = InterfaceType.actionFont
+    help.textColor = Design.muted
+    help.preferredMaxLayoutWidth = 340
+    let stack = NSStackView(views: [info, service, help])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 8
+    stack.edgeInsets = .init(top: 14, left: 16, bottom: 14, right: 16)
+    help.widthAnchor.constraint(equalToConstant: 340).isActive = true
+    stack.setFrameSize(stack.fittingSize)
+    let controller = NSViewController()
+    controller.view = stack
+    popover.contentViewController = controller
+    popover.show(relativeTo: details.bounds, of: details, preferredEdge: .minY)
+  }
+
+  func status(_ state: Object?, issue: String?, offline: Bool = false) {
+    popover.close()
+    httpStatus = L("mcpHttp.unavailable")
+    httpHelp = nil
     endpoint = MCPHTTP(state?["mcpHttp"] as? Object)
-    hint = message
-    showComponents(components)
-    if endpoint?.enabled == true { transport.selectedSegment = 1 }
+    incompatible = state != nil && issue != nil
+    serviceInfo = state.map(MCPProbe.Components.launchInfo) ?? issue ?? L("status.unavailable")
+    bridges.stringValue = MCPProbe.Components.bridges(state)
+    if let state, state["mcpHttp"] == nil {
+      httpStatus = L("mcpHttp.unsupported")
+      httpHelp = L("mcpHttp.upgrade")
+    } else if state == nil {
+      httpStatus = L(offline ? "mcpHttp.offline" : "mcpHttp.unavailable")
+      httpHelp = issue
+    } else if endpoint == nil {
+      httpHelp = L("mcpHttp.invalid")
+    }
+    hint = issue ?? httpHelp ?? MCPProbe.accessHint(shared: state?.strictInt("sharedCount"),
+                                                   locked: state?.strictInt("lockedSharedCount"))
+    showComponents(.init(helper: state?["mcpHelper"] as? Object, service: state))
+    transport.selectedSegment = endpoint?.enabled == true ? 1 : 0
+    mode.selectedSegment = 0
     loaded = true
     render()
   }
@@ -115,8 +189,9 @@ final class MCPClientPane: NSObject {
     let labels = http ? ["Codex", "Claude Code", "JSON"] : ["JSON", L("mcpTest.entry"), L("mcpTest.command")]
     for (index, text) in labels.enumerated() { mode.setLabel(text, forSegment: index) }
     toggle.state = endpoint?.enabled == true ? .on : .off
-    summary.stringValue = !loaded ? L("ui.loading_2") : endpoint?.summary ?? L("mcpHttp.unavailable")
-    summary.toolTip = summary.stringValue
+    summary.stringValue = !loaded ? L("ui.loading_2") : endpoint?.summary ?? httpStatus
+    summary.textColor = endpoint?.running == true ? Design.positive : Design.text
+    summary.toolTip = endpoint?.running == true ? L("mcpHttp.switchHelp") : httpHelp ?? endpoint?.help ?? summary.stringValue
     copy.title = L(http ? "mcpHttp.copy" : "settings.copy")
     copy.showTip(L(http ? "mcpHttp.usage" : "settings.usage"))
     check.showTip(L(http ? "mcpHttp.test" : "mcpTest.help"))
@@ -130,7 +205,8 @@ final class MCPClientPane: NSObject {
       preview.string = MCPConfiguration(rawValue: mode.selectedSegment)?.text(for: RPC.engine) ?? ""
     }
     preview.scrollToBeginningOfDocument(nil)
-    message(hint ?? L(http ? "mcpHttp.usage" : "settings.usage"))
+    let problem = endpoint.flatMap { $0.problem.isEmpty ? nil : $0.help }
+    message((incompatible ? hint : problem) ?? hint ?? L(http ? "mcpHttp.usage" : "settings.usage"))
     updateButtons()
   }
 
@@ -144,15 +220,21 @@ final class MCPClientPane: NSObject {
     guard let endpoint, toggle.isEnabled else { return }
     toggle.state = endpoint.enabled ? .on : .off
     message(L("access.saving"))
-    access.configureHTTP(endpoint) { [weak self] current, warning in
+    access.configureHTTP(endpoint) { [weak self] change in
       guard let self else { return }
-      self.endpoint = current
-      if let current, current.enabled != endpoint.enabled {
+      switch change {
+      case .confirmed(let current):
+        self.endpoint = current
         self.transport.selectedSegment = current.enabled ? 1 : 0
         self.mode.selectedSegment = 0
+        self.render()
+      case .keychainFailure:
+        self.updateButtons()
+        self.message(L("mcpHttp.keychain"), .systemRed)
+      case .readback(let state):
+        self.applyStatus(state)
+        self.message(L(self.endpoint == nil ? "mcpHttp.saveFailed" : "mcpHttp.rechecked"), .systemRed)
       }
-      self.render()
-      if let warning { self.message(warning, .systemRed) }
     }
     updateButtons()
   }
@@ -185,6 +267,7 @@ final class MCPClientPane: NSObject {
   }
 
   func cancel() {
+    popover.close()
     copying = false
     probe?.cancel()
     probe = nil
@@ -198,7 +281,7 @@ final class MCPClientPane: NSObject {
     let token = Progress(totalUnitCount: -1), target = http ? endpoint : nil
     probe = token
     let previous = (result.stringValue, result.textColor ?? Design.muted)
-    message(L("mcpTest.running"))
+    message(L(http ? "mcpHttp.testing" : "mcpTest.running"))
     updateButtons()
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let outcome = Result {
@@ -217,8 +300,12 @@ final class MCPClientPane: NSObject {
         }
         do {
           let status = try outcome.get()
-          if target == nil { self.showComponents(status.components) }
-          self.message(status.guidance, status.ready > 0 ? Design.positive : Design.text)
+          // 自检使用新连接。不能把它的版本拼到上次刷新取得的 PID、HTTP 和桥接统计上。
+          if status.components.service != self.components.service {
+            self.message(L("mcpTest.refreshStatus"), Design.text)
+          } else {
+            self.message(status.guidance, status.ready > 0 ? Design.positive : Design.text)
+          }
         } catch {
           self.message((error as? PierError)?.localizedDescription ?? L("mcpTest.protocol"), .systemRed)
         }
