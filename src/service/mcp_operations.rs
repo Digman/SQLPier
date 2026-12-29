@@ -260,7 +260,8 @@ impl State {
             let mut link =
                 Link::open(p, pass, LinkUse::McpWrite).map_err(|_| Problem::WriteFailed)?;
             // 代理可能在握手成功后选中其他默认库。核对之前不能预处理用户语句。
-            link.check_database(&p.database)
+            let manual_commit = link
+                .check_database(&p.database)
                 .map_err(|_| Problem::WriteFailed)?;
             let recheck = || check(&self.profiles.lock().unwrap());
             match &request {
@@ -271,7 +272,8 @@ impl State {
                     )
                 }
                 WriteRequest::Transaction(items) => {
-                    let result = link.execute_transaction(&p.database, items, job, recheck);
+                    let result =
+                        link.execute_transaction(&p.database, manual_commit, items, job, recheck);
                     ticket.record_transaction(&result);
                     Ok(result)
                 }

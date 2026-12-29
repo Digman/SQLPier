@@ -67,6 +67,34 @@
         }
       }
       if #available(macOS 27, *), !w.workbench.isHidden, let tabs = w.strip.documentView {
+        let title = w.strip.convert(w.strip.bounds, to: nil)
+        let picker = w.toolbarDB.convert(w.toolbarDB.bounds, to: nil)
+        guard title.minY >= picker.maxY, window.contentLayoutRect.maxY <= picker.minY else {
+          print("Connection tabs overlap toolbar", title, picker, window.contentLayoutRect)
+          exit(202)
+        }
+        if let db = w.active?.databases {
+          let point = db.convert(NSPoint(x: db.bounds.midX, y: db.bounds.midY), to: frame)
+          guard let hit = frame.hitTest(point), hit === db || hit.isDescendant(of: db) else {
+            print("Database picker obscured", title, picker, String(describing: frame.hitTest(point)))
+            exit(202)
+          }
+        }
+        if w.workspaces.count > 1 {
+          let host = w.titleTabs.view.convert(w.titleTabs.view.bounds, to: frame)
+          let tools = w.nativeBar.visibleItems?.compactMap { $0.view as? ToolButton } ?? []
+          var covered = 0
+          for button in tools {
+            let box = button.convert(button.bounds, to: frame)
+            let center = NSPoint(x: box.midX, y: box.midY)
+            if host.contains(center) { covered += 1 }
+            guard let hit = frame.hitTest(center), hit === button || hit.isDescendant(of: button) else {
+              print("Toolbar button obscured", button.accessibilityIdentifier(), box, host)
+              exit(203)
+            }
+          }
+          precondition(!tools.isEmpty && (host.height <= w.connectionBarHeight || covered > 0))
+        }
         let visible = tabs.subviews.filter { tabs.visibleRect.contains($0.frame) }
         precondition(!visible.isEmpty)
         for button in visible {
@@ -83,7 +111,8 @@
       }
     }
 
-    private func checkWindowZoom(_ window: NSWindow) {
+    private func checkWindowZoom(_ w: MainWindow) {
+      let window = w.window!
       let original = window.frame
       let animation = window.animationBehavior
       window.animationBehavior = .none
@@ -91,6 +120,8 @@
       window.zoom(nil)
       RunLoop.current.run(until: Date().addingTimeInterval(0.2))
       let enlarged = window.frame
+      settle(w)
+      checkTitleHit(w, frame: w.root.superview!)
       window.zoom(nil)
       RunLoop.current.run(until: Date().addingTimeInterval(0.2))
       guard enlarged.size != original.size, window.frame == original else {
@@ -181,12 +212,6 @@
                 pane.tableBar.target.frame.width >= pane.tableBar.target.intrinsicContentSize.width)
             }
             precondition(w.workbench.frame.maxY <= window.contentLayoutRect.maxY + 1)
-            if #available(macOS 27, *) {
-              let title = w.strip.convert(w.strip.bounds, to: nil)
-              let picker = w.toolbarDB.convert(w.toolbarDB.bounds, to: nil)
-              precondition(w.tabBand.bounds.height < 48 && title.minY >= picker.maxY)
-              precondition(window.contentLayoutRect.maxY <= picker.minY)
-            }
             precondition(!ws.databases.isHidden && ws.databases.superview === w.toolbarDB)
             precondition(pane.resultBand.bounds.width > 0 && pane.gridBox.bounds.height > 0)
           }
@@ -224,7 +249,7 @@
           self.checkStartSQLite(w, sample, folder)
           return
         }
-        self.checkWindowZoom(window)
+        self.checkWindowZoom(w)
         self.captureLayout(w, "start", folder)
         guard let first = page.firstAction as? Button,
           let version = page.subviews.flatMap(\.subviews)
@@ -642,7 +667,7 @@
         precondition(pane.grid.usesAlternatingRowBackgroundColors == Preferences.striped)
         precondition(pane.scope.stringValue == L("layout.resultCount", ["n": "100"]))
         precondition(pane.summary.stringValue.isEmpty)
-        self.checkWindowZoom(w.window!)
+        self.checkWindowZoom(w)
         self.captureLayout(w, "workspace", folder)
         self.checkEnvironmentStatus(w, folder)
         let items = w.nativeBar.items.compactMap { $0 as? ToolItem }
@@ -919,10 +944,31 @@
         self.waitForLayout("close") {
           self.pendingCloses == 0
         } then: {
-          print(
-            "QA: start, in-window profiles, folders, three pages, text/grid, two sessions, recovery draft and final close OK"
-          )
-          NSApp.terminate(nil)
+          w.openSample()
+          w.openSample()
+          self.waitForLayout("reattach connection tabs") {
+            w.workspaces.count == 2 && w.workspaces.allSatisfy {
+              !$0.catalogBusy && $0.current?.running == false && $0.current?.rows.count == 100
+            }
+          } then: {
+            for mode in [NSToolbar.DisplayMode.iconOnly, .iconAndLabel] {
+              w.nativeBar.displayMode = mode
+              for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                self.prepareSnapshot(w, appearance)
+                self.checkTitleHit(w, frame: w.root.superview!)
+              }
+            }
+            w.disconnectAll()
+            self.waitForLayout("close reattached workspaces") {
+              w.workspaces.isEmpty && self.pendingCloses == 0
+            } then: {
+              print("QA: reattached connection tabs, picker and toolbar hits in both display modes OK")
+              print(
+                "QA: start, in-window profiles, folders, three pages, text/grid, two sessions, recovery draft and final close OK"
+              )
+              NSApp.terminate(nil)
+            }
+          }
         }
       }
     }

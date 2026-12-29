@@ -86,10 +86,16 @@ final class QuitWait {
 final class App: NSObject, NSApplicationDelegate {
   var windows = [MainWindow]()
   static let mainFrameKey = "mainWindowFrame"
-  lazy var savedMainFrame: NSRect? = {
+  static let mainZoomKey = "mainWindowZoomed"
+  static let mainSizeKey = "mainWindowPreferredSize"
+  lazy var savedMainWindow: WindowPlacement.State? = {
     guard previewFolder == nil, let value = Preferences.storage.string(forKey: Self.mainFrameKey)
     else { return nil }
-    return NSRectFromString(value)
+    let frame = NSRectFromString(value)
+    guard !frame.isEmpty else { return nil }
+    return WindowPlacement.State(
+      normalFrame: frame, preferredSize: Preferences.storage.string(forKey: Self.mainSizeKey).map(NSSizeFromString),
+      zoomed: Preferences.storage.bool(forKey: Self.mainZoomKey))
   }()
   weak var lastWorkspace: MainWindow?
   lazy var statusMenu = StatusMenu(self)

@@ -107,7 +107,7 @@
 | D71 | 标题栏空白区由系统响应双击和拖动，保留连接标签和工具栏操作 | D61 | 通过 | macOS/Application/WindowPresentation.swift | [验收记录](VERIFICATION.md#d71) |
 | D72 | 表数据按点击顺序跨页联合排序，支持表头菜单、优先级与取消 | D65,D69,D70 | 通过 | macOS/Tables/TableSort.swift | [验收记录](VERIFICATION.md#d72) |
 | D73 | 数据网格、结构和同类列表统一选中行与编辑焦点 | D66,D68,D69 | 通过 | macOS/Shared/Kit.swift | [验收记录](VERIFICATION.md#d73) |
-| D74 | 首窗居中，关闭重开恢复普通窗口位置和大小，新窗口同屏错开，显示区域变化后窗口仍可见 | D01,D71 | 通过 | macOS/Application/WindowPlacement.swift | [验收记录](VERIFICATION.md#d74) |
+| D74 | 首窗铺满可用区域，关闭重开恢复普通窗口位置、大小和最大化状态，新窗口同屏错开，换屏后适配可用区域 | D01,D71 | 通过 | macOS/Application/WindowPlacement.swift | [验收记录](VERIFICATION.md#d74) |
 | D75 | ⌘N 新建窗口，⌘K 管理连接，⇧⌘K 在当前窗口新建连接，⇧⌘N 复用当前配置 | D12,D60 | 通过 | macOS/Application/Menus.swift | [验收记录](VERIFICATION.md#d75) |
 | D76 | 连接页和连接面板均支持 Tab 和 Shift-Tab，动态表单跳过隐藏和禁用项 | D60 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d76) |
 | D77 | 连接表单三页共用对齐规则，元数据说明随文字高度排版，推荐标记紧跟选项 | D60,D76 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d77) |

@@ -1,6 +1,6 @@
 //! 整批在一条独占连接上完成。预处理和检查不能代替事务；提交回执丢失后不再发命令。
 use super::mcp_write::{mysql_failure, mysql_value, prepare_mysql, prepare_sqlite, sqlite_value};
-use super::{Backend, Job, Link, LinkUse, Server, ident, schema_grant};
+use super::{Backend, Job, Link, LinkUse, Server, ServerIdentity, ident, schema_grant};
 use crate::{
     mcp::Problem,
     policy::{TransactionDml, WritePlan},
@@ -119,6 +119,7 @@ impl Link {
     pub(crate) fn execute_transaction(
         &mut self,
         database: &str,
+        manual_commit: bool,
         items: &[TransactionItem<'_>],
         job: &Job,
         check: impl Fn() -> Result<(), Problem>,
@@ -147,6 +148,13 @@ impl Link {
             check().and_then(|()| match &mut self.backend {
                 Backend::Sample(db) => sqlite(db, job, items, &check, &mut report),
                 Backend::My(server) => {
+                    // 预检值和协议状态都必须允许开事务。代理隐藏地址时仅使用原连接。
+                    if manual_commit
+                        || !server.autocommit_idle()
+                        || matches!(server.identity, ServerIdentity::Unavailable)
+                    {
+                        return Err(TransactionTarget);
+                    }
                     let _active = job.activate(server);
                     mysql_batch(server, database, items, &check, &mut report)
                 }
@@ -260,9 +268,6 @@ fn mysql_batch(
     check: &impl Fn() -> Result<(), Problem>,
     report: &mut Report,
 ) -> Result<(), Problem> {
-    if !server.autocommit_idle() || server.identity.verified().is_none() {
-        return Err(TransactionTarget);
-    }
     let conn = &mut server.conn;
     ack(conn
         .query_iter("START TRANSACTION")

@@ -17,7 +17,8 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
   var restoringWorkspace = false
   var startPage: StartPage?
   var embedded: Connections?
-  var previousFrame: NSRect?
+  var previousPlacement: WindowPlacement.State?
+  var lastVisibleFrame: NSRect?
   var loadingStart = false
   enum ConnectionRequest {
     case browse
@@ -30,6 +31,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
   let transactionStrip = TransactionStrip()
   let times = label(""), rowCount = label(""), caret = label(""), connectionsCount = label("")
   let tabBand = Panel(Design.tabBand), toolbarDB = Panel(.clear)
+  let connectionBarHeight = Design.size("tabs", "height", 32)
   let nativeBar = NSToolbar(identifier: "SQLPier.Main")
   lazy var pickerWidth = toolbarDB.widthAnchor.constraint(equalToConstant: 204)
   lazy var tools = Button("", "ellipsis.circle", tip: L("ui.tools")) { [weak self] in
@@ -69,7 +71,11 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     if #available(macOS 27, *) {
       tabBand.fill = .clear
       titleTabs.layoutAttribute = .leading
-      titleTabs.view = tabBand
+      let host = ConnectionTitlebar(frame: NSRect(x: 0, y: 0, width: 100, height: connectionBarHeight))
+      tabBand.frame = host.bounds
+      tabBand.autoresizingMask = [.width, .minYMargin]
+      host.addSubview(tabBand)
+      titleTabs.view = host
     } else {
       tabBand.edges = .minYEdge
       workbench.addSubview(tabBand)

@@ -288,7 +288,9 @@
       let window = owner.window!
       let visible = window.screen!.visibleFrame
       let layout = WindowPlacement(visible: visible)
-      precondition(window.frame == layout.restored(nil), "initial frame \(window.frame)")
+      precondition(window.frame == visible, "initial frame \(window.frame)")
+      let normal = layout.restored(nil)
+      precondition(layout.fit(owner.placement!.normalFrame) == normal)
       func press(_ text: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = .command) {
         let target = preferredWorkspace!.window!
         let event = key(target.attachedSheet ?? target, text, code, flags)
@@ -335,7 +337,7 @@
       print("Full keyboard access", NSApp.isFullKeyboardAccessEnabled)
       checkConnectionTraversal(manager)
 
-      let expected = layout.next(after: window.frame, occupied: [window.frame])
+      let expected = layout.next(after: normal, occupied: [window.frame])
       press("n", 45)
       guard windows.count == 2, let second = windows.last, let other = second.window else {
         exit(95)
@@ -349,23 +351,53 @@
       second.connectionForm("")
       checkConnectionTraversal(second.embedded!)
       other.close()
-      precondition(windows.count == 1 && savedMainFrame == nil)
-      window.setFrame(layout.fit(window.frame.insetBy(dx: 40, dy: 30)), display: false)
-      let saved = window.frame
-      if saved.size != visible.size {
-        window.animationBehavior = .none
-        window.zoom(nil)
-        waitForWindow("zoom") { window.isZoomed }
-        precondition(owner.normalFrame == saved, "zoom changed saved frame")
+      precondition(windows.count == 1 && savedMainWindow == nil)
+      window.animationBehavior = .none
+      if let otherScreen = NSScreen.screens.first(where: { $0 !== window.screen }) {
+        let target = otherScreen.visibleFrame
+        window.setFrameOrigin(target.origin)
+        waitForWindow("zoom follows display") { window.frame == target }
+        let moved = owner.placement!
+        precondition(moved.zoomed && moved.preferredSize == WindowPlacement.initialSize)
+        precondition(moved.normalFrame == WindowPlacement(visible: target).restored(nil))
+        window.setFrameOrigin(visible.origin)
+        waitForWindow("zoom returns to display") { window.frame == visible }
       }
-      window.close()
-      precondition(windows.isEmpty && savedMainFrame == saved)
+      if normal != visible {
+        window.zoom(nil)
+        waitForWindow("restore initial zoom") { window.frame == normal }
+      }
+      let manual = layout.fit(visible.insetBy(dx: 0, dy: 5))
+      window.setFrame(manual, display: false)
+      if manual != visible {
+        precondition(owner.placement == .init(normalFrame: manual, zoomed: false))
+      }
+      let saved = layout.fit(visible.insetBy(dx: 40, dy: 30))
+      window.setFrame(saved, display: false)
+      if !window.isZoomed {
+        window.zoom(nil)
+        waitForWindow("zoom") { window.frame == visible }
+        precondition(owner.placement == .init(normalFrame: saved, zoomed: true))
+        window.close()
+        precondition(windows.isEmpty && savedMainWindow == .init(normalFrame: saved, zoomed: true))
+        let restored = makeWindow()!
+        let reopened = restored.window!
+        precondition(reopened.frame == visible)
+        restored.connectionForm("")
+        waitForWindow("reopen zoomed") { !restored.loadingStart }
+        reopened.animationBehavior = .none
+        reopened.zoom(nil)
+        waitForWindow("restore saved size") { reopened.frame == saved }
+        reopened.close()
+      } else {
+        window.close()
+      }
       let third = makeWindow()!
       let parent = third.window!
       precondition(parent.frame == saved)
       third.connectionForm("")
       waitForWindow("restored window") { !third.loadingStart }
-      print("Centered, cascaded and restored", saved)
+      print("First window filled, cascaded, zoomed and restored", saved)
 
       let workspace = Workspace(
         ["id": "local", "sqlite": "example.sqlite"], owner: third, restore: true)

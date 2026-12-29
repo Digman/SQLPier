@@ -1,5 +1,18 @@
 import AppKit
 
+/// 旧 SDK 链接时，标题栏附件的透明下半部也可能盖在工具栏前面。
+final class ConnectionTitlebar: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let hit = super.hitTest(point)
+    guard hit === self, let items = window?.toolbar?.visibleItems else { return hit }
+    for item in items {
+      guard let view = item.view, let parent = view.superview else { continue }
+      if let control = view.hitTest(parent.convert(point, from: superview)) { return control }
+    }
+    return hit
+  }
+}
+
 extension MainWindow {
   var hasSavedProfiles: Bool { profiles.contains { $0.str("id") != "demo" } }
 
@@ -100,8 +113,8 @@ extension MainWindow {
     workbench.isHidden = true
     root.fill = Design.canvas
     root.needsDisplay = true
-    removeAccessory(titleTabs)
     window.toolbar = nil
+    removeAccessory(titleTabs)
     window.titleVisibility = .hidden
     window.title = "SQLPier"
     if !window.titlebarAccessoryViewControllers.contains(where: { $0 === settingsAccessory }) {
@@ -156,12 +169,11 @@ extension MainWindow {
     window.titleVisibility = .hidden
     root.fill = Design.chrome
     root.needsDisplay = true
-    window.toolbar = nativeBar
-    workbench.isHidden = false
     if #available(macOS 27, *) {
-      tabBand.box(0, 0, 100, 32)
       window.addTitlebarAccessoryViewController(titleTabs)
     }
+    window.toolbar = nativeBar
+    workbench.isHidden = false
     root.layoutSubtreeIfNeeded()
     resize()
   }
@@ -171,14 +183,13 @@ extension MainWindow {
     if #available(macOS 27, *) {
       let available = max(100, w - 210)
       let width = min(available, max(54, strip.documentView?.frame.width ?? 0) + 8)
-      if tabBand.frame.width != width { tabBand.frame.size.width = width }
+      if titleTabs.view.frame.width != width { titleTabs.view.frame.size.width = width }
       layoutTitleTabs()
       return 0
     }
-    let height = Design.size("tabs", "height", 32)
-    tabBand.box(0, workbench.bounds.height - height, w, height)
+    tabBand.box(0, workbench.bounds.height - connectionBarHeight, w, connectionBarHeight)
     layoutTitleTabs()
-    return height
+    return connectionBarHeight
   }
 
   func layoutTitleTabs() {

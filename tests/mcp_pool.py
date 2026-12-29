@@ -277,7 +277,9 @@ def batch_transactions(timeout=False):
         def command(stream, query, readonly):
             assert not readonly
             if query == b"SELECT DATABASE(), @@SESSION.autocommit":
-                result(stream, [b"other_fixture", b"1"])
+                db = b"fixture" if mode == "wrong_db" else b"other_fixture"
+                status = {"manual_status": 0, "transaction": 3, "readonly_tx": 0x2002}.get(mode, 2)
+                result(stream, [db, b"0" if mode == "manual" else b"1"], status=status)
             elif query == b"START TRANSACTION":
                 calls.append("start")
                 packet(stream, 1, b"\0\0\0\x03\0\0\0")
@@ -289,7 +291,7 @@ def batch_transactions(timeout=False):
                 grants = [br"GRANT ALL PRIVILEGES ON `other\_fixture`.* TO 'fixture'@'%'"]
                 if mode == "other_db":
                     grants = [b"GRANT ALL PRIVILEGES ON `otherXfixture`.* TO 'fixture'@'%'"]
-                if mode == "hidden":
+                if mode == "no_trigger_grant":
                     grants = [b"GRANT SELECT, UPDATE ON *.* TO 'fixture'@'%'"]
                 if mode == "partial":
                     grants.append(b"REVOKE TRIGGER ON `other_fixture`.* FROM 'fixture'@'%'")
@@ -339,7 +341,11 @@ def batch_transactions(timeout=False):
             if sid == 2:
                 assert req[16:] == b"\x08a'\\?;--!\x0242"
                 if mode == "timeout":
-                    assert peer.killed.wait(28)
+                    if peer.identity_mode == "hidden":
+                        # 让首条写入跨过 20 秒取消期限，再返回正常回执。
+                        assert not peer.killed.wait(21)
+                    else:
+                        assert peer.killed.wait(28)
                 elif mode == "hold":
                     held.set()
                     assert resume.wait(6)
@@ -354,15 +360,36 @@ def batch_transactions(timeout=False):
         def batch(plan, **args):
             return call(client, saved, "execute_sql", statements=plan, database="other_fixture", **args)
 
-        cases = [("", None), ("hidden", "transaction_unsupported"), ("partial", "transaction_unsupported"),
-                            ("other_db", "transaction_unsupported"),
-                            ("invalid_target", "transaction_unsupported"), ("prepare_error", "write_failed"),
-                            ("deadlock", "write_failed"), ("lock_wait", "write_failed"), ("mismatch", "affected_rows_mismatch"),
-                            ("lost_commit", "write_outcome_unknown"), ("lost_rollback", "write_outcome_unknown"), ("hold", "write_denied")]
+        # 预检拒绝必须早于 START，已消费的令牌不能再次使用。
+        invalid = [(identity, "") for identity in ("null", "null_port", "hidden_zero", "masked", "invalid_port", "denied")]
+        invalid += [("hidden", mode) for mode in ("wrong_db", "manual_status", "transaction", "readonly_tx", "manual")]
+        invalid.append(("normal", "manual"))
+        for identity, mode in invalid:
+            peer.identity_mode = identity
+            before = peer.logins
+            token = batch(items)["confirmation"]
+            wrong_db = mode == "wrong_db"
+            response = batch(items, confirmation=token, error="write_failed" if wrong_db else "transaction_unsupported")
+            assert response["phase"] == ("validation" if wrong_db else "begin"), (identity, mode)
+            assert response["transaction"] == "not_started" and response["executedStatements"] == 0
+            batch(items, confirmation=token, error="confirmation_invalid")
+            assert not calls and peer.logins == before + 1, (identity, mode)
+
+        cases = [
+            ("", None), ("no_trigger_grant", "transaction_unsupported"), ("partial", "transaction_unsupported"),
+            ("other_db", "transaction_unsupported"), ("invalid_target", "transaction_unsupported"),
+            ("prepare_error", "write_failed"), ("deadlock", "write_failed"), ("lock_wait", "write_failed"),
+            ("mismatch", "affected_rows_mismatch"), ("lost_commit", "write_outcome_unknown"),
+            ("lost_rollback", "write_outcome_unknown"), ("hold", "write_denied"),
+        ]
         if timeout:
             cases.append(("timeout", "interrupted"))
-        for mode, error in cases:
+        runs = [(identity, mode, error) for identity in ("normal", "hidden") for mode, error in cases]
+        for identity, mode, error in runs:
+            peer.identity_mode = identity
             peer.killed.clear()
+            held.clear()
+            resume.clear()
             calls.clear()
             plan = list(items)
             if mode in ("mismatch", "lost_rollback"):
@@ -379,8 +406,10 @@ def batch_transactions(timeout=False):
                 finally:
                     resume.set()
             response = future.result(timeout=32 if mode == "timeout" else 8)
+            if mode in ("hold", "timeout"):
+                assert response["executedStatements"] == 1
             if mode == "timeout":
-                assert response["executedStatements"] == 1 and "Allow writes" not in response["hint"]
+                assert "Allow writes" not in response["hint"]
             assert calls[:2] == ["start", "lock"] and calls.count("start") == 1
             assert response["executedStatements"] == calls.count("execute")
             if calls.count("execute"):
@@ -395,10 +424,12 @@ def batch_transactions(timeout=False):
             assert calls[-1] == ("commit" if mode in ("", "lost_commit") else "rollback")
             assert calls.count("commit") + calls.count("rollback") == 1
             batch(plan, confirmation=token, error="confirmation_invalid")
-            if mode not in ("hold", "timeout"):
+            if identity == "hidden":
+                assert not peer.killed.is_set() and peer.logins == before + 1
+            elif mode not in ("hold", "timeout"):
                 assert peer.logins == before + 1
         assert not peer.resets
-        print("MySQL 事务：预览零登录、整批准备、权限可见性、撤权、死锁、提交与回滚失联不重发通过")
+        print("MySQL 事务：完整及隐藏地址、自动提交预检、权限可见性、撤权、死锁、提交与回滚失联不重发通过")
 
 
 def environment_reads():

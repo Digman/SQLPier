@@ -202,8 +202,12 @@ class Handler(socketserver.BaseRequestHandler):
                         fields: list[Optional[bytes]] = [server.host, port, b"1"]
                         if server.identity_mode == "null":
                             fields[0] = None
+                        elif server.identity_mode == "null_port":
+                            fields[1] = None
                         elif server.identity_mode == "hidden":
                             fields[:2] = [None, None]
+                        elif server.identity_mode == "hidden_zero":
+                            fields = [None, None, b"0"]
                         elif server.identity_mode == "masked":
                             fields[2] = b"unavailable"
                         elif server.identity_mode == "invalid_port":
