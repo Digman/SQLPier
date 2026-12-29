@@ -128,6 +128,8 @@ def check_connection_writes(call, other, pid, remote, home):
         assert "writeAllDatabases" not in row and "writeDatabases" not in row
     sql = "INSERT INTO parents (a,b) VALUES (?,?)"
     assert call("execute_sql", connection=pid, sql=sql, params=["test",17])["affectedRows"] == 1
+    event = rpc("auditPage", connection=pid)["rows"][0]
+    assert event["status"] == "success" and event["action"] == "execute_sql" and event["affectedRows"] == 1
     assert call("execute_sql", via=other, connection=pid, sql="DELETE FROM parents WHERE a='test'")["affectedRows"] == 1
     rpc("permissions", scope="read", targets=[target(pid), target(remote)])
     call("execute_sql", connection=pid, sql=sql, params=["test",17], error="write_denied")
@@ -201,6 +203,9 @@ def check_transaction(call, pid, rows, other):
     assert result["transaction"] == "committed" and result["committedRows"] == result["executedStatements"] == 2
     assert all(r["status"] == "executed" and r["elapsedMs"] >= 0 and r["warnings"] == 0 for r in result["results"])
     assert rows() == [(81,"done")] and rpc("audit")[0]["action"] == "transaction_committed"
+    audit = rpc("auditPage", connection=pid)["rows"][:3]
+    assert [(e["status"], e["affectedRows"]) for e in audit] == [("committed", 2), ("rejected", None), ("preview", None)]
+    assert token not in str(audit) and "do_not_log" not in str(audit)
     history = call("get_query_history", connection=pid)["queries"][0]
     assert history["transaction"] == "committed" and history["statementCount"] == history["executedStatements"] == 2
     assert "task" not in history and "do_not_log" not in str(history) and token not in str(history)
@@ -214,6 +219,8 @@ def check_transaction(call, pid, rows, other):
         assert result["executedStatements"] == (2 if phase == "execute" else 0)
         assert result["committedRows"] == 0 and result["results"][2]["status"] == "not_executed"
         assert rows() == [(81,"done")] and rpc("audit")[0]["action"] == "transaction_rolled_back"
+        event = rpc("auditPage", connection=pid)["rows"][0]
+        assert event["status"] == "rolled_back" and event["affectedRows"] == 0
     failed = submit([dict(update,params=["do_not_log",81]),insert,delete], error="write_failed")
     assert failed["transaction"] == "rolled_back" and rows() == [(81,"done")]
     assert [r["status"] for r in failed["results"]] == ["executed","failed","not_executed"]
@@ -715,6 +722,12 @@ def check(send, other, home):
     assert call("list_tables", connection=pid, database="main", limit=5)["nextOffset"] == 5
     recent = call("get_query_history", connection=pid)["queries"][0]
     assert recent["action"] == "list_tables" and recent["count"] == 5
+    assert "elapsedMs" not in recent
+    desktop = rpc("activity")[0]
+    assert desktop["action"] == "list_tables" and desktop["connection"] == pid
+    assert desktop["done"] and not desktop["error"] and "task" not in desktop
+    assert desktop["age"] >= 0 and desktop["elapsedMs"] >= 0
+    assert rpc("activity")[0]["elapsedMs"] == desktop["elapsedMs"]
 
     for name, word in [("search_schema", "part_"), ("search_columns", "record_id")]:
         names = []

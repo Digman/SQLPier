@@ -1502,6 +1502,13 @@ impl Link {
             };
             let mut conn = Connection::open_with_flags(&p.sqlite, flags)?;
             conn.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;")?;
+            // 即使误将内部库保存为收藏，也不能通过普通连接或 MCP 读取其他客户端的审计记录。
+            let application_id: i64 =
+                conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+            ensure!(
+                application_id != crate::service::AUDIT_APPLICATION_ID,
+                "SQLPier audit database is private"
+            );
             conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
                 row.get::<_, i64>(0)
             })?;
@@ -1958,8 +1965,14 @@ impl Link {
                     }
                     batch.flush()?;
                     drop(result);
-                    if c.total_changes() != before {
-                        job.store.lock().unwrap().finish_returning(c.changes())?;
+                    // 带列的写入才有 RETURNING 计数，零行不能和 SELECT 或 EXPLAIN 混淆。
+                    if !stmt.readonly() && stmt.is_explain() == 0 {
+                        let affected = if c.total_changes() == before {
+                            0
+                        } else {
+                            c.changes()
+                        };
+                        job.store.lock().unwrap().finish_returning(affected)?;
                     }
                     if let Some(mut stats) = report.take() {
                         stats.sqlite(&stmt, c, sql, &job.cancel);
@@ -2119,6 +2132,7 @@ mod binary_tests {
             counts.push(store.page(index, 0)?["affected"].as_u64().unwrap());
         }
         assert_eq!(counts, [0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 1, 0, 0]);
+        assert_eq!(store.audit_affected(), None);
         assert_eq!(store.page(7, 0)?["count"], 2);
         assert_eq!(store.page(8, 0)?["count"], 2);
         Ok(())

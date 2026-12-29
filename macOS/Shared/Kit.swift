@@ -680,7 +680,7 @@ enum RPC {
     try invoke(Prepared(request), cancellation: cancellation)
   }
 
-  private static func invoke(_ packet: Prepared, cancellation: Progress?) throws -> Any {
+  private static func invoke(_ packet: Prepared, cancellation: Progress?, allowLaunch: Bool = true) throws -> Any {
     let request = packet.request
     let data = packet.data
     // Status must never launch the daemon. Use a fresh one-shot connection
@@ -698,8 +698,8 @@ enum RPC {
       }
       // An existing job, catalog or leased session lives in one service only.
       // A replacement cannot serve its handles, even during cancellation.
-      if op != "pageBatch", request["job"] == nil, request["catalog"] == nil,
-        request.str("lease").isEmpty, op != "close", op != "checkReconnect"
+      if allowLaunch, op != "pageBatch", request["job"] == nil, request["catalog"] == nil,
+        request.str("lease").isEmpty, op != "close", op != "checkReconnect", op != "configureMcpHttp"
       {
         try DesktopService.shared.prepare()
       }
@@ -753,6 +753,12 @@ enum RPC {
   static func send(_ req: Object, _ completion: @escaping (Result<Any, Error>) -> Void) {
     deliver(req, duringTermination: req.str("op") == "close", completion)
   }
+
+  /// 观察已有后台。常驻通道不可用时只允许不会启动服务的 desktop-rpc。
+  static func observeActivity(_ request: Object, _ completion: @escaping (Result<Any, Error>) -> Void) {
+    precondition(["activity", "audit", "auditPage", "list"].contains(request.str("op")))
+    deliver(request, duringTermination: false, allowLaunch: false, completion)
+  }
   static func page(
     _ request: Object, cancellation: Progress?, _ completion: @escaping (Result<Any, Error>) -> Void
   ) {
@@ -766,11 +772,11 @@ enum RPC {
     deliver(req, duringTermination: true, completion)
   }
   private static func deliver(
-    _ req: Object, duringTermination: Bool, prepared: Prepared? = nil,
+    _ req: Object, duringTermination: Bool, prepared: Prepared? = nil, allowLaunch: Bool = true,
     _ completion: @escaping (Result<Any, Error>) -> Void
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      let result = Result { try invoke(prepared ?? Prepared(req), cancellation: nil) }
+      let result = Result { try invoke(prepared ?? Prepared(req), cancellation: nil, allowLaunch: allowLaunch) }
       let tracked = ["start", "receipt", "close"].contains(req.str("op")) ? req : nil
       let finish = {
         if let tracked {

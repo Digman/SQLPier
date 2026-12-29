@@ -167,9 +167,7 @@ impl State {
         let ticket = self.admit_mcp(client, p, "export_results")?;
         let result = run_background(|| Ok(self.run_export(client, p, args, sql, params, &ticket)))
             .unwrap_or(Err(Problem::OperationUnknown));
-        ticket
-            .job
-            .done(result.is_err().then(|| "Export failed".into()));
+        ticket.finish_operation(&result, "Export failed");
         result
     }
 

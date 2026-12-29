@@ -3,6 +3,8 @@
 - 新建普通连接默认允许读写。连接远程服务器时请启用证书验证或已配置的 SSH 隧道。新选生产环境时默认勾选只读；取消勾选后可按账号权限写入，环境标识本身不限制写入。新连接默认未向 MCP 授权。开启「允许访问」后默认只读，写入按连接单独授权。建议服务器账号也仅授予实际需要的最小权限。
 - `connections.json` 用于编辑和交换当前连接。`connection-state.json` 仅供服务使用，勿复制或提交。密码使用临时内存或可选的 macOS 钥匙串。导出与导入默认不带密码，导出文件仍含服务器、账号和本地路径。只有主动勾选并确认后才会查找本机原始收藏的钥匙串密码。外部 plist 只能用于比对连接，钥匙串地址取自经核对的本机原始收藏。已有连接只允许为唯一匹配、未向 MCP 授权且没有已保存或临时密码的目标补充密码。断开工作区不会清空服务的临时密码。停止服务前请先处理事务并断开全部客户端。
 - 收藏、工作区、SQL 文件、导出、截图和剪贴板可能包含敏感内容。分享前检查 SQL 中的字面量、注释、主机、库名和表名。服务报错可能含驱动或服务器返回的原文。
+- `audit.sqlite3` 是私有服务目录（0700）内的本地 SQLite 文件（0600），不额外加密。最多保留 30 天、10 万条。时间、连接 ID、操作、状态、来源、客户端短标识、耗时和影响行数仍可透露使用情况。请勿分享此文件、伴随日志或备份。审计不保存 SQL、参数、行值、密码、令牌、完整会话 ID 或错误正文，不向 MCP 工具开放。后台无法持久化时改用临时内存，旧磁盘记录暂不可见；重启不补写临时记录。审计不是防篡改日志，也不能证明缺失的写入未发生。
+- 本机 HTTP 默认关闭。开启后，后台只监听 `127.0.0.1`，校验 Host、请求携带的 Origin 和 Bearer 令牌。`mcp-http.json` 只保存端口和令牌摘要，令牌保存在本机钥匙串。复制的 HTTP 配置含完整令牌，可使用此后台的全部 MCP 授权。请勿转发端口、将配置存入仓库或交给不受信任的客户端。若怀疑泄露，先关闭 HTTP 并撤销相关授权，再处理钥匙串中的 `app.sqlpier.mcp.http` 项和客户端配置。仅关闭后重新开启会沿用已有令牌。
 - MCP 需要单独授权。只读和读写模式下，客户端可以读取该账号能访问的数据。「仅看结构」也能看到可能包含业务信息的定义和注释。「结构与样例」按列名启发式检查，无法识别所有敏感值。优先使用专用只读账号与 stdio。请勿将本地管理 socket 或管理 CLI 交给不受信任的工具。修改连接参数会撤销之前的 MCP 授权。只改名称、分组或加载方式会保留授权。文件校验失败时保留有效状态，包括原有授权。需要撤权请在设置中操作。
 - MySQL 和 MariaDB 的查询权限允许读取服务器报告的主机名、端口、账号、版本和部分会话设置。这些信息可能暴露内部环境。只向可信客户端授权；不要将一次只读查询的身份结果视为后续独立写入连接的保证。只读检查不展开视图，也不能替代数据库对存储例程和插件的权限控制。
 - 「允许写入」对所有接入该服务的 MCP 客户端生效，包含账号可写的现有和未来业务库。默认库和侧栏筛选不是权限边界。用专用账号限制库、表、函数和视图权限。SQLite 仅限 `main`。旧单行授权不自动升级。
@@ -18,6 +20,10 @@
 - 发现安全问题，请通过 [GitHub 私密漏洞报告](https://github.com/Digman/SQLPier/security/advisories/new) 联系维护者。请附上 SQLPier 和 macOS 版本、使用合成数据的复现步骤及脱敏结果。请勿公开凭据、令牌、证书、私钥、连接配置、数据库或未经审查的日志。
 
 ## English
+
+`audit.sqlite3` is a local SQLite file (0600) in the private service directory (0700), with no additional encryption. It retains up to 30 days or 100,000 events. Timestamps, connection IDs, actions, outcomes, sources, short client IDs, durations and affected row counts can reveal usage patterns. Keep the file, journals and backups private. The audit log excludes SQL, parameters, row values, passwords, tokens, full session IDs and error text. MCP tools cannot read it. If persistence fails, the service shows temporary in-memory events instead of disk history. Temporary events are not written back on restart. This is not a tamper-proof log, and a missing entry does not prove a write did not happen.
+
+Local HTTP is off by default. The listener uses only `127.0.0.1` and validates the host, any supplied origin and the bearer token. `mcp-http.json` stores only the port and token digest. The Keychain holds the token. Copied HTTP configurations contain the full bearer, which provides access to every MCP grant on this service. Keep the configuration private and never forward the port. If exposed, disable HTTP and revoke affected grants before removing the `app.sqlpier.mcp.http` Keychain item and replacing client configurations. Toggling HTTP alone retains an existing token.
 
 IP location previews are off by default. Only manual checks and confirmed downloads in Settings contact `api.github.com` for the public ip2region directory or files. GitHub sees the source IP of the request, not the addresses being looked up, SQL or query results. The initial switch download uses pinned SHA-256 digests. Manual updates trust the official repository over HTTPS and verify both Git blob IDs, sizes and XDB format. The locally stored SHA-256 checksums detect corruption, not a compromised upstream repository; they are not publisher signatures. Lookups use only local data and an in-memory cache. No automatic checks or updates run.
 

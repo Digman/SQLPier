@@ -25,9 +25,9 @@ pub(crate) fn diagnostic(event: &'static CStr) {
     unsafe { libc::syslog(libc::LOG_WARNING, c"SQLPier: %s".as_ptr(), event.as_ptr()) }
 }
 
-struct Worker(Arc<State>, bool);
+pub(super) struct Worker(Arc<State>, bool);
 impl Worker {
-    fn acquire(state: &Arc<State>) -> Option<Self> {
+    pub(super) fn acquire(state: &Arc<State>) -> Option<Self> {
         let slot = Self(state.clone(), false);
         if state.workers.fetch_add(1, Ordering::AcqRel) >= MAX_WORKERS {
             // Dropping the unadmitted slot also balances this increment.
@@ -38,7 +38,7 @@ impl Worker {
 
     // A partial frame cannot have changed any state. Only a complete request
     // needs to be kept alive until its reply has been written during shutdown.
-    fn received(&mut self) {
+    pub(super) fn received(&mut self) {
         self.0.replying.fetch_add(1, Ordering::AcqRel);
         self.1 = true;
     }

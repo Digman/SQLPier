@@ -25,6 +25,7 @@ finish_preview() {
     fi
     wait "$service_pid" || rc=1
     rm -f "$SQLPIER_HOME/service.lock" "$SQLPIER_HOME/connections.json" "$SQLPIER_HOME/connection-state.json" "$SQLPIER_HOME/connection-events" "$SQLPIER_HOME/pier.sock"
+    rm -f "$SQLPIER_HOME/audit.sqlite3" "$SQLPIER_HOME/audit.sqlite3-journal"
     python3 - "$SQLPIER_HOME" <<'CLEAN_FIXTURE'
 from pathlib import Path
 from uuid import UUID

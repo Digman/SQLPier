@@ -76,7 +76,8 @@ struct MCPProbe {
   }
   typealias Exchange = (_ frame: Object, _ response: Bool) throws -> Object
   static let protocolVersion = "2025-11-25"
-  static let protocols = [protocolVersion, "2025-06-18", "2025-03-26", "2024-11-05"]
+  static let httpProtocols = [protocolVersion, "2025-06-18"]
+  static let protocols = httpProtocols + ["2025-03-26", "2024-11-05"]
   static let serviceKey = "io.github.digman.sqlpier/service"
   static let helperKey = "io.github.digman.sqlpier/bridge"
 
@@ -109,7 +110,7 @@ struct MCPProbe {
 
   /// This is a fresh client. Only counters, capability flags and display
   /// versions leave the check. It never queries a database or echoes errors.
-  static func inspect(_ exchange: Exchange) throws -> Status {
+  static func inspect(http: Bool = false, _ exchange: Exchange) throws -> Status {
     var serial = 0
     func call(_ method: String, _ arguments: Object = [:]) throws -> Object {
       serial += 1
@@ -140,11 +141,18 @@ struct MCPProbe {
     let meta = initReply["_meta"] as? Object
     let helper = meta?[helperKey] as? Object
     let service = meta?[serviceKey] as? Object
-    guard compatible(helper, service) else { throw PierError(L("mcpTest.bridge")) }
+    func validate(_ component: Object?) throws {
+      if http {
+        guard let component, !component.str("toolset").isEmpty else { throw PierError(L("mcpHttp.invalid")) }
+      } else if !compatible(helper, component) {
+        throw PierError(L("mcpTest.bridge"))
+      }
+    }
+    try validate(service)
     _ = try exchange(["jsonrpc": "2.0", "method": "notifications/initialized"], false)
     let listing = try call("tools/list")
     let current = (listing["_meta"] as? Object)?[serviceKey] as? Object
-    guard compatible(helper, current) else { throw PierError(L("mcpTest.bridge")) }
+    try validate(current)
     if let before = service?["toolset"] as? String, let after = current?["toolset"] as? String,
       before != after { throw PierError(L("mcpTest.changed")) }
     let tools = listing["tools"] as? [Object] ?? []

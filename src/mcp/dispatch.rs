@@ -1,5 +1,5 @@
 use super::{
-    Ticket, mask, metadata,
+    AuditEvent, AuditOrigin, Ticket, mask, metadata,
     tools::{self, Problem, SQL_MAX, Tool},
 };
 use crate::{
@@ -164,13 +164,18 @@ pub(super) fn execute(
 pub(super) fn start_query(
     state: &Arc<State>,
     ticket: &Arc<Ticket>,
+    origin: AuditOrigin,
     run: impl FnOnce(&State, &Ticket) -> bool + Send + 'static,
 ) -> Result<Value, Problem> {
     let state = state.clone();
     let worker = ticket.clone();
     let launch = std::thread::Builder::new().spawn(move || {
         let ok = run(&state, &worker);
-        state.log(&worker.job.profile, "background_read", ok);
+        state.log(AuditEvent {
+            origin: Some(origin),
+            elapsed: Some(worker.created.elapsed()),
+            ..AuditEvent::local(&worker.job.profile, "background_read", ok)
+        });
         state.finish_mcp_task(worker);
     });
     start_reply(ticket, launch)
@@ -214,14 +219,23 @@ fn authorize(scope: McpScope, name: &str, args: &Value) -> Result<(), Problem> {
     Err(Problem::Scope)
 }
 
-pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Result<Value, Problem> {
+pub(super) fn call<'a>(
+    s: &Arc<State>,
+    spec: &Tool,
+    a: &'a Value,
+    origin: AuditOrigin,
+    audit_profile: &mut &'a str,
+) -> Result<Value, Problem> {
     spec.check(a)?;
+    let client = origin.client();
     let name = spec.name;
     if name == "list_connections" {
         return Ok(metadata::Page::new(a).connections(s.mcp_connections(), a));
     }
     let id = a["connection"].as_str().unwrap();
     let mut profile = s.shared_profile(id).map_err(|_| Problem::NotShared)?;
+    // 只记录已匹配的收藏 ID，不把未验证的客户端参数持久化。
+    *audit_profile = id;
     if name == "execute_sql" && !profile.mcp_writable() {
         return Err(Problem::WriteDenied);
     }
@@ -298,7 +312,7 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
         return s.admin_mcp(client, &profile, name, a);
     }
     if let Some(items) = a["statements"].as_array() {
-        return super::batch::read(s, client, profile, name, items, a);
+        return super::batch::read(s, origin, profile, name, items, a);
     }
     let (sql, page) = if matches!(name, "run_query" | "start_query") {
         (Cow::Borrowed(a["sql"].as_str().unwrap()), None)
@@ -310,7 +324,7 @@ pub(super) fn call(s: &Arc<State>, spec: &Tool, a: &Value, client: Uuid) -> Resu
     if name == "start_query" {
         let read = read.into_owned();
         let params = params.to_vec();
-        return start_query(s, &ticket, move |state, worker| {
+        return start_query(s, &ticket, origin, move |state, worker| {
             execute(state, worker, &profile, &read, &params).is_ok()
         });
     }

@@ -8,18 +8,34 @@ use uuid::Uuid;
 pub(super) const META: &str = "io.github.digman.sqlpier/service";
 const HELPER: &str = "io.github.digman.sqlpier/bridge";
 const WIRE: u64 = 2;
-const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+// March 2025 requires JSON-RPC batches. The local HTTP transport accepts
+// one message per POST and does not implement the older SSE endpoints.
+const HTTP_VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
+const VERSIONS: [&str; 4] = [
+    HTTP_VERSIONS[0],
+    HTTP_VERSIONS[1],
+    "2025-03-26",
+    "2024-11-05",
+];
+pub(crate) const PREFERRED_PROTOCOL: &str = HTTP_VERSIONS[0];
 
 pub(super) fn negotiate(version: Option<&str>) -> &'static str {
     VERSIONS
         .into_iter()
         .find(|v| Some(*v) == version)
-        .unwrap_or(VERSIONS[0])
+        .unwrap_or(PREFERRED_PROTOCOL)
 }
 
-pub(crate) fn capabilities() -> Value {
+pub(crate) fn http_protocol(version: &str) -> Option<&'static str> {
+    HTTP_VERSIONS.into_iter().find(|v| *v == version)
+}
+
+/// The local status RPC reports the stdio bridge contract. HTTP advertises
+/// only the versions that the listener can negotiate.
+pub(crate) fn capabilities(http: bool) -> Value {
     let catalog = tools::catalog();
-    json!({"bridgeProtocol":WIRE,"protocolVersions":VERSIONS,"toolCount":catalog.schemas.len(),
+    let versions: &[&str] = if http { &HTTP_VERSIONS } else { &VERSIONS };
+    json!({"bridgeProtocol":WIRE,"protocolVersions":versions,"toolCount":catalog.schemas.len(),
         "toolset":catalog.fingerprint})
 }
 
@@ -70,7 +86,7 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid) -> Value {
             "SQLPier tools changed. Refresh with tools/list or reconnect. No tool ran. Do not automatically replay SQL.",
         );
     }
-    respond(s, r, client)
+    respond(s, r, super::AuditOrigin::Stdio(client))
 }
 
 pub(super) struct Bridge {
@@ -79,7 +95,7 @@ pub(super) struct Bridge {
     toolset: Option<String>,
 }
 
-fn lost_reply(r: &Value) -> Value {
+pub(super) fn lost_reply(r: &Value) -> Value {
     let params = &r["params"];
     let args = &params["arguments"];
     let batch = args.get("statements").is_some() && args.get("sql").is_none();
@@ -229,6 +245,37 @@ fn committed_receipt(receipt: &Value, items: &[Value]) -> bool {
     receipt["committedRows"] == total
 }
 
+pub(super) fn checked_receipt(r: &Value, data: Value) -> Value {
+    let params = &r["params"];
+    let args = &params["arguments"];
+    if r["method"] == "tools/call"
+        && params["name"] == "execute_sql"
+        && let Some(items) = args["statements"].as_array()
+        && args.get("confirmation").is_some()
+        && !transaction_receipt(&data, items, args["database"].as_str())
+    {
+        return lost_reply(r);
+    }
+    data
+}
+
+#[test]
+fn missing_commit_details_never_authorize_a_replay_on_either_transport() {
+    let call = json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{
+        "name":"execute_sql","arguments":{"statements":[{"sql":"INSERT INTO t VALUES (1)"}],
+        "confirmation":"fixture"}
+    }});
+    let partial = json!({"jsonrpc":"2.0","id":7,"result":{
+        "isError":false,"structuredContent":{"transaction":"committed"}
+    }});
+    let reply = checked_receipt(&call, partial);
+    assert_eq!(reply["id"], 7);
+    let data = &reply["result"]["structuredContent"];
+    assert_eq!(data["transaction"], "unknown");
+    assert_eq!(data["retryable"], false);
+    assert_eq!(data["code"], "write_outcome_unknown");
+}
+
 impl Bridge {
     pub(super) fn new() -> Self {
         Self {
@@ -278,16 +325,6 @@ impl Bridge {
         {
             return lost_reply(&r);
         }
-        let params = &r["params"];
-        let args = &params["arguments"];
-        if r["method"] == "tools/call"
-            && params["name"] == "execute_sql"
-            && let Some(items) = args["statements"].as_array()
-            && args.get("confirmation").is_some()
-            && !transaction_receipt(&data, items, args["database"].as_str())
-        {
-            return lost_reply(&r);
-        }
         if (initialize || r["method"] == "tools/list") && data["result"].is_object() {
             let result = &mut data["result"];
             let meta = &result["_meta"][META];
@@ -303,6 +340,6 @@ impl Bridge {
                 result["_meta"][HELPER] = helper_info();
             }
         }
-        data
+        checked_receipt(&r, data)
     }
 }

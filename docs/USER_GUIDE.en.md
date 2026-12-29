@@ -229,7 +229,29 @@ When there are no unsaved changes or transaction risks, you can close queries, t
 
 Wait for running queries, writes, imports and exports to finish or stop them safely first. Return to the relevant tool to resolve a paused import or a result that needs separate verification.
 
-### Migrate from HTTP to stdio
+### Choose a transport
+
+**stdio** works by default. Use it with one client or a tool that launches commands. **Local HTTP** lets multiple clients share the service without starting a bridge each. It supports Streamable HTTP versions 2025-06-18 and 2025-11-25. Use stdio for clients that support only older versions. Both transports work together. The service opens database connections on demand, even when no editor is open.
+
+1. Authorize the connections you need in **Settings → MCP Service → Connection access**. Both transports use the same grants. A bearer token grants no additional database privileges.
+2. In **Client access**, turn on **Enable local HTTP**. The service picks a loopback port on first use and keeps it across restarts. Select Codex, Claude Code or JSON, then **Copy HTTP configuration**. The preview hides the token. Paste the complete copy only into a trusted client’s private settings on this Mac.
+3. Replace the client’s existing SQLPier entry, reconnect, refresh the tools and call `list_connections`. Clients with a stdio entry still launch a bridge. SQLPier never edits client settings.
+4. Click **Refresh** to see registered HTTP sessions. A client may open several. Abandoned sessions expire after 24 hours of inactivity and disappear from the count on cleanup. If the service reaches capacity, disconnect idle clients. Existing sessions keep working.
+
+Finish outstanding work before disabling HTTP. stdio stays available. After a service restart, listener shutdown or session expiry, initialize a new HTTP session. Old tasks and write confirmations cannot move to a new session. Verify any unacknowledged write independently before taking further action. If the port is occupied, disable the previous client entry, identify and resolve the conflict, then re-enable HTTP. If the Keychain token was deleted, copy a fresh configuration after re-enabling HTTP.
+
+### Activity and audit
+
+In **Settings → MCP Service → Activity & audit**, the top table shows MCP tasks in the current service. Restarting the service clears this list. **Started** tells you how long ago the task was created. **Duration** includes preparation and execution in the service, stops when the task finishes and is not database execution time. Older services may show `—`.
+
+The bottom table includes MCP actions, desktop queries and access changes. On the first event, the new service creates `audit.sqlite3` in its private directory. Events survive a restart and are kept for **up to 30 days or 100,000 entries**, whichever limit is reached first. Events in an older service’s memory are not imported. Names come from current favorites. After deleting a favorite, search by its original ID. Older services and `sqlpier audit` show summaries of only the latest 250 events.
+
+- Pages show 50 events, newest first. Date, connection and status filters apply to all retained events. Search by action, connection name or ID, source or short client ID. Click a header to sort the current page only. In narrow windows, hover over the source to see the short client ID.
+- Sources are Local, stdio and HTTP. Audit duration measures the time the service spent handling that action. **Accepted** means an asynchronous query started; completion is a separate event. A preview is not an execution. **Rows** counts known affected rows, not query results. A dash means unavailable. Verify an unconfirmed write independently; never replay it automatically.
+- Drag the divider to resize the tables, hover for full timestamps, IDs or tool names, and press ⌘C to copy selected rows. Auto-refresh runs every five seconds while the page is visible and pauses when rows are selected. On older pages, only tasks refresh. **Refresh** reloads names and the first page without starting the service or running SQL.
+- **Memory only** means the table shows only temporary events recorded since storage became unavailable. These disappear on restart. Check disk space and file permissions, then finish any open transactions before restarting the service. A missing event does not prove that a write failed.
+
+### Migrate from the old HTTP command to stdio
 
 **Breaking change** — The `sqlpier http [port]` command has been removed. Existing stdio configurations still work. Use a matching helper and service, reconnect and refresh the tool list. If an older listener is running, verify outstanding writes and jobs before stopping it where it was started. Updating the app does not stop existing processes.
 
@@ -247,7 +269,7 @@ For an app in Applications, the server entry looks like this. Use the path in Se
 
 **Upgrading from single-row writes.** `execute_sql` replaces `write_row`. Update scripts to use `sql` or `statements` with bound parameters. Reconnect the client, refresh the tool list, and review the authorized connections. Existing single-row grants retain read access only. If you switch back to an older service, connections granted SQL writes appear as unauthorized there. Check access again after upgrading.
 
-**Test MCP Connection** starts a fresh bundled helper and checks negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
+**Test MCP Connection** uses a fresh stdio helper or a temporary HTTP session to check negotiation, tools and grants without running SQL or changing access. The desktop, bundled helper and running service are shown separately. The bridge already running in Claude, Codex or another client remains unknown. SQLPier does not scan client processes. Releases with identical versions and build numbers can expose different tools. Compatible updates, including UI-only changes, require no reconnect.
 
 | Status | Action |
 | --- | --- |
@@ -281,7 +303,7 @@ Open **Settings → MCP Service → Connection access**. New connections are not
 
 **Scope.** The same permissions apply to all clients of the service. It covers current and future writable business databases, including hidden ones. A default database and sidebar filters do not constrain cross-database SQL. To limit access, use an account with appropriate database privileges. SQLite uses `main` only. Old single-row grants retain reads only. Select the connections and enable writes together if needed.
 
-Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry or a command.
+Grants survive restarts. Unlock temporary passwords again after the service restarts. Changing the host or account clears the grant. **Client access** can copy a complete stdio configuration, a server entry, a command or an enabled HTTP configuration.
 
 **Advanced permissions.** Select one connection that permits queries, then click **Advanced…**. Process visibility, stopping queries and exports are off by default even with writes enabled. Changing base access clears them. A `+2` in the access column indicates two extra permissions. Hover to see which ones.
 

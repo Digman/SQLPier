@@ -46,11 +46,20 @@
       let version = Bundle.main.infoDictionary!["CFBundleShortVersionString"] as! String
       let online: Object = ["running": true, "version": version, "pid": 4242, "desktopOwner": Int(getpid()),
         "mcpHelper": ["version": version, "bridgeProtocol": 2] as Object,
+        "mcpHttp": ["enabled": false, "running": false, "sessions": 0, "port": 0,
+          "revision": UUID().uuidString] as Object,
         "mcp": ["bridgeProtocol": 2], "sqlPermissions": true, "sharedCount": 0]
       typealias Reply = (Result<Any, Error>) -> Void
       var pending = [String: Reply]()
       panel.access.sender = { request, reply in
         let op = request.str("op")
+        precondition(pending[op] == nil)
+        pending[op] = reply
+      }
+      var lastAuditRequest = Object()
+      panel.activitySender = { request, reply in
+        let op = request.str("op")
+        if op == "auditPage" { lastAuditRequest = request }
         precondition(pending[op] == nil)
         pending[op] = reply
       }
@@ -82,10 +91,16 @@
         take("status")(.success(online))
         if tab == 0 { take("list")(.success(settings.access.records)) }
         if tab == 2 {
+          let pane = panel.activity!
+          pane.refresh()
           take("audit")(.success([Object]()))
-          precondition(!panel.ready && reports().first?.string == L("ui.loading_2"))
+          precondition(!panel.ready && pane.tasks.message.stringValue == L("ui.loading_2"))
           take("activity")(.success([Object]()))
-          precondition(reports().map(\.string) == [L("settings.noTasks"), L("settings.noAudit")])
+          take("list")(.success([Object]()))
+          precondition(pane.tasks.message.stringValue == L("settings.noTasks"))
+          precondition(pane.audit.message.stringValue == L("settings.noAudit"))
+          pane.refreshIfVisible()
+          precondition(pending.isEmpty)
         }
         precondition(panel.ready && pending.isEmpty)
         let control = nav(), header = control.superview!
@@ -94,7 +109,7 @@
         let content = header.subviews.compactMap { $0 as? Panel }.first!
         precondition(actions.count == 2 && status.stringValue.contains("4242"))
         let texts = reports()
-        precondition(texts.count == tab)
+        precondition(texts.count == (tab == 1 ? 1 : 0))
         for (i, size) in sizes.enumerated() {
           window.appearance = NSAppearance(named: i == 1 ? .darkAqua : .aqua)
           window.setContentSize(size)
@@ -121,22 +136,49 @@
           if tab == 1 {
             let buttons = content.subviews.compactMap { $0 as? Button }
             precondition(buttons.count == 3 && buttons.allSatisfy { $0.frame.maxX == content.bounds.maxX })
+            let controls = content.subviews.filter { $0 is NSSegmentedControl || $0 is NSSwitch || $0 is Button }
+            for control in controls {
+              precondition(content.bounds.contains(control.frame))
+              if control is NSSwitch { precondition(control.frame.width >= control.intrinsicContentSize.width) }
+              precondition(!controls.contains { $0 !== control && $0.frame.intersects(control.frame) })
+            }
             for field in content.subviews.compactMap({ $0 as? NSTextField }) {
               precondition(field.cell!.cellSize(forBounds: field.bounds).height <= field.frame.height)
             }
           } else if tab == 2 {
-            let top = texts[0].enclosingScrollView!.frame, bottom = texts[1].enclosingScrollView!.frame
-            precondition(top.minY > bottom.maxY && abs(top.height - bottom.height) <= 1)
+            let pane = panel.activity!
+            precondition(frame(pane.tasks.root).minY > frame(pane.audit.root).maxY)
+            for list in [pane.tasks, pane.audit] {
+              let table = list.table, scroll = table.enclosingScrollView!
+              precondition(list.root.bounds.contains(scroll.frame) && scroll.frame.height > 50)
+              precondition(table.rect(ofColumn: table.numberOfColumns - 1).maxX <= scroll.contentSize.width + 1)
+              precondition(list.search.frame.maxX < list.filter.frame.minX)
+            }
           }
           if i < 2 { snapshot(panel.root, "mcp-tab-\(tab)-\(i)", folder) }
         }
         if tab == 1 {
-          let mode = content.subviews.compactMap { $0 as? NSSegmentedControl }.first!
+          let mode = content.subviews.first { $0.identifier?.rawValue == "mcp.format" } as! NSSegmentedControl
+          let transport = content.subviews.first { $0.identifier?.rawValue == "mcp.transport" } as! NSSegmentedControl
           for format in MCPConfiguration.allCases {
             mode.selectedSegment = format.rawValue
             mode.sendAction(mode.action, to: mode.target)
             precondition(texts[0].string == format.text(for: RPC.engine))
           }
+          transport.selectedSegment = 1
+          transport.sendAction(transport.action, to: transport.target)
+          precondition(!button("mcpHttp.copy").isEnabled && !button("mcpTest.startCheck").isEnabled)
+          precondition(texts[0].string == L("mcpHttp.disabled") && pending.isEmpty)
+          var http = online
+          http["mcpHttp"] = ["enabled": true, "running": true, "sessions": 28, "port": 49152,
+            "revision": UUID().uuidString] as Object
+          choose(1)
+          take("status")(.success(http))
+          precondition(button("mcpHttp.copy").isEnabled && button("mcpTest.startCheck").isEnabled)
+          precondition(reports()[0].string.contains("Bearer ••••••••"))
+          precondition(mcpViews(panel.root).contains { ($0 as? NSSwitch)?.state == .on })
+          window.setContentSize(window.contentMinSize)
+          snapshot(panel.root, "mcp-http", folder)
         }
         window.setContentSize(normal)
       }
@@ -145,27 +187,153 @@
       precondition(panel.subpage == 2 && !panel.ready)
       take("status")(.success(online))
       take("activity")(.success([["client": "Fixture", "action": "list_tables", "age": 2, "connection": "Shop"]]))
-      precondition(!panel.ready && reports()[0].string.contains("list_tables"))
+      take("list")(.failure(PierError("list unavailable")))
+      let legacy = panel.activity!.tasks
+      legacy.table.selectRowIndexes([0], byExtendingSelection: false)
+      precondition(!panel.ready && legacy.selectionText()!.contains("Shop\t—\t"))
       take("audit")(.failure(PierError("audit unavailable")))
-      precondition(panel.ready && reports()[1].string == "audit unavailable")
+      precondition(panel.ready && panel.activity!.audit.message.stringValue == "audit unavailable")
       choose(2)
       take("status")(.success(online))
       let events: [Object] = (1...50).map { ["time": $0, "ok": true, "action": "event_\($0)", "connection": "Shop"] }
       take("audit")(.success(events))
       take("activity")(.success([Object]()))
-      let history = reports()[1]
-      history.layoutManager?.ensureLayout(for: history.textContainer!)
-      precondition(panel.ready && history.string.contains("event_50"))
+      take("list")(.success([Object]()))
+      let history = panel.activity!.audit.table
+      precondition(panel.ready && history.numberOfRows == 50)
       precondition(history.frame.height > history.enclosingScrollView!.contentSize.height)
+      panel.activity!.refresh()
+      take("activity")(.success([
+        ["action": "describe_table", "client": "daffabb9", "done": true, "error": false, "age": 16, "elapsedMs": 32, "connection": "shop"],
+        ["action": "run_query", "client": "5a139aac", "done": false, "error": false, "age": 23, "elapsedMs": 23010, "connection": "orders"],
+        ["action": "list_indexes", "client": "2fe723f3", "done": true, "error": true, "age": 109, "elapsedMs": 8, "connection": "shop"],
+      ] as [Object]))
+      take("audit")(.success(["transaction_rolled_back", "transaction_committed", "transaction_unknown", "preview_execute_sql", "query"].enumerated().map { index, action -> Object in
+        ["time": Int(Date().timeIntervalSince1970) - index * 30, "ok": index == 1 || index > 2,
+         "action": action, "connection": index == 1 ? "shop" : "orders"]
+      }))
+      take("list")(.success([["id": "shop", "name": "Inventory"], ["id": "orders", "name": "Analytics"]]))
+      checkActivityRows(panel, folder)
+      let activity = panel.activity!
+      let selection = activity.audit.selectionText()!
+      activity.refresh(automatic: true)
+      precondition(pending.isEmpty)
+      history.deselectAll(nil)
+      activity.refresh(automatic: true)
+      take("activity")(.success([Object]()))
+      history.selectRowIndexes([0], byExtendingSelection: false)
+      take("audit")(.success([Object]()))
+      precondition(panel.ready && activity.audit.selectionText() == selection)
+      history.deselectAll(nil)
+      activity.automatic.state = .off
+      activity.refresh(automatic: true)
+      precondition(pending.isEmpty)
+      activity.automatic.state = .on
+      activity.refresh(automatic: true)
+      take("audit")(.success([Object]()))
+      take("activity")(.success([Object]()))
+      precondition(panel.ready && history.numberOfRows == 0 && pending.isEmpty)
+
+      choose(2)
+      precondition(displayError("SQLPier audit database is private") == L("audit.private"))
+      var current = online
+      current["auditPage"] = true
+      take("status")(.success(current))
+      let paged = panel.activity!, list = paged.audit, controls = list.paging!
+      let profiles = [["id": "shop", "name": "Inventory"], ["id": "orders", "name": "Analytics"]]
+      take("list")(.success(profiles))
+      take("activity")(.success([[
+        "action": "run_query", "connection": "orders", "client": "5a139aac", "done": true,
+        "error": false, "age": 109, "elapsedMs": 46,
+      ]] as [Object]))
+      let now = Int(Date().timeIntervalSince1970)
+      let rows: [Object] = [
+        ["id": 54, "time": now, "connection": "shop", "action": "transaction_committed", "status": "committed",
+         "source": "http", "client": "daffabb9", "elapsedMs": 42, "affectedRows": 12],
+        ["id": 53, "time": now - 30, "connection": "orders", "action": "run_query", "status": "success",
+         "source": "stdio", "client": "5a139aac", "elapsedMs": 46],
+        ["id": 52, "time": now - 60, "connection": "orders", "action": "confirmed_sql", "status": "unknown",
+         "source": "local", "elapsedMs": 31],
+        ["id": 51, "time": now - 86400, "connection": "shop", "action": "transaction_rolled_back",
+         "status": "rolled_back", "source": "http", "client": "daffabb9", "elapsedMs": 0, "affectedRows": 0],
+      ]
+      let first: Object = ["rows": rows, "nextBefore": 51, "degraded": false]
+      precondition(lastAuditRequest.count == 1 && !controls.next.isEnabled)
+      take("auditPage")(.success(first))
+      precondition(panel.ready && controls.next.isEnabled && !controls.previous.isEnabled && controls.warning.isHidden)
+      precondition(list.table.numberOfRows == 4 && list.table.numberOfColumns == 8)
+      for (i, size) in sizes.enumerated() {
+        window.appearance = NSAppearance(named: i == 1 ? .darkAqua : .aqua)
+        window.setContentSize(size)
+        panel.root.layoutSubtreeIfNeeded()
+        let scroll = list.table.enclosingScrollView!
+        precondition(list.table.rect(ofColumn: 7).maxX <= scroll.contentSize.width + 1)
+        precondition(list.table.tableColumns[5].isHidden == (floor(scroll.contentSize.width) < 760))
+        for (column, row) in [(0, 3), (1, 2), (2, 0)] {
+          let view = list.table.view(atColumn: column, row: row, makeIfNecessary: true) as! NSTableCellView
+          let field = view.textField!
+          precondition(field.intrinsicContentSize.width <= field.frame.width + 1, field.stringValue)
+        }
+        precondition(controls.connection.frame.maxX < controls.warning.frame.minX)
+        precondition(controls.next.frame.maxX <= list.root.bounds.width && scroll.frame.minY > controls.next.frame.maxY)
+        if i == 1 || i == 3 { snapshot(panel.root, i == 1 ? "audit-dark" : "audit-light", folder) }
+      }
+      list.tableView(list.table, didClick: list.table.tableColumns[7])
+      list.table.selectRowIndexes([0], byExtendingSelection: false)
+      precondition(list.selectionText()!.contains("HTTP\tdaffabb9\t< 1 ms\t0"))
+      controls.next.performClick(nil)
+      precondition(lastAuditRequest.strictInt("before") == 51 && !controls.next.isEnabled && !panel.ready)
+      precondition(list.selectionText() == nil && list.message.stringValue == L("ui.loading_2"))
+      take("auditPage")(.success(["rows": [rows[3]], "degraded": false] as Object))
+      precondition(panel.ready && controls.previous.isEnabled && !controls.next.isEnabled)
+      paged.refresh(automatic: true)
+      take("activity")(.success([Object]()))
+      precondition(panel.ready && pending.isEmpty && !controls.isFirst && list.table.numberOfRows == 1)
+      controls.previous.performClick(nil)
+      precondition(lastAuditRequest["before"] == nil)
+      take("auditPage")(.success(first))
+      controls.next.performClick(nil)
+      take("auditPage")(.success(["rows": [rows[2]], "degraded": true] as Object))
+      precondition(!panel.ready && controls.isFirst && lastAuditRequest["before"] == nil)
+      take("auditPage")(.success(["rows": [rows[2]], "degraded": true] as Object))
+      precondition(panel.ready && !controls.warning.isHidden && controls.warning.toolTip == L("audit.degradedHelp"))
+      controls.period.selectItem(at: QueryHistoryFilter.Period.week.rawValue)
+      controls.period.sendAction(controls.period.action, to: controls.period.target)
+      precondition(lastAuditRequest.strictInt("since") != nil)
+      controls.connection.selectItem(withTitle: "Inventory")
+      controls.connection.sendAction(controls.connection.action, to: controls.connection.target)
+      list.filter.selectItem(withTitle: L("activity.rolledBack"))
+      list.filterChanged()
+      list.search.stringValue = L("activity.action.transaction")
+      list.filterChanged()
+      take("auditPage")(.success(first))
+      precondition(!panel.ready && list.table.numberOfRows == 0 && lastAuditRequest.str("connection") == "shop")
+      precondition(lastAuditRequest.str("status") == "rolled_back" && lastAuditRequest["before"] == nil)
+      precondition((lastAuditRequest["matchingActions"] as? [String])?.contains("transaction_rolled_back") == true)
+      take("auditPage")(.success(["rows": [Object](), "degraded": false] as Object))
+      precondition(panel.ready && controls.warning.isHidden && list.message.stringValue == L("field.noMatch"))
+      list.search.stringValue = "Inventory"
+      list.filterChanged()
+      precondition(lastAuditRequest["matchingIds"] as? [String] == ["shop"])
+      take("auditPage")(.failure(PierError("read failed")))
+      precondition(panel.ready && list.message.stringValue == L("audit.invalid"))
+      list.search.stringValue = L("audit.local")
+      list.filterChanged()
+      precondition(lastAuditRequest.strictFlag("matchLocal") == true)
+      take("auditPage")(.success(["rows": [Object](), "degraded": false] as Object))
+      precondition(panel.ready && pending.isEmpty)
+      print("QA: audit cursors, page sorting, filters, pending replies, storage changes and recovery OK")
+      window.setContentSize(normal)
       choose(2)
       take("status")(.success(online))
       let late = take("audit")
-      let oldReport = reports()[1]
+      let oldReport = panel.activity!.audit.message
+      take("list")(.success([Object]()))
       take("activity")(.failure(PierError("activity unavailable")))
-      precondition(!panel.ready && reports()[0].string == "activity unavailable")
+      precondition(!panel.ready && panel.activity!.tasks.message.stringValue == "activity unavailable")
       choose(1)
       late(.success([Object]()))
-      precondition(oldReport.string == L("ui.loading_2"))
+      precondition(oldReport.stringValue == L("ui.loading_2"))
       precondition(!panel.ready && !button("mcpTest.startCheck").isEnabled && button("settings.copy").isEnabled)
       take("status")(.success(["running": false]))
       precondition(panel.ready && button("mcpTest.startCheck").isEnabled)
@@ -183,6 +351,45 @@
       take("list")(.failure(PierError("list unavailable")))
       precondition(panel.ready && !panel.access.loaded && !panel.access.grant.isEnabled && pending.isEmpty)
       print("QA: MCP tabs share header and margins at four sizes. Resize, formats, offline, delayed and failed replies OK")
+    }
+
+    private func checkActivityRows(_ panel: Settings, _ folder: String) {
+      let pane = panel.activity!, window = panel.window!
+      let tasks = pane.tasks, audit = pane.audit
+      precondition(panel.ready && tasks.table.numberOfRows == 3 && audit.table.numberOfRows == 5)
+      precondition(tasks.table.numberOfColumns == 6 && audit.table.numberOfColumns == 4)
+      for (name, appearance, size) in [("light", NSAppearance.Name.aqua, NSSize(width: 1024, height: 680)),
+                                       ("dark", .darkAqua, window.contentMinSize)] {
+        window.appearance = NSAppearance(named: appearance)
+        window.setContentSize(size)
+        panel.root.layoutSubtreeIfNeeded()
+        snapshot(panel.root, "mcp-activity-" + name, folder)
+      }
+      let first = tasks.table.view(atColumn: 2, row: 0, makeIfNecessary: true)
+      precondition(first?.toolTip?.contains("describe_table") == true)
+      tasks.table.selectRowIndexes([0], byExtendingSelection: false)
+      let text = tasks.selectionText()!
+      precondition(text.contains(L("activity.action.describe_table")) && text.contains("Inventory\t32 ms\t"))
+      precondition(text.contains(L("activity.seconds", ["s": "16"])))
+      tasks.tableView(tasks.table, didClick: tasks.table.tableColumns[4])
+      tasks.table.selectRowIndexes([0], byExtendingSelection: false)
+      precondition(tasks.selectionText()!.contains("8 ms"))
+      tasks.search.stringValue = "run_query"
+      tasks.filterChanged()
+      precondition(tasks.table.numberOfRows == 1 && tasks.selectionText() == nil)
+      tasks.filter.selectItem(withTitle: L("history.failed"))
+      tasks.filterChanged()
+      precondition(tasks.table.numberOfRows == 0 && tasks.message.stringValue == L("field.noMatch"))
+      tasks.search.stringValue = "Inventory"
+      tasks.filterChanged()
+      precondition(tasks.table.numberOfRows == 1 && audit.table.numberOfRows == 5)
+      audit.filter.selectItem(withTitle: L("activity.rolledBack"))
+      audit.filterChanged()
+      precondition(audit.table.numberOfRows == 1)
+      audit.table.selectRowIndexes([0], byExtendingSelection: false)
+      precondition(audit.selectionText()!.contains(L("activity.rolledBack")))
+      pane.split.setPosition(120, ofDividerAt: 0)
+      precondition(abs(tasks.root.frame.height - 120) <= 1)
     }
 
     func checkMCPAccess(_ folder: String, done: @escaping () -> Void) {

@@ -1,5 +1,5 @@
 use crate::db::Job;
-use crate::service::{State, request};
+use crate::service::{AuditEvent, AuditOrigin, State, request};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
@@ -20,13 +20,13 @@ mod dispatch;
 mod metadata;
 mod prompts;
 mod tools;
-pub(crate) use compat::{capabilities, helper_info, route};
+pub(crate) use compat::{PREFERRED_PROTOCOL, capabilities, helper_info, http_protocol, route};
 pub(crate) use dispatch::read_problem;
 pub(crate) use metadata::Page;
 use tools::TOOLS;
 pub(crate) use tools::{Problem, WRITE_BATCH, valid_name};
 
-const REQUEST_BYTES: u64 = 8 << 20;
+pub(crate) const REQUEST_BYTES: u64 = 8 << 20;
 const QUERY_ROWS: usize = 50_000;
 
 fn sensitive(name: &str) -> bool {
@@ -83,7 +83,7 @@ pub(crate) fn action_name<'a>(name: &'a str, args: &Value) -> &'a str {
     }
 }
 
-fn valid_id(id: &Value) -> bool {
+pub(crate) fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
@@ -103,7 +103,7 @@ fn tool_result(data: Value, failed: bool) -> Value {
 
 /// The bridge identity is assigned by the transport. Only registered
 /// tools may run. Client-supplied IDs cannot address the local management RPC.
-fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
+fn respond(s: &Arc<State>, r: &Value, origin: AuditOrigin) -> Value {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}});
@@ -111,16 +111,17 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     if r.get("id").is_none() {
         return Value::Null;
     }
+    let http = matches!(origin, AuditOrigin::Http(_));
     let result = match r["method"].as_str().unwrap() {
         "initialize" => {
             let version = compat::negotiate(r["params"]["protocolVersion"].as_str());
             json!({"protocolVersion":version,"capabilities":{"tools":{},"prompts":{}},
                 "instructions":tools::INSTRUCTIONS,"serverInfo":{"name":"sqlpier","version":env!("CARGO_PKG_VERSION")},
-                "_meta":{(compat::META):capabilities()}})
+                "_meta":{(compat::META):capabilities(http)}})
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":tools::catalog().schemas,"_meta":{(compat::META):capabilities()}})
+            json!({"tools":tools::catalog().schemas,"_meta":{(compat::META):capabilities(http)}})
         }
         "prompts/list" => prompts::list(),
         "prompts/get" => match prompts::get(&r["params"]) {
@@ -138,11 +139,9 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
             if tools::side_effect(spec.name) && !valid_id(id) {
                 return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"A request ID is required."}});
             }
-            let res = dispatch::call(s, spec, a, client);
-            let profile = a["connection"]
-                .as_str()
-                .filter(|x| *x == "demo" || Uuid::parse_str(x).is_ok())
-                .unwrap_or("mcp");
+            let started = Instant::now();
+            let mut profile = "mcp";
+            let res = dispatch::call(s, spec, a, origin, &mut profile);
             let mut data = res.unwrap_or_else(|problem| {
                 let mut error = problem.details();
                 if problem == Problem::OutcomeUnknown && a.get("statements").is_some() {
@@ -173,7 +172,25 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
             } else {
                 action_name(spec.name, a)
             };
-            s.log(profile, action, !failed);
+            let affected = match action {
+                "execute_sql" if !failed => data["affectedRows"].as_u64(),
+                "transaction_committed" | "transaction_rolled_back" => {
+                    data["committedRows"].as_u64()
+                }
+                _ => None,
+            };
+            s.log(AuditEvent {
+                profile,
+                action,
+                ok: !failed,
+                unknown: matches!(
+                    data["code"].as_str(),
+                    Some("write_outcome_unknown" | "operation_outcome_unknown")
+                ),
+                origin: Some(origin),
+                elapsed: Some(started.elapsed()),
+                affected,
+            });
             if !failed && a["compact"] == true {
                 compact(&mut data);
             }
@@ -187,6 +204,19 @@ fn respond(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     reply["result"] = result;
     reply
 }
+
+/// HTTP only accepts a JSON-RPC message. The listener assigns the owner,
+/// and an interrupted write must never turn into an invitation to retry.
+pub(crate) fn http_response(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    match catch_unwind(AssertUnwindSafe(|| {
+        respond(s, r, AuditOrigin::Http(client))
+    })) {
+        Ok(reply) => compat::checked_receipt(r, reply),
+        Err(_) => compat::lost_reply(r),
+    }
+}
+
 pub fn stdio() -> Result<()> {
     let mut bridge = compat::Bridge::new();
     let mut input = io::stdin().lock();
@@ -217,7 +247,7 @@ pub fn stdio() -> Result<()> {
     Ok(())
 }
 
-/// Task IDs are scoped to the bridge process and an explicitly shared profile.
+/// Task IDs are scoped to a stdio bridge or HTTP session and a shared profile.
 /// Only metadata reaches the desktop audit view, never SQL, tokens or rows.
 pub(crate) struct Ticket {
     id: Uuid,
@@ -284,6 +314,18 @@ impl Ticket {
     pub(crate) fn record_transaction(&self, result: &Value) {
         let _ = self.transaction.set(json!({"transaction":result["transaction"],
             "statementCount":result["statementCount"],"executedStatements":result["executedStatements"]}));
+    }
+
+    /// 完成任务前保留驱动的结果分类。丢失回执不能当作确定失败。
+    pub(crate) fn finish_operation(&self, result: &Result<Value, Problem>, message: &str) {
+        let failed = match result {
+            Ok(reply) => reply.get("code").is_some(),
+            Err(problem) => {
+                let _ = self.failure.set(*problem);
+                true
+            }
+        };
+        self.job.done(failed.then(|| message.to_owned()));
     }
 
     pub(crate) fn query(&self) -> bool {
@@ -522,7 +564,22 @@ impl Activity {
                         item[key] = summary[key].clone();
                     }
                 }
-                if owner.is_some() && t.query() {
+                // 仅桌面活动页显示结果未确认标记和用时。age 始终是创建至今的秒数。
+                if owner.is_none() {
+                    if data.finished
+                        && matches!(
+                            t.failure.get(),
+                            Some(Problem::OutcomeUnknown | Problem::OperationUnknown)
+                        )
+                    {
+                        item["outcomeUnknown"] = json!(true);
+                    }
+                    item["elapsedMs"] = json!(if data.finished {
+                        data.elapsed
+                    } else {
+                        data.started.elapsed().as_millis()
+                    });
+                } else if t.query() {
                     item["task"] = json!(t.id.to_string());
                 }
                 item
@@ -604,4 +661,54 @@ impl Activity {
                 || (!t.revoked.load(Ordering::Acquire) && data.touched.elapsed().as_secs() < 300)
         });
     }
+}
+
+#[test]
+fn desktop_activity_keeps_uncertain_receipts_out_of_client_history() -> Result<()> {
+    let activity = Activity::default();
+    let client = Uuid::new_v4();
+    for (action, problem, unknown) in [
+        ("execute_sql", Problem::OutcomeUnknown, true),
+        ("kill_query", Problem::OperationUnknown, true),
+        ("execute_sql", Problem::WriteFailed, false),
+        ("kill_query", Problem::OperationFailed, false),
+    ] {
+        let ticket = activity.register(client, "demo", action)?;
+        ticket.finish_operation(&Err(problem), "fixture failure");
+        let task = &activity.list(None)[0];
+        assert_eq!(task["done"], true);
+        assert_eq!(task["error"], true);
+        assert_eq!(
+            task.get("outcomeUnknown"),
+            unknown.then_some(&Value::Bool(true))
+        );
+        let history = &activity.list(Some((client, "demo")))[0];
+        assert_eq!(history["error"], true);
+        assert!(history.get("outcomeUnknown").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_activity_distinguishes_elapsed_time_from_age() -> Result<()> {
+    let activity = Activity::default();
+    let client = Uuid::new_v4();
+    let ticket = activity.register(client, "demo", "run_query")?;
+    ticket.job.store.lock().unwrap().started -= Duration::from_millis(125);
+    let running = &activity.list(None)[0];
+    assert_eq!(running["done"], false);
+    assert!(running["elapsedMs"].as_u64().unwrap() >= 125);
+    assert!(running.get("task").is_none());
+    ticket.job.done(Some("fixture failure".into()));
+    let elapsed = ticket.job.store.lock().unwrap().elapsed;
+    ticket.job.store.lock().unwrap().started -= Duration::from_secs(1);
+    let done = &activity.list(None)[0];
+    assert_eq!(done["error"], true);
+    assert_eq!(done["elapsedMs"], json!(elapsed));
+    assert!(done["age"].is_u64());
+    assert!(!done.to_string().contains("fixture failure"));
+    let history = &activity.list(Some((client, "demo")))[0];
+    assert!(history.get("elapsedMs").is_none());
+    assert_eq!(history["task"], ticket.id.to_string());
+    Ok(())
 }

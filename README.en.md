@@ -47,9 +47,9 @@ ORDER BY revenue DESC;
 
 ## Connect an AI client
 
-**Breaking change** — The local HTTP MCP endpoint has been removed. Existing stdio configurations still work. For clients using the old endpoint, switch to `sqlpier mcp` using the [migration and connection guide](docs/USER_GUIDE.en.md#mcp-and-service).
+**stdio** is the default. Each client starts a `sqlpier mcp` bridge. To share one service across clients without separate bridges, enable **local HTTP** in **Settings → MCP Service → Client access**. HTTP is off by default. The old `sqlpier http [port]` command remains retired. See the [connection guide](docs/USER_GUIDE.en.md#mcp-and-service).
 
-Open **Settings → MCP Service → Connection access**. Turn on **Allow access** for read-only queries. Turn on **Allow writes** to make bulk changes and edit table structures with `execute_sql`. These permissions apply to all MCP clients. Use account privileges for database-level restrictions. You can also limit reads to schema or samples. Copy the stdio configuration from **Client access**. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
+Open **Settings → MCP Service → Connection access**. Turn on **Allow access** for read-only queries. Turn on **Allow writes** to make bulk changes and edit table structures with `execute_sql`. These permissions apply to all MCP clients. Use account privileges for database-level restrictions. You can also limit reads to schema or samples. Copy your chosen configuration from **Client access**. Keep HTTP configurations private because they contain a bearer token. Keep the menu bar icon enabled to use MCP after closing the last window. ⌘Q stops the service started by this app. MCP clients cannot restart it.
 
 Without MCP, the **Query** menu lets you preview redacted context or import a draft from the clipboard. Drafts open in a new tab and wait for you to run them.
 

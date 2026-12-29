@@ -151,9 +151,11 @@ final class Settings: NSWindowController, NSWindowDelegate {
   var page = 0, subpage = 0, epoch = 0
   private(set) var restarting = false
   let access = MCPAccess()
-  private var probe: Progress?
-  private weak var configurationText: NSTextView?
-  private weak var copyConfiguration: Button?
+  private var clients: MCPClientPane?
+  private(set) var activity: MCPActivityPane? {
+    didSet { oldValue?.invalidate() }
+  }
+  var activitySender = RPC.observeActivity
   var records: [Object] { access.records }
   var ready = false
   private var preview: PreviewGrid?
@@ -221,15 +223,20 @@ final class Settings: NSWindowController, NSWindowDelegate {
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if !access.busy { probe?.cancel() }
+    if !access.busy {
+      clients?.cancel()
+      activity = nil
+      epoch += 1
+    }
     return !access.busy
   }
 
   func display(_ index: Int) {
     guard !access.busy, window?.attachedSheet == nil, sections.indices.contains(index) else { return }
     if page == 4 { keyboard.cancel() }
-    probe?.cancel()
-    probe = nil
+    clients?.cancel()
+    clients = nil
+    activity = nil
     epoch += 1
     page = index
     ready = false
@@ -725,7 +732,9 @@ final class Settings: NSWindowController, NSWindowDelegate {
         self.ready = true
       }
     }
-    let showStatus = subpage == 1 ? configuration(in: content) : nil
+    if subpage == 1 {
+      clients = MCPClientPane(in: content, preview: report(L("settings.access")), access: access)
+    }
     let pending = subpage == 2 ? NSTextField(wrappingLabelWithString: L("ui.loading_2")) : nil
     if let pending {
       pending.font = InterfaceType.actionFont
@@ -745,7 +754,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.stringValue = L(offline ? "status.off" : "status.unavailable")
         version?.toolTip = message
         version?.textColor = Design.muted
-        showStatus?(.init(), message)
+        self.clients?.status(nil, .init(), message)
         if self.subpage == 0 { self.access.unavailable(message) }
         pending?.stringValue = message
         self.ready = true
@@ -765,7 +774,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.textColor = Design.text
         version?.toolTip = issue
       }
-      showStatus?(.init(helper: r["mcpHelper"] as? Object, service: r),
+      self.clients?.status(r, .init(helper: r["mcpHelper"] as? Object, service: r),
         issue ?? MCPProbe.accessHint(shared: r.strictInt("sharedCount"), locked: r.strictInt("lockedSharedCount")))
       switch self.subpage {
       case 0:
@@ -777,7 +786,13 @@ final class Settings: NSWindowController, NSWindowDelegate {
         }
       case 2:
         pending?.removeFromSuperview()
-        self.audit(in: content, token: token)
+        let pane = MCPActivityPane(in: content, paged: r.strictFlag("auditPage") == true, send: self.activitySender) { [weak self] ready in
+          guard let self, self.epoch == token else { return }
+          self.ready = ready
+        }
+        self.activity = pane
+        pane.refresh()
+        self.window?.recalculateKeyViewLoop()
       default: self.ready = true
       }
     }
@@ -830,159 +845,5 @@ final class Settings: NSWindowController, NSWindowDelegate {
     let scroll = scrollPane(field, horizontal: false)
     scroll.borderType = .bezelBorder
     return (scroll, field)
-  }
-
-  private func configuration(in content: Panel) -> (MCPProbe.Components, String?) -> Void {
-    let w = content.bounds.width, h = content.bounds.height
-    let actionWidth: CGFloat = 213
-    let actionsX = w - actionWidth
-    let mode = NSSegmentedControl(
-      labels: ["JSON", L("mcpTest.entry"), L("mcpTest.command")],
-      trackingMode: .selectOne, target: self, action: #selector(changeConfiguration(_:)))
-    mode.segmentDistribution = .fillEqually
-    mode.box(0, h - 37, 294, 28)
-    mode.autoresizingMask = [.minYMargin]
-    mode.selectedSegment = 0
-    mode.setAccessibilityLabel(L("settings.access"))
-    let preview = report(L("settings.access"))
-    preview.scroll.box(0, 136, w, h - 184)
-    preview.scroll.autoresizingMask = [.width, .height]
-    preview.text.string = MCPConfiguration.json.text(for: RPC.engine)
-    configurationText = preview.text
-    let copy = Button(L("settings.copy"), "doc.on.doc") {}
-    copyConfiguration = copy
-    copy.block = { [weak self, weak copy] in
-      guard let value = self?.configurationText?.string, !value.isEmpty else { return }
-      clipboard(value)
-      copy?.title = L("settings.copied")
-    }
-    copy.style = .primary
-    copy.box(actionsX, h - 38, actionWidth, 30)
-    copy.autoresizingMask = [.minXMargin, .minYMargin]
-    let example = Button(L("settings.copyExample"), "text.bubble") {}
-    let prompt = L("settings.example")
-    example.toolTip = prompt
-    example.block = { [weak example] in
-      clipboard(prompt)
-      example?.title = L("settings.copiedExample")
-    }
-    example.box(actionsX, 48, actionWidth, 30)
-    example.autoresizingMask = [.minXMargin]
-    let identity = NSTextField(wrappingLabelWithString: MCPProbe.Components().label)
-    identity.identifier = .init("mcp.components")
-    identity.font = .systemFont(ofSize: InterfaceType.body)
-    identity.box(0, 84, w, 42)
-    identity.autoresizingMask = [.width]
-    let result = NSTextField(wrappingLabelWithString: L("settings.usage"))
-    result.identifier = .init("mcp.diagnosis")
-    result.textColor = Design.muted
-    result.font = .systemFont(ofSize: InterfaceType.body)
-    result.box(0, 2, actionsX - 12, 76)
-    result.autoresizingMask = [.width]
-    let check = Button(L("mcpTest.startCheck"), "checkmark.circle") {}
-    check.box(actionsX, 8, actionWidth, 30)
-    check.autoresizingMask = [.minXMargin]
-    check.showTip(L("mcpTest.help"))
-    check.isEnabled = false
-    check.block = { [weak self, weak result, weak check, weak identity] in
-      guard let self, let check, let result else { return }
-      if let task = self.probe {
-        task.cancel()
-        return
-      }
-      let token = Progress(totalUnitCount: -1)
-      self.probe = token
-      let previous = (result.stringValue, result.textColor)
-      check.title = L("ui.cancel")
-      result.textColor = Design.muted
-      result.stringValue = L("mcpTest.running")
-      result.toolTip = nil
-      DispatchQueue.global(qos: .userInitiated).async { [weak self, weak result, weak check] in
-        let outcome = Result { try MCPProbe.run(progress: token) }
-        DispatchQueue.main.async { [weak self, weak result, weak check] in
-          guard let self, self.probe === token, let result, let check else { return }
-          self.probe = nil
-          check.title = L("mcpTest.startCheck")
-          defer { result.toolTip = result.stringValue }
-          if token.isCancelled {
-            (result.stringValue, result.textColor) = previous
-            return
-          }
-          do {
-            let status = try outcome.get()
-            identity?.stringValue = status.components.label
-            identity?.toolTip = identity?.stringValue
-            result.stringValue = status.guidance
-            result.textColor = status.ready > 0 ? Design.positive : Design.text
-          } catch {
-            result.stringValue = (error as? PierError)?.localizedDescription ?? L("mcpTest.protocol")
-            result.textColor = .systemRed
-          }
-        }
-      }
-    }
-    content.add(mode, copy, preview.scroll, identity, result, example, check)
-    return { [weak identity, weak result, weak check] components, hint in
-      guard let identity, let result else { return }
-      check?.isEnabled = true
-      identity.stringValue = components.label
-      identity.toolTip = identity.stringValue
-      if let hint { result.stringValue = hint }
-      result.toolTip = result.stringValue
-    }
-  }
-
-  @objc private func changeConfiguration(_ sender: NSSegmentedControl) {
-    guard let mode = MCPConfiguration(rawValue: sender.selectedSegment) else { return }
-    configurationText?.string = mode.text(for: RPC.engine)
-    copyConfiguration?.title = L("settings.copy")
-  }
-  private func audit(in content: Panel, token: Int) {
-    let tasks = label(L("settings.tasks"), InterfaceType.body, .semibold)
-    let history = label(L("settings.audit"), InterfaceType.body, .semibold)
-    let live = report(tasks.stringValue), log = report(history.stringValue)
-    content.add(tasks, live.scroll, history, log.scroll)
-    content.onResize = { [weak content] in
-      guard let size = content?.bounds.size else { return }
-      let gap: CGFloat = 12
-      let header: CGFloat = 28
-      let top = size.height - 8
-      let height = floor((top - 2 * header - gap) / 2)
-      let middle = top - header - height - gap
-      tasks.box(0, top - 20, size.width, 20)
-      live.scroll.box(0, middle + gap, size.width, height)
-      history.box(0, middle - 20, size.width, 20)
-      log.scroll.box(0, 0, size.width, middle - header)
-    }
-    content.onResize?()
-    window?.recalculateKeyViewLoop()
-
-    // Both requests complete on the main thread, in either order.
-    var remaining = 2
-    func load(_ op: String, into field: NSTextView, empty: String, line: @escaping (Object) -> String) {
-      field.string = L("ui.loading_2")
-      field.textColor = .secondaryLabelColor
-      access.sender(["op": op]) { [weak self, weak field] reply in
-        guard let self, self.epoch == token, let field else { return }
-        do {
-          guard let rows = try reply.get() as? [Object] else { throw PierError(L("ui.invalid_result")) }
-          field.string = rows.isEmpty ? empty : rows.map(line).joined(separator: "\n")
-          field.textColor = rows.isEmpty ? .secondaryLabelColor : .textColor
-        } catch {
-          field.string = error.localizedDescription
-          field.textColor = .systemRed
-        }
-        remaining -= 1
-        self.ready = remaining == 0
-      }
-    }
-    load("activity", into: live.text, empty: L("settings.noTasks")) { row in
-      let mark = row.flag("error") ? "×" : row.flag("done") ? "✓" : "…"
-      return "\(mark)  \(row.str("client"))   \(row.str("action"))   \(row.num("age"))s   \(row.str("connection"))"
-    }
-    load("audit", into: log.text, empty: L("settings.noAudit")) { row in
-      let time = Date(timeIntervalSince1970: Double(row.num("time"))).formatted(date: .abbreviated, time: .standard)
-      return "\(time)   \(row.flag("ok") ? "✓" : "×")   \(row.str("action"))   \(row.str("connection"))"
-    }
   }
 }

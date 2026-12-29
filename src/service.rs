@@ -1,5 +1,7 @@
+mod audit;
 mod library;
 mod mcp_export;
+mod mcp_http;
 mod mcp_operations;
 mod mcp_pool;
 mod metadata;
@@ -7,6 +9,9 @@ mod pressure;
 mod quick;
 mod transport;
 
+pub(crate) use audit::{
+    APPLICATION_ID as AUDIT_APPLICATION_ID, Event as AuditEvent, Origin as AuditOrigin,
+};
 pub(crate) use transport::diagnostic;
 
 use crate::{
@@ -37,7 +42,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 const SERVICE: &str = "app.sqlpier.connection";
@@ -149,12 +154,13 @@ pub struct State {
     catalogs: Catalogs,
     metadata: Mutex<metadata::Pool>,
     mcp_pool: Mutex<mcp_pool::Pool>,
+    mcp_http: Mutex<mcp_http::Http>,
     previews: Mutex<Vec<mcp_operations::Preview>>,
     profiles: Mutex<Profiles>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     reads: Mutex<Vec<Weak<Job>>>,
     sessions: Mutex<HashMap<(String, String), Shared>>,
-    audit: Mutex<VecDeque<Value>>,
+    audit: Mutex<audit::Audit>,
     pub activity: mcp::Activity,
     requests: RwLock<()>,
     quit: AtomicBool,
@@ -316,17 +322,18 @@ impl State {
     fn open(root: PathBuf, desktop_owner: Option<u32>) -> Result<Arc<Self>> {
         let profiles = Profiles::load(&root)?;
         Ok(Arc::new(Self {
+            audit: Mutex::new(audit::Audit::new(&root)),
             root,
             desktop_owner,
             catalogs: Catalogs::default(),
             metadata: Mutex::default(),
             mcp_pool: Mutex::default(),
+            mcp_http: Mutex::default(),
             previews: Mutex::default(),
             profiles: Mutex::new(profiles),
             jobs: Mutex::default(),
             reads: Mutex::default(),
             sessions: Mutex::default(),
-            audit: Mutex::default(),
             activity: mcp::Activity::default(),
             requests: RwLock::new(()),
             quit: AtomicBool::new(false),
@@ -517,18 +524,20 @@ impl State {
             let id = &store.items[idx].id;
             self.forget_mcp(id, &mut closing);
             self.activity.revoke(id);
-            self.log(
-                id,
-                match scope {
-                    McpScope::Off => "revoke_access",
-                    McpScope::Write => "share_sql_write",
-                    McpScope::Read => "share_read_only",
-                    McpScope::Schema => "share_schema",
-                    McpScope::Sample => "share_sample",
-                },
-                true,
-            );
         }
+        drop(store);
+        let action = match scope {
+            McpScope::Off => "revoke_access",
+            McpScope::Write => "share_sql_write",
+            McpScope::Read => "share_read_only",
+            McpScope::Schema => "share_schema",
+            McpScope::Sample => "share_sample",
+        };
+        let events: Vec<_> = receipt
+            .iter()
+            .map(|row| AuditEvent::local(row["id"].as_str().unwrap(), action, true))
+            .collect();
+        self.audit.lock().unwrap().record(&events);
         Ok(Value::Array(receipt))
     }
 
@@ -735,17 +744,8 @@ impl State {
         }
         Ok(json!(true))
     }
-    pub fn log(&self, profile: &str, action: &str, ok: bool) {
-        let mut logs = self.audit.lock().unwrap();
-        let label = if profile.starts_with("workspace:") {
-            "workspace"
-        } else if profile.starts_with("quick:") {
-            "quick"
-        } else {
-            profile
-        };
-        logs.push_front(json!({"time":SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs(),"connection":label,"action":action,"ok":ok}));
-        logs.truncate(250)
+    pub(crate) fn log(&self, event: AuditEvent<'_>) {
+        self.audit.lock().unwrap().record(&[event]);
     }
     /// 桌面同步读取只使用新连接，过期版本不能跟随收藏切换到另一个目标。
     fn read_job(&self, j: Arc<Job>, sql: &str, revision: Option<u64>) -> Result<Value> {
@@ -801,6 +801,10 @@ impl State {
             .collect();
         drop(expired);
         self.activity.reap();
+        self.mcp_http.lock().unwrap().reap_sessions();
+        if let Ok(mut audit) = self.audit.try_lock() {
+            audit.prune();
+        }
     }
     /// 只调度仍由工作区持有的空闲连接。网络等待不占服务循环或会话表锁；
     /// 弱引用避免排队的心跳延长已关闭标签及 SSH 隧道的寿命。
@@ -1096,11 +1100,20 @@ impl State {
                     state.finish_session(&j);
                 }
                 drop(link);
-                state.log(
+                let mut event = AuditEvent::local(
                     audit_source.as_ref().map_or(&id, |source| &source.id),
                     if ro { "query" } else { "confirmed_sql" },
                     result.is_ok(),
                 );
+                {
+                    let store = j.store.lock().unwrap();
+                    event.elapsed = Some(store.started.elapsed());
+                    event.unknown = store.outcome_unknown;
+                    if !ro && event.ok {
+                        event.affected = store.audit_affected();
+                    }
+                }
+                state.log(event);
                 j.finish_desktop_query(result);
                 // The last window may have gone away during a running statement.
                 // Keep it observable for shutdown until its terminal result, never replay it.
@@ -1264,12 +1277,13 @@ impl State {
         check_query(&r)?;
         match op {
             "ping" => {
+                let http = self.mcp_http.lock().unwrap().status();
                 let store = self.profiles.lock().unwrap();
                 let shared = store.items.iter().filter(|p| p.mcp.enabled());
                 let locked = shared.clone().filter(|p| store.locked(p)).count();
                 Ok(json!({
-                    "connectionLibrary":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
-                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(),
+                    "connectionLibrary":true,"auditPage":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
+                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(false), "mcpHttp":http,
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "desktopProtocol":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
                     "batchPermissions":true,"sqlPermissions":true,
@@ -1286,6 +1300,7 @@ impl State {
             "catalogCancel" | "catalogRelease" => self.catalogs.close(&r, op == "catalogRelease"),
             "permissions" => self.permissions(&r),
             "mcpOperations" => self.operation_permissions(r),
+            "configureMcpHttp" => mcp_http::configure(self, &r),
             "list" => Ok(self.list()),
             "test" => {
                 let (p, pass) = {
@@ -1336,7 +1351,10 @@ impl State {
             "save" | "save_locked" | "update" | "presentation" | "remove" | "unlock" => {
                 self.change(&r, op)
             }
-            "audit" => Ok(json!(*self.audit.lock().unwrap())),
+            "audit" | "auditPage" => {
+                let legacy = op == "audit";
+                self.audit.lock().unwrap().read(r, legacy)
+            }
             "activity" => Ok(self.activity.list(None)),
             "mcp" => {
                 let client = r["bridge"]
@@ -1629,6 +1647,7 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     }
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
+    state.mcp_http.lock().unwrap().restore(&state);
     if desktop_owner.is_some() {
         // The app retains the only writer of our stdin pipe. A single byte on
         // stdout announces readiness after both the lock and socket are ours.
@@ -1661,6 +1680,7 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
         }
     }
     drop(listener);
+    let http = state.mcp_http.lock().unwrap().stop();
     state.trim_mcp(true);
     if desktop_owner.is_some() {
         // Owner EOF can interrupt a synchronous read. Signal the driver before
@@ -1672,6 +1692,9 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     }
     while state.replying.load(Ordering::Acquire) > 0 {
         thread::sleep(Duration::from_millis(20))
+    }
+    if let Some(server) = http {
+        server.drain();
     }
     if desktop_owner.is_some() {
         state.finish_desktop();
@@ -1700,7 +1723,7 @@ fn send_request(req: Value, allow_start: bool) -> Result<Value> {
     let autostart = allow_start
         && !matches!(
             req["op"].as_str(),
-            Some("status" | "stop" | "desktopQuit" | "mcp")
+            Some("status" | "stop" | "desktopQuit" | "mcp" | "configureMcpHttp")
         );
     let directory = root_path()?;
     if !ensure_directory(&directory, autostart)? {
@@ -2062,7 +2085,10 @@ mod tests {
         assert!(state.permissions(&request).is_err());
         assert_eq!(state.list(), before);
         assert_eq!(state.mcp_connections(), json!([]));
-        assert!(state.audit.lock().unwrap().is_empty());
+        assert_eq!(
+            state.audit.lock().unwrap().read(json!({}), true)?,
+            json!([])
+        );
         Ok(())
     }
 

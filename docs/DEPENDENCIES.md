@@ -14,7 +14,7 @@
 
 ## Rust 与系统组件
 
-以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 117 个包，含构建期依赖。普通 Swift 构建仅使用系统框架。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
+以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 129 个包，含构建期依赖。普通 Swift 构建仅使用系统框架。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
 
 `libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。项目的 [Cargo 配置](../.cargo/config.toml) 默认启用 [SQLite 内置数学函数](https://www.sqlite.org/lang_mathfunc.html)，供编辑器和 MCP 使用。若自行设置 `LIBSQLITE3_FLAGS`，请保留 `SQLITE_ENABLE_MATH_FUNCTIONS`。
 
@@ -24,6 +24,7 @@
 | [aho-corasick](https://crates.io/crates/aho-corasick/1.1.5) | 1.1.5 | Unlicense OR MIT |
 | [anyhow](https://crates.io/crates/anyhow/1.0.105) | 1.0.105 | MIT OR Apache-2.0 |
 | [arc-swap](https://crates.io/crates/arc-swap/1.9.5) | 1.9.5 | MIT OR Apache-2.0 |
+| [atomic-waker](https://crates.io/crates/atomic-waker/1.1.2) | 1.1.2 | Apache-2.0 OR MIT |
 | [autocfg](https://crates.io/crates/autocfg/1.5.2) | 1.5.2 | Apache-2.0 OR MIT |
 | [base64](https://crates.io/crates/base64/0.22.1) | 0.22.1 | MIT OR Apache-2.0 |
 | [base64](https://crates.io/crates/base64/0.23.1) | 0.23.1 | MIT OR Apache-2.0 |
@@ -54,11 +55,19 @@
 | [flate2](https://crates.io/crates/flate2/1.1.11) | 1.1.11 | MIT OR Apache-2.0 |
 | [foldhash](https://crates.io/crates/foldhash/0.2.0) | 0.2.0 | Zlib |
 | [form_urlencoded](https://crates.io/crates/form_urlencoded/1.2.3) | 1.2.3 | MIT OR Apache-2.0 |
+| [futures-core](https://crates.io/crates/futures-core/0.3.34) | 0.3.34 | MIT OR Apache-2.0 |
 | [generic-array](https://crates.io/crates/generic-array/0.14.7) | 0.14.7 | MIT |
 | [getrandom](https://crates.io/crates/getrandom/0.3.4) | 0.3.4 | MIT OR Apache-2.0 |
 | [getrandom](https://crates.io/crates/getrandom/0.4.4) | 0.4.4 | MIT OR Apache-2.0 |
 | [hashbrown](https://crates.io/crates/hashbrown/0.17.2) | 0.17.2 | MIT OR Apache-2.0 |
 | [hashlink](https://crates.io/crates/hashlink/0.12.3) | 0.12.3 | MIT OR Apache-2.0 |
+| [http](https://crates.io/crates/http/1.6.0) | 1.6.0 | MIT OR Apache-2.0 |
+| [http-body](https://crates.io/crates/http-body/1.1.0) | 1.1.0 | MIT |
+| [http-body-util](https://crates.io/crates/http-body-util/0.1.5) | 0.1.5 | MIT |
+| [httparse](https://crates.io/crates/httparse/1.10.1) | 1.10.1 | MIT OR Apache-2.0 |
+| [httpdate](https://crates.io/crates/httpdate/1.0.4) | 1.0.4 | MIT OR Apache-2.0 |
+| [hyper](https://crates.io/crates/hyper/1.13.1) | 1.13.1 | MIT |
+| [hyper-util](https://crates.io/crates/hyper-util/0.1.22) | 0.1.22 | MIT |
 | [icu_collections](https://crates.io/crates/icu_collections/2.4.0) | 2.4.0 | Unicode-3.0 |
 | [icu_locale_core](https://crates.io/crates/icu_locale_core/2.4.0) | 2.4.0 | Unicode-3.0 |
 | [icu_normalizer](https://crates.io/crates/icu_normalizer/2.4.0) | 2.4.0 | Unicode-3.0 |
@@ -76,6 +85,7 @@
 | [lru](https://crates.io/crates/lru/0.18.5) | 0.18.5 | MIT |
 | [memchr](https://crates.io/crates/memchr/2.8.4) | 2.8.4 | Unlicense OR MIT |
 | [miniz_oxide](https://crates.io/crates/miniz_oxide/0.9.1) | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| [mio](https://crates.io/crates/mio/1.2.6) | 1.2.6 | MIT |
 | [mysql](https://crates.io/crates/mysql/28.0.4) | 28.0.4 | MIT/Apache-2.0 |
 | [mysql_common](https://crates.io/crates/mysql_common/0.37.3) | 0.37.3 | MIT OR Apache-2.0 |
 | [native-tls](https://crates.io/crates/native-tls/0.2.18) | 0.2.18 | MIT OR Apache-2.0 |
@@ -85,6 +95,7 @@
 | [once_cell](https://crates.io/crates/once_cell/1.21.4) | 1.21.4 | MIT OR Apache-2.0 |
 | [pem](https://crates.io/crates/pem/4.0.1) | 4.0.1 | MIT |
 | [percent-encoding](https://crates.io/crates/percent-encoding/2.3.2) | 2.3.2 | MIT OR Apache-2.0 |
+| [pin-project-lite](https://crates.io/crates/pin-project-lite/0.2.19) | 0.2.19 | Apache-2.0 OR MIT |
 | [pkg-config](https://crates.io/crates/pkg-config/0.3.34) | 0.3.34 | MIT OR Apache-2.0 |
 | [potential_utf](https://crates.io/crates/potential_utf/0.1.6) | 0.1.6 | Unicode-3.0 |
 | [proc-macro2](https://crates.io/crates/proc-macro2/1.0.107) | 1.0.107 | MIT OR Apache-2.0 |
@@ -118,6 +129,7 @@
 | [thiserror](https://crates.io/crates/thiserror/2.0.21) | 2.0.21 | MIT OR Apache-2.0 |
 | [thiserror-impl](https://crates.io/crates/thiserror-impl/2.0.21) | 2.0.21 | MIT OR Apache-2.0 |
 | [tinystr](https://crates.io/crates/tinystr/0.8.5) | 0.8.5 | Unicode-3.0 |
+| [tokio](https://crates.io/crates/tokio/1.55.1) | 1.55.1 | MIT |
 | [twox-hash](https://crates.io/crates/twox-hash/2.1.5) | 2.1.5 | MIT |
 | [typenum](https://crates.io/crates/typenum/1.20.1) | 1.20.1 | MIT OR Apache-2.0 |
 | [unicode-ident](https://crates.io/crates/unicode-ident/1.0.27) | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |

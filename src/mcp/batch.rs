@@ -34,7 +34,7 @@ struct Failure {
 
 pub(super) fn read(
     state: &Arc<State>,
-    client: Uuid,
+    origin: super::AuditOrigin,
     profile: Profile,
     name: &str,
     items: &[Value],
@@ -63,9 +63,9 @@ pub(super) fn read(
             first_page: Page::with_default(item, tools::QUERY_PAGE),
         });
     }
-    let ticket = state.admit_mcp(client, &profile, name)?;
+    let ticket = state.admit_mcp(origin.client(), &profile, name)?;
     if name == "start_query" {
-        return dispatch::start_query(state, &ticket, move |state, worker| {
+        return dispatch::start_query(state, &ticket, origin, move |state, worker| {
             execute(state, worker, &profile, plan).is_ok()
                 && worker.batch.get().is_some_and(|r| r.failure.is_none())
         });

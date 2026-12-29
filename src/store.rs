@@ -47,7 +47,8 @@ struct Set {
     deferred: HashMap<usize, Vec<DeferredCell>>,
     names: Vec<String>,
     chunks: Vec<Chunk>,
-    affected: u64,
+    // 查询没有影响行数；写入即使返回结果集也可能明确影响零行。
+    affected: Option<u64>,
     count: usize,
     widest: usize,
     non_finite: bool,
@@ -263,14 +264,25 @@ impl Store {
         !self.sets.is_empty()
     }
 
+    /// 多语句结果可能含已回滚的写入，不能相加；SELECT 返回的行数也不是影响行数。
+    pub(crate) fn audit_affected(&self) -> Option<u64> {
+        let [set] = self.sets.as_slice() else {
+            return None;
+        };
+        if self.outcome_unknown || self.transaction_active == Some(true) || self.manual_commit {
+            return None;
+        }
+        set.affected
+    }
+
     pub fn begin(&mut self, names: Vec<String>, affected: u64) -> Result<()> {
         ensure!(self.pending_cells.is_empty(), "Incomplete result batch");
         ensure!(self.sets.len() < 128, "结果集超过 128 个");
         self.sets.push(Set {
+            affected: (names.is_empty() || affected > 0).then_some(affected),
             names,
             chunks: vec![],
             deferred: HashMap::new(),
-            affected,
             count: 0,
             widest: 0,
             non_finite: false,
@@ -288,7 +300,7 @@ impl Store {
 
     /// SQLite 的 RETURNING 只有在结果读完后才有最终影响行数。
     pub(crate) fn finish_returning(&mut self, affected: u64) -> Result<()> {
-        self.sets.last_mut().context("Missing result set")?.affected = affected;
+        self.sets.last_mut().context("Missing result set")?.affected = Some(affected);
         Ok(())
     }
 
@@ -437,7 +449,7 @@ impl Store {
         }
         if let Some(s) = self.sets.get(idx) {
             result["columns"] = json!(s.names);
-            result["affected"] = json!(s.affected);
+            result["affected"] = json!(s.affected.unwrap_or(0));
             result["count"] = json!(s.count);
             result["pages"] = json!(s.chunks.len());
             result["page"] = json!(p);
@@ -576,6 +588,24 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audit_reports_only_known_single_statement_counts() -> Result<()> {
+        let mut query = Store::new(1)?;
+        query.begin(vec!["n".into()], 0)?;
+        assert_eq!(query.audit_affected(), None);
+        query.finish_returning(3)?;
+        assert_eq!(query.audit_affected(), Some(3));
+        let mut write = Store::new(1)?;
+        write.begin(vec![], 0)?;
+        assert_eq!(write.audit_affected(), Some(0));
+        write.transaction_active = Some(true);
+        assert_eq!(write.audit_affected(), None);
+        write.transaction_active = Some(false);
+        write.outcome_unknown = true;
+        assert_eq!(write.audit_affected(), None);
+        Ok(())
+    }
+
     #[test]
     fn unknown_outcome_requires_lost_typed_desktop_completion() -> Result<()> {
         let mut s = Store::new(1)?;

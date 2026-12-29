@@ -89,7 +89,8 @@ impl State {
         store.items = items;
         self.forget_mcp(&change.id, &mut closing);
         self.activity.revoke(&change.id);
-        self.log(
+        drop(store);
+        self.log(AuditEvent::local(
             &change.id,
             if expands {
                 "grant_operations"
@@ -97,7 +98,7 @@ impl State {
                 "restrict_operations"
             },
             true,
-        );
+        ));
         Ok(receipt)
     }
 
@@ -281,8 +282,7 @@ impl State {
         };
         let result = run_background(|| mcp_pool::timed(job, || Ok(execute())))
             .unwrap_or(Err(Problem::OutcomeUnknown));
-        let success = result.as_ref().is_ok_and(|v| v.get("code").is_none());
-        job.done((!success).then(|| "Write failed".into()));
+        ticket.finish_operation(&result, "Write failed");
         result
     }
 
@@ -319,9 +319,7 @@ impl State {
         } else {
             Problem::Failed
         }));
-        ticket
-            .job
-            .done(result.is_err().then(|| "Operation failed".into()));
+        ticket.finish_operation(&result, "Operation failed");
         result
     }
 

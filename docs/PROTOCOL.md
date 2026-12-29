@@ -1,6 +1,6 @@
 # SQLPier 本地协议与 MCP / Local protocol & MCP
 
-应用版本 0.8.1，随应用与后台二进制成对分发。命令 `sqlpier ping` 返回 version 与 pid。主应用调用同一包的 `Contents/Helpers/sqlpier`。服务默认在 `~/Library/Application Support/SQLPier/Library` 维护私有套接字、连接文件与私有状态，可用绝对路径 SQLPIER_HOME 隔离测试，目录必须归当前用户且仅所有者可访问。
+应用版本 0.9.0，随应用与后台二进制成对分发。命令 `sqlpier ping` 返回 version 与 pid。主应用调用同一包的 `Contents/Helpers/sqlpier`。服务默认在 `~/Library/Application Support/SQLPier/Library` 维护私有套接字、连接文件与私有状态，可用绝对路径 SQLPIER_HOME 隔离测试，目录必须归当前用户且仅所有者可访问。
 
 桌面 MySQL 还可在 `confirmed=false` 下执行完整单条 `SHOW PROCESSLIST`、`SHOW FULL PROCESSLIST`、`SHOW [GLOBAL|SESSION] STATUS [LIKE <字符串>]`、`SHOW [GLOBAL|SESSION] VARIABLES [LIKE <字符串>]`、`SHOW TABLE STATUS [FROM|IN 库] [LIKE <字符串>]` 或 `SHOW CREATE {DATABASE 或 SCHEMA} [IF NOT EXISTS] 库`。过滤条件只接受单个字面量。可见线程和 SQL 文本由数据库账号权限决定。MCP 的 `run_query` 和 `start_query` 不接收这些命令。读取进程列表可能包含其他会话的 SQL，请留意结果复制与导出的范围。
 
@@ -87,7 +87,8 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 
 | op | 输入键 | 输出与副作用 |
 | --- | --- | --- |
-| ping / audit | 无 | 进程版本及能力 / 近期仅操作元数据。密码不返回 |
+| ping / audit | 无 | 进程版本及能力 / 最近 250 条审计记录的数组，仅含 Unix 秒 `time`、布尔值 `ok`、操作代码 `action` 和连接标识 `connection`。CLI `sqlpier audit` 保持同一格式 |
+| auditPage | 可选 before、since、until、connection、status、search、matchingIds、matchingActions、matchLocal | 仅本地管理 RPC。返回 `{rows, nextBefore, degraded}`，每页最多 50 条，按写入顺序从新到旧。需要 `ping` 或 `status` 报告 `auditPage: true` |
 | list | 无 | 返回连接元数据、`locked`、`mcpScope`、`mcpOperations` 和版本。 |
 | connectionLibrary / reloadConnections | 无 | 获取或重读连接库，返回 profiles、layout、generation、path、signal、issue 和 credentialCleanupRequired |
 | setFolders | before, layout | 比较原布局，整批保存新布局。布局含 folders 数组（id、name）和 parents 字典（子 ID 到父 ID），无父 ID 即根目录 |
@@ -117,12 +118,27 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | cell | job, set, page, row, column, offset, length | 限显式请求分块的桌面任务。六个整数必填，索引和字节偏移从零起。返回 offset、总字节数 bytes、当前片段 data（标准 Base64） |
 | cancel / release | job | 请求停止或释放已结束的结果。请求取消不保证写入已撤销 |
 | close | id, session, lease | 已存在的会话必须匹配 lease，旧标签不能关闭同名新会话。释放标签会话及其结果，未提交事务可能回滚 |
-| activity | 无 | 在本地设置页显示服务工作记录，仅客户端短标识、配置 ID、操作、秒数、完成标记、行数和错误标记，不返回任务令牌、SQL 及行值 |
+| activity | 无 | 本地设置页的 MCP 任务元数据：客户端短标识、配置 ID、操作、`age`（自登记以来的整秒数）、`elapsedMs`（后台任务已用毫秒数）、完成和错误标记、行数及可选批次或事务摘要。不返回任务令牌、HTTP 会话 ID、SQL、参数或行值 |
+| configureMcpHttp | revision、enabled，启用时另需 tokenHash | 仅私有管理通道可用。要求当前 `mcpHttp.revision` 和布尔开关，启用时传令牌文本 UTF-8 的 SHA-256 摘要（标准 Base64）。返回变更后的 HTTP 状态。拒绝过期的 revision 和重复变更。执行 HTTP 请求期间拒绝关闭。关闭后等待已排队的回执发完，期间状态查询可见新版本的关闭状态，拒绝再次启用。不会拉起后台。 |
 | mcp | request 或 checkedRequest、bridge、bridgeProtocol，可选 negotiatedProtocol、toolset | stdio 助手填入客户端 UUID 和私有协议版本 `2`。初始化使用 `request`，其余消息使用 `checkedRequest`，防止不识别版本的旧后台分发工具请求。仅转发 MCP JSON-RPC，不能进入管理接口。 |
 | stop | 无 | 仍有工作区绑定、快速连接、查询会话或活动任务时拒绝停止。正常退出会丢弃未保存的临时凭据 |
 | desktopQuit | owner, pid, tabs | 桌面内部操作。仅接受匹配的应用和服务 PID。tabs 为已确认关闭的 id、session、lease 对象数组。包含其他活动会话、租约不符、仍有查询或请求时整批拒绝。成功返回 true，客户端继续等待子进程退出 |
 
 `desktop-serve` 是应用内部入口。进程在取得目录锁并开始监听后向标准输出写入字节 `1`，标准输入管道关闭时停止接收请求。`ping` 与 `status` 的 `desktopOwner` 为启动它的应用 PID，独立服务返回 null。应用借用外部实例时不会重启或停止它。内部 `desktop-rpc` 不会自动启动新进程。普通管理 CLI 仍可按需启动独立服务。MCP 请求、状态检查及停止请求只访问现有服务。
+
+桌面 `activity` 的 `elapsedMs` 从后台创建任务起计时，包含准备和执行，未完成时返回读取时的用时，结束后固定。它不含客户端传输，也不代表数据库端 SQL 耗时。旧后台缺失该字段时显示未知，不使用 `age` 代替。连接名由桌面按配置 ID 在本机解析。
+
+单句写入或停止查询的执行结果无法确认时，桌面任务在 `done=true`、`error=true` 之外返回 `outcomeUnknown=true`。此时先独立核实结果，禁止自动重发。批量事务仍按 `transaction` 判断终态。`elapsedMs` 和 `outcomeUnknown` 都不会加入 stdio 或 HTTP 的 `get_query_history`。
+
+`auditPage` 的参数均可省略。首次读取不传 `before`，下一页原样保留筛选条件并传上页的 `nextBefore`（上一页末条正整数 ID，排除该条）；返回 null 表示没有下一页。更改筛选或切换存储时从首页重新读取。旧后台未声明能力时改读 `audit`。两种操作均不属于 MCP 工具，`get_query_history` 仍只查询本客户端和连接的内存任务。
+
+- `since`、`until` 是 Unix 整秒，区间为 `[since, until)`，起点不得为负，终点须大于起点。`connection` 为非空标识（最多 96 字节），`status` 按下列状态精确匹配。各项以 AND 组合，范围不超过保留期。
+- `search` 最多 1024 字节，默认空。非空时按连接标识、操作代码、来源或客户端短标识做子串匹配，ASCII 不区分大小写。为匹配本机译名，桌面可附加 `matchingIds`（最多 10000 个连接 ID）、`matchingActions`（最多 128 个操作代码，每个数组元素最多 96 字节）及布尔值 `matchLocal`（匹配本地来源），与子串条件取并集。未知键、非法范围或状态返回请求错误。
+- `rows` 每条在旧四字段上增加递增 `id`、`status`、`source`、`client`、`elapsedMs`、`affectedRows`。来源为 `local`、`stdio` 或 `http`，客户端为内部标识前 8 个字符，本地为 null。未匹配到共享连接的 MCP 请求只记 `mcp`。耗时为后台处理该操作的毫秒数，影响行数不是查询结果行数，缺失或无法确认时为 null。批量写入记录已提交行数，确认回滚记 0；不汇总桌面多语句的影响行数。
+- `status` 为 `success`、`failed`、`accepted`、`preview`、`committed`、`rolled_back`、`rejected` 或 `unknown`。`start_query` 成功为 `accepted`，异步完成另记 `background_read`。预览不表示执行；结果未知时禁止自动重试。
+- 私有目录的 `audit.sqlite3` 在首次记录时创建，启动和运行期间清理超过 30 天的记录，按写入顺序最多保留 100000 条。`degraded: true` 表示持久化不可用，仅返回本次降级后的内存记录，重启后消失。审计与业务执行分开，审计失败不重放请求、不改变业务回执。
+
+运行中的后台通过 `ping` 和 `status` 返回 `mcpHttp`。缺少该对象时无法管理 HTTP。字段 `enabled` 表示已保存启用，`running` 表示实际监听，`port` 首次启用前为 0，`sessions` 表示已登记的会话数，后台定期回收过期项，访问过期会话时立即失效，`problem` 为 null、`bind`（无法监听）或 `settings`（配置异常）。`revision` 是每次成功变更或重启后更新的 UUID。状态不含令牌、摘要或会话 ID。未收到变更回执时读取最新状态，禁止自动重发。
 
 ping 额外报告 databaseFilter、transientRead、presentation、objectCatalog、desktopChannel、resultProjection 和 catalogPreflight 能力。`sqlpier status` 与本地 `rpc` 的 `status` 复用已有套接字上的 ping，未运行时不会启动后台。databases 是可选的有序数据库名数组，只控制桌面显示与元数据加载，不能限制服务器权限。留空的 database 和数组表示列举全部库。单库只需 database。多库时第一个名字必须等于 database，名字不得重复或为空。旧的单库字符串按字面读取。GUI 对新输入用分号分隔，提交前检测多库能力。MCP 仍使用 database 和该账号的实际可见权限。
 
@@ -256,15 +272,25 @@ Use the absolute path to `SQLPier.app/Contents/Helpers/sqlpier` with the argumen
 {"mcpServers":{"sqlpier":{"command":"/Applications/SQLPier.app/Contents/Helpers/sqlpier","args":["mcp"]}}}
 ```
 
-**Breaking change.** SQLPier no longer provides a local HTTP MCP listener. Replace the URL and authorization header in each client with the `command` and `args` above. Copy the correct path from **Settings → MCP Service → Client access**. Stop any older listener at its original launch point after verifying outstanding writes. Reconnect over stdio and refresh the tool list. Old tasks cannot be transferred.
+**Migration.** The standalone `sqlpier http [port]` command remains retired. Verify pending writes and stop any old listener at its launch point. Copy either the stdio entry above or a new local HTTP configuration from **Settings → MCP Service → Client access**. Replace the previous entry and refresh the client's tools. Old tasks and confirmations cannot transfer.
 
-Follow the [MCP initialization sequence](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Send `initialize` with a protocol version, then `notifications/initialized`. Read `instructions` and call `tools/list` for the schemas. Use `tools/call` with an explicit tool name and an arguments object. The server negotiates 2024-11-05, 2025-03-26, 2025-06-18 or 2025-11-25. For an unknown version it offers 2025-11-25. A client must accept the negotiated version before continuing.
+Follow the [MCP initialization sequence](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Send `initialize` with a protocol version, then `notifications/initialized`. Read `instructions` and call `tools/list` for the schemas. Use `tools/call` with an explicit tool name and an arguments object. Over stdio, the server negotiates 2024-11-05, 2025-03-26, 2025-06-18 or 2025-11-25. For an unknown version it offers 2025-11-25. A client must accept the negotiated version before continuing.
+
+### Optional local Streamable HTTP
+
+Both `desktop-serve` and `sqlpier serve` can host [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) in the existing service. This listener is off by default. It serves only `http://127.0.0.1:<port>/mcp`. The port is assigned on first enable and persisted. A bind error leaves the Unix service available. There is no separate HTTP daemon or automatic client migration.
+
+- Use the exact loopback `Host` with its port and send `Authorization: Bearer <token>` on every request. A supplied `Origin` must match the loopback origin. Missing or incorrect credentials return 401. An unexpected host or origin returns 403. The private management RPC is unavailable over HTTP.
+- POST one JSON-RPC message with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. The body limit is 8 MiB. Requests return JSON. Accepted notifications and responses return 202 with no body. GET returns 405 because there is no server-initiated stream.
+- Send `initialize` without a session ID. HTTP supports only 2025-06-18 and 2025-11-25. If the initialization body proposes another version, the server offers 2025-11-25. Stop if the client cannot use it. Save the response header `Mcp-Session-Id` and send it along with `MCP-Protocol-Version` on every subsequent request, including `notifications/initialized`. An incompatible version header returns 400.
+- Each service accepts up to 4,096 registered HTTP sessions. The limit applies to this implementation. If reclaiming expired sessions cannot make room, a new `initialize` returns 429. Existing sessions retain their owners. A probe deletes a known session even after cancellation or an invalid initialization body. If the response never arrives, the service expires the abandoned session.
+- DELETE ends the session with 204. Sessions expire after 24 hours without a POST. A stale session, including after a service restart or listener shutdown and re-enable, returns 404. Initialize a new session, then refresh tools. Closing a transport does not prove that in-flight work was cancelled. When disabled or stopped, the service closes admission and allows up to three seconds to flush queued HTTP replies. During a disable, Unix status reports the new disabled revision immediately. Re-enabling is rejected until the flush ends. Treat a lost write receipt as an unknown outcome and check it independently. Never replay SQL automatically.
 
 ### Upgrade diagnostics
 
-`serverInfo.version` comes from the running service. Its `initialize` and `tools/list` responses also include `result._meta["io.github.digman.sqlpier/service"]` with `bridgeProtocol`, `protocolVersions`, `toolCount` and `toolset`. The last field is a stable SHA-256 digest of the ordered tool contracts, excluding descriptions and registration order. The stdio helper adds its own `version` and `bridgeProtocol` under `result._meta["io.github.digman.sqlpier/bridge"]` at initialization. The local `ping` reports the service capabilities as `mcp`. A successful `status` adds `mcpHelper` for the helper making that check. The bundled helper and service must agree on bridge protocol 2. The desktop version and build come from the app bundle. Testing a fresh helper cannot identify an existing external client's bridge.
+`serverInfo.version` comes from the running service. Its `initialize` and `tools/list` responses also include `result._meta["io.github.digman.sqlpier/service"]` with `bridgeProtocol`, `protocolVersions`, `toolCount` and `toolset`. `protocolVersions` lists the versions for the current transport. The last field is a stable SHA-256 digest of the ordered tool contracts, excluding descriptions and registration order. The stdio helper adds its own `version` and `bridgeProtocol` under `result._meta["io.github.digman.sqlpier/bridge"]` at initialization. The local `ping` reports the stdio capabilities as `mcp`. A successful `status` adds `mcpHelper` for the helper making that check. The bundled helper and service must agree on bridge protocol 2. The desktop version and build come from the app bundle. Testing a fresh helper cannot identify an existing external client's bridge.
 
-The bridge caches the negotiated MCP protocol and tool contract in memory. The service checks the private bridge version, client ID and cached contract before dispatch. A missing or incompatible bridge is rejected, not downgraded. Use the matching bundled helper and service, then reconnect. Compatible restarts do not require another handshake. There is no polling, extra preflight or automatic retry.
+A stdio bridge caches the negotiated MCP protocol and tool contract in memory. The service checks the private bridge version, client ID and cached contract before dispatch. A missing or incompatible bridge is rejected, not downgraded. Use the matching bundled helper and service, then reconnect. Compatible restarts do not require another handshake. There is no polling, extra preflight or automatic retry.
 
 | `error.data.code` | Action |
 | --- | --- |
@@ -449,9 +475,9 @@ A standby reservation counts against the idle limit. An unrelated target can rec
 
 ### Task isolation
 
-Each stdio process creates an independent bridge ID outside the JSON-RPC message. The local management socket is private and trusted. A valid bridge UUID is required. Client-supplied metadata cannot change ownership or grants. The same permissions apply to all clients of the service. Task results, cancellation and history are scoped to the bridge and connection. A service restart discards tasks. Reauthorization does not restore revoked tasks. A replacement stdio process cannot adopt a prior process's tasks.
+Each stdio process creates an independent bridge ID outside the JSON-RPC message. Each HTTP session gets a separate internal owner UUID. The HTTP session header never serves as the internal owner ID. The local management socket is private and trusted. A valid bridge UUID is required. Client-supplied metadata cannot change ownership or grants. The same permissions apply to all clients of the service. Task results, cancellation and history are scoped to the stdio bridge or HTTP session and connection. A service restart discards tasks. Reauthorization does not restore revoked tasks. A replacement stdio process cannot adopt a prior process's tasks.
 
-start_query returns a task token scoped to the bridge and the authorized connection. get_query first reports done=false, then returns the same masked result shape as run_query. `cancel_query` sets the cancellation flag. Repeated requests, timeouts and revocation issue at most one control request per task. A `stopRequested` response confirms the request only. It does not confirm that the server stopped the statement or rolled back a transaction. get_query_history returns task metadata for the same principal, with no SQL text. Results belong to one bridge and connection. The queue holds up to 32 records, reaps completed entries after five minutes of inactivity on a periodic pass and may evict idle records earlier under pressure. Revocation hides records immediately and requests cancellation. In-flight workers remain accounted for until their cleanup completes. The read timeout starts after connecting. Raw CLI and GUI use a separate administration API.
+start_query returns a task token scoped to one client session and the authorized connection. get_query first reports done=false, then returns the same masked result shape as run_query. `cancel_query` sets the cancellation flag. Repeated requests, timeouts and revocation issue at most one control request per task. A `stopRequested` response confirms the request only. It does not confirm that the server stopped the statement or rolled back a transaction. get_query_history returns task metadata for the same principal, with no SQL text. Results belong to one bridge and connection. The queue holds up to 32 records, reaps completed entries after five minutes of inactivity on a periodic pass and may evict idle records earlier under pressure. Revocation hides records immediately and requests cancellation. In-flight workers remain accounted for until their cleanup completes. The read timeout starts after connecting. Raw CLI and GUI use a separate administration API.
 
 ### 桌面大字段读取
 

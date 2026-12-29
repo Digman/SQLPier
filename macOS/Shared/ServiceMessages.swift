@@ -28,6 +28,7 @@ let serviceKeys: [String: String] = [
   "Connection file too large": "transfer.maxSize",
   "SQLite requires an absolute path": "transfer.sqlitePath",
   "Choose an existing SQLite file": "server.file",
+  "SQLPier audit database is private": "audit.private",
   "SQLite cannot use server settings": "transfer.sqliteServer",
   "Cannot change the database engine": "transfer.engineChange",
   "Expected a local regular file owned by the current user": "transfer.fileAccess",
