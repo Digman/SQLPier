@@ -92,7 +92,7 @@ final class SchemaStore {
   private var pressure: DispatchSourceMemoryPressure?
   private var usedService = false
   private let workspaces = NSHashTable<Workspace>.weakObjects()
-  private var cleaning = [String: Int]()
+  private var pendingChanges = [String: Int]()
   private(set) var bytes = 0
   var count: Int { history.count }
 
@@ -116,20 +116,34 @@ final class SchemaStore {
 
   /// 原窗口可能先关闭。清理只持有运行标识，不延长连接、窗口或示例标签的生命周期。
   func beginCleanup(_ ws: Workspace, tab: QueryPane) -> (Bool) -> Void {
-    let id = ws.profile.executionID
-    let session = id == "demo" ? tab.session : nil
+    trackChange(ws.profile.executionID, tab: tab)
+  }
+
+  /// 复制使用独立连接。开始时丢弃旧结构，直到取得终态或用户放弃回执才解除占用。
+  func beginCopy(to id: String) -> (Bool) -> Void {
+    let finish = trackChange(id, tab: nil)
+    expire(id, session: nil, tab: nil, uncertain: false)
+    return finish
+  }
+
+  private func trackChange(_ id: String, tab: QueryPane?) -> (Bool) -> Void {
+    let session = id == "demo" ? tab?.session : nil
     let key = session ?? id
-    cleaning[key, default: 0] += 1
-    return { [weak tab] released in
-      guard let count = self.cleaning[key] else { return }
-      self.cleaning[key] = count > 1 ? count - 1 : nil
-      self.invalidate(id, session: session)
-      for other in self.workspaces.allObjects where other.profile.executionID == id {
-        if session != nil && tab?.workspace !== other { continue }
-        if !released { other.infoNeedsVerification = true }
-        other.schemaRevision &+= 1
-        other.expireSchemaViews(shape: nil, source: tab)
-      }
+    pendingChanges[key, default: 0] += 1
+    return { [weak tab] confirmed in
+      guard let count = self.pendingChanges[key] else { return }
+      self.pendingChanges[key] = count > 1 ? count - 1 : nil
+      self.expire(id, session: session, tab: tab, uncertain: !confirmed)
+    }
+  }
+
+  private func expire(_ id: String, session: String?, tab: QueryPane?, uncertain: Bool) {
+    invalidate(id, session: session)
+    for other in workspaces.allObjects where other.profile.executionID == id {
+      if session != nil && tab?.workspace !== other { continue }
+      if uncertain { other.infoNeedsVerification = true }
+      other.schemaRevision &+= 1
+      other.expireSchemaViews(shape: nil, source: tab)
     }
   }
 
@@ -137,8 +151,8 @@ final class SchemaStore {
   func canReuse(in ws: Workspace, tab: QueryPane) -> Bool {
     guard !tab.schemaUncertain, !tab.sessionLost, !tab.closedSession else { return false }
     let id = ws.profile.executionID
-    if id == "demo" { return !ws.infoNeedsVerification && ws.tableWrite == nil && cleaning[tab.session] == nil }
-    return cleaning[id] == nil && !workspaces.allObjects.contains { other in
+    if id == "demo" { return !ws.infoNeedsVerification && ws.tableWrite == nil && pendingChanges[tab.session] == nil }
+    return pendingChanges[id] == nil && !workspaces.allObjects.contains { other in
       other.profile.executionID == id && (other.infoNeedsVerification || other.tableWrite != nil
         || other.tabs.contains(where: \.schemaMutationPending))
     }

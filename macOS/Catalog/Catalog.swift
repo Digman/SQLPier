@@ -511,6 +511,7 @@ extension Workspace {
       }
       if (first || done) && !names.isEmpty {
         self.installDatabases(names)
+        if done && !self.workPages.isEmpty { self.refreshPageStrip() }
         if first && self.catalogReader == nil && self.nodes.isEmpty {
           self.loadTables(force: force)
         }

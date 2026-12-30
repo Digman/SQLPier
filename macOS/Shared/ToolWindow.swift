@@ -327,11 +327,11 @@ class ToolPanel: NSPanel, NSWindowDelegate {
 
 extension MainWindow {
   /// A detached tool can outlive a selection, but never its source.
-  func mayReleaseTools(only tabs: [QueryPane], excluding tools: [ToolPanel] = []) -> Bool {
+  func mayReleaseTools(only tabs: [QueryPane], excluding tools: [ToolPanel] = [], focus: Bool = true) -> Bool {
     guard let tool = toolsOpen.first(where: { panel in
       !tools.contains(where: { $0 === panel }) && tabs.contains(where: { $0 === panel.source })
     }) else { return true }
-    tool.displayTool()
+    if focus { tool.displayTool() }
     if tool.needsDraftReview {
       notice(L("work.finishForm"), L("work.cannotReopen"))
     } else {

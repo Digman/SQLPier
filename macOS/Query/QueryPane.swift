@@ -92,7 +92,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     }
     button.iconSize = symbol == "circle.fill" ? 8 : 13
     let activity = stopNotice ?? (statusUnknown ? L("query.readStatus") : busy ? L("ui.loading_2") : nil)
-    button.toolTip = [caption, changed ? L("result.unsaved") : nil, activity].compactMap { $0 }.joined(separator: " · ")
+    button.toolTip = [button.title, changed ? L("result.unsaved") : nil, activity]
+      .compactMap { $0 }.joined(separator: " · ")
     button.setAccessibilityHelp(button.toolTip)
     button.showActivity(at: activityDeadline)
   }
@@ -943,7 +944,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         fields = []
         pk = []
         dbName = selected
-        if let ws = workspace, ws.current === self { ws.followDatabase(of: self) }
+        workspace?.sessionDatabaseChanged(for: self)
       }
     }
     resultCount = r.num("sets")

@@ -202,7 +202,10 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     updateConnectionLabel()
     side.add(sourceLabel, search, treeBox, catalogSpinner, hint, createTableButton, metadataOptions, loadAction)
     right.add(strip, info)
-    strip.closeSelected = { [weak self] in self?.closeCurrent() }
+    strip.closeTab = { [weak self] button in
+      guard let page = (button as? WorkPageButton)?.page else { return }
+      self?.closePage(page)
+    }
     tree.browser = self
     tree.target = self
     tree.action = #selector(focusTree)

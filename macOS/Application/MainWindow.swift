@@ -674,8 +674,8 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       updateToolbar()
     }
   }
-  func canClose(_ items: [Workspace], only: [QueryPane]? = nil) -> Bool {
-    CloseRequest(self, items, only: only).confirm()
+  func canClose(_ items: [Workspace]) -> Bool {
+    CloseRequest(self, items).confirm()
   }
   func windowShouldClose(_ sender: NSWindow) -> Bool { canClose(workspaces) }
   func windowWillClose(_ n: Notification) {

@@ -27,6 +27,20 @@
       owner.activate(left)
       window.contentView?.layoutSubtreeIfNeeded()
       guard let tab = left.current else { preconditionFailure() }
+      let tabFrames = left.strip.buttons.map(\.frame)
+      let stripWidth = left.strip.documentView!.frame.width
+      guard let close = left.strip.documentView!.subviews.compactMap({ $0 as? Button }).first(where: {
+        $0.symbol == "xmark"
+      }) else { preconditionFailure("Expected a close button for every query tab") }
+      precondition(close.isHidden == false && tab.tabButton?.frame == tabFrames[0])
+      let mouse = NSEvent.mouseEvent(
+        with: .mouseMoved, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+      tab.tabButton?.mouseExited(with: mouse)
+      precondition(tab.tabButton?.frame == tabFrames[0])
+      precondition(left.strip.buttons.map(\.frame) == tabFrames)
+      precondition(left.strip.documentView!.frame.width == stripWidth)
       precondition(!owner.permits("ui.compare"))
       let right = make()
       owner.splitCompare()

@@ -82,6 +82,7 @@
 | 数据库 › 连接 | Database › Connect | — |
 | 数据库 › 断开当前连接 | Database › Disconnect | — |
 | 数据库 › 在新窗口打开连接 | Database › Open Connection in New Window | — |
+| 数据库 › 跨库复制… | Database › Copy Databases… | — |
 | 数据库 › 创建数据库… | Database › Create Database… | — |
 | 数据库 › 新建表 | Database › Create Table | — |
 | 数据库 › 导出结构为 HTML… | Database › Export Schema as HTML… | ⌥⇧⌘S |
@@ -92,6 +93,7 @@
 | 表 › 索引 | Table › Indexes | ⇧⌘I |
 | 表 › 查看建表语句 | Table › Show CREATE Statement | — |
 | 表 › 复制建表语句 | Table › Copy CREATE Statement | ⌥⌘C |
+| 表 › 复制到其他数据库… | Table › Copy to Another Database… | — |
 | 表 › 数据操作 | Table › Edit Rows | — |
 | 表 › 导入数据… | Table › Import Data… | — |
 | 表 › 导出结果… | Table › Export Results… | ⇧⌘E |
@@ -201,6 +203,8 @@
 | 对象树 | 生成 SQL › 查询构建器… | Generate SQL › Query Builder… |
 | 对象树 | 生成 SQL › 搜索表数据… | Generate SQL › Search Table Data… |
 | 对象树 | 表工具 › 表关系图… | Table Tools › Table Relationships… |
+| 连接标签、服务器或数据库 | 跨库复制… | Copy Databases… |
+| 对象树 | 表工具 › 复制到其他数据库… | Table Tools › Copy to Another Database… |
 | 对象树 | 新增字段 | Add Column |
 | 对象树 | 建立索引 | Create Index |
 | 对象树 | 管理表 › 复制表… | Manage Table › Duplicate Table… |

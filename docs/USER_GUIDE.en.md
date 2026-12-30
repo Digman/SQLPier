@@ -197,6 +197,29 @@ If the connection drops while fetching rows or waiting for a write acknowledgeme
 
 In a writable MySQL or MariaDB tab, run `SELECT ROW_COUNT()`, `SELECT FOUND_ROWS()` or `SHOW WARNINGS` on its own immediately after the editor statement. You can read its diagnostics once. A keepalive ping, a background read on that connection or profiling may make them unavailable. Never repeat a write just to recover diagnostics.
 
+### Copy databases
+
+1. Open the source and a writable destination. On one server you can use the same connection for both. Choose **Database → Copy Databases…**, or right-click a base table and choose **Table Tools → Copy to Another Database…**. The source can be read-only.
+2. Choose the destination connection. Check one or more databases to copy all visible base tables. Select each source database on the left and choose or type its destination on the right. Use a separate destination for each source. On the same server, destinations cannot overlap any source. Enable **Create missing databases** if needed.
+3. To copy a subset, search for tables and check them. All, None and Invert affect the filtered list. Shift selects a range and Space toggles it. You can override the primary key policy per table.
+4. Choose the content and existing table policy. Click **Preview Copy** and check the source, destination, action and key policy for each table. Select a row to inspect its SQL and foreign keys. Click **Start Copy** to run. Recreating tables requires a separate confirmation listing the tables to drop.
+
+| Content | Missing table | Existing table |
+|---|---|---|
+| Structure and data | Create the table and copy its rows | Keep its structure and merge by default, skip it, or drop and recreate it |
+| Structure only | Create an empty table | Skip it or recreate it empty. Recreating deletes existing data |
+| Data only | Preview stops until the table exists | Merge rows or skip the table |
+
+Merging requires the same primary key columns in the same order and compatible writable columns. New keys are inserted. **Skip** keeps existing rows by default. **Overwrite** updates non-key values supplied by the source and leaves identical rows alone. **Stop with error** stops at a matching key. A conflict on another unique index raises an error. Merging preserves rows found only in the destination. Tables without primary keys can be copied by creating or recreating them.
+
+This is a one-way operation between two MySQL databases or two MariaDB databases. It reads whole tables independently of the results grid. Views, triggers, routines and events are excluded. Select referenced tables when copying foreign key definitions. Recreating tables requires checks for triggers and incoming references. The destination must support the source engines, character sets and table definitions.
+
+To write data or recreate tables, SQLPier checks for a direct global or destination database `TRIGGER` grant so it can see existing triggers. It stops if an operation could fire or remove a trigger or cascade an update to other tables. Make sure the account can see foreign keys in related databases. Avoid concurrent writes and schema changes during the copy. Back up destination tables before recreating them.
+
+If text keys compare equal under the destination collation but differ in bytes, the copy stops for inspection. Preview also rejects definitions it cannot safely rewrite, including some partition definitions with executable comments.
+
+Copy uses separate connections. Commit source changes first. InnoDB uses a consistent source snapshot and commits destination rows in batches. For nontransactional tables, pause other writers because snapshot consistency and rollback are unavailable. Stopping or failing leaves committed batches and completed schema changes in place. Review the per-table counts. If a reply is lost, use **Check Receipt**. Inspect the target before starting another copy if the outcome is still unknown.
+
 ### Table design and data editing
 
 - Click the table with a plus sign beside the object browser search field or press F4. Enter the table name and columns, review the highlighted SQL, then click Create. The original database stays selected and the editor text is preserved. The browser reveals the new table on success.

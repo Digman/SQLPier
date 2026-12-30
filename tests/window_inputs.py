@@ -46,7 +46,14 @@ def check(app, language, navigation, output=None):
             print(run.stdout, flush=True)
             run.check_returncode()
             assert f"Window inputs OK {language}" in run.stdout
-            if navigation == "library":
+            if navigation == "database-copy":
+                assert "Database copy controls OK" in run.stdout
+                assert rpc("list") == profiles
+                if output:
+                    for path in Path(home).glob("*-database-copy-*.png"):
+                        with (output / path.name).open("xb") as f:
+                            f.write(path.read_bytes())
+            elif navigation == "library":
                 assert "credential-free import and external edits OK" in run.stdout
                 saved = rpc("list")
                 assert len(saved) == 3 and all(row["locked"] and not row["mcp"] for row in saved[1:])
@@ -68,11 +75,18 @@ def check(app, language, navigation, output=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
-    parser.add_argument("--library-only", action="store_true")
+    selections = parser.add_mutually_exclusive_group()
+    selections.add_argument("--library-only", action="store_true")
+    selections.add_argument("--copy-only", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
+    modes = ["system", "controls", "library", "database-copy"]
+    if args.library_only:
+        modes = ["library"]
+    if args.copy_only:
+        modes = ["database-copy"]
     for locale in ("zh-Hans", "en"):
-        for mode in (["library"] if args.library_only else ["system", "controls", "library"]):
+        for mode in modes:
             check(args.app, locale, mode, args.output)

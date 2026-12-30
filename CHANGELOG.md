@@ -1,5 +1,43 @@
 # 更新日志 / Changelog
 
+## 0.11.0 - 2026-12-30
+
+### zh-Hans
+
+#### 跨库复制
+
+- 从「数据库 → 跨库复制」选择多个库或指定表，也可以右击单张表开始复制。支持同服和跨服的 MySQL 到 MySQL、MariaDB 到 MariaDB 复制。
+- 可复制表结构、数据或两者。执行前能预览每张表的操作、建表语句和外键。选择重建时，会单独列出将被删除的目标表。
+- 合并数据时保留目标表独有的记录。遇到相同主键，可为每张表选择跳过、覆盖或报错停止。
+- 可逐表查看复制进度和结果。停止后，已提交的批次仍会保留。连接中断时可先查询回执，避免重复写入。
+
+#### 查询与工作页
+
+- 多库连接的查询标签和悬停提示会显示当前库名。后台标签切换数据库时，当前标签和对象树保持不变。
+- 将鼠标移到后台标签上即可关闭该页，当前页保持选中。关闭有未保存草稿的后台工具页时，会先请你确认。
+
+#### 稳定性
+
+- 修复在 macOS 27 上将指针移到窗口标题栏或在该区域滚动时可能导致应用崩溃的问题。
+
+### en
+
+#### Copying between databases
+
+- Choose Database → Copy Databases to select multiple databases or specific tables, or right-click a single table to start. Copy from MySQL to MySQL or MariaDB to MariaDB on the same server or across servers.
+- Copy table structures, data or both. Preview each table’s planned action, CREATE TABLE statement and foreign keys. If you choose to recreate tables, SQLPier lists the target tables it will drop before you confirm.
+- Merging keeps rows found only in the target. For matching primary keys, choose whether to skip, overwrite or stop with an error for each table.
+- Track progress and results for each table. Stopping a copy preserves committed batches. If the connection drops, use Check Receipt before trying again to avoid duplicate writes.
+
+#### Queries and tabs
+
+- On connections with multiple databases, query tabs and their tooltips show the current database. Switching databases in a background tab leaves the active tab and object browser unchanged.
+- Hover over a background tab to close it without switching tabs. SQLPier asks for confirmation before closing a background tool tab with unsaved drafts.
+
+#### Stability
+
+- Fixed a crash that could occur on macOS 27 when moving the pointer over the window title bar or scrolling there.
+
 ## 0.10.0 - 2026-12-30
 
 ### zh-Hans

@@ -663,17 +663,67 @@
         second.database.isEmpty && second.databases.titleOfSelectedItem == L("ui.select_database"))
       second.stopBrowser()
 
+      let list = Connections([profile])
+      let editor = ConnectionEditor(manager: list, path: "", source: profile, duplicate: false)
+      editor.database.stringValue = "shop"
+      var saved = editor.values()
+      saved["id"] = "single-fixture"
+      saved["mode"] = "Manual"
+      precondition(saved.str("database") == "shop" && saved["databases"] as? [String] == [])
+      for scope in [saved, saved.merging(["databases": ["shop"]]) { _, value in value }] {
+        let single = Workspace(scope, owner: window)
+        let tab = single.current!
+        let button = single.strip.buttons[0]
+        precondition(button.title == tab.caption && button.toolTip == tab.caption)
+        tab.dbName = "logs"
+        single.sessionDatabaseChanged(for: tab)
+        let outside = L("ui.query_database", ["query": tab.caption, "database": "logs"])
+        precondition(button.title == outside && button.accessibilityLabel() == outside)
+        tab.dbName = "shop"
+        single.sessionDatabaseChanged(for: tab)
+        precondition(button.title == tab.caption && button.toolTip == tab.caption)
+        single.stopBrowser()
+      }
+
       let scoped = Workspace(["id": "use-fixture", "database": "shop", "mode": "Manual",
                               "databases": ["shop", "logs"]], owner: window, restore: true)
       scoped.newTab()
       scoped.newTab()
+      scoped.tabs[1].dbName = "logs"
+      scoped.installDatabases(["shop", "logs"])
+      scoped.select(0)
+      let firstTitle = L("ui.query_database", ["query": scoped.tabs[0].caption, "database": "shop"])
+      let secondTitle = L("ui.query_database", ["query": scoped.tabs[1].caption, "database": "logs"])
+      precondition(scoped.strip.buttons.map(\.title) == [firstTitle, secondTitle, ""])
+      precondition(scoped.strip.buttons[0].toolTip == firstTitle)
+      precondition(scoped.strip.buttons[0].accessibilityLabel() == firstTitle)
+      scoped.select(1)
+      precondition(scoped.database == "logs" && scoped.databases.titleOfSelectedItem == "logs")
+      precondition(scoped.strip.buttons[1].title == secondTitle)
       let current = scoped.current!
+      let button = scoped.strip.buttons[1]
+      func checkHint(_ title: String, _ states: String...) {
+        let hint = ([title] + states).joined(separator: " · ")
+        precondition(current.tabButton === button && button.title == title)
+        precondition(button.toolTip == hint && button.accessibilityHelp() == hint)
+        precondition(button.accessibilityLabel() == title)
+      }
+      current.changed = true
+      checkHint(secondTitle, L("result.unsaved"))
+      current.running = true
+      checkHint(secondTitle, L("result.unsaved"), L("ui.loading_2"))
+      current.statusUnknown = true
+      checkHint(secondTitle, L("result.unsaved"), L("query.readStatus"))
+      current.statusUnknown = false
+      current.changed = false
+      checkHint(secondTitle, L("ui.loading_2"))
       current.tableName = "orders"
       current.fields = [["id", "int", "NO", "PRI"]]
       current.pk = [0]
-      current.running = true
       current.job = "change-db"
       current.showPage(["done": true, "error": NSNull(), "sessionDatabase": "sales$2026"])
+      let salesTitle = L("ui.query_database", ["query": current.caption, "database": "sales$2026"])
+      checkHint(salesTitle)
       precondition(scoped.database == "sales$2026" && scoped.databases.titleOfSelectedItem == scoped.database)
       precondition(scoped.tabs.map(\.dbName) == ["shop", "sales$2026"])
       precondition(current.tableName.isEmpty && current.fields.isEmpty && current.pk.isEmpty)
@@ -682,9 +732,17 @@
       precondition(scoped.database == "shop" && scoped.databases.titleOfSelectedItem == "shop")
       scoped.select(1)
       precondition(scoped.hint.stringValue == L("catalog.outsideScope"))
+      let background = scoped.tabs[0]
+      background.running = true
+      background.job = "background-change-db"
+      background.showPage(["done": true, "error": NSNull(), "sessionDatabase": "logs"])
+      let backgroundTitle = L("ui.query_database", ["query": background.caption, "database": "logs"])
+      precondition(background.tabButton?.toolTip == backgroundTitle)
+      precondition(scoped.current === current && scoped.database == "sales$2026")
+      precondition(scoped.databases.titleOfSelectedItem == scoped.database)
+      checkHint(salesTitle)
+      print("QA: query tab hints, accessibility, activity and foreground/background database changes OK")
       scoped.stopBrowser()
-      let list = Connections([profile])
-      let editor = ConnectionEditor(manager: list, path: "", source: profile, duplicate: false)
       editor.database.stringValue = ";"
       precondition(editor.dirty && editor.needsSave)
       editor.database.stringValue = "a; b; a"

@@ -37,6 +37,13 @@ final class WorkPage {
     return tab
   }
   var title: String { panel?.pageTitle ?? tab.caption }
+  var displayTitle: String {
+    guard panel == nil, !tab.isTablePage, !tab.dbName.isEmpty,
+      let workspace = tab.workspace,
+      workspace.singleDatabaseName.map({ !SQL.sameName($0, tab.dbName) }) ?? true
+    else { return title }
+    return L("ui.query_database", ["query": title, "database": tab.dbName])
+  }
   var symbol: String {
     if panel == nil && (tab.statusUnknown || tab.missingReceipt) { return "exclamationmark.triangle" }
     if pinned { return "pin.fill" }
@@ -70,6 +77,12 @@ extension QueryPane {
 
 extension Workspace {
   var tabs: [QueryPane] { workPages.compactMap { $0.panel == nil ? $0.tab : nil } }
+  var singleDatabaseName: String? {
+    let scoped = DatabaseScope.names(profile)
+    if !scoped.isEmpty { return scoped.count == 1 ? scoped[0] : nil }
+    guard databaseNamesComplete, databaseNames.count == 1 else { return nil }
+    return databaseNames[0]
+  }
   var current: QueryPane? { selectedPage?.tab }
   var activeTool: ToolPanel? { selectedPage?.panel }
   var pageCount: Int { workPages.count }
@@ -124,7 +137,7 @@ extension Workspace {
     if page.content.superview !== right { right.addSubview(page.content) }
     followDatabase(of: tab)
     if strip.buttons.dropLast().elementsEqual(workPages, by: { button, item in
-      (button as? WorkPageButton)?.page === item && SQL.sameName(button.title, item.title)
+      (button as? WorkPageButton)?.page === item && SQL.sameName(button.title, item.displayTitle)
         && button.symbol == item.symbol
     }) {
       strip.selectButton(pageIndex)
@@ -148,8 +161,20 @@ extension Workspace {
     focusPage()
   }
 
+  /// 后台标签完成 USE 时只更新自己的标题，保留当前标签和目录。
+  func sessionDatabaseChanged(for tab: QueryPane) {
+    if current === tab { followDatabase(of: tab) }
+    guard let button = tab.tabButton, let page = button.page else { return }
+    let title = page.displayTitle
+    guard !SQL.sameName(button.title, title) else { return }
+    button.title = title
+    button.setAccessibilityLabel(title)
+    tab.updateTabIcon()
+    strip.selectButton(pageIndex, initial: true)
+  }
+
   /// 选择标签和当前标签执行 USE 共用目录切换，避免 changeDB() 新建页签。
-  func followDatabase(of tab: QueryPane) {
+  private func followDatabase(of tab: QueryPane) {
     if !SQL.sameName(tab.dbName, database) {
       database = tab.dbName
       selectDatabaseItem(database)
@@ -181,14 +206,17 @@ extension Workspace {
 
   func refreshPageStrip() {
     let buttons: [Button] = workPages.map { page in
-      let b = WorkPageButton(page.title, page.symbol) { [weak self, weak page] in
+      let title = page.displayTitle
+      let b = WorkPageButton(title, page.symbol) { [weak self, weak page] in
         guard let self, let page else { return }
         self.display(page)
       }
       b.page = page
       b.workspace = self
-      b.toolTip = page.title
+      b.setAccessibilityLabel(title)
       if let panel = page.panel {
+        b.toolTip = title
+        b.setAccessibilityHelp(title)
         b.makeContext = { [weak self, weak panel] in
           guard let self, let panel, let page = self.workPages.first(where: { $0.panel === panel })
           else { return nil }
@@ -330,16 +358,36 @@ extension Workspace {
   }
 
   func closeCurrent() {
-    guard let page = selectedPage else { return }
-    if let panel = page.panel { panel.cancelOperation(nil); return }
-    let tab = page.tab
-    if tab.running { notice(L("ui.stop_the_query_first")); return }
-    guard owner?.canClose([self], only: [tab]) == true, selectedPage === page else { return }
-    let position = pageIndex
+    if let selectedPage { closePage(selectedPage) }
+  }
+
+  func closePage(_ page: WorkPage) {
+    guard let owner, let position = workPages.firstIndex(where: { $0 === page }) else { return }
+    let selection = selectedPage
+    let request: CloseRequest
+    if let panel = page.panel {
+      // 后台关闭针对整页。把 Esc 交给子编辑器会直接丢弃仍在编辑的字段或索引。
+      if selection === page { panel.cancelOperation(nil); return }
+      request = CloseRequest(owner, [self], only: [], tools: [panel])
+    } else {
+      if page.tab.running { notice(L("ui.stop_the_query_first")); return }
+      request = CloseRequest(owner, [self], only: [page.tab])
+    }
+    guard request.confirm(focusBlockingTool: selection === page, stillCurrent: {
+      self.selectedPage === selection && self.workPages.indices.contains(position)
+        && self.workPages[position] === page
+    }) else { return }
+    if let panel = page.panel {
+      if !panel.showingReceipt && !panel.needsDraftReview { remember(page) }
+      request.releaseTools()
+      refreshPageStrip()
+      return
+    }
     remember(page)
     page.content.removeFromSuperview()
-    tab.close()
+    page.tab.close()
     workPages.remove(at: position)
+    if selection !== page { refreshPageStrip(); return }
     selectedPage = nil
     if workPages.isEmpty { newTab() }
     else { display(workPages[min(position, pageCount - 1)]) }

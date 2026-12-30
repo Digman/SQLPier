@@ -264,6 +264,7 @@ impl Drop for Owner {
         // finishes, but neither a stale lease nor a new tab may reconnect it.
         let mut profiles = state.profiles.lock().unwrap();
         profiles.live.remove(&self.id);
+        state.copies.detach(&self.id);
         state.catalogs.forget(&state.root, &self.id);
         let mut pending: Vec<_> = state
             .reads

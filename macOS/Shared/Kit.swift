@@ -336,6 +336,7 @@ class Button: NSButton {
   }
   var selected = false { didSet { needsDisplay = true } }
   var symbol = "", tracking: NSTrackingArea?, hover = false
+  var hoverChanged: (() -> Void)?
   var block: () -> Void = {}
   override var intrinsicContentSize: NSSize {
     if title.isEmpty { return NSSize(width: 30, height: 30) }
@@ -355,10 +356,12 @@ class Button: NSButton {
   }
   override func mouseEntered(with event: NSEvent) {
     hover = true
+    hoverChanged?()
     needsDisplay = true
   }
   override func mouseExited(with event: NSEvent) {
     hover = false
+    hoverChanged?()
     needsDisplay = true
   }
   override func draw(_ dirtyRect: NSRect) {
@@ -832,10 +835,10 @@ class Form: NSView {
 final class Strip: NSScrollView {
   private let content = NSView()
   var connections = false
-  var closeSelected: (() -> Void)?
+  var closeTab: ((Button) -> Void)?
   var closeConnection: ((Int) -> Void)?
   var itemHeight: CGFloat {
-    connections ? 28 : closeSelected != nil ? Design.size("tabs", "height", 32) : 30
+    connections ? 28 : closeTab != nil ? Design.size("tabs", "height", 32) : 30
   }
   override init(frame: NSRect) {
     super.init(frame: frame)
@@ -847,41 +850,59 @@ final class Strip: NSScrollView {
   }
   required init?(coder: NSCoder) { fatalError() }
   private(set) var buttons = [Button]()
-  private var closers = [Button]()
+  private var closers = [Button?]()
 
   func populate(_ views: [Button], selected: Int) {
     content.subviews.forEach { $0.removeFromSuperview() }
     buttons = views
-    closers.removeAll()
+    closers = Array(repeating: nil, count: views.count)
     for (i, button) in views.enumerated() {
       button.style = connections ? .connection : .tab
-      button.topIndicator = closeSelected != nil
+      button.topIndicator = closeTab != nil
       if button.symbol != "circle.fill" { button.iconSize = connections ? 14 : 13 }
       content.addSubview(button)
-      guard (closeConnection != nil && i < views.count - 1) || (closeSelected != nil && i == selected) else { continue }
+      guard i < views.count - 1,
+        (closeConnection != nil || closeTab != nil) else { continue }
       let close = Button(
         "", "xmark", tip: L(connections ? "ui.disconnect" : "ui.close_tab"),
         shortcut: connections ? nil : "ui.close_tab"
-      ) { [weak self] in
-        if let closeConnection = self?.closeConnection { closeConnection(i) }
-        else { self?.closeSelected?() }
+      ) { [weak self, weak button] in
+        guard let self, let button, button.superview === self.content else { return }
+        if let closeConnection = self.closeConnection { closeConnection(i) }
+        else { self.closeTab?(button) }
       }
       close.iconSize = 9
       close.contentTintColor = Design.muted
-      closers.append(close)
+      closers[i] = close
+      if closeTab != nil {
+        button.hoverChanged = { [weak self, weak button, weak close] in
+          guard let button, let close else { return }
+          self?.scheduleCloserUpdate(button, close)
+        }
+        close.hoverChanged = button.hoverChanged
+      }
     }
-    for close in closers { content.addSubview(close) }
+    for close in closers.compactMap({ $0 }) { content.addSubview(close) }
     selectButton(selected, initial: true)
   }
 
-  /// 结构不变时保留原生控件、快捷键提示及在途进度，只移动当前页的关闭按钮。
+  private func closer(for index: Int) -> Button? {
+    closers.indices.contains(index) ? closers[index] : nil
+  }
+
+  private func scheduleCloserUpdate(_ button: Button, _ close: Button) {
+    DispatchQueue.main.async { [weak button, weak close] in
+      guard let button, let close else { return }
+      close.isHidden = !button.selected && !button.hover && !close.hover
+    }
+  }
+
+  /// 结构不变时保留原生控件、快捷键提示及在途进度，悬停不改变标签宽度。
   func selectButton(_ selected: Int, initial: Bool = false) {
     var x: CGFloat = 0
     let height = itemHeight
     for (i, button) in buttons.enumerated() {
-      let close: Button?
-      if connections { close = i < closers.count ? closers[i] : nil }
-      else { close = i == selected ? closers.first : nil }
+      let close = closer(for: i)
       var width = button.frame.width
       if initial || button.selected != (i == selected) {
         button.selected = i == selected
@@ -893,6 +914,9 @@ final class Strip: NSScrollView {
       button.box(x, 0, width, height)
       x += width
       close?.box(x - 25, floor((height - 22) / 2), 22, 22)
+      if closeTab != nil, let close {
+        close.isHidden = !button.selected && !button.hover && !close.hover
+      }
       x += connections ? 4 : 1
     }
     content.frame.size = NSSize(width: x, height: height)

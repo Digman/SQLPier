@@ -1154,7 +1154,11 @@
             precondition(middle.items.contains { $0.identifier?.rawValue == "work.detach" })
             precondition(middle.items.contains { $0.identifier?.rawValue == "ctx.closeGroup" })
             precondition(!fixture.pageMenu(fixture.workPages[0]).items.contains { $0.identifier?.rawValue == "ctx.closeGroup" })
-            let report = contexts.flatMap { self.menuPaths($0) } + extra + self.menuPaths(middle)
+            let mysql = Workspace(["id": UUID().uuidString, "name": "Studio", "database": "sales",
+              "mode": "Manual", "host": "localhost", "port": 3306], owner: w, restore: true)
+            let copyMenus = [w.connectionMenu(mysql), mysql.objectMenu(Node("sales", "database")),
+              mysql.objectMenu(Node("orders", "table"))]
+            let report = (contexts + copyMenus).flatMap { self.menuPaths($0) } + extra + self.menuPaths(middle)
             try! report.joined(separator: "\n").write(
               to: URL(fileURLWithPath: folder).appendingPathComponent(
                 Language.current.locale + "-contexts.txt"), atomically: true, encoding: .utf8)

@@ -20,6 +20,10 @@
       owner.checkSchemaConnection()
       exit(0)
     }
+    if mode == "database-copy-engine" {
+      owner.checkCopyEngine()
+      exit(0)
+    }
     owner.checkWindowInputs()
     exit(0)
   }
@@ -265,6 +269,11 @@
       installMenus()
       precondition(windows.isEmpty && !terminating)
       precondition(!NSApp.windows.contains { $0.windowController is Settings })
+      if ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"] == "database-copy" {
+        checkDatabaseCopy(home)
+        print("Window inputs OK", Language.current.locale)
+        return
+      }
       if ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"] == "library" {
         let owner = makeWindow()!
         waitForWindow("library startup") { !owner.loadingStart }

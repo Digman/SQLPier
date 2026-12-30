@@ -700,7 +700,7 @@ def local_docker():
 
 
 @contextlib.contextmanager
-def isolated_server(name, image, *, object_fixtures=False):
+def isolated_server(name, image, *, object_fixtures=False, copy_fixtures=False):
     if not __debug__:
         raise ValueError("Engine checks require assertions")
     docker = local_docker()
@@ -708,6 +708,7 @@ def isolated_server(name, image, *, object_fixtures=False):
     version = versions[image]
     token = secrets.token_hex(16)
     secret = secrets.token_urlsafe(32)
+    root_secret = secrets.token_urlsafe(36)
     label = "sqlpier.run=" + token
     image_id = docker("image", "inspect", image, "--format", "{{.Id}}")
     assert image_id.startswith("sha256:") and len(image_id) == 71
@@ -725,7 +726,7 @@ def isolated_server(name, image, *, object_fixtures=False):
                          "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_DATABASE=sqlpier_ci",
                          "-e", "MYSQL_USER=pier", "-e", "MYSQL_PASSWORD", image_id,
                          *(["--skip-log-bin"] if object_fixtures else []),
-                         secrets_env=dict(MYSQL_ROOT_PASSWORD=secrets.token_urlsafe(36), MYSQL_PASSWORD=secret))
+                         secrets_env=dict(MYSQL_ROOT_PASSWORD=root_secret, MYSQL_PASSWORD=secret))
             assert cid == cidfile.read_text().strip()
             verify(cid)
             mapping = docker("port", cid, "3306/tcp")
@@ -749,6 +750,13 @@ def isolated_server(name, image, *, object_fixtures=False):
             assert ident[4].startswith(version) and ("mariadb" in ident[4].lower()) == image.startswith("mariadb:")
             print(name, cid[:12], image_id, "127.0.0.1", port, "->", ident, flush=True)
             verify(cid)
+            if copy_fixtures:
+                # Only inside the identity-checked tmpfs fixture. The desktop
+                # continues to use the generated non-root test account.
+                client = "mariadb" if image.startswith("mariadb:") else "mysql"
+                docker("exec", "-e", "MYSQL_PWD", cid, client, "-uroot", "-e",
+                       "GRANT ALL ON sqlpiercopy.* TO 'pier'@'%';",
+                       secrets_env=dict(MYSQL_PWD=root_secret))
             yield pid
         finally:
             # A timeout during "run" can still leave a container behind. Only

@@ -195,6 +195,7 @@
 | R18 | 隔离构建、应用签名与资源白名单、DMG 和校验和、版本标签发布路径及隐私检查 | G07 | 通过 | docs/PACKAGING.md | [验收记录](VERIFICATION.md#r18) |
 | D95 | 双按 Shift 搜索命令和当前窗口的工作页，支持中英文、快捷键、别名、最近使用和禁用提示 | R02,R06 | 通过 | macOS/Application/CommandPalette.swift | [验收记录](VERIFICATION.md#d95) |
 | E25 | 复制所选 Markdown 表格和查询报告，校验来源与剪贴板版本，敏感附加字段默认关闭 | R14,E06 | 通过 | macOS/Query/MarkdownReport.swift | [验收记录](VERIFICATION.md#e25) |
+| E26 | 同服与跨服多库选表复制，结构与数据模式、同名表和主键策略、预览、停止及回执 | D84,R03 | 通过 | macOS/Transfer/DatabaseCopy.swift | [验收记录](VERIFICATION.md#e26) |
 | D96 | 单条分析语句匹配兼容尾分号，显示可证实的缺失原因、会话增量和一致的勾选状态 | D42,D43 | 通过 | src/profiler.rs | [验收记录](VERIFICATION.md#d96) |
 | D97 | 分析与建改表只读 SQL 按可见范围高亮，长文本降级；类型选择与行内编辑实时更新预览 | R11,D43 | 通过 | macOS/Query/SQLPreview.swift | [验收记录](VERIFICATION.md#d97) |
 | D98 | 工作标签延迟显示系统进度，停止只针对原任务，区分等待、先完成和未确认状态 | D04,R07 | 通过 | macOS/Query/QueryActivity.swift | [验收记录](VERIFICATION.md#d98) |

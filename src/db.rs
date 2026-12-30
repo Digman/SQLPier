@@ -1,3 +1,4 @@
+pub(crate) mod copy;
 mod mcp_admin;
 pub(crate) use mcp_admin::Statement;
 mod mcp_transaction;

@@ -2,6 +2,71 @@
   import AppKit
 
   extension App {
+    private func checkTabClose(_ owner: MainWindow, mouse: NSEvent) {
+      func closer(_ ws: Workspace, _ target: Int) -> Button {
+        let document = ws.strip.documentView!
+        let button = ws.strip.buttons[target]
+        let close = document.subviews.compactMap { $0 as? Button }.first {
+          $0.symbol == "xmark" && button.frame.contains($0.frame)
+        }!
+        button.mouseEntered(with: mouse)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        let center = NSPoint(x: close.frame.midX, y: close.frame.midY)
+        precondition(document.hitTest(document.convert(center, to: document.superview)) === close)
+        return close
+      }
+      func pair() -> Workspace {
+        let ws = Workspace(["id": "close-fixture", "mode": "Manual"], owner: owner, restore: true)
+        ws.newTab(sql: "SELECT 1", title: "A")
+        ws.newTab(sql: "SELECT 2", title: "B")
+        return ws
+      }
+      for (selected, target) in [(0, 1), (1, 0), (0, 0)] {
+        let ws = pair()
+        ws.select(selected)
+        let pages = ws.workPages
+        let kept = pages[1 - target]
+        let range = NSRange(location: 2, length: 3)
+        kept.tab.editor.setSelectedRange(range)
+        let close = closer(ws, target)
+        precondition(ws.selectedPage === pages[selected])
+        close.performClick(nil)
+        precondition(ws.pageCount == 1 && ws.selectedPage === kept)
+        precondition(ws.recentPages.first?.caption == pages[target].title)
+        precondition(kept.tab.editor.selectedRange() == range && kept.tab.job.isEmpty)
+        close.performClick(nil)
+        precondition(ws.pageCount == 1 && ws.selectedPage === kept && ws.recentPages.count == 1)
+        ws.stopBrowser()
+      }
+      let ws = pair()
+      let kept = ws.selectedPage!
+      let designer = TableDesigner(database: "shop", lite: false)
+      designer.panel.present(in: owner, for: ws.tabs[0], retaining: designer, page: .design,
+        cancel: { [weak designer] in designer?.dismiss() })
+      designer.tableName.stringValue = "orders"
+      designer.tabs.selectedSegment = 1
+      designer.chooseSection()
+      designer.editKey()
+      let index = designer.editingIndex!
+      index.name.stringValue = "idx_unsaved"
+      ws.display(kept)
+      let toolClose = closer(ws, 2)
+      respondToAlert(false)
+      toolClose.performClick(nil)
+      precondition(designer.editingIndex === index && index.name.stringValue == "idx_unsaved")
+      precondition(ws.selectedPage === kept && ws.pageCount == 3)
+      let anchorClose = closer(ws, 0)
+      respondToAlert(true)
+      anchorClose.performClick(nil)
+      precondition(ws.selectedPage === kept && ws.pageCount == 3 && designer.editingIndex === index)
+      respondToAlert(true)
+      toolClose.performClick(nil)
+      precondition(ws.selectedPage === kept && ws.tabs.count == 2 && ws.pageCount == 2)
+      precondition(!designer.panel.presented && ws.recentPages.isEmpty)
+      ws.stopBrowser()
+      print("QA controls: active and background tab close targets, selection and stale click OK")
+    }
+
     /// 只从示例库创建一次结果，来回读取同一批缓存，单独统计翻页期间的布局调用。
     func checkPaging(_ ws: Workspace, _ folder: String) {
       guard backgroundTests, ws.profile.str("id") == "demo", let previous = ws.selectedPage else { return }
@@ -22,8 +87,32 @@
       precondition(ws.current === tab && tab.job.isEmpty && ws.owner?.caret.stringValue == tab.editor.position)
       precondition(tab.tabButton === originalButton && originalButton.selected)
       precondition(previous.tab.tabButton?.selected == false)
-      let close = ws.strip.documentView!.subviews.compactMap { $0 as? Button }.first { $0.symbol == "xmark" }!
+      let close = ws.strip.documentView!.subviews.compactMap { $0 as? Button }.first {
+        $0.symbol == "xmark" && !$0.isHidden && originalButton.frame.contains($0.frame)
+      }!
+      let tabFrames = ws.strip.buttons.map(\.frame)
+      let stripWidth = ws.strip.documentView!.frame.width
       precondition(originalButton.frame.contains(close.frame))
+      guard let other = ws.strip.buttons.first(where: { $0 !== originalButton }),
+        let otherClose = ws.strip.documentView!.subviews.compactMap({ $0 as? Button }).first(where: {
+          $0.symbol == "xmark" && other.frame.contains($0.frame)
+        }) else { preconditionFailure("Expected a close button for every query tab") }
+      let mouse = NSEvent.mouseEvent(
+        with: .mouseMoved, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: ws.window?.windowNumber ?? 0,
+        context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+      other.mouseExited(with: mouse)
+      otherClose.mouseExited(with: mouse)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      precondition(otherClose.isHidden)
+      other.mouseEntered(with: mouse)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      precondition(!otherClose.isHidden)
+      other.mouseExited(with: mouse)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+      precondition(otherClose.isHidden && ws.strip.buttons.map(\.frame) == tabFrames)
+      precondition(ws.strip.documentView!.frame.width == stripWidth)
+      checkTabClose(ws.owner!, mouse: mouse)
       print("QA controls: 100 selection notifications µs", caretTime, "20 tab switches µs", switchTime)
       func wait(line: UInt = #line, _ condition: () -> Bool) {
         let end = Date(timeIntervalSinceNow: 5)

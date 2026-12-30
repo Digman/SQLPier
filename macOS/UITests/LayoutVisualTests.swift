@@ -1,6 +1,45 @@
 #if SQLPIER_UI_TESTS
   import AppKit
 
+  /// 用原生按钮走完 AppKit 的默认转发。重复收到事件时停止，避免回归测试耗尽主线程栈。
+  private final class TitlebarEventProbe: NSButton {
+    private var wheels = 0
+    private var cursors = 0
+
+    override func scrollWheel(with event: NSEvent) {
+      wheels += 1
+      if wheels == 1 { super.scrollWheel(with: event) }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+      cursors += 1
+      if cursors == 1 { super.cursorUpdate(with: event) }
+    }
+
+    func check(in item: NSView, frame: NSView) {
+      item.addSubview(self)
+      defer { removeFromSuperview() }
+      let window = item.window!
+      let focus = window.firstResponder
+      let center = NSPoint(x: bounds.midX, y: bounds.midY)
+      precondition(frame.hitTest(convert(center, to: frame)) === self)
+      let point = convert(center, to: nil)
+      let wheel = CGEvent(
+        scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -12, wheel2: 0, wheel3: 0)!
+      // 直接交给窗口的 CGEvent 没有关联窗口，按窗口内坐标翻转 Y 轴。
+      wheel.location = CGPoint(x: point.x, y: NSScreen.screens[0].frame.maxY - point.y)
+      window.sendEvent(NSEvent(cgEvent: wheel)!)
+      cursorUpdate(with: NSEvent.enterExitEvent(
+        with: .cursorUpdate, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!)
+      guard wheels == 1, cursors == 1, window.firstResponder === focus else {
+        print("Titlebar events: wheel", wheels, "cursor", cursors, "focus preserved", window.firstResponder === focus)
+        exit(204)
+      }
+    }
+  }
+
   extension Connections {
     func checkHeaderLayout() {
       let heading = L(embedded ? "start.connections" : "ui.saved_connections")
@@ -84,6 +123,9 @@
           guard let hit = frame.hitTest(point), hit === db || hit.isDescendant(of: db) else {
             print("Database picker obscured", strip, picker, String(describing: frame.hitTest(point)))
             exit(202)
+          }
+          if #available(macOS 27, *) {
+            TitlebarEventProbe(frame: w.toolbarDB.bounds).check(in: w.toolbarDB, frame: frame)
           }
         }
         if w.workspaces.count > 1 {
@@ -992,6 +1034,8 @@
               !$0.catalogBusy && $0.current?.running == false && $0.current?.rows.count == 100
             }
           } then: {
+            precondition(w.active != nil)
+            self.checkTitleHit(w, frame: w.root.superview!)
             for mode in [NSToolbar.DisplayMode.iconOnly, .iconAndLabel] {
               w.nativeBar.displayMode = mode
               for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -1004,6 +1048,9 @@
               w.workspaces.isEmpty && self.pendingCloses == 0
             } then: {
               print("QA: reattached connection tabs, picker and toolbar hits in both display modes OK")
+              if #available(macOS 27, *) {
+                print("QA: titlebar wheel and cursor events delivered once, focus preserved OK")
+              }
               print(
                 "QA: start, in-window profiles, folders, three pages, text/grid, two sessions, recovery draft and final close OK"
               )

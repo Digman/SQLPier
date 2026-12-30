@@ -1,13 +1,27 @@
 import AppKit
 
-/// 旧 SDK 链接时，标题栏附件的透明下半部也可能盖在工具栏前面。
+/// 旧 SDK 链接时，标题栏附件可能跨到工具栏行。切换外观后两者的前后顺序可能改变。
 final class ConnectionTitlebar: NSView {
+  private func isInFront(of view: NSView) -> Bool {
+    guard let common = ancestorShared(with: view) else { return false }
+    for child in common.subviews.reversed() {
+      if view.isDescendant(of: child) { return false }
+      if isDescendant(of: child) { return true }
+    }
+    return false
+  }
+
   override func hitTest(_ point: NSPoint) -> NSView? {
     let hit = super.hitTest(point)
     guard hit === self, let items = window?.toolbar?.visibleItems else { return hit }
     for item in items {
-      guard let view = item.view, let parent = view.superview else { continue }
-      if let control = view.hitTest(parent.convert(point, from: superview)) { return control }
+      guard let view = item.view, let parent = view.superview,
+        !view.isHiddenOrHasHiddenAncestor, view.alphaValue > 0.01
+      else { continue }
+      let pointInParent = parent.convert(point, from: superview)
+      // AppKit 转发滚轮和光标事件时会查找后方视图。返回前方控件会把事件送回原处。
+      guard view.frame.contains(pointInParent), isInFront(of: view) else { continue }
+      if let control = view.hitTest(pointInParent) { return control }
     }
     return hit
   }

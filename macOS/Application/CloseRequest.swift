@@ -97,12 +97,14 @@ struct CloseRequest {
   }
 
   /// 确认前不切换工作页、不结束行编辑、不提交表单。模态期间仍可能收到异步回调。
-  func confirm(stillCurrent: () -> Bool = { true }) -> Bool {
+  func confirm(focusBlockingTool: Bool = true, stillCurrent: () -> Bool = { true }) -> Bool {
     if let block = blocker {
       notice(block.title, block.detail)
       return false
     }
-    if subset, !owners[0].mayReleaseTools(only: tabs, excluding: tools) { return false }
+    if subset, !owners[0].mayReleaseTools(only: tabs, excluding: tools, focus: focusBlockingTool) {
+      return false
+    }
     guard let review else { return stillCurrent() }
     let before = owners.map(WindowCloseTarget.init)
     let states = tools.map(\.closeState)

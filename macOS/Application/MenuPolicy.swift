@@ -224,6 +224,8 @@ extension MainWindow {
       return writable && ws.shape?.view == false
     case "menu.alterTable", "ui.foreign_key", "menu.analyzeTable", "menu.optimizeTable":
       return !lite && writable && ws.shape?.view == false
+    case "menu.databaseCopy": return !lite
+    case "menu.copyToDatabase": return !lite && ws.shape?.view == false
     case "menu.check": return ws.shape?.view == false && (lite || writable)
     case "ui.create_table", "menu.designer", "menu.alterDB", "menu.dropDB":
       return writable && !ws.database.isEmpty

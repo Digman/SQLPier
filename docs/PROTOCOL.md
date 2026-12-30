@@ -39,6 +39,44 @@
 
 每个运行句柄按需独占一条只读连接，登录时不选择默认库，跨库查询使用显式库名。服务最多保留两条空闲连接，约 60 秒或持有者断开后释放。失败、取消、没有可靠自动提交状态或仍处于事务中的连接不复用。连接和结构结果均不向 MCP、通用 `query`、写前核验或编辑器 SQL 开放。
 
+## 桌面跨库复制
+
+`ping.databaseCopy=1` 表示支持以下本地操作。只接受已打开的 MySQL 或 MariaDB 工作区及快速连接。源和目标必须属于同一数据库产品，目标连接可写。使用两条独立连接，源端只读。不会执行客户端提供的 SQL，也不开放为 MCP 工具。
+
+| 操作 | 请求参数 | 返回与约束 |
+|---|---|---|
+| `copyPlan` | `spec` | 返回 `job` UUID。通过只读连接检查元数据和权限，生成不可变计划。不会创建库表 |
+| `copyStatus` | `job`，可选 `offset` 和 `detail` | `offset` 从零开始，每页最多 200 张表。`detail` 是全局表序号，指定后 `sql` 返回该表的结构语句 |
+| `copyStart` | `job`、`requestID`、`confirmed=true`、`rebuild` | 仅 `ready` 且存在实际动作的计划可执行一次。`requestID` 为 UUID v4。`rebuild` 须与 `destructive` 一致。返回原 `job` 仅代表已受理 |
+| `copyReceipt` | `job`、原 `requestID`，可选分页参数同 `copyStatus` | 只查询同一次受理。无回执、超时或服务重启都不能推断未执行 |
+| `copyCancel` | `job` | 请求停止并中断独立的源读取。继续查询至终态。正在执行的目标操作需要等待回执 |
+| `copyRelease` | `job` | 释放空闲计划或终态记录。拒绝释放正在运行的任务。空闲记录约 30 分钟后回收 |
+
+`spec` 示例中第一个库复制除 `scratch` 外的所有可见基表，第二个库只复制两张表。`orders` 覆盖相同主键，其他表默认跳过相同主键。
+
+```json
+{
+  "source": {"id": "workspace:source", "revision": 3},
+  "target": {"id": "workspace:target", "revision": 8},
+  "mode": "full",
+  "existing": "keep",
+  "conflict": "skip",
+  "create": true,
+  "mappings": [
+    {"from": "sales", "to": "sales_copy", "except": ["scratch"], "conflicts": {"orders": "update"}},
+    {"from": "support", "to": "support_copy", "tables": ["tickets", "messages"]}
+  ]
+}
+```
+
+- `id` 使用绑定返回的运行句柄，`revision` 使用原连接版本。使用真实的运行句柄替换示例值。源、目标各自不重复。同一服务器内所有源库与目标库互斥。省略 `tables` 表示全部基表，可传 `except` 排除指定名称。指定 `tables` 时必须非空，不能另传非空的 `except`。`conflicts` 仅可指定已选择的表。
+- `mode` 支持 `full`、`schema`、`data`。`create` 允许创建缺失数据库。只复制数据时禁止建库和重建。`existing` 支持 `keep`、`skip`、`rebuild`。仅结构模式下 `keep` 和 `skip` 都保留已有表。合并时 `conflict` 支持 `skip`、`update`、`stop`。其他唯一键冲突一律报错。
+- 数据写入及重建要求能从直接的全局或库级授权确认 `TRIGGER`。重建另核对读取、删除、建表及所需的插入、修改权限。MySQL 创建外键时核对映射后的父表所在库的 `REFERENCES`。仅有角色或单表授权时预检可能拒绝。外键检查仅覆盖账号可见的元数据。已知的触发器副作用、覆盖非主键导致的级联写入、按排序规则相等但字节不同的主键均会中止复制。
+- `phase` 依次为 `planning`、`ready`、`running`，终态为 `finished`、`cancelled`、`failed` 或 `unknown`。`stage` 为 `inspect`、`structure`、`rows` 或 `constraints`。`inspecting` 可提供当前源库、目标库及表名。`current` 是当前序号。`complete` 为已完成表数，`total` 为计划表数。`items` 按执行顺序返回 `from`、`to`、`table`、`action`（`create`、`merge`、`skip`、`rebuild`）、`conflict`、`createDatabase`、`constraints` 和 `report`。完整收取预览并核对 `destructive` 和 `actionable` 后方可执行。
+- `report` 的 `databaseCreated`、`dropped`、`created`、`constraints` 记录已确认的结构操作。`inserted`、`updated`、`skipped`、`unchanged`、`bytes` 只累计已确认的批次，`bytes` 是用于批大小控制的估算值。`verified`、`done`、`failed`、`unknown` 区分核验、完成、失败及结果不明。`error` 返回本地化键或 `copy.server:错误号`，不返回记录值和数据库原始错误。回包丢失只查回执，禁止再次发送写入。
+
+跨库复制的本地审计动作是 `database_copy`。影响行数为已确认插入和更新的行数之和。终态为 `unknown` 时 `affectedRows` 为 null，逐表 `report` 保留此前已经确认的批次计数。
+
 ## 桌面逻辑分页
 
 `ping`、`start` 和 `receipt` 的成功结果用 `resultPage:1` 声明支持。桌面按协议 1 直接请求逻辑页。读取失败时不切换分页协议，也不重新执行原语句。`page`、`pageBatch`、`take`、`cell` 及 CLI 的页号仍指物理块，不能用逻辑页号读大字段。MCP 的查询结果按行偏移量 `nextOffset` 续读。

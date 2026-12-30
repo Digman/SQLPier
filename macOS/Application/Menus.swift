@@ -306,6 +306,7 @@ extension App {
     database.divide()
     bind(database, "ui.compare") { self.current?.splitCompare() }
     bind(database, "ui.compare_both_results") { self.current?.compare() }
+    add(database, "menu.databaseCopy", mysql: true) { $0.active?.openDatabaseCopy() }
     database.divide()
     for action in DatabaseAction.allCases {
       add(database, action.key, mysql: true, write: true) { $0.active?.databaseAction(action) }
@@ -356,6 +357,10 @@ extension App {
     addTableTools(table, [.preview, .filter])
     table.divide()
     addTableTools(table, [.createTable], write: true)
+    add(table, "menu.copyToDatabase", mysql: true) { window in
+      guard let ws = window.active, let shape = ws.shape, !shape.view else { return }
+      ws.openDatabaseCopy(database: shape.database, table: shape.table)
+    }
     for key in ["menu.duplicate", "menu.renameTable"] {
       add(table, key, write: true) { $0.active?.tableAction(key) }
     }

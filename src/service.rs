@@ -1,4 +1,5 @@
 mod audit;
+mod copy;
 mod library;
 mod mcp_export;
 mod mcp_http;
@@ -153,6 +154,7 @@ pub struct State {
     root: PathBuf,
     desktop_owner: Option<u32>,
     catalogs: Catalogs,
+    copies: copy::Registry,
     metadata: Mutex<metadata::Pool>,
     mcp_pool: Mutex<mcp_pool::Pool>,
     mcp_http: Mutex<mcp_http::Http>,
@@ -328,6 +330,7 @@ impl State {
             root,
             desktop_owner,
             catalogs: Catalogs::default(),
+            copies: copy::Registry::default(),
             metadata: Mutex::default(),
             mcp_pool: Mutex::default(),
             mcp_http: Mutex::default(),
@@ -789,6 +792,7 @@ impl State {
     }
     fn reap(&self, now: Instant) {
         self.catalogs.reap(now);
+        self.copies.reap(now);
         retain_results(&mut self.jobs.lock().unwrap(), now);
         // Release the map lock before dropping connections, rolling back any
         // open transactions or waiting for SSH children to terminate.
@@ -1237,6 +1241,7 @@ impl State {
                 );
             }
             ensure!(!self.catalogs.busy(None), "有运行中的查询");
+            ensure!(!self.copies.busy(), "有运行中的查询");
             let jobs = self.jobs.lock().unwrap();
             ensure!(
                 jobs.values().all(|j| j.store.lock().unwrap().finished),
@@ -1291,13 +1296,15 @@ impl State {
                     "stdioBridges":bridges,
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "desktopProtocol":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
-                    "batchPermissions":true,"sqlPermissions":true,
+                    "batchPermissions":true,"sqlPermissions":true,"databaseCopy":1,
                     "deferredCells":true, "startReceipt":true, "queryProfiler":true, "editorProfiler":true, "sharedCount":shared.count(), "lockedSharedCount":locked
                 }))
             }
             "connectionLibrary" | "setFolders" | "previewConnections" | "importConnections"
             | "exportConnections" | "reloadConnections" => self.library_request(op, &r),
             "checkReconnect" => self.check_reconnect(&r),
+            "copyPlan" | "copyStart" | "copyStatus" | "copyReceipt" | "copyCancel"
+            | "copyRelease" => self.copy_request(op, &r),
             "catalogOpen" => self.open_catalog(&r),
             "catalogPage" | "catalogWait" | "catalogComplete" | "catalogExact" => {
                 self.catalog_request(r)
@@ -1701,10 +1708,11 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     if let Some(server) = http {
         server.drain();
     }
+    let copies = state.copies.begin_shutdown();
     if desktop_owner.is_some() {
         state.finish_desktop();
     }
-    for worker in heartbeats {
+    for worker in heartbeats.into_iter().chain(copies) {
         let _ = worker.join();
     }
     fs::remove_file(path)?;

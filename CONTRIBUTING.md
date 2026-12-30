@@ -106,6 +106,13 @@ python3 tests/engine_tools.py --app target/UITests.app --engines
 
 该命令顺序创建 `sqlpier-tools-maria` 和 `sqlpier-tools-mysql` 两个临时容器。每个容器只映射到本机回环地址，数据放在临时内存卷中。脚本核对镜像、容器身份和服务端身份后，在临时 `sqlpier_ci` 库中建表、写入样例、修改列和索引、创建和修改程序对象，读取报表和定义。随后用这次回读的数据检查两种语言的界面逻辑。它不读取个人连接，也不会在已有库上建表。收尾时会按本次容器标识核对并停止，等待自动移除。若进程被强制终止，请先核对测试日志中的标识和 Docker 状态，勿按名称批量清理。
 
+跨库复制单独使用以下入口。首条命令使用私有服务和模拟的复制回执，检查两个语言包的控件和列宽。第二条命令每种引擎启动一对带随机标识的临时容器，核对身份后在 `sqlpier_ci` 与 `sqlpiercopy` 中操作合成数据。包括建库、建表、插入、更新、重建选定目标表、停止、事务回滚及回读。专用应用通过绑定后的连接再合并一批记录，并从另一条会话核验结果。每组容器退出后核对移除结果。省略 `--app` 时，第二条命令只检查后台，使用 `SQLPIER_BIN` 指定的可执行文件。
+
+```sh
+python3 tests/window_inputs.py --app target/UITests.app --copy-only
+python3 tests/database_copy.py --app target/UITests.app --engines
+```
+
 ## 本机 MySQL 兼容性回归
 
 日常兼容性验证优先在已准备好的 `127.0.0.1:3306/sqlpier_lab` 进行，SQLite 另跑内存与文件回归。先用管理员提供的服务标识核对环境。远程业务库不参与。本机测试仅在显式调用时运行，不属于通常构建或发布步骤。

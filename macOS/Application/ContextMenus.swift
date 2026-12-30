@@ -116,6 +116,13 @@ extension MainWindow {
         }
       }
     }
+    if !p.lite {
+      m.entry("menu.databaseCopy", "square.on.square") { [weak self, weak ws] in
+        guard let self, let ws else { return }
+        self.activate(ws)
+        ws.openDatabaseCopy(database: "")
+      }
+    }
     m.entry("ctx.copyName") { clipboard(p.str("name")) }
     if let i = workspaces.firstIndex(where: { $0 === ws }), workspaces.count > 1 {
       let moves = [(-1, "ctx.before"), (1, "ctx.after")].filter { workspaces.indices.contains(i + $0.0) }
@@ -227,6 +234,9 @@ extension Workspace {
       switch node.kind {
       case "server":
         addConnectionActions()
+        if !profile.lite {
+          action("menu.databaseCopy", "square.on.square") { $0.openDatabaseCopy(database: "") }
+        }
       case "database":
         let currentDB = SQL.sameName(node.title, database)
         if picker {
@@ -241,6 +251,9 @@ extension Workspace {
         action("schema.export", "doc.text", currentDB && canExportSchema) {
           guard SQL.sameName(node.title, $0.database) else { return }
           $0.exportSchema()
+        }
+        if !profile.lite {
+          action("menu.databaseCopy", "square.on.square") { $0.openDatabaseCopy(database: node.title) }
         }
         if !readOnly { action("ui.create_table", "plus", write && currentDB) { $0.designTable() } }
         copyName("doc.on.doc")
@@ -325,6 +338,11 @@ extension Workspace {
           action("menu.relationships", "point.3.connected.trianglepath.dotted", in: tools) { $0.relationships() }
         }
         action("menu.schemaDiff", "rectangle.split.2x1", in: tools) { $0.owner?.compareStructures() }
+        if table && !profile.lite {
+          action("menu.copyToDatabase", "square.on.square", in: tools) {
+            $0.openDatabaseCopy(database: db, table: node.title)
+          }
+        }
         if table && !profile.lite && !readOnly {
           tools.divide()
           action("menu.check", "", write, in: tools) { $0.tableAction("menu.check") }
