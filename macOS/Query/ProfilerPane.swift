@@ -48,9 +48,10 @@ extension QueryPane {
     let source = job
     let request = requestNumber
     if header && mode != "classic.profiler" {
-      menu.entry("menu.queryReport", "chart.bar", idle) { [weak self] in
+      menu.entry("menu.queryReport", "chart.bar", idle && canSwitchOutput) { [weak self] in
         self?.showSection("classic.profiler")
       }
+      menu.requireTarget { [weak self] in self?.canSwitchOutput == true }
     }
     menu.entry("menu.autoProfile", "", canToggleProfiling) { [weak self] in self?.toggleProfiling() }
     menu.items.last?.toolTip = Shortcuts.shared.help(["menu.autoProfile"], title: L("perf.scope"))

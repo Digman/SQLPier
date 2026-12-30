@@ -38,6 +38,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     backing: .buffered, defer: false)
   let root = Panel(Design.canvas), side = Panel(Design.surface), detail = Panel(Design.canvas)
   let search = NSSearchField(), table = ProfileList(), empty = label(L("ui.empty_search"), 13)
+  private var appliedSearch = ""
   var profiles: [Object], shown: [Object]
   var library = FavoriteFolders()
   var savingFolders = false
@@ -490,16 +491,20 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     editor?.update(L(offline ? "folder.offline" : "profiles.saved"))
   }
   func controlTextDidChange(_ n: Notification) {
-    let current = editor?.original?.str("id")
-    if editor?.dirty == true || busy {
-      search.stringValue = ""
+    if (search.currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
+    if editor?.dirty == true || busy || editor?.testing == true {
+      search.stringValue = appliedSearch
+      if !busy, let editor, !editor.testing, !editor.uncertain {
+        editor.update(L("transfer.unsaved"))
+      }
       NSSound.beep()
       return
     }
-    refresh(current)
+    refresh(editor?.original?.str("id"))
   }
   func refresh(_ id: String? = nil) {
-    let q = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    appliedSearch = search.stringValue
+    let q = appliedSearch.trimmingCharacters(in: .whitespacesAndNewlines)
     let filtered = !q.isEmpty
     var folders = library.folders
     shown = embedded ? profiles.filter { $0.str("id") != "demo" } : profiles

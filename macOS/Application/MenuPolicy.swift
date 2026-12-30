@@ -70,7 +70,7 @@ enum WorkbenchCommand {
     "menu.uncomment", "menu.formatAll", "menu.formatCurrent", "ui.format", "menu.addFavorite", "ai.copy",
     "ui.complete", "menu.goto", "menu.replace", "menu.insertfile", "menu.pickFavorite",
     "menu.saveAs", "menu.queryReport", "menu.autoProfile", "ui.editor", "ui.results_2",
-    "editor.assist", "focus.editor", "ctx.insert",
+    "editor.assist", "focus.editor", "ctx.insert", "ui.history", "classic.info",
   ]
 }
 
@@ -260,11 +260,11 @@ extension MainWindow {
     case "menu.schemaDiff":
       return workspaces.contains(where: \.hasCatalogObjects)
     case "menu.relationships": return !ws.database.isEmpty
-    case "classic.info": return idle && !tab.pageLoading && ws.shape != nil
-    case "menu.autoProfile": return tab.canToggleProfiling && idle
-    case "ui.history", "menu.queryReport": return idle && !tab.pageLoading
+    case "classic.info": return idle && !tab.pageLoading && tab.canSwitchOutput && ws.shape != nil
+    case "menu.autoProfile": return tab.canToggleProfiling && idle && (tab.profileQueries || tab.canSwitchOutput)
+    case "ui.history", "menu.queryReport": return idle && !tab.pageLoading && tab.canSwitchOutput
     case "classic.grid", "classic.text", "menu.toggleResults":
-      return idle && !tab.pageLoading && !tab.cols.isEmpty && tab.mode.isEmpty
+      return idle && !tab.pageLoading && tab.canSwitchOutput && !tab.cols.isEmpty && tab.mode.isEmpty
     default: return true
     }
   }

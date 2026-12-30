@@ -15,30 +15,30 @@
       let width: CGFloat = 132
       oldColumn.width = width
 
-      func event(_ type: NSEvent.EventType, _ i: Int, extending: Bool = false) -> NSEvent {
+      func event(_ type: NSEvent.EventType, _ i: Int, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         table.scrollColumnToVisible(i)
         table.layoutSubtreeIfNeeded()
         let rect = header.headerRect(ofColumn: i)
         let center = header.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         return NSEvent.mouseEvent(
           with: type, location: center,
-          modifierFlags: extending ? [.command] : [],
+          modifierFlags: modifiers,
           timestamp: ProcessInfo.processInfo.systemUptime,
           windowNumber: header.window!.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
           pressure: type == .leftMouseUp ? 0 : 1)!
       }
 
-      func click(_ i: Int, extending: Bool = false) {
+      func click(_ i: Int, modifiers: NSEvent.ModifierFlags = []) {
         let number = pane.requestNumber
         let visible = bar.request
         let range = bar.range.stringValue
         let rows = table.numberOfRows
         let indicators = marks()
-        let down = event(.leftMouseDown, i, extending: extending)
-        NSApp.postEvent(event(.leftMouseUp, i, extending: extending), atStart: true)
+        let down = event(.leftMouseDown, i, modifiers: modifiers)
+        NSApp.postEvent(event(.leftMouseUp, i, modifiers: modifiers), atStart: true)
         header.mouseDown(with: down)
         guard pane.requestNumber == number + 1 else {
-          print("Header tracking failed", i, extending, pane.mode, number, pane.requestNumber)
+          print("Header tracking failed", i, modifiers, pane.mode, number, pane.requestNumber)
           exit(198)
         }
         precondition(pane.previewLoading && pane.previewActive && pane.detailBox.isHidden)
@@ -139,7 +139,7 @@
             precondition(single.contains("browse.hideColumn"))
             let cell = pane.tableSortMenu(for: column, onHeader: false)!
             precondition(!cell.items.contains { $0.identifier?.rawValue == "browse.hideColumn" })
-            click(0, extending: true)
+            click(0, modifiers: .command)
           case 6:
             precondition(sort.position("status") == 0 && sort.position("id") == 1)
             precondition(id(0) == "10243" && id(1) == "10244" && marks() == ["↑2", "↑1"])
@@ -195,8 +195,11 @@
             click(1)
           case 14:
             precondition(rows.isEmpty && marks() == ["↑1"] && sort.position("customer") == 0)
+            click(0, modifiers: .shift)
+          case 15:
+            precondition(rows.isEmpty && marks() == ["↑2", "↑1"] && sort.position("id") == 1)
             print(
-              "QA: header clicks, Command-click, menu, stale target, filter, refresh, page boundary, empty result and query isolation OK"
+              "QA: header clicks, Command-click, Shift-click, menu, stale target, filter, refresh, page boundary, empty result and query isolation OK"
             )
             done()
             return

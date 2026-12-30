@@ -28,8 +28,7 @@ extension QueryPane {
         let (key, icon) = item
         if mode == key { active = views.count }
         let b = Button("\(count+idx+1)  " + L(key), icon) { [weak self] in
-          guard let self else { return }
-          showSection(key)
+          guard let self, showSection(key) else { return }
           if mode == key && (key == "classic.info" || key == "classic.table_data") && !gridEditing.pending {
             workspace?.owner?.focus(.output)
           }
@@ -60,11 +59,27 @@ extension QueryPane {
     layoutRegions()
     if workspace?.current === self { workspace?.updateRun() }
   }
-  func showResult(_ index: Int) {
-    guard !isTablePage, !pendingStart, gridEditing.canLeave() else { return }
+  // Menu validation must not finish a live cell editor.
+  var canSwitchOutput: Bool {
+    !gridEditing.saving && !gridEditing.hasEdits && gridEditing.borrowed == nil
+  }
+
+  private func leaveOutput() -> Bool {
+    // A direct tab click can arrive while the field editor still owns the selection.
+    if gridEditing.editor != nil && gridEditing.hasEdits {
+      if !gridEditing.saving { gridEditing.note(L("gridEdit.finish"), problem: true) }
+      return false
+    }
+    return gridEditing.canLeave()
+  }
+
+  @discardableResult
+  func showResult(_ index: Int, text: Bool? = nil) -> Bool {
+    guard !isTablePage, !pendingStart, leaveOutput() else { return false }
     cancelSelectionRead()
     requestNumber += 1
     mode = ""
+    if let text { textMode = text }
     if index != set, index < resultCount {
       invalidateFilter()
       pages = 0
@@ -84,12 +99,15 @@ extension QueryPane {
     summary.stringValue = failed || sessionLost || resultTruncated || cols.isEmpty ? message : ""
     if !job.isEmpty { updateFilterSummary() }
     refreshOutput()
+    return true
   }
-  func changeView(_ text: Bool) {
-    guard !isTablePage, gridEditing.canLeave() else { return }
+  @discardableResult
+  func changeView(_ text: Bool) -> Bool {
+    guard !isTablePage, leaveOutput() else { return false }
     cancelSelectionRead()
     textMode = text
     refreshOutput()
+    return true
   }
   func renderText() {
     detail.string =
@@ -129,28 +147,29 @@ extension QueryPane {
     }
     showSection(mode)
   }
+  @discardableResult
   func showSection(
     _ key: String, refresh: Bool = false, offset: Int? = nil,
     tableFilter: TableFilter? = nil, tableSort: TableSort? = nil
-  ) {
+  ) -> Bool {
     guard workspace?.selectedPage?.paused == nil, workspace?.activeTool == nil,
       (!isTablePage || key == "classic.table_data"), !pendingStart, !running,
-      !pageLoading, gridEditing.canLeave() else { return }
+      !pageLoading, leaveOutput() else { return false }
     let switchingInfo = key == "classic.info" && mode == key
     if switchingInfo, let ws = workspace, let pane = infoPane, pane.target == infoTarget,
       !pane.isHidden, pane.current || refresh {
-      guard refresh || pane.expired || !SchemaStore.shared.canReuse(in: ws, tab: self) else { return }
+      guard refresh || pane.expired || !SchemaStore.shared.canReuse(in: ws, tab: self) else { return true }
       requestNumber += 1
       showInfo(refresh: true, switching: false)
-      return
+      return true
     }
     if key == "classic.table_data", mode == key, let ws = workspace,
       let request = tableBar.request, tableBar.isCurrent(request),
       SQL.sameName(previewTarget, request.shape.target),
       previewActive || previewLoading
     {
-      guard !previewLoading, refresh || offset != nil || tableFilter != nil || tableSort != nil
-      else { return }
+      guard !previewLoading else { return false }
+      guard refresh || offset != nil || tableFilter != nil || tableSort != nil else { return true }
       // Keep the displayed page bound to its request until the replacement is ready.
       cancelSelectionRead()
       requestNumber += 1
@@ -158,7 +177,7 @@ extension QueryPane {
       loadTablePreview(
         request.shape, in: ws, refresh: refresh, offset: offset, filter: tableFilter,
         sort: tableSort)
-      return
+      return true
     }
     cancelSelectionRead()
     requestNumber += 1
@@ -178,7 +197,7 @@ extension QueryPane {
     case "classic.table_data":
       guard let ws = workspace, let shape = browserShape else {
         detail.string = L("ui.select_a_table_or_view")
-        return
+        return false
       }
       loadTablePreview(
         shape, in: ws, refresh: refresh, offset: offset, filter: tableFilter, sort: tableSort)
@@ -191,6 +210,7 @@ extension QueryPane {
       showInfo(refresh: refresh, switching: switchingInfo)
     default: break
     }
+    return true
   }
   func tableViewSelectionDidChange(_ notification: Notification) {
     cancelSelectionRead()

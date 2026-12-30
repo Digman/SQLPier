@@ -6,10 +6,12 @@ final class TableFilterEditor: NSViewController {
     let column = NSComboBox()
     let comparison = popup(RowCondition.allCases.map { L($0.rawValue) })
     let value = field("", L("ui.value"))
+    private let original: TableFilter.Rule?
     let remove = Button("", "minus.circle", tip: L("design.conditionRemove")) {}
     var condition: RowCondition { RowCondition.allCases[comparison.indexOfSelectedItem] }
 
     init(_ columns: [String], _ rule: TableFilter.Rule?) {
+      original = rule
       super.init(frame: .zero)
       column.addItems(withObjectValues: columns)
       column.numberOfVisibleItems = 10
@@ -31,6 +33,13 @@ final class TableFilterEditor: NSViewController {
       update()
     }
     required init?(coder: NSCoder) { fatalError() }
+    var rule: TableFilter.Rule {
+      let name = column.stringValue, text = value.stringValue
+      if let original, SQL.sameName(original.column, name), original.value.utf8.elementsEqual(text.utf8) {
+        return .init(name, condition, operand: original.operand)
+      }
+      return .init(name, condition, text)
+    }
     override func layout() {
       super.layout()
       column.box(2, 5, 166, 25)
@@ -176,7 +185,7 @@ final class TableFilterEditor: NSViewController {
         view.window?.makeFirstResponder(row.column)
         return
       }
-      rules.append(.init(name, row.condition, row.value.stringValue))
+      rules.append(row.rule)
     }
     do {
       let filter = try TableFilter.make(

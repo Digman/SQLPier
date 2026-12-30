@@ -139,6 +139,12 @@
             precondition(tab !== original && tab.gridEditing.visible && tab.gridEditing.browsing)
             precondition(snapshot.typed && snapshot.columns.count == 6 && !snapshot.fields.isEmpty)
             precondition(tab.gridEditing.ready && !tab.isView && tab.editor.string.isEmpty)
+            precondition(!ws.pagePinned && tab.job.isEmpty)
+            if snapshot.request.offset == 0 {
+              tab.showSection("classic.table_data", refresh: true, offset: 1000)
+              return retry()
+            }
+            precondition(snapshot.request.offset == 1000 && !snapshot.rows.isEmpty)
             if let sales = ws.nodes[1].children.first(where: { $0.title == "sales" }),
               ws.tree.row(forItem: sales) >= 0 {
               ws.tree.selectRowIndexes([ws.tree.row(forItem: sales)], byExtendingSelection: false)

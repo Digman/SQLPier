@@ -365,7 +365,9 @@
             precondition(
               tab.summary.stringValue.contains("sample") && tab.summary.textColor == .systemOrange)
             tab.refreshedRows = nil
-            precondition(tab.pager.stringValue == "0 / 0" && tab.display.isEmpty)
+            precondition(tab.pager.isHidden && tab.display.isEmpty && !tab.summary.isHiddenOrHasHiddenAncestor)
+            let zero = L("grid.filtered", ["shown": 0.formatted(), "total": tab.resultRows.formatted()])
+            precondition(tab.summary.stringValue.contains(zero) && tab.summary.toolTip?.contains(zero) == true)
             tab.filter.stringValue = ""
             tab.clearCondition.performClick(nil)
           case 4:

@@ -96,14 +96,15 @@ final class TableBrowseBar: NSView {
   private lazy var refresh = Button(icon: "arrow.clockwise", tip: L("ui.refreshView"), shortcut: Shortcuts.refreshView) {
     [weak self] in self?.tab?.refreshView("classic.table_data")
   }
-  private lazy var separate = Button(
+  private lazy var separate: Button = Button(
     icon: "plus.square.on.square", tip: L("browse.keep")
   ) { [weak self] in
     guard let self, let tab, let ws = tab.workspace, let request, self.isCurrent(request) else {
       return
     }
-    if tab.isTablePage { self.showPageActions() }
-    else { ws.openTable(request.shape) }
+    if tab.isTablePage {
+      pageActions()?.popUp(positioning: nil, at: NSPoint(x: 0, y: separate.bounds.maxY), in: separate)
+    } else { ws.openTable(request.shape) }
   }
   var limit: Int { TablePreviewRequest.sizes[max(0, size.indexOfSelectedItem)] }
 
@@ -247,8 +248,8 @@ final class TableBrowseBar: NSView {
       menu.addItem(item)
     }
   }
-  private func showPageActions() {
-    guard let tab, let request = interactiveRequest else { return }
+  func pageActions() -> NSMenu? {
+    guard let tab, tab.isTablePage, let request = interactiveRequest else { return nil }
     let menu = NSMenu()
     menu.entry("browse.jump", "arrow.right.to.line") { [weak self] in self?.jump() }
     menu.entry("browse.resetColumns", "rectangle.split.3x1") { [weak tab] in
@@ -262,7 +263,7 @@ final class TableBrowseBar: NSView {
       tab?.exportPreview(as: nil)
     }
     menu.requireTarget { [weak self] in self?.interactiveRequest == request }
-    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: separate.bounds.maxY), in: separate)
+    return menu
   }
 
   @objc private func jump() {
@@ -297,7 +298,8 @@ final class TableBrowseBar: NSView {
     bounds.width - 64 - pageWidth - (paged ? rangeWidth + 56 : 0)
   }
   var filterArea: NSRect {
-    let width = min(190, toolsStart - (request?.filter.isEmpty == false ? 312 : 251))
+    // 匹配数和表名共用左侧空间，提交条件不改变搜索框的显示门槛。
+    let width = min(190, toolsStart - 251)
     guard width >= 126 else { return .zero }
     return NSRect(x: toolsStart - width - 36, y: 5, width: width, height: 25)
   }

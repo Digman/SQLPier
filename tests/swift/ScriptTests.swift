@@ -140,6 +140,29 @@ final class ScriptTests: XCTestCase {
     XCTAssertEqual(after?.trimmingCharacters(in: .whitespacesAndNewlines), "SELECT 9;")
   }
 
+  func testCaretOnCommentOnlyLineNeverRunsFollowingStatement() throws {
+    for lite in [false, true] {
+      for comment in ["/*a*/", "  /*🌊*/ /*b*/", "/* first\r\n  end */", "-- comment"] {
+        for newline in ["\n", "\r\n"] {
+          let line = comment + " \t "
+          let script = SQLScript(line + newline + "SELECT 2;", lite: lite)
+          for caret in comment.utf16.count...line.utf16.count {
+            XCTAssertEqual(try script.executable(NSRange(location: caret, length: 0)), "")
+          }
+          let selection = script.text.range(of: "SELECT 2;")
+          XCTAssertEqual(try script.executable(selection), "SELECT 2;")
+          XCTAssertEqual(try script.executable(zero, all: true), script.text as String)
+        }
+      }
+      let sql = "/*a*/SELECT 2;"
+      let adjacent = SQLScript(sql, lite: lite)
+      XCTAssertEqual(try adjacent.executable(NSRange(location: 5, length: 0)), sql)
+      XCTAssertEqual(try adjacent.executable(NSRange(location: 4, length: 0)), "")
+      let empty = SQLScript("/*a*/;\nSELECT 2;", lite: lite)
+      XCTAssertEqual(try empty.executable(NSRange(location: 5, length: 0)), "")
+    }
+  }
+
   func testNoWrongStatementAtBoundary() throws {
     for lite in [false, true] {
       let adjacent = SQLScript("DELETE FROM t;SELECT 1;", lite: lite)

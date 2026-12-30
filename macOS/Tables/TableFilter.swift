@@ -6,17 +6,22 @@ struct TableFilter: Equatable {
   struct Rule: Equatable {
     let column: String
     let condition: RowCondition
-    let value: String
+    let operand: FieldValue
+    var value: String { operand.raw }
 
     init(_ column: String, _ condition: RowCondition, _ value: String = "") {
+      self.init(column, condition, operand: .text(value))
+    }
+
+    init(_ column: String, _ condition: RowCondition, operand: FieldValue) {
       self.column = column
       self.condition = condition
-      self.value = condition.usesValue ? value : ""
+      self.operand = condition.usesValue ? operand : .text("")
     }
 
     var label: String {
       let title = column + " " + L(condition.rawValue)
-      return condition.usesValue ? title + " " + ColumnFilter.sample(.text(value)) : title
+      return condition.usesValue ? title + " " + ColumnFilter.sample(operand) : title
     }
   }
 
@@ -30,7 +35,7 @@ struct TableFilter: Equatable {
   private init(_ text: String, _ rules: [Rule], _ any: Bool, _ clause: String) {
     self.text = text
     self.rules = rules
-    matchAny = any
+    matchAny = rules.count > 1 && any
     self.clause = clause
   }
 
@@ -119,6 +124,9 @@ struct TableFilter: Equatable {
     case .greater: op = " > "
     case .atMost: op = " <= "
     case .atLeast: op = " >= "
+    }
+    if lite, case .number = rule.operand {
+      return name + op + rule.operand.literal(lite: true)
     }
     return name + op + literal(rule.value, lite: lite)
   }

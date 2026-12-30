@@ -191,6 +191,7 @@
         defer { menuTestWindow = prior }
         let keys = Shortcuts.shared, id = "ui.save_sql_2"
         precondition(!editing.hasEdits && editing.saving == inFlight)
+        precondition(pane.canSwitchOutput == !inFlight)
         precondition(keys.isAvailable(id) == !inFlight)
         precondition(keys.command(id) == L(inFlight ? "gridEdit.saveRow" : id))
         let save = w.toolbar(w.nativeBar, itemForItemIdentifier: .init("ui.save_sql"),
@@ -209,6 +210,8 @@
           windowNumber: window.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
           isARepeat: false, keyCode: 15)!
         precondition(!pane.canRefreshView && routeViewShortcut(event))
+        precondition(!Shortcuts.shared.isAvailable("nav.output.9") && !pane.canSwitchOutput)
+        Shortcuts.shared.invoke("nav.output.9")
         precondition(pane.requestNumber == number && editing.pending)
         precondition(writes == count && pane.job == activeJob)
       }
@@ -642,6 +645,8 @@
               separate.gridEditing.ready, separate.preview.rows.count == 1, GridSource(separate) != nil
             else { return retry() }
             precondition(separate.isTablePage && separate.tableName == "composite")
+            precondition(!w.permits("ui.history") && !w.permits("classic.info"))
+            precondition(w.position(9, connections: false) == nil)
             let grid = separate.gridEditing
             grid.begin(0, 2)
             type("首行 🧭", in: grid)
@@ -653,6 +658,31 @@
               separate.gridEditing.ready, !separate.gridEditing.pending, separate.preview.rows.count == 1
             else { return retry() }
             precondition(cellText(separate.preview.rows[0][2]) == "首行 🧭")
+            let menu = ws.pageMenu(ws.selectedPage!)
+            let query = menu.items.first { $0.identifier?.rawValue == "work.tableResult" } as! CommandItem
+            precondition(query.title == L("browse.inSQL") && separate.editor.string.isEmpty)
+            query.invoke()
+            precondition(w.tab !== separate && w.tab?.tableName == "composite")
+            return wait(58)
+          case 58, 59:
+            guard let result = w.tab, result.canUseGrid, result.gridEditing.ready,
+              result.tableResult, GridSource(result) != nil else { return retry() }
+            let shape = TableShape(database: ws.database, table: "composite", lite: true, view: false)
+            let sql = "SELECT * FROM " + shape.target + " LIMIT 1000;"
+            precondition(result.history.count == 1 && result.editor.string == sql && result.lastSQL == sql)
+            precondition(result.display.count == 1 && cellText(result.display[0][2]) == "首行 🧭")
+            if n == 58 { self.checkResultSwitches(w, result) }
+            ws.closeCurrent()
+            guard let separate = w.tab, separate.isTablePage, separate.tableName == "composite" else { exit(238) }
+            precondition(separate.editor.string.isEmpty && cellText(separate.preview.rows[0][2]) == "首行 🧭")
+            if n == 58 {
+              let query = separate.tableBar.pageActions()!.items.first {
+                $0.identifier?.rawValue == "browse.inSQL"
+              } as! CommandItem
+              query.invoke()
+              precondition(w.tab !== separate && !query.validateMenuItem(query))
+              return wait(59)
+            }
             ws.closeCurrent()
             precondition(!ws.tabs.contains { $0 === separate })
             ws.select(ws.tabs.firstIndex { $0 === pane }!)

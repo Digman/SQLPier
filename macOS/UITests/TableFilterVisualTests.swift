@@ -2,6 +2,90 @@
   import AppKit
 
   extension App {
+    private func checkFilterWidth(_ bar: TableBrowseBar) {
+      let original = bar.frame
+      defer { bar.frame = original; bar.layoutSubtreeIfNeeded() }
+      let controls = bar.filtering
+      func resize(_ width: CGFloat) {
+        bar.setFrameSize(.init(width: width, height: original.height))
+        bar.layoutSubtreeIfNeeded()
+      }
+      resize(720)
+      precondition(bar.more && !controls.search.isHidden && controls.search.frame.width >= 126)
+      let occupied = bar.bounds.width - controls.button.frame.minX - 33
+      for start: CGFloat in [376, 377, 437, 438] {
+        resize(start + occupied)
+        precondition(controls.search.isHidden == (start < 377))
+        guard !controls.search.isHidden else { continue }
+        precondition(controls.search.frame.maxX <= controls.button.frame.minX)
+        for view: NSView in [bar.target, bar.total, controls.matches] where !view.isHidden {
+          precondition(view.frame.width > 0 && view.frame.maxX <= controls.search.frame.minX)
+        }
+      }
+    }
+
+    private func checkFilterRecovery(_ pane: QueryPane, _ request: TablePreviewRequest, done: @escaping () -> Void) {
+      let bar = pane.tableBar, controls = bar.filtering, table = pane.preview.table
+      let sender = pane.sendTableRead, number = pane.requestNumber
+      let ids = pane.preview.rows.map { cellText($0[0]) }, range = bar.range.stringValue
+      let columns = table.tableColumns.map(\.identifier)
+      table.selectRowIndexes([2], byExtendingSelection: false)
+      func retained() {
+        precondition(pane.previewActive && !pane.previewLoading && bar.interactiveRequest == request)
+        precondition(pane.tableSnapshot?.request == request && bar.range.stringValue == range)
+        precondition(table.selectedRow == 2 && pane.preview.rows.map { cellText($0[0]) } == ids)
+        precondition(table.tableColumns.map(\.identifier) == columns && controls.search.stringValue == request.filter.text)
+        precondition(bar.activity == nil && controls.button.isEnabled && controls.search.isEnabled && pane.gridEditing.ready)
+      }
+      var start: PreviewReadQueue.Completion?
+      var actions = [String]()
+      pane.sendTableRead = { frame, reply in
+        let op = frame.str("op")
+        actions.append(op)
+        if op == "start" {
+          precondition(frame.str("lease") == pane.lease && !pane.lease.isEmpty)
+          start = reply
+        } else {
+          precondition(frame.str("job") == "filter-read")
+          if op == "page" { reply(.success(["done": true])) }
+          else { reply(.success(true)) }
+        }
+      }
+      controls.search.stringValue = "Seattle"
+      precondition(controls.search.sendAction(controls.search.action, to: controls.search.target))
+      waitForLayout("filter sent") { start != nil } then: {
+        precondition(pane.requestNumber == number + 1 && pane.canStop && pane.previewLoading)
+        pane.stop()
+        precondition(!pane.canStop && pane.gridEditing.borrowed != nil)
+        start?(.success(["job": "filter-read", "lease": pane.lease]))
+        start = nil
+        precondition(actions == ["start", "cancel", "page", "release"])
+        retained()
+        precondition(pane.gridEditing.status.stringValue == L("query.stoppedPreview"))
+        var reads = 0
+        pane.sendTableRead = { frame, reply in
+          if frame.str("op") == "start" { reads += 1 }
+          sender(frame, reply)
+        }
+        let missing = "removed_demo_column"
+        let filter = try! TableFilter.make(text: "", rules: [.init(missing, .equal, "x")],
+          matchAny: false, columns: [missing], lite: true)
+        pane.showSection("classic.table_data", refresh: true, tableFilter: filter)
+        self.waitForLayout("failed replacement filter") { !pane.previewLoading } then: {
+          retained()
+          precondition(reads == 1 && pane.gridEditing.error && !pane.gridEditing.status.isHidden)
+          precondition(pane.gridEditing.status.stringValue.contains(missing))
+          pane.showSection("classic.table_data", refresh: true, tableSort: TableSort.none)
+          self.waitForLayout("filter recovered") { !pane.previewLoading } then: {
+            pane.sendTableRead = sender
+            precondition(reads == 2 && !pane.gridEditing.error && bar.request?.filter == request.filter)
+            precondition(bar.request?.offset == 0 && bar.request?.sort == TableSort.none)
+            done()
+          }
+        }
+      }
+    }
+
     /// Execute through the same read-only helper used by the table toolbar.
     func checkTableFilters(
       _ w: MainWindow, _ workspace: Workspace, _ pane: QueryPane,
@@ -46,6 +130,7 @@
           switch stage {
           case 0:
             precondition(!rows.contains { cellText($0[0]) == "11490" })
+            self.checkFilterWidth(bar)
             search("11490")
           case 1:
             precondition(request.offset == 0 && rows.count == 1 && cellText(rows[0][0]) == "11490")
@@ -57,7 +142,25 @@
             precondition(controls.search.stringValue == "11490")
             precondition(controls.search.sendAction(controls.search.action, to: controls.search.target))
             precondition(pane.requestNumber == previous && bar.request == request)
+            let menu = pane.previewMenu(row: 0, column: 0)
+            let byValue = menu.items.first { $0.identifier?.rawValue == "tableFilter.byValue" }!.submenu!
+            let equal = byValue.items.first { $0.identifier?.rawValue == "grid.eq" } as! CommandItem
+            equal.invoke()
+            return step(10)
+          case 10:
+            precondition(rows.count == 1 && request.filter.rules.first?.operand == .number(.integer(11490)))
+            let previous = pane.requestNumber
+            controls.button.performClick(nil)
+            let editor = controls.popover!.contentViewController as! TableFilterEditor
+            let line = editor.lines[0]
+            precondition(line.rule == request.filter.rules.first)
+            line.value.stringValue = "007"
+            precondition(line.rule.operand == .text("007"))
+            line.value.stringValue = "11490"
+            editor.applyButton.performClick(nil)
+            precondition(bar.request == request && pane.requestNumber == previous)
             controls.matches.performClick(nil)
+            return step(2)
           case 2:
             precondition(request.filter.isEmpty && request.offset == 0 && rows.count == 100)
             let menu = pane.previewMenu(row: 1, column: 4)
@@ -73,22 +176,40 @@
             precondition(rows.count == 100 && rows.allSatisfy { cellText($0[4]) == "Refunded" })
             precondition(
               bar.more && controls.matches.title == L("tableFilter.minimum", ["n": "101"]))
+            self.checkFilterWidth(bar)
+            pane.sortTable(by: table.tableColumns[0], extending: false)
+            return step(30)
+          case 30:
+            precondition(request.sort.position("id") == 0 && request.offset == 0)
             pane.showSection("classic.table_data", refresh: true, offset: 100)
+            return step(4)
           case 4:
-            precondition(request.offset == 100 && request.filter.rules.count == 1)
+            precondition(request.offset == 100 && request.filter.rules.count == 1 && request.sort.position("id") == 0)
             precondition(rows.count == 100 && cellText(rows[0][0]) == "10642")
             let previous = pane.requestNumber
+            controls.search.stringValue = "outer draft"
             controls.button.performClick(nil)
             guard let draft = controls.popover?.contentViewController as? TableFilterEditor,
               let cancel = draft.view.subviews.compactMap({ $0 as? NSButton })
                 .first(where: { $0.title == L("ui.cancel") })
             else { preconditionFailure("Missing filter cancel button") }
+            precondition(draft.text.stringValue == "outer draft")
             draft.text.stringValue = "Seattle"
             cancel.performClick(nil)
-            precondition(controls.popover == nil && controls.search.stringValue == request.filter.text)
+            precondition(controls.popover == nil && controls.search.stringValue == "outer draft")
+            controls.search.stringValue = request.filter.text
+            controls.button.performClick(nil)
+            let rules = controls.popover!.contentViewController as! TableFilterEditor
+            rules.addLine()
+            rules.join.selectedSegment = 1
+            rules.applyButton.performClick(nil)
             precondition(pane.requestNumber == previous && bar.request == request && !pane.previewLoading)
-            bar.size.selectItem(at: 1)
-            precondition(bar.size.sendAction(bar.size.action, to: bar.size.target))
+            self.checkFilterRecovery(pane, request) {
+              bar.size.selectItem(at: 1)
+              precondition(bar.size.sendAction(bar.size.action, to: bar.size.target))
+              step(5)
+            }
+            return
           case 5:
             precondition(
               request.offset == 0 && request.limit == 250 && request.filter.rules.count == 1)

@@ -403,12 +403,14 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     let showingInfo = mode == "classic.info" && infoPane?.isHidden == false
     let hideStatus = browsing || showingInfo || (mode.isEmpty && summary.stringValue.isEmpty) || repeatedNote
     let statusHeight: CGFloat = hideStatus && !statusUnknown ? 0 : 22
-    let footer: CGFloat = strip ? 31 : statusHeight
+    let editHeight: CGFloat = strip ? 31 : 0
+    let emptyFilter = mode.isEmpty && hasGridFilter && !pageLoading && display.isEmpty
+    let footer = editHeight + (strip && !emptyFilter ? 0 : statusHeight)
     gridEditing.isHidden = !strip
-    gridEditing.box(0, 0, w - (gridEditing.uncertain ? 198 : 0), strip ? 31 : 0)
-    summary.isHidden = strip || footer == 0
+    gridEditing.box(0, 0, w - (gridEditing.uncertain ? 198 : 0), editHeight)
+    summary.isHidden = footer == editHeight
     gridBox.box(gutter, footer, w - gutter, y - footer)
-    summary.box(10, 2, w - (statusUnknown ? 208 : 20), 18)
+    summary.box(10, editHeight + 2, w - (statusUnknown ? 208 : 20), 18)
     checkStatus.box(w - 192, strip ? 4 : 0, 190, 22)
     let sourceHeight: CGFloat = tableBar.isHidden ? 0 : 35
     tableBar.box(0, y - sourceHeight, w, sourceHeight)
@@ -481,8 +483,13 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var filterIssue: String?
   lazy var clearCondition: Button = {
     let button = Button("", "xmark.circle.fill", tip: L("grid.clearColumn")) { [weak self] in
-      guard let self else { return }
-      if self.columnFilter != nil { self.columnFilter = nil } else { self.cacheOrder = nil }
+      guard let self, self.gridEditing.canLeave() else { return }
+      if self.columnFilter != nil {
+        self.columnFilter = nil
+      } else {
+        self.sortIndex = nil
+        self.cacheOrder = nil
+      }
       self.applyFilter()
     }
     button.selected = true
@@ -497,7 +504,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       notice(L("large.sort"))
       return
     }
-    sortPage(column: i, ascending: sortIndex == i ? !ascending : true)
+    sortPage(column: i, ascending: !(sortDirection(for: i) ?? false))
   }
 
   func run(all: Bool = false, explain: Bool = false) {
@@ -1270,8 +1277,7 @@ final class GridHeader: NSTableHeaderView {
       let rect = headerRect(ofColumn: i)
       if rect.intersects(dirtyRect) {
         column.headerCell.draw(withFrame: rect, in: self)
-        if let t = table.delegate as? QueryPane, t.sortIndex == i || t.cacheOrder?.column == i {
-          let forward = t.cacheOrder?.ascending ?? t.ascending
+        if let forward = (table.delegate as? QueryPane)?.sortDirection(for: i) {
           ((forward ? "↑" : "↓") as NSString).draw(
             at: NSPoint(x: rect.maxX - 18, y: rect.midY - 8),
             withAttributes: [.foregroundColor: Design.accent])

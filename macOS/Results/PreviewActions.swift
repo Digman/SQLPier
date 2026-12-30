@@ -261,26 +261,27 @@ extension QueryPane {
       addPreviewCommands(menu, key)
       return menu
     }
-    let idle = !running && !pendingStart && !pageLoading
+    let canShow = !running && !pendingStart && !pageLoading && canSwitchOutput
     let number = requestNumber
     let currentJob = job
     if let index {
-      menu.entry("grid.showData", "tablecells", idle) { [weak self] in
-        self?.textMode = false
-        self?.showResult(index)
+      menu.entry("grid.showData", "tablecells", canShow) { [weak self] in
+        self?.showResult(index, text: false)
       }
-      menu.entry("grid.showText", "text.alignleft", idle) { [weak self] in
-        self?.textMode = true
-        self?.showResult(index)
+      menu.entry("grid.showText", "text.alignleft", canShow) { [weak self] in
+        self?.showResult(index, text: true)
       }
+      menu.requireTarget { [weak self] in self?.canSwitchOutput == true }
       if index == set && canUseGrid {
         menu.divide()
         addCompleteResult(menu)
         menu.entry("ui.export_results", "square.and.arrow.up") { [weak self] in self?.exportRows() }
       }
     } else {
-      menu.entry("grid.showSection", "sidebar.right", idle) { [weak self] in self?.showSection(key)
+      menu.entry("grid.showSection", "sidebar.right", canShow) { [weak self] in
+        self?.showSection(key)
       }
+      menu.requireTarget { [weak self] in self?.canSwitchOutput == true }
       if key == "ui.history" || key == "ui.messages" {
         addOutputActions(menu, key: key)
       } else if !lastSQL.isEmpty {
@@ -318,10 +319,11 @@ extension QueryPane {
     }
     menu.entry(
       active ? "grid.refreshPreview" : "grid.showSection",
-      active ? "arrow.clockwise" : "sidebar.right", available && (!active || canRefreshView)
+      active ? "arrow.clockwise" : "sidebar.right", available && canSwitchOutput && (!active || canRefreshView)
     ) { [weak self] in
       if active { self?.refreshView(source) } else { self?.showSection(source) }
     }
+    if onHeader { menu.requireTarget { [weak self] in self?.canSwitchOutput == true } }
     if onHeader, let node = ws.browserNode {
       let counting = ws.counts.counting(node)
       menu.entry(

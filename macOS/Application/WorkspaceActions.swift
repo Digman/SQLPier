@@ -3,16 +3,17 @@ import AppKit
 extension QueryPane {
   func viewMenu() -> NSMenu {
     let menu = NSMenu()
+    let source = job, request = requestNumber
     for (key, icon, text) in [
       ("classic.grid", "tablecells", false), ("classic.text", "text.alignleft", true),
     ] {
-      menu.entry(key, icon) { [weak self] in self?.changeView(text) }
+      menu.entry(key, icon, canSwitchOutput) { [weak self] in self?.changeView(text) }
       menu.items.last?.state = textMode == text ? .on : .off
     }
     menu.requireTarget { [weak self] in
-      guard let self else { return false }
+      guard let self, self.job == source, self.requestNumber == request else { return false }
       return self.workspace?.current === self && self.acceptsEditorCommands && self.mode.isEmpty
-        && self.window?.attachedSheet == nil
+        && self.canSwitchOutput && self.window?.attachedSheet == nil
     }
     return menu
   }

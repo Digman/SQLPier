@@ -152,7 +152,7 @@ final class TableFilterControls: NSObject, NSPopoverDelegate {
         options.entry(test.rawValue) { [weak self] in
           guard let self, self.current == request else { return }
           var rules = request.filter.rules.filter { !SQL.sameName($0.column, name) }
-          rules.append(.init(name, test, value.raw))
+          rules.append(.init(name, test, operand: value))
           self.submit(request.filter.text, rules, request)
         }
       }

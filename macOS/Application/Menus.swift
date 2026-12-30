@@ -411,14 +411,13 @@ extension App {
     sql.divide()
     bind(sql, "ui.explain_2", "e", [.command, .option]) { self.current?.tab?.run(explain: true) }
     add(sql, "menu.queryReport") { w in
-      w.tab?.showSection("classic.profiler")
-      w.focus(.output)
+      if w.tab?.showSection("classic.profiler") == true { w.focus(.output) }
     }
     add(sql, "menu.autoProfile") { w in
       guard let tab = w.tab else { return }
       tab.toggleProfiling()
       if tab.profileQueries {
-        if tab.mode != "classic.profiler" { tab.showSection("classic.profiler") }
+        guard tab.mode == "classic.profiler" || tab.showSection("classic.profiler") else { return }
         w.focus(.output)
       }
     }
@@ -451,8 +450,7 @@ extension App {
     add(view, "menu.focusOutput", "r", [.command, .control]) { $0.focus(.output) }
     view.divide()
     add(view, "menu.toggleResults", "l", [.command, .control]) { w in
-      if let tab = w.tab {
-        tab.changeView(!tab.textMode)
+      if let tab = w.tab, tab.changeView(!tab.textMode) {
         w.focus(.output)
       }
     }
@@ -490,8 +488,7 @@ extension App {
     tools.addItem(.separator())
     for key in ["ui.history", "classic.info"] {
       add(tools, key) { window in
-        window.tab?.showSection(key)
-        window.focus(.output)
+        if window.tab?.showSection(key) == true { window.focus(.output) }
       }
     }
     tools.addItem(.separator())

@@ -104,6 +104,73 @@
       tab.stop()
       precondition(tab.detail.writeSelection(to: board, types: types) && board.string(forType: .string) == "id")
       tab.changeView(false)
+      func sort(_ key: String, in group: String? = nil) {
+        let menu = tab.rowMenu(0, 0)
+        let actions = group.map { id in menu.items.first { $0.identifier?.rawValue == id }!.submenu! } ?? menu
+        let command = actions.items.first { $0.identifier?.rawValue == key } as! CommandItem
+        precondition(command.validateMenuItem(command))
+        command.invoke()
+      }
+      func checkPageSort(_ search: String) {
+        tab.filter.stringValue = search
+        sort("grid.descending", in: "cache.sortAll")
+        wait { !tab.pageLoading }
+        let target = tab.visiblePages > 1 ? 1 : 0
+        if target == 1 {
+          tab.jump(1)
+          wait { !tab.pageLoading }
+        }
+        let ordered = tab.rows.map { cellText($0[0]) }
+        var generation = tab.generation
+        let page = tab.resultPage
+        let order = CacheOrder(column: 0, ascending: false)
+        precondition(ordered.count > 1 && tab.sortDirection(for: 0) == false && tab.cacheOrder == order)
+        func checkLocal(_ ascending: Bool) {
+          precondition(tab.page == target && tab.job == source && tab.resultPage == page && tab.history.count == 1)
+          precondition(tab.generation == generation && !tab.pageLoading && tab.filterRead == nil)
+          precondition(tab.cacheOrder == order && tab.sortDirection(for: 0) == ascending)
+          precondition(tab.rows.map { cellText($0[0]) } == ordered)
+          let ids = tab.display.map { cellText($0[0]) }
+          precondition(ascending ? ids.elementsEqual(ordered.reversed()) : ids == ordered)
+        }
+        tab.tableView(tab.grid, didClick: tab.grid.tableColumns[0])
+        checkLocal(true)
+        tab.checkExecutionStatus()
+        wait { !tab.pageLoading }
+        precondition(tab.generation == generation + 1)
+        generation = tab.generation
+        checkLocal(true)
+        sort("grid.descending", in: "grid.sort")
+        checkLocal(false)
+        sort("grid.ascending", in: "grid.sort")
+        checkLocal(true)
+        sort("grid.descending", in: "cache.sortAll")
+        checkLocal(false)
+        precondition(tab.sortIndex == nil)
+        if target == 1 {
+          sort("grid.ascending", in: "grid.sort")
+          if search.isEmpty {
+            tab.filter.stringValue = "99"
+            tab.applyFilter(debounce: true)
+            precondition(tab.canStop)
+            tab.stop()
+            wait { !tab.pageLoading }
+            precondition(tab.page == 0 && tab.filter.stringValue.isEmpty && tab.filteredResult == nil)
+            precondition(tab.cacheOrder == nil && tab.sortIndex == nil && tab.job == source)
+            return
+          }
+          tab.jump(-1)
+          wait { !tab.pageLoading }
+          precondition(tab.page == 0 && tab.cacheOrder == order && tab.sortIndex == nil)
+        }
+        sort("grid.resetSort")
+        wait { !tab.pageLoading }
+        precondition(tab.cacheOrder == nil && tab.sortIndex == nil && tab.filter.stringValue == search)
+      }
+      checkPageSort("")
+      checkPageSort("1")
+      checkPageSort("99")
+      print("QA: cache sort, header and menu page sort, stable row IDs, page switch and explicit reset OK")
       tab.filter.stringValue = "1"
       tab.applyFilter()
       wait { !tab.pageLoading }

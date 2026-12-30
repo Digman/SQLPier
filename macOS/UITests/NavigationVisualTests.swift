@@ -2,6 +2,14 @@
   import AppKit
 
   extension App {
+    private func menuKey(_ w: MainWindow, _ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+      let event = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.window!.windowNumber,
+        context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
+      return NSApp.mainMenu!.performKeyEquivalent(with: event)
+    }
+
     func checkSessionGuards(_ w: MainWindow, _ ws: Workspace, _ tab: QueryPane) {
       precondition(ws.current === tab && w.active === ws && tab.profile.str("id") == "demo")
       ws.newTab(sql: "SELECT 1", draft: true)
@@ -55,6 +63,35 @@
       precondition(!item.validateMenuItem(item))
       item.invoke()
       precondition(calls.isEmpty)
+      let comment = "/* note */   "
+      a.editor.string = comment + "\nSELECT 2;"
+      a.editor.setSelectedRange(.init(location: comment.utf16.count, length: 0))
+      let run = a.editorMenu(NSMenu()).items.first {
+        $0.identifier?.rawValue == "ui.run_selection_or_current"
+      } as! CommandItem
+      precondition(run.validateMenuItem(run))
+      run.invoke()
+      let prior = menuTestWindow
+      menuTestWindow = w
+      w.focus(.editor)
+      let tool = w.toolbar(w.nativeBar, itemForItemIdentifier: .init("ui.run"), willBeInsertedIntoToolbar: true)!
+      precondition(w.validateToolbarItem(tool) && menuKey(w, "r", 15, .command))
+      w.invokeTool(tool)
+      precondition(calls.isEmpty && a.editor.selectedRange().location == comment.utf16.count)
+      let delivery = a.sendSubmission
+      var submitted = [String]()
+      a.sendSubmission = { request, reply in
+        precondition(request.str("op") == "start" && request.flag("editorRun"))
+        submitted.append(request.str("sql"))
+        reply(.failure(PierError(L("error.policy"), policy: true, serverReply: true)))
+      }
+      let adjacent = "/* note */SELECT 2;"
+      a.editor.string = adjacent
+      a.editor.setSelectedRange(.init(location: "/* note */".utf16.count, length: 0))
+      precondition(menuKey(w, "r", 15, .command) && submitted == [adjacent])
+      menuTestWindow = prior
+      a.sendSubmission = delivery
+      print("QA: comment-only line ignored by menu, editor context and toolbar, adjacent SQL submitted once")
       a.changed = false
       a.editor.string = "BEGIN"
       a.run(all: true)
@@ -81,6 +118,76 @@
       print(
         "QA: direct execution, unrelated draft, stale editor menu, dropped start reply, manual readback with no replay and explicit abandon OK"
       )
+    }
+
+    func checkResultSwitches(_ w: MainWindow, _ tab: QueryPane) {
+      let prior = menuTestWindow
+      menuTestWindow = w
+      defer { menuTestWindow = prior }
+      let edit = tab.gridEditing, keys = Shortcuts.shared
+      let number = tab.requestNumber, job = tab.job, set = tab.set
+      func command(_ menu: NSMenu, _ key: String) -> CommandItem {
+        menu.items.first { $0.identifier?.rawValue == key } as! CommandItem
+      }
+      let beforeEdit = command(tab.outputMenu("", index: set), "grid.showText")
+      let oldView = command(tab.viewMenu(), "classic.grid")
+      precondition(beforeEdit.validateMenuItem(beforeEdit) && keys.isAvailable("menu.toggleResults"))
+      tab.grid.selectRowIndexes([0], byExtendingSelection: false)
+      edit.begin(0, 2)
+      guard let input = edit.editor?.currentEditor() as? NSTextView else { exit(240) }
+      input.selectAll(nil)
+      input.insertText("unsaved", replacementRange: input.selectedRange())
+      let draft = edit.draft!.id, selected = tab.grid.selectedRowIndexes
+      let focus = tab.window?.firstResponder
+      precondition(edit.hasEdits && focus === input)
+      input.setSelectedRange(.init(location: 1, length: 3))
+      for action in [
+        beforeEdit, command(tab.outputActions(), "grid.showText"), command(tab.viewMenu(), "classic.text"),
+        command(tab.outputMenu("ui.history"), "grid.showSection"),
+        command(tab.outputMenu("classic.profiler"), "menu.queryReport"),
+      ] {
+        precondition(!action.validateMenuItem(action))
+        action.invoke()
+      }
+      for key in ["nav.output.9", "ui.history", "menu.queryReport", "classic.text", "menu.toggleResults"] {
+        precondition(!keys.isAvailable(key))
+        keys.invoke(key)
+      }
+      w.navigate(9, connections: false)
+      _ = menuKey(w, "9", 25, [.option, .command])
+      _ = menuKey(w, "l", 37, [.control, .command])
+      tab.resultTabs.buttons[set].performClick(nil)
+      tab.resultTabs.buttons.last!.performClick(nil)
+      precondition(input.selectedRange() == NSRange(location: 1, length: 3))
+      precondition(edit.message == L("gridEdit.finish"))
+      precondition(tab.window?.firstResponder === focus && edit.editor?.currentEditor() === input)
+      precondition(edit.hasEdits && edit.draft?.id == draft && input.string == "unsaved")
+      edit.finishEditor()
+      precondition(!tab.showResult(set, text: true) && !tab.changeView(true) && !tab.showSection("ui.history"))
+      precondition(!tab.textMode && tab.mode.isEmpty && tab.canUseGrid && !edit.isHidden && edit.hasEdits)
+      precondition(tab.requestNumber == number && tab.job == job && tab.grid.selectedRowIndexes == selected)
+      edit.discard()
+      precondition(keys.isAvailable("menu.toggleResults") && keys.isAvailable("nav.output.9"))
+      command(tab.outputActions(), "grid.showText").invoke()
+      precondition(tab.textMode && tab.requestNumber == number + 1)
+      beforeEdit.invoke()
+      precondition(!oldView.validateMenuItem(oldView))
+      oldView.invoke()
+      precondition(tab.textMode && tab.requestNumber == number + 1)
+      precondition(menuKey(w, "l", 37, [.control, .command]))
+      precondition(!tab.textMode && tab.canUseGrid && !edit.isHidden)
+      precondition(!tab.needsProjection && tab.summary.isHidden)
+      tab.filter.stringValue = "no-such-tenant"
+      tab.applyFilter()
+      let zero = L("grid.filtered", ["shown": 0.formatted(), "total": tab.resultRows.formatted()])
+      precondition(tab.display.isEmpty && tab.pager.isHidden && !tab.summary.isHiddenOrHasHiddenAncestor)
+      precondition(tab.summary.stringValue.contains(zero) && !tab.summary.frame.intersects(edit.frame))
+      tab.filter.stringValue = ""
+      tab.applyFilter()
+      precondition(tab.summary.isHidden && tab.display.count == 1 && tab.pager.isHidden)
+      precondition(menuKey(w, "9", 25, [.option, .command]))
+      precondition(tab.mode == "ui.history" && tab.job == job && tab.history.count == 1)
+      print("QA: SQL result menu, live editor, staged row, stale command, output focus and undo recovery OK")
     }
 
     func checkNavigation(_ w: MainWindow, _ ws: Workspace, _ tab: QueryPane, _ peer: Workspace) {

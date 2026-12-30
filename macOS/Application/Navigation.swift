@@ -13,7 +13,8 @@ extension QueryPane {
   var outputCount: Int { max(1, resultCount) + Self.outputSections.count }
 
   func canSelectOutput(_ index: Int) -> Bool {
-    guard acceptsEditorCommands, !pendingStart, !running, !pageLoading, (0..<outputCount).contains(index) else {
+    guard acceptsEditorCommands, canSwitchOutput, workspace?.selectedPage?.paused == nil,
+      !pendingStart, !running, !pageLoading, (0..<outputCount).contains(index) else {
       return false
     }
     let section = index - max(1, resultCount)
@@ -29,9 +30,9 @@ extension QueryPane {
     guard canSelectOutput(index) else { return }
     let section = index - max(1, resultCount)
     if section < 0 {
-      showResult(index)
+      guard showResult(index) else { return }
     } else {
-      showSection(Self.outputSections[section].0)
+      guard showSection(Self.outputSections[section].0) else { return }
     }
     workspace?.owner?.focus(.output)
   }

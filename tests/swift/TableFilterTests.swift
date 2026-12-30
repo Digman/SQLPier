@@ -23,6 +23,10 @@ final class TableFilterTests: XCTestCase {
         SELECT id FROM (SELECT CAST(k AS INTEGER) AS id, v AS `a``b`, t AS tag FROM fixture)
         \(filter.clause) ORDER BY id
       """
+    return try ids(sql)
+  }
+
+  private func ids(_ sql: String) throws -> [Int] {
     var db: OpaquePointer?
     var statement: OpaquePointer?
     XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)
@@ -64,6 +68,35 @@ final class TableFilterTests: XCTestCase {
     XCTAssertEqual(try rows(make("", [.init("a`b", .equal, "NULL")])), [8])
     XCTAssertEqual(
       try rows(make("", [.init("a`b", .different, "NULL")])), [2, 3, 4, 5, 6, 7, 9, 10, 11])
+  }
+
+  func testCurrentCellKeepsSQLiteStorageTypeWithoutColumnAffinity() throws {
+    func match(_ operand: FieldValue, _ op: RowCondition = .equal) throws -> [Int] {
+      let filter = try make("", [.init("tag", op, operand: operand)])
+      return try ids("""
+        WITH fixture(id,tag) AS (VALUES
+          (1,7), (2,'7'), (3,'007'), (4,7.5), (5,NULL), (6,-9223372036854775808))
+        SELECT id FROM fixture \(filter.clause) ORDER BY id
+        """)
+    }
+    XCTAssertEqual(try match(.number(.integer(7))), [1])
+    XCTAssertEqual(try match(.text("7")), [2])
+    XCTAssertEqual(try match(.text("007")), [3])
+    XCTAssertEqual(try match(.number(.real(7.5))), [4])
+    XCTAssertEqual(try match(.number(.integer(.min))), [6])
+    XCTAssertEqual(try match(.number(.real(7.5)), .less), [1, 6])
+    XCTAssertEqual(try match(.null, .isNull), [5])
+    let number = TableFilter.Rule("tag", .equal, operand: .number(.integer(7)))
+    XCTAssertNotEqual(try make("", [number]), try make("", [.init("tag", .equal, "7")]))
+    XCTAssertEqual(try make("", [number], lite: false).clause, " WHERE (`tag` = '7')")
+  }
+
+  func testJoinModeOnlyChangesAGroupOfMultipleRules() throws {
+    let single = [TableFilter.Rule("tag", .equal, "A")]
+    XCTAssertEqual(try make("A", any: true), try make("A"))
+    XCTAssertEqual(try make("", single, any: true), try make("", single))
+    let pair = single + [.init("id", .greater, "4")]
+    XCTAssertNotEqual(try make("", pair, any: true), try make("", pair))
   }
 
   func testGroupsAndNumericComparisons() throws {

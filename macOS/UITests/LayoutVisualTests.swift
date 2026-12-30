@@ -552,10 +552,43 @@
       edit.pageButtons[0].performClick(nil)
       edit.update(L("ui.connection_failed"), error: true)
       self.captureLayout(w, "error", folder, all: false)
-      manager.search.stringValue = "orders.test"
-      manager.refresh()
+      func filterConnections(_ text: String) {
+        manager.search.stringValue = text
+        manager.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: manager.search))
+      }
+      filterConnections("orders.test")
       precondition(manager.shown.count == 1 && manager.selected?.str("id") == "orders")
-      manager.search.stringValue = ""
+      let orders = manager.editor!
+      let savedName = orders.name.stringValue
+      func checkSearchKept() {
+        precondition(manager.search.stringValue == "orders.test")
+        precondition(manager.shown.map { $0.str("id") } == ["orders"] && manager.selected?.str("id") == "orders")
+        precondition(manager.editor === orders && !orders.dismissed)
+      }
+      orders.name.stringValue = "Unfinished"
+      precondition(manager.hostWindow.makeFirstResponder(manager.search))
+      let input = manager.search.currentEditor() as! NSTextView
+      input.selectAll(nil)
+      input.insertText("changed", replacementRange: input.selectedRange())
+      precondition(input.string == "orders.test")
+      checkSearchKept()
+      manager.hostWindow.makeFirstResponder(manager.table)
+      filterConnections("")
+      checkSearchKept()
+      precondition(orders.dirty && orders.name.stringValue == "Unfinished")
+      orders.name.stringValue = savedName
+      precondition(!orders.dirty)
+      orders.testing = true
+      filterConnections("orders")
+      checkSearchKept()
+      orders.testing = false
+      manager.savingFolders = true
+      filterConnections("sqlite")
+      checkSearchKept()
+      manager.savingFolders = false
+      filterConnections("")
+      precondition(orders.dismissed && manager.shown.count > 1 && manager.selected?.str("id") == "orders")
+      print("QA: connection search kept the applied query, selection and editor during draft, test and folder save")
       manager.refresh("sqlite")
       precondition(manager.editor?.mysql == false && manager.editor?.pageButtons.count == 2)
       self.captureLayout(w, "sqlite", folder)

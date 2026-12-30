@@ -18,11 +18,16 @@ extension QueryPane {
     ])
   }
 
+  func sortDirection(for column: Int) -> Bool? {
+    if let sortIndex { return sortIndex == column ? ascending : nil }
+    return cacheOrder?.column == column ? cacheOrder?.ascending : nil
+  }
+
   func sortPage(column: Int?, ascending: Bool) {
     guard canUseGrid, gridEditing.canLeave() else { return }
     sortIndex = column
     self.ascending = ascending
-    if cacheOrder != nil {
+    if column == nil && cacheOrder != nil {
       cacheOrder = nil
       applyFilter()
     } else {
@@ -45,6 +50,7 @@ extension QueryPane {
     } else {
       invalidateFilter()
       columnFilter = nil
+      if cacheOrder != nil { sortIndex = nil }
       cacheOrder = nil
       filter.stringValue = ""
       page = 0
@@ -106,6 +112,7 @@ extension QueryPane {
     let previousPage = page
     let wasFiltered = filteredResult != nil || filterRead != nil || filterIssue != nil
     invalidateFilter()
+    if cacheOrder != nil { sortIndex = nil }
     page = 0
     if let condition = columnFilter,
       !cols.indices.contains(condition.column)
@@ -134,8 +141,7 @@ extension QueryPane {
       if let rule = columnFilter, !ColumnFilter.loaded(rule.column, rows: rows) {
         filterIssue = L("grid.deferredCondition")
       }
-      renderGrid(resetScroll: true)
-      updateFilterSummary()
+      renderGrid(refreshFilter: true)
     }
   }
 
@@ -209,6 +215,8 @@ extension QueryPane {
         switch result {
         case .success(let rows):
           let resized = self.pageSize != size
+          // 页内重排不改变缓存索引。新页发布后恢复索引的顺序。
+          if self.cacheOrder != nil { self.sortIndex = nil }
           self.pageSize = size
           self.page = target
           self.rows = rows
@@ -290,8 +298,7 @@ extension QueryPane {
           self.filterIssue = error.localizedDescription
           self.page = 0
         }
-        self.updateFilterSummary()
-        self.renderGrid(resetScroll: true)
+        self.renderGrid(refreshFilter: true)
         self.workspace?.updateRun()
       }
     }
@@ -348,8 +355,9 @@ extension QueryPane {
     next.isEnabled = available && page + 1 < total
   }
 
-  func renderGrid(resetScroll: Bool = false) {
-    reloadGridRows(resetScroll: resetScroll)
+  func renderGrid(refreshFilter: Bool = false) {
+    reloadGridRows(resetScroll: refreshFilter)
+    if refreshFilter { updateFilterSummary() }
     if textMode && mode.isEmpty { renderText() }
     layoutRegions()
   }

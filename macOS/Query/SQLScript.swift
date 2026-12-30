@@ -140,7 +140,18 @@ struct SQLScript {
         case .directive, .invalid:
           if NSIntersectionRange(span.range, line).length > 0 { return nil }
         case .line, .comment:
-          if caret >= span.range.location && caret <= NSMaxRange(span.range) { return nil }
+          if caret >= span.range.location {
+            let end = NSMaxRange(span.range)
+            if caret < end || span.kind == .line { return nil }
+            // A closed block may touch the next token. Its trailing padding
+            // alone must never select a statement on a later line.
+            let tail = NSRange(location: end, length: NSMaxRange(line) - end)
+            if text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: [], range: tail)
+              .location == NSNotFound
+            {
+              return nil
+            }
+          }
           // Indentation on a standalone comment belongs to the comment, not
           // to the statement that happens to follow it.
           if caret < span.range.location && span.range.location < NSMaxRange(line),
@@ -162,7 +173,9 @@ struct SQLScript {
       {
         return previous
       }
-      if let current = statements.first(where: { NSMaxRange($0) > caret }) { return current }
+      if let current = statements.first(where: { NSMaxRange($0) > caret }) {
+        return current.location <= caret ? current : nil
+      }
       guard let last = statements.last else { return nil }
       let tail = text.substring(
         with: NSRange(location: NSMaxRange(last), length: caret - NSMaxRange(last)))

@@ -679,7 +679,13 @@ extension QueryPane {
       if sortIndex == column && ascending == direction { sorts.items.last?.state = .on }
       let order = CacheOrder(column: column, ascending: direction)
       all?.entry(title, arrow) { [weak self] in
-        guard let self, self.gridEditing.canLeave(), self.cacheOrder != order else { return }
+        guard let self, self.gridEditing.canLeave() else { return }
+        if self.cacheOrder == order {
+          guard self.sortIndex != nil else { return }
+          self.sortIndex = nil
+          self.renderGrid()
+          return
+        }
         self.sortIndex = nil
         self.cacheOrder = order
         self.applyFilter()
