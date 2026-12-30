@@ -166,7 +166,8 @@ extension QueryPane {
         notice(L("ui.select_1_100_rows_with_a"))
         return
       }
-      let plan = RowStatements(target: target, names: cols, keys: pk, lite: lite)
+      let plan = RowStatements(target: target, names: cols, keys: pk, lite: lite,
+        types: fields.map { cellText($0[1]) })
       let records = chosen.map { $0.map(FieldValue.init) }
       do {
         if i == 6 {

@@ -121,7 +121,8 @@ struct DataSync {
     guard canMatch(delta, key: key) else { throw PierError(L("sync.keys")) }
     guard RowBudget.changes.contains(selected.count) else { throw PierError(L("row.batchLimit")) }
     let names = delta.b.columns
-    let builder = RowStatements(target: target, names: names, keys: primary, lite: lite)
+    let builder = RowStatements(target: target, names: names, keys: primary, lite: lite,
+      types: fields.map { cellText($0[1]) })
     let rules = try fields.indices.map { i -> FieldRule in
       guard let rule = FieldRule(fields[i], primary: primary.contains(i), lite: lite),
         !rule.generated || !primary.contains(i) else { throw PierError(L("sync.keys")) }
@@ -146,9 +147,13 @@ struct DataSync {
       }
       if let j = pair.right {
         let original = delta.b.rows[j].map(\.field)
-        let changes = pair.changed.filter { !generated.contains($0) }
-          .map { ($0, RowMutation.Assignment.literal(source[$0])) }
-        guard !changes.isEmpty else { throw PierError(L("row.noWrite")) }
+        let writable = pair.changed.filter { !generated.contains($0) }
+        guard !writable.isEmpty else { throw PierError(L("row.noWrite")) }
+        // 差异视图保留原文，仅生成草稿时按目标列排除等值小数。
+        let changes = writable.filter { col in
+          builder.number(col)?.sameDecimal(source[col], original[col]) != true
+        }.map { ($0, RowMutation.Assignment.literal(source[$0])) }
+        if changes.isEmpty { continue }
         try result.append(builder.update(changes, records: [original], budget: result.remaining))
         result.updated += 1
       } else {
@@ -164,6 +169,7 @@ struct DataSync {
       try result.append(builder.delete(deletes))
       result.deleted = deletes.count
     }
+    guard !result.sql.isEmpty else { throw PierError(L("row.noChange")) }
     return result
   }
 }

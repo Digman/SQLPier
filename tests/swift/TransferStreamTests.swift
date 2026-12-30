@@ -296,6 +296,53 @@ final class TransferStreamTests: XCTestCase {
     XCTAssertEqual(statements, ["SELECT 1;", "SELECT 2;"])
   }
 
+  func testImportDrainsPublishedMetadataBeforeStartingTheOnlyWrite() throws {
+    let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""], ["note", "text", "YES", "", NSNull(), ""]]
+    let shape = TableShape(database: "db", table: "t", lite: false, view: false)
+    let target = ImportTarget(shape: shape, columns: try DelimitedImport.schema(fields, lite: false).columns,
+      mapping: [0, 1], policy: .insert)
+    let data = Data("id,note\n1,ok".utf8)
+    let stream = TransferSource(file: try source(data), target: target,
+      input: try DelimitedImport(data: data, options: .init()), stream: nil)
+    var pages = [Int](), statements = [String]()
+    let job = TransferJob(stream, profile: ["id": "test"], database: "db") { frame, reply in
+      switch frame.str("op") {
+      case "start":
+        statements.append(frame.str("sql"))
+        reply(.success(["job": String(statements.count), "lease": "live"]))
+      case "page":
+        let index = frame.num("page")
+        if frame.str("job") == "1" {
+          pages.append(index)
+          guard index <= 2 else { XCTFail("extra metadata page"); return }
+          XCTAssertEqual(frame["observed"] as? Int, index == 2 ? 2 : 0)
+          reply(.success(["done": index == 2, "pages": 2, "total": 2, "sets": 1, "affected": 0,
+            "rows": index == 2 ? [] : [fields[index]], "error": NSNull()]))
+        } else {
+          XCTAssertEqual(pages, [0, 1, 2])
+          XCTAssertEqual(frame["observed"] as? Int, 0)
+          reply(.success(["done": true, "sets": 1, "affected": 1, "error": NSNull(),
+            "transactionActive": false, "autoCommit": true]))
+        }
+      case "release", "close": reply(.success(true))
+      default: XCTFail("unexpected request")
+      }
+    }
+    let ready = expectation(description: "ready"), end = expectation(description: "done")
+    job.onChange = { if job.phase == .ready { ready.fulfill() } }
+    job.prepare()
+    wait(for: [ready], timeout: 5)
+    job.onChange = { if job.phase == .finished { end.fulfill() } }
+    job.start()
+    wait(for: [end], timeout: 5)
+    job.onChange = nil
+    XCTAssertNil(job.failure)
+    XCTAssertEqual(statements.first, shape.editFieldsSQL)
+    XCTAssertEqual(statements.count, 2)
+    XCTAssertTrue(statements.last?.hasPrefix("INSERT") == true)
+    XCTAssertEqual(job.completed, 1)
+  }
+
   func testImportReceiptNeverWritesOrCommitsOnCheck() throws {
     let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""]]
     let columns = try DelimitedImport.schema(fields, lite: false).columns

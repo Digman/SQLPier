@@ -2,6 +2,49 @@
   import AppKit
 
   extension App {
+    private func checkDecimalShortcut() {
+      let owner = MainWindow()
+      defer { owner.window?.orderOut(nil) }
+      let profile: Object = ["id": UUID().uuidString, "name": "Fixture", "revision": 1,
+        "mode": "Manual", "database": "db"]
+      let ws = Workspace(profile, owner: owner, restore: true)
+      ws.catalogSender = { _, _ in preconditionFailure("Unexpected catalog fetch") }
+      ws.database = "db"
+      ws.newTab(sql: "")
+      owner.workspaces.append(ws)
+      owner.activate(ws)
+      let tab = ws.current!
+      tab.sendSubmission = { _, _ in preconditionFailure("A draft must not execute") }
+      tab.tableName = "items"
+      tab.job = "offline"
+      tab.cols = ["id", "price"]
+      tab.fields = [["id", "bigint", "NO", "PRI", NSNull(), ""], ["price", "decimal(18,2)", "NO", "", NSNull(), ""]]
+      tab.pk = [0]
+      tab.tableResult = true
+      tab.typedPage = true
+      tab.rows = [["1", "12.00"]]
+      tab.display = tab.rows
+      tab.inspect(row: 0, column: 1)
+      let viewer = tab.fieldSheet!
+      let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: viewer.panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: false, keyCode: 36)!
+      for text in ["12", "12.0", "12.000"] {
+        viewer.replace(.text(text))
+        precondition(!viewer.apply.isEnabled && viewer.dirty && viewer.value == .text(text))
+        precondition(viewer.panel.performKeyEquivalent(with: key))
+        let labels = viewer.previous.superview!.subviews.compactMap { $0 as? NSTextField }
+        precondition(labels.contains { $0.stringValue.contains(L("row.noChange")) && $0.textColor != .systemRed })
+        precondition(ws.current === tab && viewer.panel.presented)
+      }
+      viewer.replace(.text("12.01"))
+      precondition(viewer.apply.isEnabled && viewer.panel.performKeyEquivalent(with: key))
+      let draft = ws.current!
+      precondition(!viewer.panel.presented && draft !== tab && !draft.running && draft.job.isEmpty)
+      precondition(draft.editor.string.contains("SET `price` = 12.01"))
+      print("QA: decimal shortcut ignores equal values and opens one changed draft OK")
+    }
+
     func checkFields(
       _ w: MainWindow, _ folder: String, original: QueryPane, _ phase: Int = -3, _ attempt: Int = 0
     ) {
@@ -72,6 +115,7 @@
           guard let detail = FieldSelection(tab: original, row: 0, column: 5) else {
             return retry()
           }
+          self.checkDecimalShortcut()
           precondition(detail.edit == nil && original.typedPage)
           original.inspect(row: 0, column: 5)
         case 1:

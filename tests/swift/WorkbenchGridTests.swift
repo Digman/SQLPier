@@ -146,6 +146,31 @@ final class WorkbenchGridTests: XCTestCase {
     XCTAssertNil(TableNavigation.make(request(0), fields: Array(fields.dropFirst()), from: nil))
   }
 
+  func testMySQLDecimalCursorKeepsPrecisionAndFallsBackForApproximateNumbers() throws {
+    let shape = TableShape(database: "db", table: "orders", lite: false, view: false)
+    let names = ["id", "price"]
+    let order = TableSort.none.selecting(1, from: names, extending: false, ascending: true)
+    let amount = "9007199254740993.12345678901234567890"
+    func next(_ type: String, _ text: String) throws -> TablePreviewRequest {
+      let fields: Cells = [["id", "bigint unsigned", "NO", "PRI", NSNull(), ""],
+        ["price", type, "NO", "", NSNull(), ""]]
+      var q = TablePreviewRequest(shape: shape, revision: 1, refresh: 0, offset: 0, limit: 1, sort: order)
+      q.navigation = TableNavigation.make(q, fields: fields, from: nil)
+      let page = try q.page(["typed": true, "columns": names,
+        "rows": [["18446744073709551615", text], ["3", "5.00"]]])
+      var result = TablePreviewRequest(shape: shape, revision: 1, refresh: 0, offset: 1, limit: 1, sort: order)
+      result.navigation = TableNavigation.make(result, fields: fields, from: page)
+      return result
+    }
+    let cursor = try next("decimal(65,20)", amount)
+    XCTAssertTrue(cursor.sql.contains("`price` > " + amount))
+    XCTAssertTrue(cursor.sql.contains("`id` > 18446744073709551615"))
+    XCTAssertFalse(cursor.sql.contains("OFFSET"))
+    for (type, text) in [("double", "1.5"), ("decimal(8,2)", "1e3"), ("decimal(8,2)", "1 OR 1")] {
+      XCTAssertNil(try next(type, text).navigation?.predicate)
+    }
+  }
+
   func testGuardedPasteByDisplayedOrderAndConflict() throws {
     let db = try fixture()
     defer { sqlite3_close(db) }
@@ -163,6 +188,53 @@ final class WorkbenchGridTests: XCTestCase {
       XCTAssertThrowsError(try writer.rectangle(data, positions: range, records: records, fields: fields))
     }
     XCTAssertThrowsError(try writer.rectangle(data, positions: [1,2], records: [records[0],records[0]], fields: fields))
+  }
+
+  func testPasteIgnoresUntouchedColumnsButProtectsAllAssignments() throws {
+    let db = try fixture()
+    defer { sqlite3_close(db) }
+    let writer = RowStatements(target: "items", names: ["id","region","name","n"], keys: [0], lite: true)
+    let records = try run(db, "SELECT * FROM items WHERE id <= 2 ORDER BY id")
+    let block = GridTransfer(names: [], rows: [[.null, .text("edited")], [.null, .text("B")]])
+    let plan = try writer.rectangle(block, positions: [1, 2], records: records, fields: fields)
+    XCTAssertEqual(plan.expected, 1)
+    XCTAssertFalse(plan.sql.contains("`region`"))
+    XCTAssertFalse(plan.sql.contains("CASE"))
+    _ = try run(db, "UPDATE items SET region='new' WHERE id=1")
+    _ = try run(db, plan.sql)
+    XCTAssertEqual(sqlite3_changes(db), 1)
+    let result = try run(db, "SELECT region, name FROM items WHERE id=1")
+    XCTAssertEqual(result.first as? [String], ["new", "edited"])
+    _ = try run(db, plan.sql)
+    XCTAssertEqual(sqlite3_changes(db), 0)
+    let same = GridTransfer(names: [], rows: [[.text("same")], [.text("same")]])
+    let common = try writer.rectangle(same, positions: [2], records: records, fields: fields)
+    XCTAssertFalse(common.sql.contains("CASE"))
+    _ = try run(db, common.sql)
+    XCTAssertEqual(sqlite3_changes(db), 1)
+  }
+
+  func testMySQLPasteRetainsBinaryAndJSONRulesAndChecksOnlyWrittenColumns() throws {
+    let meta: Cells = [["id", "int", "NO", "PRI", NSNull(), ""], ["tag", "varchar(20)", "NO", "", NSNull(), ""],
+      ["payload", "json", "YES", "", NSNull(), ""], ["b", "blob", "YES", "", NSNull(), ""]]
+    let writer = RowStatements(target: "t", names: ["id", "tag", "payload", "b"], keys: [0], lite: false,
+      types: meta.map { cellText($0[1]) })
+    let rows: Cells = [["1", "a", "{}", NSNull()], ["2", "b", "{}", NSNull()]]
+    let data = GridTransfer(names: [], rows: [[.text("a"), .text("[1]")], [.text("b"), .text("[2]")]])
+    let plan = try writer.rectangle(data, positions: [1, 2], records: rows, fields: meta)
+    XCTAssertEqual(plan.expected, 2)
+    XCTAssertFalse(plan.sql.contains("`tag`"))
+    XCTAssertTrue(plan.sql.contains("CASE"))
+    XCTAssertTrue(plan.sql.contains("CONVERT(`payload` USING utf8mb4)"))
+    func paste(_ value: FieldValue, _ column: Int) throws -> String {
+      try writer.rectangle(.init(names: ["v"], rows: [[value]]), positions: [column],
+        records: [rows[0]], fields: meta).sql
+    }
+    XCTAssertThrowsError(try paste(.null, 1))
+    XCTAssertThrowsError(try paste(.text("{"), 2))
+    XCTAssertThrowsError(try paste(.encodedText(Data([0])), 3))
+    XCTAssertThrowsError(try paste(.binary(Data([0])), 1))
+    XCTAssertTrue(try paste(.binary(Data([0, 255])), 3).contains("SET `b` = X'00FF'"))
   }
 
   func testLayoutAndChoiceParsing() {

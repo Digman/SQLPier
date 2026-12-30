@@ -22,6 +22,8 @@
       precondition(!grid.hasVerticalScroller && table.numberOfRows == 6)
       precondition(ceil(table.rect(ofRow: 5).maxY) <= grid.contentSize.height)
       precondition(table.rect(ofColumn: table.numberOfColumns - 1).maxX <= grid.contentSize.width)
+      // 离屏窗口首次绘制前，AppKit 可能忽略第一条滚轮事件。
+      window.displayIfNeeded()
       let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
         wheel1: -70, wheel2: 0, wheel3: 0)!
       grid.scrollWheel(with: NSEvent(cgEvent: wheel)!)

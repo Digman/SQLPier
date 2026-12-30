@@ -355,7 +355,8 @@ final class RowMutationTests: XCTestCase {
     XCTAssertEqual(sqlite3_changes(db), 1)
     for keyCount in [1, 64, 65, 128, 129, names.count] {
       for lite in [true, false] {
-        let check = RowMatch(target: "t", lite: lite, keyCount: keyCount, terms: Array(zip(names, row)))
+        let check = RowMatch(target: "t", lite: lite, keyCount: keyCount,
+          terms: zip(names, row).map { RowMatch.Term($0.0, $0.1) })
         let bytes = check.sql.utf8.count
         XCTAssertEqual(check.keySize, check.key.utf8.count)
         XCTAssertTrue(check.fits(bytes: bytes))

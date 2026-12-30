@@ -149,12 +149,8 @@ struct TableNavigation {
     guard let text = value as? String, text.utf8.count <= 512,
       !text.utf8.contains(92), !text.utf8.contains(0) else { return nil }
     if !lite {
-      let name = type.lowercased().prefix(while: { $0.isLetter })
-      switch name {
-      case "tinyint", "smallint", "mediumint", "int", "integer", "bigint":
-        if let n = Int64(text) { return String(n) }
-        if let n = UInt64(text) { return String(n) }
-        return nil
+      if let number = MySQLNumber(type) { return number.literal(.text(text)) }
+      switch type.lowercased().prefix(while: { $0.isLetter }) {
       case "char", "varchar", "date", "datetime", "time", "timestamp": break
       default: return nil
       }

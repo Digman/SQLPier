@@ -814,7 +814,8 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         let total = r.num("total")
         if !r.flag("waiting") { self.showPage(r, segment: logical) }
         if self.running && !self.statusUnknown {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+          let buffered = logical.hasBufferedRows
+          DispatchQueue.main.asyncAfter(deadline: .now() + (buffered ? 0 : 0.12)) { [weak self] in
             guard let self, g == self.generation else { return }
             self.reloadPage(observedRows: total)
           }

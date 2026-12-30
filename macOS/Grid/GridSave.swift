@@ -110,11 +110,14 @@ final class GridSave {
     } catch { finish(error: error.localizedDescription) }
   }
 
-  private func read() {
+  private func read(observed: Int = 0) {
     guard !unknown, !job.isEmpty, let editing, editing.operation === self else { return }
     let token = job
     let index = page
-    (sender ?? RPC.send)(["op": "page", "job": token, "page": page, "typed": true]) { [weak self] reply in
+    // 与目录读取相同，等待首批数据或结束，不在 SQL 执行期间每 40 ms 空查一次。
+    let frame: Object = ["op": "page", "job": token, "page": page, "typed": true,
+      "waitMs": 350, "observed": observed]
+    (sender ?? RPC.send)(frame) { [weak self] reply in
       guard let self, let editing = self.editing, editing.operation === self,
         self.job == token, self.page == index, !self.unknown
       else { return }
@@ -129,8 +132,12 @@ final class GridSave {
         self.fields += result.rows
         self.page += 1
       }
-      if !done || (!self.writing && self.page < pages) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in self?.read() }
+      let buffered = !self.writing && self.page < pages
+      if let next = LogicalPage.nextRead(done: done, buffered: buffered, advanced: self.page > index,
+        total: result.num("total"), idle: 0.04) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + next.delay) { [weak self] in
+          self?.read(observed: next.observed)
+        }
         return
       }
       let pane = editing.tab

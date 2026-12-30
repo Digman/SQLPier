@@ -65,6 +65,49 @@ final class SyncTests: XCTestCase {
     try run("INSERT INTO check_values SELECT count(*)=1 FROM items WHERE value IS NULL AND calc=4")
   }
 
+  func testMySQLSyncComparesDecimalsAtTheTargetAndKeepsTextDifferences() throws {
+    let names = ["id", "amount", "note"]
+    let target = DataSync(target: mysql.target, fields: [
+      ["id", "bigint", "NO", "PRI", NSNull(), ""], ["amount", "decimal(18,2)", "NO", "", NSNull(), ""],
+      ["note", "varchar(50)", "YES", "", NSNull(), ""],
+    ], primary: [0], lite: false)
+    let left = try ResultSlice(name: "a", columns: names, rows: [
+      ["1", "12.0", "same"], ["2", "12", "12"], ["3", "12.01", "same"],
+    ], primary: [0])
+    let right = try ResultSlice(name: "b", columns: names, rows: [
+      ["1", "12.00", "same"], ["2", "12.00", "12.00"], ["3", "12.00", "same"],
+    ], primary: [0])
+    let diff = ResultDifference(a: left, b: right)
+    let pairs = try diff.pairs(key: [0])
+    XCTAssertEqual(pairs.map(\.changed), [[1], [1, 2], [1]])
+    XCTAssertThrowsError(try target.plan(diff, key: [0], selected: [pairs[0]], deleting: false)) {
+      XCTAssertEqual($0.localizedDescription, L("row.noChange"))
+    }
+    let plan = try target.plan(diff, key: [0], selected: pairs, deleting: false)
+    XCTAssertEqual(plan.updated, 2)
+    let statements = plan.sql.components(separatedBy: "\n\n")
+    XCTAssertEqual(statements.count, 2)
+    XCTAssertFalse(statements[0].contains("`amount`"))
+    XCTAssertTrue(statements[0].contains("SET `note` = '12'"))
+    XCTAssertTrue(statements[1].contains("SET `amount` = 12.01"))
+  }
+
+  func testSyncIgnoresOnlyTrailingZerosBeyondTargetScale() throws {
+    let names = ["id", "amount"]
+    let target = DataSync(target: mysql.target, fields: [
+      ["id", "int", "NO", "PRI", NSNull(), ""], ["amount", "decimal(18,1)", "NO", "", NSNull(), ""],
+    ], primary: [0], lite: false)
+    let left = try ResultSlice(name: "a", columns: names, rows: [["1", "12.00"], ["2", "12.01"]], primary: [0])
+    let right = try ResultSlice(name: "b", columns: names, rows: [["1", "12.0"], ["2", "12.0"]], primary: [0])
+    let diff = ResultDifference(a: left, b: right)
+    let pairs = try diff.pairs(key: [0])
+    let plan = try target.plan(diff, key: [0], selected: pairs, deleting: false)
+    XCTAssertEqual(plan.updated, 1)
+    XCTAssertTrue(plan.sql.contains("WHERE (`id` = 2"))
+    XCTAssertTrue(plan.sql.contains("SET `amount` = '12.01'"))
+    XCTAssertFalse(plan.sql.contains("`id` = 1"))
+  }
+
   func testSyncDraftKeepsTheExactTextKey() throws {
     let id = "\u{feff}a"
     func slice(_ value: String) throws -> ResultSlice {

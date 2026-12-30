@@ -147,7 +147,10 @@ final class SchemaExecution {
     guard phase == .pending, !job.isEmpty else { return }
     pageTicket += 1
     let ticket = pageTicket
-    send(page) { [weak self] result in
+    var frame = page
+    frame["waitMs"] = 350
+    frame["observed"] = 0
+    send(frame) { [weak self] result in
       guard let self, self.phase == .pending, self.pageTicket == ticket else { return }
       self.pageTicket += 1
       guard let data = try? result.get() as? Object, let done = data["done"] as? Bool else {

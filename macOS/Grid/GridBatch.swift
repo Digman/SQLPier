@@ -68,7 +68,8 @@ extension GridEditing {
       else { throw PierError(L("gridPaste.shape")) }
       let target = selected.count == 1 ? IndexSet(integersIn: first..<(first + block.rows.count)) : selected
       guard target.allSatisfy(rows.indices.contains) else { throw PierError(L("gridPaste.shape")) }
-      let writer = RowStatements(target: source.shape.target, names: titles, keys: source.keys, lite: source.shape.lite)
+      let writer = RowStatements(target: source.shape.target, names: titles, keys: source.keys,
+        lite: source.shape.lite, types: source.fields.map { cellText($0[1]) })
       let plan = try writer.rectangle(block, positions: span, records: target.map { rows[$0] },
         fields: source.fields, inlineLimit: source.inlineLimit)
       review(plan, source: source, selection: selected, field: from)

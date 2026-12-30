@@ -111,6 +111,10 @@
             }
           }
         }
+        if request.str("op") == "page" {
+          precondition(request.num("waitMs") == 350 && request["observed"] is Int)
+          if request.num("page") == 0 { precondition(request.num("observed") == 0) }
+        }
         if request.str("op") == "page", losePage {
           losePage = false
           receive(.failure(PierError("unavailable write status")))

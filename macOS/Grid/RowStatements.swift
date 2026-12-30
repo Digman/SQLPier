@@ -17,6 +17,19 @@ struct RowStatements {
   let names: [String]
   let keys: [Int]
   let lite: Bool
+  private let numbers: [MySQLNumber?]
+
+  init(target: String, names: [String], keys: [Int], lite: Bool, types: [String] = []) {
+    self.target = target
+    self.names = names
+    self.keys = keys
+    self.lite = lite
+    numbers = !lite && types.count == names.count ? types.map(MySQLNumber.init) : []
+  }
+
+  func number(_ column: Int) -> MySQLNumber? {
+    numbers.isEmpty ? nil : numbers[column]
+  }
 
   private func match(_ row: [FieldValue], checking columns: [Int]) throws -> RowMatch {
     guard !keys.isEmpty, !target.isEmpty, row.count == names.count,
@@ -24,7 +37,9 @@ struct RowStatements {
       columns.allSatisfy(row.indices.contains)
     else { throw Issue("row.needKey") }
     let selected = keys + columns.filter { !keys.contains($0) }
-    return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: selected.map { (names[$0], row[$0]) })
+    return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: selected.map {
+      .init(names[$0], row[$0], number: number($0))
+    })
   }
 
   private func guarded(
@@ -64,10 +79,11 @@ struct RowStatements {
       if lite && value.literalValue == nil { throw Issue("field.invalid", column) }
       if offset > 0 { sql += ",\n    " }
       sql += SQL.ident(names[column]) + " = "
-      guard sql.utf8.count + value.size(lite: lite) < budget else {
+      let numeric = value.literalValue.flatMap { number(column)?.literal($0) }
+      guard sql.utf8.count + (numeric?.utf8.count ?? value.size(lite: lite)) < budget else {
         throw Issue("field.sqlLimit", column)
       }
-      sql += value.sql(lite: lite)
+      sql += numeric ?? value.sql(lite: lite)
     }
     return try guarded(sql, checking: changes.map(\.0), records: records, budget: budget)
   }
@@ -99,7 +115,10 @@ extension RowMutation {
     }
     let changes = Dictionary(uniqueKeysWithValues: assignments)
     var pending = [[FieldValue]]()
-    for record in records where assignments.contains(where: { record[$0.0] != $0.1.literalValue }) {
+    for record in records where assignments.contains(where: { i, assignment in
+      guard let next = assignment.literalValue else { return true }
+      return !unchanged(next, from: record[i], at: i)
+    }) {
       var bytes = 0
       for i in record.indices {
         bytes += (changes[i]?.literalValue ?? record[i]).pageBytes(
@@ -109,7 +128,8 @@ extension RowMutation {
       pending.append(record)
     }
     guard !pending.isEmpty else { throw Issue("row.noChange") }
-    let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite)
+    let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite,
+      types: columns.map(\.type))
     return (try plan.update(assignments, records: pending), pending.count)
   }
 }
@@ -131,57 +151,48 @@ extension RowStatements {
       throw Issue("row.generatedSelection")
     }
     var original: [[FieldValue]] = []
-    var assignments = Array(repeating: "", count: positions.count)
-    var remaining = RowBudget.bytes
-    for (r, record) in records.enumerated() {
-      var edit = try RowMutation(action: .update, target: target, lite: lite, fields: fields,
-        keys: keys, row: record, inlineLimit: inlineLimit)
+    var changes = [[(Int, RowMutation.Assignment)]]()
+    for (r, pasted) in block.rows.enumerated() {
+      let row = baseline.batch ? baseline.records[r] : baseline.columns.compactMap(\.original)
       var values = [RowMutation.Assignment?](repeating: nil, count: names.count)
-      for (index, value) in block.rows[r].enumerated() {
-        let column = positions[index]
-        if lite && !block.names.isEmpty {
-          // A typed copy carries its own SQLite storage class, including when
-          // the target value is NULL or has a different storage class.
-          values[column] = try edit.checkedAssignment(value, at: column)
-          continue
-        }
-        switch value {
-        case .null: edit.stage(.init(mode: .null), at: column)
-        case .encodedText:
-          guard lite, case .encodedText? = edit.columns[column].original else {
-            throw Issue("row.encoded", column)
-          }
-          fallthrough
-        case .binary: edit.stage(.init(mode: .hex, text: FieldCodec.hex(value.data)), at: column)
-        case .text, .number: edit.stage(.init(mode: .text, text: value.raw), at: column)
-        }
-        values[column] = try edit.assignment(at: column)
+      for (column, value) in zip(positions, pasted) {
+        values[column] = try baseline.paste(value, at: column, over: row[column], typed: !block.names.isEmpty)
       }
       guard values.contains(where: { $0 != nil }) else { continue }
-      let row = record.map(FieldValue.init)
       var bytes = 0
-      let key = try match(row, checking: [])
-      guard key.keySize <= remaining else { throw Issue("field.sqlLimit") }
-      let predicate = key.key
       for i in row.indices {
         bytes += (values[i]?.literalValue ?? row[i]).pageBytes(lite: lite, inlineLimit: inlineLimit)
         guard bytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
       }
-      for (index, column) in positions.enumerated() {
-        guard let assignment = values[column] else { continue }
+      original.append(row)
+      changes.append(positions.compactMap { i in values[i].map { (i, $0) } })
+    }
+    guard let first = changes.first else { throw Issue("row.noChange") }
+    // 单行或各行改动相同的粘贴，无须逐格重复行键和 CASE。
+    if changes.dropFirst().allSatisfy({ row in
+      row.elementsEqual(first) { $0.0 == $1.0 && $0.1.literalValue == $1.1.literalValue }
+    }) {
+      return (try update(first, records: original), original.count)
+    }
+    var clauses = [Int: String]()
+    var remaining = RowBudget.bytes
+    for (row, edits) in zip(original, changes) {
+      let key = try match(row, checking: [])
+      guard key.keySize <= remaining else { throw Issue("field.sqlLimit") }
+      let predicate = key.key
+      for (column, assignment) in edits {
+        // CASE 的分支类型由整列推导，沿用原字面量以免混合有符号、无符号或文本时改变精度。
         remaining -= predicate.utf8.count + assignment.size(lite: lite) + 16
         guard remaining > 0 else { throw Issue("field.sqlLimit", column) }
-        assignments[index] += "\n    WHEN \(predicate) THEN \(assignment.sql(lite: lite))"
+        clauses[column, default: ""] += "\n    WHEN \(predicate) THEN \(assignment.sql(lite: lite))"
       }
-      original.append(row)
     }
-    let changes = assignments.enumerated().compactMap { index, clauses -> String? in
-      guard !clauses.isEmpty else { return nil }
-      let name = SQL.ident(names[positions[index]])
-      return "\(name) = CASE\(clauses)\n    ELSE \(name) END"
+    let written = positions.filter { clauses[$0] != nil }
+    let assignments = written.map { i in
+      let name = SQL.ident(names[i])
+      return "\(name) = CASE\(clauses[i]!)\n    ELSE \(name) END"
     }
-    guard !changes.isEmpty else { throw Issue("row.noChange") }
-    let sql = "UPDATE \(target)\nSET " + changes.joined(separator: ",\n    ")
-    return (try guarded(sql, checking: positions, records: original, budget: RowBudget.bytes), original.count)
+    let sql = "UPDATE \(target)\nSET " + assignments.joined(separator: ",\n    ")
+    return (try guarded(sql, checking: written, records: original, budget: RowBudget.bytes), original.count)
   }
 }

@@ -14,7 +14,8 @@ final class FieldPanel: ToolPanel {
     case Chord("s", .command): viewer.saveFile()
     case Chord("o", .command): viewer.openFile()
     case Chord("w", .command): viewer.cancel()
-    case Chord("\r", .command): viewer.preview()
+    case Chord("\r", .command):
+      if viewer.apply.isEnabled { viewer.preview() }
     default: return super.performKeyEquivalent(with: event)
     }
     return true
@@ -420,8 +421,10 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     open.isEnabled = canEdit && !loading
     save.isEnabled = !null && !loading
     copy.isEnabled = !null && !(editor.isHidden && picture.isHidden && !value.data.isEmpty)
-    let tooLarge = dirty && selection.edit?.fits(value) == false
-    apply.isEnabled = canEdit && dirty && !loading && !tooLarge
+    let changed = dirty
+    let sameDecimal = changed && selection.edit?.number?.sameDecimal(value, selection.value) == true
+    let tooLarge = changed && !sameDecimal && selection.edit?.fits(value) == false
+    apply.isEnabled = canEdit && changed && !sameDecimal && !loading && !tooLarge
     previous.isEnabled = stage == nil && selection.column > 0 && !loading
     next.isEnabled = stage == nil && selection.column + 1 < selection.columnCount && !loading
     let paging = format == .hex && converted == nil && bytes > FieldCodec.hexPage
@@ -432,7 +435,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     nextBlock.isEnabled = hexPage + 1 < pages
     pageNumber.stringValue = "\(hexPage+1) / \(pages)"
     var messages = [String]()
-    if dirty { messages.append(L("field.dirty")) }
+    if changed { messages.append(L(sameDecimal ? "row.noChange" : "field.dirty")) }
     if tooLarge {
       messages.append(
         L(selection.edit?.fitsPage(value) == false ? "row.pageLimit" : "field.sqlLimit"))
@@ -454,7 +457,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     }
     status.stringValue = messages.joined(separator: " · ")
     status.textColor =
-      problem == nil && !tooLarge ? (dirty ? Design.accent : Design.muted) : .systemRed
+      problem == nil && !tooLarge ? (changed && !sameDecimal ? Design.accent : Design.muted) : .systemRed
     status.toolTip = status.stringValue
     let count = L("field.count", ["bytes": bytes.formatted()])
     let chars =

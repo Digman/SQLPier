@@ -34,11 +34,14 @@ final class GridEditingTests: XCTestCase {
     XCTAssertEqual(plan.expected, 1)
     XCTAssertTrue(plan.sql.hasPrefix("UPDATE `catalog`.`orders`"))
     XCTAssertTrue(plan.sql.contains("`name` = 'O''Neil'"))
-    XCTAssertTrue(plan.sql.contains("`price` = '14.25'"))
-    XCTAssertTrue(plan.sql.contains("`tenant` = '7'"))
-    XCTAssertTrue(plan.sql.contains("`id` = '993833'"))
+    XCTAssertTrue(plan.sql.contains("`price` = 14.25"))
+    XCTAssertTrue(plan.sql.contains("`tenant` = 7"))
+    XCTAssertTrue(plan.sql.contains("`id` = 993833"))
     XCTAssertTrue(plan.sql.contains("CAST('original' AS BINARY)"))
-    XCTAssertTrue(plan.sql.contains("CAST('12.00' AS BINARY)"))
+    XCTAssertTrue(plan.sql.contains("CAST(`price` AS BINARY) = '12.00'"))
+    XCTAssertTrue(plan.sql.contains("WHERE `tenant` = 7 AND `id` = 993833)"))
+    XCTAssertFalse(plan.sql.contains("CONVERT(`id`"))
+    XCTAssertFalse(plan.sql.contains("CONVERT(`price`"))
     XCTAssertTrue(plan.sql.contains("COUNT(*)"))
     XCTAssertFalse(plan.sql.contains("COMMIT"))
     XCTAssertFalse(plan.sql.contains("OFFSET"))
@@ -46,6 +49,119 @@ final class GridEditingTests: XCTestCase {
     row.stage(.init(mode: .text, text: "12.00"), at: 3)
     XCTAssertFalse(row.dirty)
     XCTAssertThrowsError(try row.plan())
+  }
+
+  func testMySQLExactNumbersDoNotCoerceUntrustedTextOrLosePrecision() throws {
+    let signed = try XCTUnwrap(MySQLNumber("bigint(20)"))
+    let unsigned = try XCTUnwrap(MySQLNumber("bigint unsigned"))
+    let decimal = try XCTUnwrap(MySQLNumber("DECIMAL(65,30)"))
+    let precise = "-" + String(repeating: "9", count: 35) + "." + String(repeating: "8", count: 30)
+    XCTAssertEqual(signed.literal(.text(String(Int64.min))), String(Int64.min))
+    XCTAssertEqual(unsigned.literal(.text(String(UInt64.max))), String(UInt64.max))
+    XCTAssertNil(signed.literal(.text(String(UInt64.max))))
+    XCTAssertNil(unsigned.literal(.text("-1")))
+    XCTAssertNil(unsigned.literal(.text("18446744073709551616")))
+    XCTAssertEqual(decimal.literal(.text(precise)), precise)
+    XCTAssertNil(decimal.literal(.text(precise + "7")))
+    XCTAssertNil(decimal.literal(.text(String(repeating: "9", count: 36))))
+    for type in ["FLOAT", "double", "real", "bit(1)", "int(8) unsigned zerofill", "intx", "varchar(9)"] {
+      XCTAssertNil(MySQLNumber(type), type)
+    }
+    for text in ["", "1.", ".1", "--1", "02", "1.2.3", "-", "1e3", "1\n", "1 OR 1", "1' --", "９", "1\0", "1\\2", "12; SELECT 1"] {
+      XCTAssertNil(signed.literal(.text(text)))
+      XCTAssertNil(decimal.literal(.text(text)))
+      var row = try record()
+      row.stage(.init(mode: .text, text: text), at: 3)
+      let sql = try row.statement()
+      XCTAssertTrue(sql.contains("SET `price` = " + FieldValue.text(text).literal(lite: false) + "\nWHERE"))
+      XCTAssertEqual(SQLScript(sql, lite: false).statements.count, 1)
+    }
+  }
+
+  func testDecimalSpellingSkipsOnlyUnchangedStoredValues() throws {
+    let decimal = try XCTUnwrap(MySQLNumber("decimal(18,2)"))
+    XCTAssertNil(MySQLNumber("decimal(40,31)"))
+    XCTAssertTrue(decimal.sameDecimal(.text("-0.00"), .text("0")))
+    XCTAssertFalse(decimal.sameDecimal(.text("10"), .text("1.00")))
+    XCTAssertFalse(decimal.sameDecimal(.text("12.01"), .text("12.00")))
+    XCTAssertFalse(decimal.sameDecimal(.text("12.001"), .text("12.00")))
+    XCTAssertTrue(decimal.sameDecimal(.text("12.000"), .text("12.00")))
+    XCTAssertNil(decimal.literal(.text("12.000")))
+    for text in ["12.", "12..00", "12e0", "12.00 ", "12.0x0", "012.00", "12.0010"] {
+      XCTAssertFalse(decimal.sameDecimal(.text(text), .text("12.00")), text)
+    }
+    let tiny = try XCTUnwrap(MySQLNumber("DECIMAL(30,30)"))
+    XCTAssertEqual(tiny.literal(.text("0.1")), "0.1")
+    XCTAssertNil(tiny.literal(.text("1.1")))
+    XCTAssertFalse(tiny.sameDecimal(.text("0." + String(repeating: "0", count: 29) + "1"), .text("0")))
+    let fields: Cells = [mysql[1], mysql[3]]
+    let rows: Cells = [["1", "12.00"], ["2", "11.00"]]
+    let writer = RowStatements(target: "t", names: ["id", "price"], keys: [0], lite: false,
+      types: ["BIGINT", "DECIMAL(18,2)"])
+    let edit = FieldEdit(target: "t", column: "price", lite: false, original: .text("12.00"),
+      keys: [("id", .text("1"))], nullable: false, type: .decimal, number: decimal)
+    XCTAssertFalse(decimal.sameDecimal(.text("12.1.00"), .text("12.10")))
+    for text in ["12", "12.0", "12.000"] {
+      var row = try record("12.00")
+      row.stage(.init(mode: .text, text: text), at: 3)
+      XCTAssertFalse(row.dirty)
+      XCTAssertThrowsError(try row.plan())
+      XCTAssertNil(edit.statement(.text(text)))
+      row.stage(.init(mode: .text, text: text), at: 2)
+      XCTAssertTrue(try row.statement().contains("SET `name` = '\(text)'"))
+      var batch = try RowMutation(action: .update, target: "t", lite: false, fields: fields,
+        keys: [0], row: rows[0], additionalRows: [rows[1]])
+      batch.stage(.init(mode: .text, text: text), at: 1)
+      let plan = try batch.plan()
+      XCTAssertEqual(plan.expected, 1)
+      XCTAssertTrue(plan.sql.contains("WHERE (`id` = 2"))
+      let pasted = try writer.rectangle(.init(names: [], rows: [[.text(text)], [.text(text)]]),
+        positions: [1], records: rows, fields: fields)
+      XCTAssertEqual(pasted.sql, plan.sql)
+      XCTAssertEqual(pasted.expected, 1)
+    }
+  }
+
+  func testMySQLKeyAndOldValueBudgetIncludesTheActualPredicate() throws {
+    let exact = MySQLNumber("bigint unsigned")
+    let key = String(UInt64.max)
+    let check = RowMatch(target: "t", lite: false, keyCount: 2, terms: [
+      .init("id", .text(key), number: exact), .init("ref", .text("Ab ' ")),
+      .init("v", .text("02"), number: exact), .init("memo", .null),
+    ])
+    XCTAssertEqual(check.keySize, check.key.utf8.count)
+    XCTAssertTrue(check.fits(bytes: check.sql.utf8.count))
+    XCTAssertFalse(check.fits(bytes: check.sql.utf8.count - 1))
+    XCTAssertTrue(check.sql.contains("`id` = " + key))
+    XCTAssertTrue(check.sql.contains("CONVERT(`ref` USING utf8mb4)"))
+    XCTAssertTrue(check.sql.contains("CONVERT(`v` USING utf8mb4)"))
+    XCTAssertTrue(check.sql.contains("`memo` IS NULL"))
+    let edit = FieldEdit(target: "t", column: "v", lite: false, original: .text("9"),
+      keys: [("id", .text(key))], nullable: false, type: .integer, number: exact, keyNumbers: [exact])
+    let sql = try XCTUnwrap(edit.statement(.text("55")))
+    XCTAssertTrue(sql.contains("SET `v` = 55\nWHERE `id` = " + key))
+    XCTAssertFalse(sql.contains("CONVERT"))
+    XCTAssertTrue(sql.contains("COUNT(*)"))
+    XCTAssertNil(edit.statement(.null))
+  }
+
+  func testMySQLUpdateAndCopyUseTheSameShortGuardWithinBudget() throws {
+    let writer = RowStatements(target: "`d`.`items`", names: ["id", "n"], keys: [0], lite: false,
+      types: ["INT", "BIGINT UNSIGNED"])
+    let rows: [[FieldValue]] = [[.text("2"), .text("9")]]
+    let changes: [(Int, RowMutation.Assignment)] = [(1, .literal(.text("98888")))]
+    let sql = try writer.update(changes, records: rows)
+    XCTAssertEqual(sql, """
+      UPDATE `d`.`items`
+      SET `n` = 98888
+      WHERE (`id` = 2 AND CAST(`id` AS BINARY) = '2' AND CAST(`n` AS BINARY) = '9' AND (SELECT n FROM (SELECT COUNT(*) AS n FROM `d`.`items` WHERE `id` = 2) AS sqlpier_key) = 1);
+      """)
+    XCTAssertEqual(try writer.update(changes, records: rows, budget: sql.utf8.count), sql)
+    XCTAssertThrowsError(try writer.update(changes, records: rows, budget: sql.utf8.count - 1))
+    XCTAssertEqual(try writer.copyUpdates(rows, columns: [1]), sql.replacingOccurrences(of: "98888", with: "9"))
+    XCTAssertTrue(try writer.delete(rows).contains("CAST(`n` AS BINARY) = '9'"))
+    let fallback = RowStatements(target: "t", names: ["id", "n"], keys: [0], lite: false)
+    XCTAssertTrue(try fallback.update(changes, records: rows).contains("CONVERT(`id` USING utf8mb4)"))
   }
 
   func testShortTextStaysInlineAndStructuredOrLongFieldsUseSheet() throws {

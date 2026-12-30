@@ -180,7 +180,7 @@ struct RowMutation {
   func assignment(at i: Int) throws -> Assignment? {
     let input = inputs[i]
     let c = columns[i]
-    guard modes(at: i).contains(input.mode) else {
+    guard input.mode == .omit || modes(at: i).contains(input.mode) else {
       throw Issue(input.mode == .null ? "field.nullNo" : "field.invalid", i)
     }
     let candidate: FieldValue
@@ -202,10 +202,30 @@ struct RowMutation {
       guard let bytes = Self.decodeHex(input.text) else { throw Issue("row.badHex", i) }
       candidate = try replacement(.binary(bytes), column: i)
     }
-    return try checkedAssignment(candidate, at: i)
+    return try checkedAssignment(candidate, at: i, original: c.original)
   }
 
-  func checkedAssignment(_ candidate: FieldValue, at i: Int) throws -> Assignment? {
+  /// 粘贴已持有类型化值，无须先编码成编辑器的十六进制文本再解码。
+  func paste(_ value: FieldValue, at i: Int, over original: FieldValue, typed: Bool) throws -> Assignment? {
+    let candidate: FieldValue
+    if lite && typed {
+      candidate = value
+    } else {
+      switch value {
+      case .null: candidate = .null
+      case .encodedText:
+        guard lite, case .encodedText = original else { throw Issue("row.encoded", i) }
+        candidate = value
+      case .binary:
+        guard modes(at: i).contains(.hex) else { throw Issue("field.invalid", i) }
+        candidate = original.replacing(value)
+      case .text, .number: candidate = original.replacing(.text(value.raw))
+      }
+    }
+    return try checkedAssignment(candidate, at: i, original: original)
+  }
+
+  private func checkedAssignment(_ candidate: FieldValue, at i: Int, original: FieldValue?) throws -> Assignment? {
     let c = columns[i]
     guard !c.rule.generated else { throw Issue("row.noWrite", i) }
     guard candidate.byteCount <= FieldCodec.fileLimit else { throw Issue("field.sqlLimit", i) }
@@ -213,8 +233,14 @@ struct RowMutation {
     if c.rule.type == .json && candidate != .null && !FieldCodec.validJSON(candidate.data) {
       throw Issue("ui.invalid_json", i)
     }
-    if action == .update && candidate == c.original { return nil }
+    if action == .update, let original, unchanged(candidate, from: original, at: i) { return nil }
     return .literal(candidate)
+  }
+
+  func unchanged(_ value: FieldValue, from original: FieldValue, at i: Int) -> Bool {
+    if value == original { return true }
+    guard !lite, columns[i].rule.type == .decimal else { return false }
+    return MySQLNumber(columns[i].type)?.sameDecimal(value, original) == true
   }
 
   func statement() throws -> String { try plan().sql }
@@ -232,8 +258,10 @@ struct RowMutation {
         guard pageBytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
       }
       guard let value = candidate else { continue }
-      size += value.size(lite: lite) + SQL.ident(columns[i].name).utf8.count
-      guard size <= RowBudget.bytes else { throw Issue("field.sqlLimit", i) }
+      if !updating {
+        size += value.size(lite: lite) + SQL.ident(columns[i].name).utf8.count
+        guard size <= RowBudget.bytes else { throw Issue("field.sqlLimit", i) }
+      }
       values.append((i, value))
     }
     let sql: String
@@ -243,7 +271,8 @@ struct RowMutation {
         guard let old = column.original else { throw Issue("row.stale") }
         return old
       }
-      let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite)
+      let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite,
+        types: columns.map(\.type))
       sql = try plan.update(values, records: [row], allowKeyChange: true)
     } else if values.isEmpty {
       sql = "INSERT INTO \(target)" + (lite ? " DEFAULT VALUES;" : " () VALUES ();")

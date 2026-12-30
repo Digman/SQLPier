@@ -164,7 +164,7 @@ struct GridSource {
     guard !rows.containsDeferred else { throw RowMutation.Issue("large.requiresRead") }
     let statement = RowStatements(
       target: shape.target, names: fields.map { cellText($0[0]) },
-      keys: keys, lite: shape.lite)
+      keys: keys, lite: shape.lite, types: fields.map { cellText($0[1]) })
     return try statement.delete(rows.map { $0.map(FieldValue.init) })
   }
 }

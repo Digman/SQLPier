@@ -26,6 +26,63 @@ struct BinaryCell: CustomStringConvertible {
   }
 }
 
+/// 只处理 SHOW COLUMNS 的精确数值类型。不得把浮点显示值或任意编辑文本插入 SQL。
+enum MySQLNumber: Equatable {
+  case integer(unsigned: Bool)
+  case decimal(whole: Int, scale: Int, unsigned: Bool)
+
+  init?(_ type: String) {
+    guard type.utf8.count <= 48 else { return nil }
+    let parts = type.uppercased().split(separator: " ")
+    guard let first = parts.first, parts.count == 1 || (parts.count == 2 && parts[1] == "UNSIGNED")
+    else { return nil }
+    let spec = FieldSpec(String(first))
+    let unsigned = parts.count == 2
+    if FieldSpec.integers.contains(spec.base), !spec.length.contains(",") {
+      self = .integer(unsigned: unsigned)
+    } else if spec.base == "DECIMAL" {
+      let args = spec.length.split(separator: ",", omittingEmptySubsequences: false)
+      guard args.count == 2, let precision = Int(args[0]), let scale = Int(args[1]),
+        (1...65).contains(precision), (0...min(30, precision)).contains(scale) else { return nil }
+      self = .decimal(whole: precision - scale, scale: scale, unsigned: unsigned)
+    } else { return nil }
+  }
+
+  /// 只在判定编辑是否改变存储值时使用。不参与键匹配、并发原值比较或文本列比较。
+  func sameDecimal(_ input: FieldValue, _ stored: FieldValue) -> Bool {
+    guard case .decimal = self, case .text(let text) = input, text.utf8.count <= 67,
+      let original = literal(stored) else { return false }
+    // 只在第一个小数点之后去尾零，不允许额外的小数点、舍入或改写 SQL 原文。
+    func normalized(_ value: String) -> Substring {
+      var digits = value[...]
+      if digits.last == "0", let dot = digits.firstIndex(of: ".") {
+        while digits.last == "0" { digits.removeLast() }
+        if digits.index(before: digits.endIndex) == dot { digits.removeLast() }
+      }
+      return digits == "-0" ? "0" : digits
+    }
+    return normalized(text).utf8.elementsEqual(normalized(original).utf8)
+  }
+
+  func literal(_ value: FieldValue) -> String? {
+    guard case .text(let text) = value, text.utf8.count <= 67 else { return nil }
+    switch self {
+    case .integer(let unsigned):
+      let digits = unsigned ? UInt64(text).map { String($0) } : Int64(text).map { String($0) }
+      return digits?.utf8.elementsEqual(text.utf8) == true ? digits : nil
+    case .decimal(let whole, let scale, let unsigned):
+      // 只允许 ASCII 数字、一个可选的小数点和负号；不经浮点转换，保留满 65 位。
+      let negative = text.utf8.first == 45
+      let parts = text.utf8.dropFirst(negative ? 1 : 0).split(separator: 46, omittingEmptySubsequences: false)
+      guard !(unsigned && negative), (1...2).contains(parts.count),
+        parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { (48...57).contains($0) } }),
+        parts[0].first == 48 ? parts[0].count == 1 : parts[0].count <= whole,
+        parts.count == 1 || parts[1].count <= scale else { return nil }
+      return text
+    }
+  }
+}
+
 enum FieldValue: Equatable, Codable {
   case null
   case text(String)
@@ -222,7 +279,29 @@ struct RowMatch {
   let target: String
   let lite: Bool
   let keyCount: Int
-  let terms: [(String, FieldValue)]
+  struct Term {
+    let name: String
+    let value: FieldValue
+    let digits: String?
+
+    init(_ name: String, _ value: FieldValue, number: MySQLNumber? = nil) {
+      self.name = name
+      self.value = value
+      digits = number?.literal(value)
+    }
+
+    func numericPredicate(indexed: Bool, lookupOnly: Bool) -> String? {
+      guard let digits else { return nil }
+      let key = SQL.ident(name)
+      let lookup = "\(key) = \(digits)"
+      if lookupOnly { return lookup }
+      // 草稿或写前核验之后列可能变成文本。只对实际写入的行核对一次原始字节，
+      // 防止数值比较把 '02'、'2x' 当成 2。查重子查询用索引覆盖更宽的候选集。
+      let exact = "CAST(\(key) AS BINARY) = '\(digits)'"
+      return indexed ? lookup + " AND " + exact : exact
+    }
+  }
+  let terms: [Term]
 
   private func unique(_ key: String) -> String {
     if lite { return "(SELECT COUNT(*) FROM \(target) WHERE \(key)) = 1" }
@@ -238,26 +317,36 @@ struct RowMatch {
     return max(0, count - 1) * 5 + 2 * groups
   }
 
+  private func size(_ term: Term, indexed: Bool, lookupOnly: Bool = false) -> Int {
+    if !lite, let sql = term.numericPredicate(indexed: indexed, lookupOnly: lookupOnly) { return sql.utf8.count }
+    return term.value.predicateSize(term.name, lite: lite, indexed: indexed)
+  }
+
   var keySize: Int {
-    terms.prefix(keyCount).reduce(separators(keyCount)) {
-      $0 + $1.1.predicateSize($1.0, lite: lite, indexed: true)
-    }
+    terms.prefix(keyCount).reduce(separators(keyCount)) { $0 + size($1, indexed: true) }
   }
 
   func fits(bytes: Int) -> Bool {
     guard keyCount > 0, keyCount <= terms.count else { return false }
-    var remaining = bytes - keySize * 2 - 5 - unique("").utf8.count
+    var remaining = bytes - separators(keyCount) * 2 - 5 - unique("").utf8.count
     if keyCount < terms.count { remaining -= 5 + separators(terms.count - keyCount) }
-    for (name, value) in terms.dropFirst(keyCount) {
-      remaining -= value.predicateSize(name, lite: lite, indexed: false)
+    for (i, term) in terms.enumerated() {
+      let length = size(term, indexed: i < keyCount)
+      remaining -= length
+      if i < keyCount {
+        remaining -= term.digits == nil ? length : size(term, indexed: true, lookupOnly: true)
+      }
       if remaining < 0 { return false }
     }
     return remaining >= 0
   }
 
-  private func predicates(_ range: Range<Int>, indexed: Bool) -> String {
+  private func predicates(_ range: Range<Int>, indexed: Bool, lookupOnly: Bool = false) -> String {
     func group(_ part: Range<Int>) -> String {
-      terms[part].map { $0.1.predicate($0.0, lite: lite, indexed: indexed) }.joined(separator: " AND ")
+      terms[part].map { term in
+        if !lite, let sql = term.numericPredicate(indexed: indexed, lookupOnly: lookupOnly) { return sql }
+        return term.value.predicate(term.name, lite: lite, indexed: indexed)
+      }.joined(separator: " AND ")
     }
     guard lite, range.count > Self.group else { return group(range) }
     return stride(from: range.lowerBound, to: range.upperBound, by: Self.group).map {
@@ -273,7 +362,9 @@ struct RowMatch {
     if keyCount < terms.count {
       predicate += " AND " + predicates(keyCount..<terms.count, indexed: false)
     }
-    return predicate + " AND " + unique(lookup)
+    let numeric = !lite && terms.prefix(keyCount).contains { $0.digits != nil }
+    let candidates = numeric ? predicates(0..<keyCount, indexed: true, lookupOnly: true) : lookup
+    return predicate + " AND " + unique(candidates)
   }
 }
 
@@ -289,9 +380,16 @@ struct FieldEdit {
   let type: FieldIcon
   var otherBytes = 0
   var inlineLimit = Int.max
+  var number: MySQLNumber?
+  var keyNumbers: [MySQLNumber?] = []
 
   private var match: RowMatch {
-    let terms = keys.contains(where: { SQL.sameName($0.0, column) }) ? keys : keys + [(column, original)]
+    var terms = keys.enumerated().map { i, key in
+      RowMatch.Term(key.0, key.1, number: keyNumbers.indices.contains(i) ? keyNumbers[i] : nil)
+    }
+    if !keys.contains(where: { SQL.sameName($0.0, column) }) {
+      terms.append(.init(column, original, number: number))
+    }
     return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: terms)
   }
   private var start: String { "UPDATE \(target)\nSET \(SQL.ident(column)) = " }
@@ -303,20 +401,26 @@ struct FieldEdit {
 
   func fits(_ value: FieldValue) -> Bool {
     guard value.byteCount <= FieldCodec.fileLimit, fitsPage(value) else { return false }
-    // A grid draft stages a value only. Its row model checks keys and the full statement on save.
-    let literalBytes = value.literalSize(lite: lite)
-    if keys.isEmpty { return literalBytes <= RowBudget.bytes }
+    // 网格草稿只暂存输入，最终由整行计划核算键和 SQL 长度。
+    if keys.isEmpty { return value.literalSize(lite: lite) <= RowBudget.bytes }
+    return plan(value) != nil
+  }
+
+  private func plan(_ value: FieldValue) -> (match: RowMatch, digits: String?)? {
+    let digits = number?.literal(value)
+    let literalBytes = digits?.utf8.count ?? value.literalSize(lite: lite)
     let overhead = start.utf8.count + literalBytes + clause.utf8.count + 1
-    return match.fits(bytes: RowBudget.bytes - overhead)
+    let check = match
+    return check.fits(bytes: RowBudget.bytes - overhead) ? (check, digits) : nil
   }
 
   func statement(_ input: FieldValue) -> String? {
     let value = original.replacing(input)
     guard value != original, !keys.isEmpty, nullable || value != .null,
-      !keys.contains(where: { $0.1 == .null }), fits(value)
-    else { return nil }
+      !keys.contains(where: { $0.1 == .null }), value.byteCount <= FieldCodec.fileLimit, fitsPage(value),
+      number?.sameDecimal(value, original) != true, let plan = plan(value) else { return nil }
     if type == .json && value != .null && !FieldCodec.validJSON(value.data) { return nil }
-    return start + value.literal(lite: lite) + clause + match.sql + ";"
+    return start + (plan.digits ?? value.literal(lite: lite)) + clause + plan.match.sql + ";"
   }
 }
 

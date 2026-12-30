@@ -97,6 +97,39 @@ final class TableFilterTests: XCTestCase {
     XCTAssertEqual(try rows(make("e\u{301}")), [10])
   }
 
+  func testChangingOrClearingFilterDiscardsPreviousPageCursor() throws {
+    let fields: Cells = [
+      ["id", "INTEGER", "1", "PRI", NSNull()],
+      ["tag", "TEXT", "0", "", NSNull()],
+    ]
+    let shape = TableShape(database: "main", table: "items", lite: true, view: false)
+    let active = try make("", [.init("tag", .equal, "A")])
+    var second = TablePreviewRequest(
+      shape: shape, revision: 1, refresh: 0, offset: 100, limit: 100, filter: active)
+    second.navigation = TableNavigation.make(second, fields: fields, from: nil)
+    let page = try second.page([
+      "columns": ["id", "tag"], "rows": [[SQLiteNumber.integer(101), "A"]] as Cells,
+      "typed": true,
+    ])
+
+    // Going back and applying a new filter both request offset zero.
+    var first = TablePreviewRequest(
+      shape: shape, revision: 1, refresh: 0, offset: 0, limit: 100, filter: active)
+    let back = try XCTUnwrap(TableNavigation.make(first, fields: fields, from: page))
+    XCTAssertTrue(back.backwards)
+    XCTAssertNotNil(back.predicate)
+
+    for filter in [try make("", [.init("tag", .equal, "B")]), TableFilter.none] {
+      first.filter = filter
+      first.navigation = TableNavigation.make(first, fields: fields, from: page)
+      let navigation = try XCTUnwrap(first.navigation)
+      XCTAssertNil(navigation.predicate)
+      XCTAssertFalse(navigation.backwards)
+      XCTAssertEqual(first.sql, "SELECT * FROM `main`.`items`" + filter.clause
+        + " ORDER BY `id` ASC LIMIT 101 OFFSET 0")
+    }
+  }
+
   func testUnknownColumnsAndUnsafePatternsAreRejected() throws {
     XCTAssertThrowsError(try make("", [.init("other", .equal, "1")]))
     XCTAssertThrowsError(try make("a\0b"))

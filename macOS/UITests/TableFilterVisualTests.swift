@@ -54,6 +54,9 @@
             let previous = pane.requestNumber
             stale?.invoke()
             precondition(pane.requestNumber == previous)
+            precondition(controls.search.stringValue == "11490")
+            precondition(controls.search.sendAction(controls.search.action, to: controls.search.target))
+            precondition(pane.requestNumber == previous && bar.request == request)
             controls.matches.performClick(nil)
           case 2:
             precondition(request.filter.isEmpty && request.offset == 0 && rows.count == 100)
@@ -74,6 +77,16 @@
           case 4:
             precondition(request.offset == 100 && request.filter.rules.count == 1)
             precondition(rows.count == 100 && cellText(rows[0][0]) == "10642")
+            let previous = pane.requestNumber
+            controls.button.performClick(nil)
+            guard let draft = controls.popover?.contentViewController as? TableFilterEditor,
+              let cancel = draft.view.subviews.compactMap({ $0 as? NSButton })
+                .first(where: { $0.title == L("ui.cancel") })
+            else { preconditionFailure("Missing filter cancel button") }
+            draft.text.stringValue = "Seattle"
+            cancel.performClick(nil)
+            precondition(controls.popover == nil && controls.search.stringValue == request.filter.text)
+            precondition(pane.requestNumber == previous && bar.request == request && !pane.previewLoading)
             bar.size.selectItem(at: 1)
             precondition(bar.size.sendAction(bar.size.action, to: bar.size.target))
           case 5:
@@ -145,7 +158,7 @@
               rows.count == 52 && request.filter.rules.count == 2
                 && request.filter.text == "Seattle")
             print(
-              "QA: cross-page text, per-value menu, stale action, page size, zero results, conditions, 52 matches, unfiltered count, cache and refresh OK"
+              "QA: cross-page text, repeated search, per-value menu, stale action, cancel draft, page size, zero results, conditions, 52 matches, unfiltered count, cache and refresh OK"
             )
             self.checkTableSorting(w, pane, folder, done: done)
             return

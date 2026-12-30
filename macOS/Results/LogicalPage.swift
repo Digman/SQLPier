@@ -7,6 +7,24 @@ struct LogicalPage {
   let rows: Cells
   let offset: Int
 
+  /// 元数据按物理页读取。已有下一页就直接取；刚读完首批则立即等终态，
+  /// 仅在上次读取没有进展时退避，兼容不支持等待或繁忙的后台。
+  static func nextRead(done: Bool, buffered: Bool, advanced: Bool, total: Int, idle: TimeInterval)
+    -> (delay: TimeInterval, observed: Int)?
+  {
+    if buffered { return (0, 0) }
+    if done { return nil }
+    return (advanced ? 0 : idle, total)
+  }
+
+  /// 后台一次只传一段。已发布但还没取完时，不按「等新行」的间隔轮询。
+  var hasBufferedRows: Bool {
+    guard !rows.isEmpty, !header.flag("done") else { return false }
+    let capacity = header.num("effectiveSize")
+    let available = header.num("count") - header.num("page") * capacity
+    return offset + rows.count < min(capacity, available)
+  }
+
   static func read(
     _ request: Object, lite: Bool, progress: Progress, first: Object? = nil,
     fetch: ResultFilter.ProjectionFetch = { try RPC.readResult($0, progress: $1) as? Object }

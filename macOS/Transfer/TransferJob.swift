@@ -162,22 +162,25 @@ final class TransferJob {
     delivery?.submit()
   }
 
-  private func readResult() {
+  private func readResult(observed: Int = 0) {
     let token = job
     guard !token.isEmpty, phase == .submitting else { return }
     let frame: Object = ["op": "page", "job": token, "page": page, "set": 0,
-      "typed": true, "waitMs": 500, "observed": 0]
+      "typed": true, "waitMs": 500, "observed": observed]
     send(frame) { [weak self] result in
       guard let self, self.phase == .submitting, token == self.job else { return }
       guard let data = try? result.get() as? Object, let done = data["done"] as? Bool,
         data["error"] is NSNull || data["error"] is String else { self.missing(); return }
-      if self.step == .metadata, self.page < data.num("pages") {
+      let pages = self.step == .metadata ? data.num("pages") : 0
+      let advanced = self.page < pages
+      if advanced {
         self.metadata += data.rows
         self.page += 1
       }
-      if !done || self.step == .metadata && self.page < data.num("pages") {
-        DispatchQueue.main.asyncAfter(deadline: .now() + (done ? 0 : 0.05)) { [weak self] in
-          self?.readResult()
+      if let next = LogicalPage.nextRead(done: done, buffered: self.page < pages, advanced: advanced,
+        total: data.num("total"), idle: 0.05) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + next.delay) { [weak self] in
+          self?.readResult(observed: next.observed)
         }
         return
       }

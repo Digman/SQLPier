@@ -132,6 +132,38 @@ final class LogicalPageTests: XCTestCase {
     }
   }
 
+  func testReadDelayDrainsReadyMetadataEvenBeforeTheJobFinishes() {
+    for idle in [0.04, 0.05] {
+      for done in [false, true] {
+        let more = LogicalPage.nextRead(done: done, buffered: true, advanced: true, total: 5, idle: idle)
+        XCTAssertEqual(more?.delay, 0)
+        XCTAssertEqual(more?.observed, 0)
+      }
+      let end = LogicalPage.nextRead(done: false, buffered: false, advanced: true, total: 5, idle: idle)
+      XCTAssertEqual(end?.delay, 0)
+      XCTAssertEqual(end?.observed, 5)
+      XCTAssertEqual(LogicalPage.nextRead(done: false, buffered: false, advanced: false, total: 5, idle: idle)?.delay, idle)
+      XCTAssertNil(LogicalPage.nextRead(done: true, buffered: false, advanced: true, total: 5, idle: idle))
+    }
+  }
+
+  func testStreamingDrainsOnlyTheBufferedPartOfTheCurrentPage() throws {
+    var part = packet(0)
+    part["done"] = false
+    let first = try LogicalPage.read(request, lite: true, progress: Progress(totalUnitCount: 1), first: part)
+    XCTAssertTrue(first.hasBufferedRows)
+    part["count"] = 1
+    part["pages"] = 1
+    let partial = try LogicalPage.read(request, lite: true, progress: Progress(totalUnitCount: 1), first: part)
+    XCTAssertFalse(partial.hasBufferedRows)
+    part["count"] = 3
+    part["pages"] = 3
+    part["total"] = 3
+    part["displayPages"] = 2
+    XCTAssertFalse(LogicalPage(header: part, rows: first.rows, offset: 1).hasBufferedRows)
+    XCTAssertFalse(LogicalPage(header: part, rows: [], offset: 0).hasBufferedRows)
+  }
+
   func testStreamingMayReturnOnlyProgressOrShrinkToANarrowerCapacity() throws {
     var op = request
     op["offset"] = 4
@@ -151,6 +183,7 @@ final class LogicalPageTests: XCTestCase {
     let waiting = try LogicalPage.read(op, lite: true, progress: Progress(totalUnitCount: 1),
       first: ["waiting": true, "total": 8])
     XCTAssertTrue(waiting.header.flag("waiting"))
+    XCTAssertFalse(waiting.hasBufferedRows)
     XCTAssertThrowsError(try LogicalPage.read(op, lite: true, progress: Progress(totalUnitCount: 1),
       first: ["waiting": true, "total": 9]))
   }

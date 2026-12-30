@@ -58,7 +58,6 @@ struct GridTransfer: Codable {
     if let data = board.data(forType: type) {
       guard data.count <= 16 << 20, let block = try? JSONDecoder().decode(Self.self, from: data),
         !block.names.isEmpty, block.names.count <= width, RowBudget.inserts.contains(block.rows.count),
-        !block.rows.isEmpty,
         block.rows.allSatisfy({ $0.count == block.names.count })
       else {
         throw PierError(L("ui.paste_at_most_1_000_rows"))

@@ -130,7 +130,7 @@ struct FieldSelection {
     if let edit {
       guard let next = current.edit, SQL.sameName(edit.target, next.target),
         next.keys.elementsEqual(edit.keys, by: { SQL.sameName($0.0, $1.0) && $0.1 == $1.1 }),
-        edit.nullable == next.nullable
+        edit.nullable == next.nullable, edit.number == next.number, edit.keyNumbers == next.keyNumbers
       else { return false }
     }
     return true
@@ -195,7 +195,9 @@ extension QueryPane {
         if i == column { return sum }
         if values[i] is DeferredCell { return sum }
         return sum + FieldValue(values[i]).pageBytes(lite: profile.lite, inlineLimit: inlineLimit)
-      }, inlineLimit: inlineLimit)
+      }, inlineLimit: inlineLimit,
+      number: profile.lite ? nil : MySQLNumber(cellText(fields[column][1])),
+      keyNumbers: profile.lite ? [] : pk.map { MySQLNumber(cellText(fields[$0][1])) })
   }
 
   func inspect(row: Int, column: Int) {

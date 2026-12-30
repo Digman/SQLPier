@@ -1,8 +1,14 @@
 # 更新日志 / Changelog
 
-## 0.9.0 - 2026-12-29
+## 0.9.0 - 2026-12-30
 
 ### zh-Hans
+
+#### 表格编辑与性能
+
+- 表格编辑针对整数主键和定点小数生成更紧凑的 SQL，同时保留并发修改检查和唯一行定位。
+- 批量粘贴按实际变更列生成更新，未修改列不再阻止保存；相同值的多行不重复生成条件。
+- 页面、导入和编辑回读减少无进展轮询，复杂表格和大批量操作响应更快。
 
 #### MCP 客户端接入
 
@@ -20,6 +26,12 @@
 - GitHub 发布页同时提供简体中文和英文说明。应用内更新会按 macOS 语言偏好显示相应语言的说明。
 
 ### en
+
+#### Table editing and performance
+
+- Table edits now generate more compact SQL for integer keys and exact decimal values while retaining optimistic concurrency and unique-row checks.
+- Batch pastes update only the columns that actually changed, so an untouched column no longer blocks the save; identical values do not duplicate row conditions.
+- Paging, imports and edit readback perform fewer no-progress polls, improving responsiveness for wide tables and larger batches.
 
 #### MCP client access
 

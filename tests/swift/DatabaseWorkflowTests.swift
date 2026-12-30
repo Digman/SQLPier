@@ -110,6 +110,8 @@ final class DatabaseWorkflowTests: XCTestCase {
     XCTAssertEqual(frames[4].str("lease"), "lease-1")
     XCTAssertEqual(frames[3].str("job"), "job-1")
     XCTAssertTrue(frames[3].flag("typed"))
+    XCTAssertEqual(frames[3].num("waitMs"), 350)
+    XCTAssertEqual(frames[3]["observed"] as? Int, 0)
     replies[4](.success(true))
   }
 
