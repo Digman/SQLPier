@@ -20,6 +20,8 @@ xcuserdata/
 /.idea/
 /.vscode/
 /CLAUDE.md
+/AGENTS.md
+/docs/internal/
 __pycache__/
 *.py[cod]
 .venv/
