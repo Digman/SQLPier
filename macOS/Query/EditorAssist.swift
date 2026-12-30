@@ -131,7 +131,7 @@ final class EditorAssist {
       var items = [SQLCandidate]()
       if showList {
         items = context.choices(
-          vocabulary: words, options: options, catalog: self.remote + base, snippets: SQLSnippet.all)
+          vocabulary: words, options: options, catalog: self.remote + base, snippets: SQLSnippet.available(in: words))
         if !manual, let first = items.first, first.kind != .function, first.kind != .snippet,
           first.qualifier == nil, SQL.sameName(first.name, context.prefix) {
           items = []
@@ -162,6 +162,13 @@ final class EditorAssist {
       EditorCatalog.Scope(ws, tab) == activeScope, let now = editor.completionContext(), context.range == now.range,
       SQL.sameName(now.prefix, context.prefix), context.path == now.path
     else { dismiss(); return }
+    if candidate.kind == .snippet,
+      !SQLSnippet.available(in: editor.vocabulary).contains(where: {
+        $0.trigger == candidate.name && SQL.sameName(candidate.expansion, $0.body)
+      }) {
+      dismiss()
+      return
+    }
     let end = NSMaxRange(context.range)
     let text = editor.sqlSource
     let existing = end < text.length && text.character(at: end) == 40

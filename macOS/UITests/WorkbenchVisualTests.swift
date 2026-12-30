@@ -311,6 +311,7 @@
       editor.complete(nil)
       editor.insertTab(nil)
       precondition(editor.string == "SELECT *\nFROM \nLIMIT 100;")
+      checkSnippetLibrary(tab, panel, folder)
       let source = "SELECT (\n  123 +\n  456\n) AS amount;"
       text(source)
       editor.setSelectedRange(NSRange(location: 9, length: 0))

@@ -1,5 +1,47 @@
 # 更新日志 / Changelog
 
+## 0.10.0 - 2026-12-30
+
+### zh-Hans
+
+#### SQL 片段与编辑
+
+- 片段库提供 12 类共 80 个内置片段，可按名称、触发词或 SQL 搜索。插入菜单和自动补全会按数据库类型和版本筛选片段。
+- 可以复制内置片段，也可以从头创建个人片段，设置触发词和适用数据库。插入时可带入选中文本并定位光标，不会执行 SQL。
+- 修复光标停在纯注释行末时，运行当前语句可能误执行下一条 SQL 的问题。
+
+#### 对象与连接
+
+- 在对象树中选中数据库、表、视图、字段、索引或存储对象，按 ⌘C 即可复制原始名称。
+- 连接表单有未保存的修改，或连接正在测试、保存时，更改搜索词不会打断当前操作。原搜索词、选中项和表单内容都会保留。
+
+#### 查询结果与表数据
+
+- 单元格有未保存的修改时，通过菜单或快捷键切换结果视图会保留编辑内容、选区和焦点。
+- 对全部缓存行排序后，仍可单独重排当前页。翻页后恢复全部缓存的顺序，无需重新运行 SQL。
+- 按 SQLite 单元格的当前值筛选时保留数值类型。修复在较窄的窗口中应用筛选后搜索框消失的问题。
+- 独立表页的菜单现在会在运行查询前说明，新标签将立即读取最多 1,000 行，不沿用表页的筛选和排序。
+
+### en
+
+#### SQL snippets and editing
+
+- Browse 80 built-in snippets in 12 categories and search by name, trigger or SQL. The insertion menu and autocomplete filter snippets by database type and version.
+- Duplicate a built-in snippet or create your own, then choose a trigger and the databases it applies to. Inserting a snippet can include selected text and position the cursor without running SQL.
+- Fixed an issue where running the current statement with the cursor at the end of a comment-only line could execute the next statement.
+
+#### Objects and connections
+
+- Select a database, table, view, column, index or stored object in the object browser and press ⌘C to copy its original name.
+- If you try to change the search while a connection has unsaved edits or is being tested or saved, SQLPier keeps the original search text, selection and form contents.
+
+#### Query results and table data
+
+- When a cell has unsaved edits, trying to switch result views using a menu or shortcut preserves the edits, selection and focus.
+- After sorting all cached rows, you can reorder just the current page. Changing pages restores the overall sort order without rerunning SQL.
+- Filtering by a SQLite cell’s current value preserves its numeric type. Fixed an issue where applying a filter could hide the search field in narrower windows.
+- The query command on a separate table tab now makes clear that it immediately loads up to 1,000 rows in a new tab without the table’s filters or sort order.
+
 ## 0.9.0 - 2026-12-30
 
 ### zh-Hans

@@ -2,6 +2,68 @@
   import AppKit
 
   extension App {
+    private func checkObjectCopy(_ ws: Workspace, _ node: Node, _ window: NSWindow) {
+      let tree = ws.tree, before = window.firstResponder, hidden = ws.side.isHidden
+      let board = NSPasteboard.withUniqueName()
+      tree.namePasteboard = board
+      defer {
+        tree.namePasteboard = .general
+        board.releaseGlobally()
+        ws.side.isHidden = hidden
+        window.makeFirstResponder(before)
+      }
+      ws.side.isHidden = false
+      precondition(window.makeFirstResponder(tree))
+      let command = NSApp.mainMenu!.items.compactMap(\.submenu).flatMap(\.items).first {
+        $0.action == #selector(BrowserTree.copyObjectName(_:)) && $0.keyEquivalent == "c"
+      }!
+      precondition(command.target == nil && command.keyEquivalentModifierMask == .command)
+      precondition(tree.validateUserInterfaceItem(command))
+      let menu = ws.objectMenu(node)
+      let name = menu.items.first { $0.identifier?.rawValue == "ctx.copyName" } as! CommandItem
+      precondition(name.keyEquivalent == "c" && name.keyEquivalentModifierMask == .command)
+      name.invoke()
+      precondition(board.string(forType: .string) == node.title)
+      board.clearContents()
+      precondition(window.firstResponder!.tryToPerform(command.action!, with: command))
+      precondition(board.string(forType: .string) == node.title && window.firstResponder === tree)
+      // Route the real key equivalent to this window's responder in the background test app.
+      let shortcuts = NSMenu(), copy = command.copy() as! NSMenuItem
+      copy.target = window.firstResponder
+      shortcuts.addItem(copy)
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: 0, windowNumber: window.windowNumber, context: nil,
+        characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8)!
+      board.clearContents()
+      precondition(shortcuts.performKeyEquivalent(with: event))
+      precondition(board.string(forType: .string) == node.title)
+      let count = board.changeCount
+      ws.side.isHidden = true
+      precondition(!tree.validateUserInterfaceItem(command))
+      tree.copyObjectName(command)
+      ws.side.isHidden = false
+      let owner = ws.owner!
+      owner.active = nil
+      precondition(!tree.validateUserInterfaceItem(command) && !name.validateMenuItem(name))
+      name.invoke()
+      tree.copyObjectName(command)
+      owner.active = ws
+      precondition(board.changeCount == count && name.validateMenuItem(name))
+      precondition(window.makeFirstResponder(ws.current!.editor))
+      precondition(!tree.validateUserInterfaceItem(command))
+      tree.copyObjectName(command)
+      precondition(board.changeCount == count)
+      for kind in ["group", "category", "indexes", "fields", "noMatch", "more", "edge", "server"] {
+        precondition(Node("label", kind).copyableName == nil)
+      }
+      for kind in ["database", "pending", "view", "table", "column", "asset"] {
+        let raw = "a`b.中文🌊e\u{301}"
+        tree.copyName(of: Node(raw, kind))
+        precondition(SQL.sameName(board.string(forType: .string), raw))
+      }
+      print("QA: object tree copy, raw names, menu hint, focus and non-object rows OK")
+    }
+
     /// 离线 MySQL：从对象树菜单直达 DDL，分别测量本地打开与回包显示，不计网络。
     func checkDDLMenu(_ ws: Workspace, _ folder: String) {
       guard let node = ws.selected, let shape = ws.shape, let window = ws.window else { preconditionFailure() }
@@ -12,6 +74,8 @@
         precondition(frame.str("op") == "query" && frame.str("sql") == shape.query(4))
         replies.append(reply)
       }
+      checkObjectCopy(ws, node, window)
+      precondition(replies.isEmpty)
       func open() -> Structure {
         let menu = ws.objectMenu(node)
         let item = menu.items.first { $0.identifier?.rawValue == "structure.show" } as! CommandItem

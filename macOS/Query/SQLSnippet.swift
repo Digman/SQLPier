@@ -1,33 +1,85 @@
 import AppKit
 
 struct SQLSnippet: Codable, Equatable {
+  enum Scope: String, Codable, CaseIterable {
+    case all, mysql, maria, server, sqlite
+    var title: String {
+      switch self {
+      case .all: return L("snippet.scope.all")
+      case .mysql: return "MySQL"
+      case .maria: return "MariaDB"
+      case .server: return "MySQL / MariaDB"
+      case .sqlite: return "SQLite"
+      }
+    }
+    func includes(_ db: SQLDialect) -> Bool {
+      switch self {
+      case .all: return true
+      case .server: return !db.lite
+      case .mysql: return db.engine == .mysql
+      case .maria: return db.engine == .maria
+      case .sqlite: return db.lite
+      }
+    }
+  }
+
   let trigger: String
   let body: String
+  // Older entries have just the trigger and SQL. Built-in metadata stays out of preferences.
+  var name: String?
+  var scope: Scope?
+  var group: Group = .mine
+  var requires: Feature?
+  private enum CodingKeys: CodingKey { case trigger, body, name, scope }
+  var title: String { name ?? trigger }
+  var engine: Scope { scope ?? .all }
+  var label: String { title == trigger ? trigger : title + "  ·  " + trigger }
   private static let storageKey = "editor.snippets"
-  static let builtIn = [
-    SQLSnippet(trigger: "selall", body: "SELECT *\nFROM ${selection}${cursor}\nLIMIT 100;"),
-    SQLSnippet(trigger: "selwhere", body: "SELECT *\nFROM ${selection}\nWHERE ${cursor}\nLIMIT 100;"),
-    SQLSnippet(trigger: "selcount", body: "SELECT COUNT(*)\nFROM ${selection}${cursor};"),
-    SQLSnippet(trigger: "joinleft", body: "LEFT JOIN ${selection}\n  ON ${cursor}"),
-    SQLSnippet(trigger: "groupcount", body: "SELECT ${selection}, COUNT(*)\nFROM ${cursor}\nGROUP BY ${selection};"),
-    SQLSnippet(trigger: "casewhen", body: "CASE WHEN ${selection}${cursor} THEN 1 ELSE 0 END"),
-  ]
-  var valid: Bool {
-    trigger.range(of: #"\A[A-Za-z_][A-Za-z0-9_]{0,31}\z"#, options: .regularExpression) != nil
-      && body.utf8.count <= 32768 && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !body.utf8.contains(0)
+  static let limit = 64
+  private var triggerKey: String { trigger.uppercased() }
+  private static let reserved = Set(builtIn.map(\.triggerKey))
+  private var inputError: String? {
+    guard trigger.range(of: #"\A[A-Za-z_][A-Za-z0-9_]{0,31}\z"#, options: .regularExpression) != nil
+    else { return "snippet.badTrigger" }
+    guard body.utf8.count <= 32768, !body.utf8.contains(0),
+      !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "snippet.badBody" }
+    return nil
+  }
+  var valid: Bool { inputError == nil }
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.trigger == rhs.trigger && SQL.sameName(lhs.body, rhs.body)
+      && lhs.name == rhs.name && lhs.scope == rhs.scope && lhs.group == rhs.group && lhs.requires == rhs.requires
   }
   private(set) static var custom: [SQLSnippet] = {
     guard previewFolder == nil,
       let data = Preferences.storage.data(forKey: storageKey),
       let templates = try? JSONDecoder().decode([SQLSnippet].self, from: data)
     else { return [] }
-    return Array(templates.filter(\.valid).prefix(64))
+    return Array(templates.filter(\.valid).prefix(limit))
   }()
-  static var all: [SQLSnippet] { builtIn + custom }
+
+  // A newly shipped trigger must not displace an existing personal snippet.
+  static func available(in words: SQLVocabulary, personal: [SQLSnippet] = custom) -> [SQLSnippet] {
+    let mine = personal.filter { $0.engine.includes(words.dialect) }
+    let taken = Set(mine.map(\.triggerKey))
+    return mine + builtIn.filter { $0.supports(words) && !taken.contains($0.triggerKey) }
+  }
+
+  func duplicate(in personal: [SQLSnippet]) -> SQLSnippet {
+    let used = Self.reserved.union(personal.map(\.triggerKey))
+    var number = 1
+    while true {
+      let suffix = number == 1 ? "_copy" : "_copy\(number)"
+      let key = String(trigger.prefix(32 - suffix.count)) + suffix
+      if !used.contains(key.uppercased()) {
+        return SQLSnippet(trigger: key, body: body, name: name, scope: scope)
+      }
+      number += 1
+    }
+  }
+
   var candidate: SQLCandidate {
-    SQLCandidate(
-      trigger, .snippet, detail: String(body.prefix(96).prefix { !$0.isNewline }), expansion: body)
+    SQLCandidate(trigger, .snippet, detail: name ?? String(body.prefix(96).prefix { !$0.isNewline }), expansion: body)
   }
 
   /// Interpret placeholders only in the template itself. Text selected in the
@@ -41,140 +93,75 @@ struct SQLSnippet: Codable, Equatable {
     return SQLInsertion(start + parts.dropFirst().map(filled).joined(), caret: start.utf16.count)
   }
 
-  static func save(_ list: [SQLSnippet]) -> Bool {
-    guard list.count <= 64, list.allSatisfy(\.valid),
-      Set((builtIn + list).map { $0.trigger.uppercased() }).count == builtIn.count + list.count,
-      let data = try? JSONEncoder().encode(list)
-    else { return false }
+  static func validationError(_ list: [SQLSnippet], replacing original: [SQLSnippet]) -> String? {
+    guard list.count <= limit else { return "snippet.limit" }
+    var used = reserved.subtracting(original.map(\.triggerKey))
+    for item in list {
+      if let error = item.inputError { return error }
+      guard item.group == .mine else { return "snippet.badBody" }
+      guard used.insert(item.triggerKey).inserted else { return "snippet.duplicateTrigger" }
+    }
+    return nil
+  }
+
+  static func save(_ list: [SQLSnippet], replacing original: [SQLSnippet]) -> String? {
+    guard original == custom else { return "editor.changed" }
+    if let error = validationError(list, replacing: original) { return error }
+    guard let data = try? JSONEncoder().encode(list) else { return "editor.invalid" }
     if previewFolder == nil { Preferences.storage.set(data, forKey: storageKey) }
     custom = list
-    return true
+    return nil
   }
 }
 
 extension Editor {
   func snippetMenu(_ menu: NSMenu) {
+    guard let tab = delegate as? QueryPane, let ws = tab.workspace else { return }
     let items = menu.group("editor.templates")
-    for template in SQLSnippet.all {
-      let item = CommandItem(template.trigger, { [weak self] in
-        guard let self, self.isEditable, !self.hasMarkedText() else { return }
-        let range = self.selectedRange()
-        let expansion = SQLSnippet.expand(
-          template.body, selection: (self.string as NSString).substring(with: range))
-        self.applyInsertion(expansion, range: range)
-        self.window?.makeFirstResponder(self)
-      })
-      item.toolTip = String(template.body.prefix(150))
-      items.addItem(item)
+    let selection = selectedRanges, revision = tab.editRevision, words = vocabulary
+    let database = ws.database, documentDatabase = tab.dbName
+    let current = { [weak self, weak tab, weak ws] in
+      guard let self, let window = self.window, let tab, let ws, tab.workspace === ws else { return false }
+      return ws.current === tab && ws.owner?.active === ws && tab.acceptsEditorCommands
+        && SQL.sameName(ws.database, database) && SQL.sameName(tab.dbName, documentDatabase)
+        && tab.editRevision == revision && self.selectedRanges == selection && self.vocabulary.dialect == words.dialect
+        && window.attachedSheet == nil && self.isEditable && !self.hasMarkedText()
+    }
+    let insert: (SQLSnippet) -> Void = { [weak self] template in
+      guard let self, current(), SQLSnippet.available(in: words).contains(template) else { return }
+      let range = self.selectedRange()
+      let expansion = SQLSnippet.expand(template.body, selection: self.sqlSource.substring(with: range))
+      self.applyInsertion(expansion, range: range)
+      self.window?.makeFirstResponder(self)
+    }
+    items.entry("editor.manage", "square.and.pencil") { [weak self] in
+      guard current(), let window = self?.window else { return }
+      let manager = SQLSnippetController(words: words)
+      let sheet = NSWindow(contentViewController: manager)
+      sheet.title = L("editor.manage")
+      sheet.styleMask = [.titled, .resizable]
+      sheet.contentMinSize = manager.minimumSize
+      window.beginSheet(sheet) { [weak self] _ in
+        // AppKit still reports the old sheet as attached inside this callback.
+        DispatchQueue.main.async { [weak self, template = manager.insertion] in
+          if let template { insert(template) }
+          else if current() { self?.window?.makeFirstResponder(self) }
+        }
+      }
     }
     items.divide()
-    items.entry("editor.manage", "square.and.pencil") { [weak self] in
-      guard let window = self?.window, window.attachedSheet == nil else { return }
-      let sheet = NSWindow(contentViewController: SQLSnippetController())
-      sheet.title = L("editor.manage")
-      sheet.styleMask = [.titled]
-      window.beginSheet(sheet)
+    let original = SQLSnippet.custom
+    let groups = Dictionary(grouping: SQLSnippet.available(in: words, personal: original), by: \.group)
+    for group in SQLSnippet.Group.allCases {
+      guard let templates = groups[group] else { continue }
+      let submenu = items.group(group.key)
+      for template in templates {
+        let item = CommandItem(template.label) { insert(template) }
+        item.available = { original == SQLSnippet.custom || SQLSnippet.available(in: words).contains(template) }
+        item.toolTip = String(template.body.prefix(150))
+        submenu.addItem(item)
+      }
     }
-  }
-}
-
-private final class SQLSnippetController: NSViewController, NSTextViewDelegate, NSTextFieldDelegate {
-  private let original = SQLSnippet.custom
-  private let input = field("", "toprows")
-  private let code = NSTextView()
-  private let message = label("", InterfaceType.caption)
-  private let select = NSPopUpButton()
-  private lazy var remove = NSButton(
-    checkboxWithTitle: L("editor.remove"), target: self, action: #selector(update))
-  private var chosen: Int { select.indexOfSelectedItem - 1 }
-
-  override func loadView() {
-    let root = Panel(.windowBackgroundColor)
-    root.frame = NSRect(x: 0, y: 0, width: 554, height: 376)
-    view = root
-    select.addItems(withTitles: [L("editor.newTemplate")] + original.map(\.trigger))
-    select.target = self
-    select.action = #selector(choose)
-    select.setAccessibilityLabel(L("editor.templates"))
-    select.box(16, 328, 244, 28)
-    let name = label(L("editor.trigger"))
-    name.alignment = .right
-    name.box(270, 333, 86, 19)
-    input.box(366, 328, 168, 28)
-    input.delegate = self
-    input.setAccessibilityLabel(name.stringValue)
-    let guide = label(L("editor.syntax"), InterfaceType.body)
-    guide.textColor = Design.muted
-    guide.box(19, 297, 516, 22)
-    code.configureLiteralInput()
-    code.font = TextRole.sql.font
-    code.allowsUndo = true
-    code.textContainerInset = NSSize(width: 6, height: 7)
-    code.setAccessibilityLabel("SQL")
-    code.box(0, 0, 512, 205)
-    code.autoresizingMask = [.width]
-    code.isVerticallyResizable = true
-    code.textContainer?.widthTracksTextView = true
-    code.delegate = self
-    let scroll = scrollPane(code, horizontal: false)
-    scroll.box(18, 88, 518, 205)
-    scroll.borderType = .lineBorder
-    message.box(20, 60, 516, 21)
-    message.textColor = .systemRed
-    remove.box(17, 20, 270, 25)
-    let cancel = NSButton(title: L("ui.cancel"), target: self, action: #selector(closeSheet))
-    cancel.box(322, 14, 102, 32)
-    cancel.useLocalKey("\u{1b}")
-    let save = NSButton(title: L("ui.save"), target: self, action: #selector(saveTemplate))
-    save.box(432, 14, 104, 32)
-    save.useLocalKey("\r")
-    root.add(select, name, input, guide, scroll, message, remove, cancel, save)
-    choose()
-  }
-
-  @objc private func choose() {
-    let old = original.indices.contains(chosen) ? original[chosen] : nil
-    input.stringValue = old?.trigger ?? ""
-    code.string = old?.body ?? ""
-    code.undoManager?.removeAllActions(withTarget: code)
-    remove.state = .off
-    remove.isHidden = old == nil
-    update()
-  }
-
-  func textDidChange(_ notification: Notification) { update() }
-  func controlTextDidChange(_ obj: Notification) { update() }
-
-  @objc private func update() {
-    let old = original.indices.contains(chosen) ? original[chosen] : nil
-    let editing = remove.state == .off
-    code.isEditable = editing
-    input.isEnabled = editing
-    select.isEnabled =
-      editing && SQL.sameName(input.stringValue, old?.trigger ?? "")
-      && SQL.sameName(code.string, old?.body ?? "")
-    message.stringValue = ""
-  }
-
-  @objc private func saveTemplate() {
-    guard original == SQLSnippet.custom else {
-      message.stringValue = L("editor.changed")
-      return
-    }
-    var next = original
-    let item = SQLSnippet(trigger: input.stringValue, body: code.string)
-    if next.indices.contains(chosen) {
-      if remove.state == .on { next.remove(at: chosen) } else { next[chosen] = item }
-    } else {
-      next.append(item)
-    }
-    guard SQLSnippet.save(next) else {
-      message.stringValue = L("editor.invalid")
-      return
-    }
-    closeSheet()
-  }
-  @objc private func closeSheet() {
-    if let sheet = view.window { sheet.sheetParent?.endSheet(sheet) }
+    items.requireTarget(current)
   }
 }

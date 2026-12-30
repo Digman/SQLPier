@@ -7,6 +7,12 @@ final class Node: NSObject {
   var pageStart: Int?
   var catalogHint: String?
   var listedAsView: Bool { kind == "view" || (kind == "pending" && catalogHint == "view") }
+  var copyableName: String? {
+    switch kind {
+    case "database", "table", "view", "pending", "column", "asset": return title.isEmpty ? nil : title
+    default: return nil
+    }
+  }
   var expandFields = true, expandIndexes = false
   var detailVersion = 0
   var measurement: TableMeasurement?
@@ -842,6 +848,24 @@ final class SchemaCell: NSTableCellView {
 
 final class BrowserTree: NSOutlineView {
   weak var browser: Workspace?
+  lazy var namePasteboard = NSPasteboard.general
+  private var copyTarget: Node? {
+    guard let browser, browser.owner?.active === browser, window?.firstResponder === self,
+      window?.attachedSheet == nil, !isHiddenOrHasHiddenAncestor, selectedRow >= 0
+    else { return nil }
+    return item(atRow: selectedRow) as? Node
+  }
+  override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+    if item.action == #selector(copyObjectName(_:)) { return copyTarget?.copyableName != nil }
+    return super.validateUserInterfaceItem(item)
+  }
+  @objc(copy:) func copyObjectName(_ sender: Any?) {
+    if let node = copyTarget { copyName(of: node) }
+  }
+  func copyName(of node: Node) {
+    if let name = node.copyableName { QueryPane.publishText(name, to: namePasteboard) }
+  }
+
   override func keyDown(with event: NSEvent) {
     if [36, 76].contains(event.keyCode),
       event.modifierFlags.intersection([.control, .command, .shift]).isEmpty

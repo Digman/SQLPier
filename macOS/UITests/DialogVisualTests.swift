@@ -93,7 +93,7 @@
         "connect-mysql", "connect-error",
         "connections-edit", "compare-light", "compare-ddl", "data-compare", "library", "import",
         "export", "row-editor", "row-sql-review", "row-insert-review",
-        "layout-table-conditions-1120-light",
+        "layout-table-conditions-1120-light", "snippets-light", "snippets-dark",
       ]
       guard dialogs.contains(name) else { return }
       precondition(

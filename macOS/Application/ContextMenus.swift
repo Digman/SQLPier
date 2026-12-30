@@ -192,6 +192,10 @@ extension Workspace {
     }
     if let node {
       let name = SQL.ident(node.title)
+      func copyName(_ symbol: String = "") {
+        action("ctx.copyName", symbol, node.copyableName != nil) { $0.tree.copyName(of: node) }
+        if !picker { m.items.last?.useHint("c", .command) }
+      }
       if !picker,
         ["server", "database", "group", "category", "fields", "indexes"].contains(node.kind),
         tree.isExpandable(node)
@@ -239,7 +243,7 @@ extension Workspace {
           $0.exportSchema()
         }
         if !readOnly { action("ui.create_table", "plus", write && currentDB) { $0.designTable() } }
-        action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
+        copyName("doc.on.doc")
         if !profile.lite && !readOnly {
           if !picker {
             action("menu.makeDB", "cylinder.split.1x2", write) { $0.databaseAction(.create) }
@@ -272,7 +276,7 @@ extension Workspace {
         inspect("object.copy", "doc.on.doc") { $0.copyDefinition() }
         inspect("menu.schemaDiff", "rectangle.split.2x1") { $0.owner?.compareStructures() }
         m.divide()
-        action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
+        copyName("doc.on.doc")
         action("ctx.copyFull", "doc.on.doc") { ws in
           clipboard(SQL.qualified(ws.database, node.title))
         }
@@ -296,7 +300,7 @@ extension Workspace {
         }
         action(table ? "structure.copy" : "object.copy", "doc.on.doc") { $0.copyDefinition() }
         m.divide()
-        action("ctx.copyName") { _ in clipboard(node.title) }
+        copyName()
         action("ctx.copyFull") { _ in clipboard(target) }
         if current?.acceptsEditorCommands == true {
           action("ctx.insert") { ws in
@@ -361,7 +365,7 @@ extension Workspace {
         }
         action("structure.copy", "doc.on.doc") { $0.copyDefinition() }
         if node.kind == "column" {
-          action("ctx.copyName") { _ in clipboard(node.title) }
+          copyName()
           action("ctx.insert", "", current?.acceptsEditorCommands == true) { ws in
             guard let tab = ws.current, tab.acceptsEditorCommands else { return }
             tab.editor.insertText(name, replacementRange: tab.editor.selectedRange())
@@ -386,7 +390,7 @@ extension Workspace {
           action("menu.create", "plus", write) { $0.objectDraft("CREATE", "VIEW") }
         }
       case "asset":
-        action("ctx.copyName", "doc.on.doc") { _ in clipboard(node.title) }
+        copyName("doc.on.doc")
         if let parent = tree.parent(forItem: node) as? Node {
           if parent.kind == "indexes" {
             action("ui.indexes") { $0.showStructure(1, preselect: node.title) }

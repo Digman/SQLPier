@@ -58,6 +58,16 @@ Workspace files include a destination fingerprint and an environment label. Rena
 - Press ⌘J to request fields from up to four sources. Type `alias.` for explicitly named outputs of a CTE or derived table; unknown `*` columns are not inferred. After `JOIN … ON ` between two tables in the same database, press ⌘J for conditions based on declared foreign keys. Check the relationship before accepting. Completion inserts text without executing the editor SQL.
 - Function tips follow the current argument. Automatic suggestions pause during input method composition, pasting and comments. Settings → SQL Editor controls the delay, minimum characters, case, fuzzy matching and pair insertion.
 - Use the editor assistance menu under Edit for folding and snippets. Folding affects display only. Run, save and copy operate on the underlying text. A snippet such as `SELECT ${selection} FROM ${cursor}` inserts the selected text in the column list and places the caret at the table name.
+- In the object browser, select a database, table, view, column, index or stored object and press ⌘C or choose **Copy Name**. Selecting `orders` copies just `orders`. Use **Copy Qualified Name** on a table to include its database. In the search box, editor or result grid, ⌘C copies the selection in the focused control.
+
+**Manage SQL snippets**
+
+Right-click in the editor and choose **SQL Assistance → Insert SQL Snippet → Manage SQL Snippets…**. You can also start from **Edit**. Search by name, trigger or SQL, or browse by category. The 80 built-in snippets cover 12 categories, including queries, data changes, window functions, transactions and JSON. The insertion menu and completion list filter snippets by database and known server version.
+
+- Choose **Duplicate** on a built-in snippet to customize a copy, or **New Snippet** to start from scratch. Select an entry under **My Snippets** to edit it directly. Enter a trigger, dialect and SQL, then click **Save** or press ⌘S. The name is optional.
+- Triggers are case-insensitive and unique. Use up to 32 ASCII letters, digits or underscores, starting with a letter or underscore. You can keep up to 64 personal snippets with 32 KiB of SQL each. Snippets are saved locally. Keep credentials out of them.
+- Click **Delete**, then **Save** to remove a snippet. **Cancel** discards the pending edit or deletion and keeps the library open.
+- Select a table name in the editor and insert `selwhere` to fill in FROM and place the caret after WHERE. You can also select an available snippet in the library and press ⌘Return. Insertion never runs SQL. Review sample column names and replace any `?` placeholders before running a statement.
 
 A spinner replaces the tab icon on slower queries and Table Data reads. Click Stop once. You may need to wait for a job ID or for the database to respond. If the query finishes first, its results are kept. If the outcome is unknown, check the query status rather than resubmitting SQL. Stopping is not a rollback. Verify any writes that may have run.
 

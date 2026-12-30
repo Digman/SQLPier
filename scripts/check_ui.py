@@ -77,7 +77,7 @@ for locale in info["CFBundleLocalizations"]:
             count += 1
         assert frames[0]!=frames[1]
     for window in ["about-light","about-dark","catalog","split","window-light","window-dark","settings-mcp","mcp-review","mcp-dark","settings-0","settings-1","settings-2","connections","settings-keys","keys-dark","structure","inline-column","default-light","default-dark","ddl","connect-mysql","connect-direct","connect-error","connect-mode","connect-advanced","connections-edit","form-light","form-dark","guide","confirm","confirm-dark","confirm-transaction","disconnect","disconnect-dark","fonts","fonts-dark","font-picker","database-search","folders","index","index-mysql","designer","builder","relationships",
-                   "active-metadata","types-dark","types-light","data-compare","data-compare-dark","compare-light","compare-dark","compare-ddl","library","library-history",
+                   "active-metadata","types-dark","types-light","data-compare","data-compare-dark","compare-light","compare-dark","compare-ddl","library","library-history","snippets-light","snippets-dark",
                    "table-options","table-options-dark","row-editor","row-editor-dark","row-batch","export","import","import-data","field-json-light","field-json-dark","field-read","field-image","field-hex","large-field","large-hex"]:
         assert (shots/f"{locale}-{window}.png").stat().st_size>2000,window
         count += 1

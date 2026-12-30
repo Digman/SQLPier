@@ -143,9 +143,11 @@ final class SQLVocabulary {
     fn("CEIL CEILING FLOOR LN LOG10 LOG2 EXP SQRT DEGREES RADIANS ACOS ASIN ATAN COS SIN TAN SIGN", "number")
     fn("PI")
     fn("CAST", "expr AS type")
-    if db.supports(mysql: 80000, maria: 100200, sqlite: 30803) {
+    if db.supports(mysql: 80001, maria: 100202, sqlite: 30803) {
       words("WITH RECURSIVE")
       phrases.append("WITH RECURSIVE")
+    } else if db.supports(maria: 100201) {
+      words("WITH")
     }
     if db.supports(mysql: 80002, maria: 100200, sqlite: 32500) {
       words("OVER PARTITION ROWS PRECEDING FOLLOWING UNBOUNDED RANGE WINDOW")
