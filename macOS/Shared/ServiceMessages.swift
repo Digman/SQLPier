@@ -1,6 +1,8 @@
 import Foundation
 
 let serviceKeys: [String: String] = [
+  "Review the active terminal session": "status.terminalBusy",
+  "Incompatible SQLPier service. Check sqlpier status and finish work before restarting the service.": "status.incompatible",
   "Connection sessions changed": "profiles.sessionsChanged",
   "Finish transaction before reconnecting": "profiles.transaction",
   "Connection file changed. Reload before saving.": "transfer.conflict",

@@ -95,7 +95,13 @@ impl Http {
             return;
         };
         self.settings = settings;
-        if let Some(hash) = self.settings.token_hash {
+        self.listen(state);
+    }
+
+    pub(super) fn listen(&mut self, state: &Arc<State>) {
+        if !state.lifecycle.temporary()
+            && let Some(hash) = self.settings.token_hash
+        {
             match Bound::bind(self.settings.port) {
                 Ok(bound) => self.live = Some(bound.start(state, hash)),
                 Err(_) => self.problem = Some("bind"),
@@ -116,7 +122,7 @@ impl Http {
         let enabled = self.settings.token_hash.is_some();
         let problem = self
             .problem
-            .or_else(|| (enabled && live.is_none()).then_some("bind"));
+            .or_else(|| (self.live.is_some() && live.is_none()).then_some("bind"));
         json!({"enabled":enabled, "running":live.is_some(), "port":self.settings.port,
             "sessions":live.map_or(0, |s| s.endpoint.sessions.lock().unwrap().len()), "problem":problem,
             "revision":self.revision.to_string()})

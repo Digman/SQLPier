@@ -150,9 +150,17 @@ def verify(app: Path, home: Path, background=False):
             print("Closing the last window retained one service. Restoring it kept its PID.")
         quit_gui(ui)
         read(client, 4, None)
+        temporary = run("ping")
+        assert temporary["mode"] == "cli" and not temporary["mcpHttp"]["running"]
+        local_query(temporary["pid"])
+        frame = dict(jsonrpc="2.0", id=40, method="ping")
+        assert run("mcp", json.dumps(frame) + "\n")["error"]["code"] == -32603
         ui = launch()
         status = ready()
         assert status["desktopOwner"] == ui.pid and status["pid"] != server
+        assert status["pid"] == temporary["pid"] and status["instance"] == temporary["instance"]
+        assert status["mode"] == "desktop" and status["idleRemainingSeconds"] is None
+        print("The desktop adopted the temporary service in place and restored MCP.")
         assert run("list")[0]["mcp"]
         read(client, 5)
         change(False)
@@ -216,8 +224,10 @@ def verify(app: Path, home: Path, background=False):
             assert not run("status")["running"]
             quit_gui(ui, "offlineCatalog", owned=False)
             assert run("status") == {"running": False}
+            adopt = run("ping")
             ui = launch()
-            assert ready()["desktopOwner"] == ui.pid
+            adopted = ready()
+            assert adopted["desktopOwner"] == ui.pid and adopted["pid"] == adopt["pid"]
             ui.terminate()  # Only this freshly spawned fixture.
             ui.wait(timeout=6)
             for _ in range(125):

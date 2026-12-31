@@ -5,12 +5,14 @@
 <h1 align="center">SQLPier</h1>
 
 <p align="center">
-  <strong>为 MySQL、MariaDB 和 SQLite 打造的原生 macOS 数据库工作台。</strong><br>
-  在桌面浏览和编辑数据，在终端运行 SQL，按连接授权 AI 客户端通过 MCP 访问。
+  <strong>面向 MySQL、MariaDB 和 SQLite 的原生 macOS 数据库客户端。</strong><br>
+  在桌面浏览和编辑表格，在终端运行 SQL，并通过 MCP 按连接和操作限制 AI 客户端的访问。
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="docs/images/badges/license.svg" alt="MIT License"></a>
+  <a href="https://github.com/Digman/SQLPier/releases/latest"><img src="https://img.shields.io/github/v/release/Digman/SQLPier?display_name=tag&sort=semver" alt="Latest release"></a>
+  <a href="https://github.com/Digman/SQLPier/actions/workflows/macos.yml"><img src="https://github.com/Digman/SQLPier/actions/workflows/macos.yml/badge.svg" alt="macOS build"></a>
   <img src="docs/images/badges/macos.svg" alt="macOS 13+ · Apple silicon">
   <img src="docs/images/badges/swift.svg" alt="Swift · AppKit">
   <img src="docs/images/badges/rust.svg" alt="Rust · Core">
@@ -18,7 +20,7 @@
 
 <p align="center">
   <a href="README.en.md">English</a> ·
-  <a href="https://github.com/Digman/SQLPier/releases">下载</a> ·
+  <a href="https://github.com/Digman/SQLPier/releases/latest">下载最新版</a> ·
   <a href="docs/USER_GUIDE.md">使用手册</a> ·
   <a href="docs/CLI.md">命令行</a> ·
   <a href="docs/PROTOCOL.md#mcp-clients">MCP</a> ·
@@ -33,9 +35,26 @@
 
 [浅色截图](docs/images/workspace-zh-Hans-light.png) · [深色截图](docs/images/workspace-zh-Hans-dark.png)
 
+## 为什么选择 SQLPier
+
+| 桌面工作台 | 终端 CLI | 可控 MCP 接入 |
+| --- | --- | --- |
+| 原生 AppKit 界面，浏览、筛选、排序和编辑表数据，查看结构与索引。 | 交互式运行 `sqlpier`，用表格、JSON 或 Markdown 输出查询结果；与桌面共享收藏和权限。 | 默认只读，可按连接限制访问范围；支持 stdio 和本机 HTTP，适合受控地向 AI 客户端提供数据库能力。 |
+
+## 一分钟试用
+
+无需准备数据库服务器：打开应用，选择「试用示例数据库」，然后在 SQL 编辑器中按 **⌘R** 运行下面的查询。内置示例包含 **1,250 条订单**，每个示例标签使用独立的内存数据库。
+
+```sql
+SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
+FROM orders
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
 ## 安装 SQLPier
 
-适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。在 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 `macOS-arm64.dmg` 和 `.dmg.sha256` 文件。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256，打开磁盘映像，将 `SQLPier.app` 拖到「应用程序」，然后推出映像。旧版若只提供应用 ZIP，请下载对应的 `.zip.sha256` 校验后解压安装。
+适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。在 [GitHub Releases](https://github.com/Digman/SQLPier/releases/latest) 下载同一版本的 `macOS-arm64.dmg` 和 `.dmg.sha256` 文件。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256，打开磁盘映像，将 `SQLPier.app` 拖到「应用程序」，然后推出映像。旧版若只提供应用 ZIP，请下载对应的 `.zip.sha256` 校验后解压安装。
 
 应用使用临时签名，尚无 Developer ID 签名和 Apple 公证。macOS 可能会阻止首次打开。请先确认下载来源，或按下面的步骤在本机编译。
 

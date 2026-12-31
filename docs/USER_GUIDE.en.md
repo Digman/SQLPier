@@ -270,7 +270,7 @@ The terminal executes one statement at a time with desktop permissions. Check th
 
 Hide to Menu Bar preserves your workspace, drafts and selection. Closing a window releases its sessions. Enable **Settings → General → Show SQLPier in the menu bar** to keep MCP available and hide the Dock icon when the last window closes. Use the menu bar to restore the window, create another window or open Settings. With this option off, closing the last window quits SQLPier.
 
-Press ⌘Q or choose **Quit SQLPier** in the menu bar to close all windows and stop the service this app started. MCP clients cannot restart the service. The red close button on a workspace window closes only that window and its associated tools.
+Press ⌘Q or choose **Quit SQLPier** in the menu bar to close all windows and stop the service the app started or adopted from the CLI. Idle terminals disconnect. Active transactions or running tasks prevent shutdown. The red close button closes only the current workspace and its tools. MCP clients cannot start the service. Subsequent CLI commands can start a temporary service without MCP that exits after five idle minutes. An explicit `sqlpier serve` stays independent and can keep serving MCP after the app quits.
 
 When there are no unsaved changes or transaction risks, you can close queries, table structures, DDL and relationship diagrams together without a prompt. One confirmation lists unsaved SQL, grid rows, table designs, forms and connection settings, along with any potential rollbacks and unconfirmed results. Cancel is the default. Canceling or changing the workspace during confirmation keeps the tabs and drafts open. Quitting does not automatically save drafts, commit transactions or resend SQL.
 
@@ -325,7 +325,7 @@ Open the page or click **Refresh** to update the counts. HTTP shows registered s
 | Status | Action |
 | --- | --- |
 | Service offline | Open SQLPier or run `sqlpier serve` manually, then refresh. |
-| External service lacks features | Save work and finish transactions. Restart the service with the updated helper where it was started. The app can restart only its own service. |
+| External service lacks features | Save work and finish transactions. Restart the service with the updated helper where it was started. The app can restart only a service it manages. |
 | Protocol mismatch | Check the configured helper path and running service. Update the incompatible component and reconnect. |
 | Tools changed | Refresh the client’s tools with `tools/list`. Reconnect if the client cannot refresh them. |
 | No authorized connections or locked credentials | Turn on **Allow access** under **Connection access**, or open the connection in SQLPier and enter its password. |

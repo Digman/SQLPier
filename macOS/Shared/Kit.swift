@@ -696,16 +696,15 @@ enum RPC {
       }
       return try checkedReply(reply)
     }
-    if !["status", "stop", "desktopQuit", "receipt"].contains(op) {
-      if let response = try DesktopChannelPool.shared.exchange(data, progress: cancellation) {
-        return try checked(response)
-      }
-      // An existing job, catalog or leased session lives in one service only.
-      // A replacement cannot serve its handles, even during cancellation.
-      if allowLaunch, op != "pageBatch", request["job"] == nil, request["catalog"] == nil,
-        request.str("lease").isEmpty, op != "close", op != "checkReconnect", op != "configureMcpHttp"
+    if !["status", "desktopPrepare", "stop", "desktopQuit", "receipt"].contains(op) {
+      // Existing handles can only be served by the original instance.
+      let prepare = allowLaunch && op != "pageBatch" && request["job"] == nil
+        && request["catalog"] == nil && request.str("lease").isEmpty
+        && !["close", "checkReconnect", "configureMcpHttp"].contains(op)
+      if let response = try DesktopChannelPool.shared.exchange(
+        data, progress: cancellation, prepare: prepare ? DesktopService.shared.prepare : nil)
       {
-        try DesktopService.shared.prepare()
+        return try checked(response)
       }
     }
     let proc = Process()

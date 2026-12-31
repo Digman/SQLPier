@@ -162,6 +162,7 @@ impl Drop for Channel {
         self.state.channels.fetch_sub(1, Ordering::AcqRel);
         if let Some(client) = self.cli {
             self.state.close_cli(client);
+            self.state.lifecycle.close_channel();
         }
     }
 }
@@ -195,7 +196,7 @@ pub(super) fn disconnected(socket: &UnixStream) -> bool {
     }
 }
 
-fn write_reply(mut socket: &UnixStream, reply: &Value) -> bool {
+pub(super) fn write_reply(mut socket: &UnixStream, reply: &Value) -> bool {
     // Serialize before sending. A failed serialization cannot expose a partial
     // success object. A lost response never permits replaying the request.
     let Ok(mut buf) = serde_json::to_vec(reply) else {
@@ -230,17 +231,29 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             let (owner, data) = if request["op"] == "quickOpen" {
                 worker.0.open_quick(&request)?
             } else {
-                worker.0.open_workspace(&request)?
+                worker.0.open_workspace(&request, &socket)?
             };
             lifetime = Some(owner);
             return Ok(data);
         }
+        if request["op"] == "desktopAttach" {
+            return worker.0.attach(&request, &socket);
+        }
         if request["op"] == "desktopChannel" || request["op"] == "cli.2.channel" {
+            let _guard = worker.0.requests.read().unwrap();
+            ensure!(!worker.0.quit.load(Ordering::Acquire), "服务正在关闭");
             channel = Channel::acquire(&worker.0);
             ensure!(channel.is_some(), "后台仍在处理请求，请稍后再试");
             if request["op"] == "cli.2.channel" {
+                let mut hello = worker.0.lifecycle.identity();
+                hello["cli"] = json!(2);
+                if request.get("build").is_some_and(|v| v != &hello["build"]) {
+                    channel = None;
+                    return Ok(hello);
+                }
+                worker.0.lifecycle.open_channel();
                 channel.as_mut().unwrap().cli = Some(Uuid::new_v4());
-                return Ok(json!({"cli":2}));
+                return Ok(hello);
             }
             return Ok(json!({"channel":1}));
         }
@@ -306,7 +319,7 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             ensure!(
                 !matches!(
                     packet["request"]["op"].as_str(),
-                    Some("stop" | "desktopQuit")
+                    Some("stop" | "desktopQuit" | "retireCli")
                 ),
                 "Use a one-shot connection to stop"
             );

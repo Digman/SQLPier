@@ -515,3 +515,51 @@ pub(super) fn run(words: &[String]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Preserve the legacy service JSON, including its version string and the
+/// offline object. Only format a summary for a person reading a terminal.
+pub(super) fn status(args: &[String]) -> Result<()> {
+    let format = match args {
+        [] if io::stdout().is_terminal() => Format::Table,
+        [] => Format::Json,
+        [flag, word] if flag == "--format" => Format::parse(word)?,
+        _ => bail!("Unexpected argument. See sqlpier status --help"),
+    };
+    let info = response(super::send_request(json!({"op":"status"}), false)?)?;
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    let mut rows = vec![json!([
+        "Service",
+        if info["running"] == true {
+            "running"
+        } else {
+            "stopped"
+        }
+    ])];
+    if info["running"] == true {
+        for (label, key) in [
+            ("Mode", "mode"),
+            ("Version", "version"),
+            ("Build", "build"),
+            ("PID", "pid"),
+            ("Desktop PID", "desktopOwner"),
+            ("Uptime (s)", "uptimeSeconds"),
+            ("CLI clients", "cliClients"),
+            ("Sessions", "sessions"),
+            ("Active tasks", "activeTasks"),
+            ("Idle exit in (s)", "idleRemainingSeconds"),
+        ] {
+            if !info[key].is_null() {
+                rows.push(json!([label, info[key]]));
+            }
+        }
+        if info["mode"] == "cli" {
+            rows.push(json!(["MCP", "unavailable"]));
+        } else if let Some(http) = info["mcpHttp"]["running"].as_bool() {
+            rows.push(json!(["MCP HTTP", if http { "listening" } else { "off" }]));
+        }
+    }
+    output::write(json!({"columns":["Field","Value"],"rows":rows}), format)
+}

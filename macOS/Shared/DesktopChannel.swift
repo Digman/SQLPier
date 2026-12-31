@@ -7,27 +7,33 @@ import Foundation
 final class DesktopChannelPool {
   static let shared = DesktopChannelPool()
   private let lock = NSLock()
-  private var available = [DesktopChannel]()
+  private var available = [(channel: DesktopChannel, prepared: Bool)]()
   private let directory: String?
 
   init(directory: String? = nil) {
     self.directory = directory ?? Self.defaultDirectory
   }
 
-  func exchange(_ request: Data, progress: Progress?) throws -> Object? {
-    guard request.count < (12 << 20) - 64, let root = directory else { return nil }
+  func exchange(_ request: Data, progress: Progress?, prepare: (() throws -> Void)? = nil) throws -> Object? {
     if progress?.isCancelled == true { throw CancellationError() }
-    let cached: DesktopChannel? = lock.withLock {
-      while let channel = available.popLast() {
-        if channel.reusable(in: root) { return channel }
+    guard request.count < (12 << 20) - 64, let root = directory else {
+      try prepare?()
+      return nil
+    }
+    // Passive requests can reuse a socket without starting the service. A
+    // socket opened this way cannot bypass preparation on the first active use.
+    let cached: (channel: DesktopChannel, prepared: Bool)? = lock.withLock {
+      while let item = available.popLast() {
+        if (prepare == nil || item.prepared) && item.channel.reusable(in: root) { return item }
       }
       return nil
     }
-    guard let channel = try cached ?? DesktopChannel.open(root) else { return nil }
+    if cached == nil { try prepare?() }
+    guard let channel = try cached?.channel ?? DesktopChannel.open(root) else { return nil }
     let reply = try channel.perform(request, progress: progress)
     if reply.str("code") != "busy" {
       lock.withLock {
-        if available.count < 4 { available.append(channel) }
+        if available.count < 4 { available.append((channel, cached?.prepared ?? (prepare != nil))) }
       }
     }
     return reply
@@ -105,7 +111,7 @@ final class WorkspaceConnection {
   }
 }
 
-private final class DesktopChannel {
+final class DesktopChannel {
   private let descriptor: Int32
   private let root: String
   private var seq = 0
@@ -167,15 +173,44 @@ private final class DesktopChannel {
     return channel
   }
 
+  /// Keep the dedicated connection open until the service confirms cleanup.
+  /// It never enters the pool, even when no query windows remain.
+  static func adopt(pid: Int, instance: String) throws -> DesktopChannel {
+    guard let root = DesktopChannelPool.defaultDirectory,
+      let channel = try open(root, pooled: false)
+    else { throw PierError(L("server.socket")) }
+    let request: Object = ["op": "desktopAttach", "owner": getpid(), "pid": pid, "instance": instance]
+    let offer = try channel.transmit(RPC.frame(request) + Data([10]), limit: 4096)
+    guard let info = try RPC.checkedReply(offer) as? Object, info.num("pid") == pid,
+      info.str("instance") == instance, info.str("mode") == "cli"
+    else { throw PierError(L("server.frame")) }
+    let reply = try channel.transmit(Data([49]), limit: 4096)
+    guard let status = try RPC.checkedReply(reply) as? Object, status.num("pid") == pid,
+      status.str("instance") == instance, status.num("desktopOwner") == Int(getpid())
+    else { throw PierError(L("server.frame")) }
+    return channel
+  }
+
+  func waitForExit() -> Bool {
+    var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+    var byte: UInt8 = 0
+    return Darwin.poll(&event, 1, 5000) > 0
+      && Darwin.recv(descriptor, &byte, 1, MSG_DONTWAIT) == 1 && byte == 49
+  }
+
+  var connected: Bool {
+    var preview: UInt8 = 0
+    let n = Darwin.recv(descriptor, &preview, 1, MSG_PEEK | MSG_DONTWAIT)
+    return n < 0 && errno == EAGAIN
+  }
+
   /// The peer closes idle channels after 45 s. Check for a close/restart
   /// before checkout, never after a partial send.
   func reusable(in directory: String) -> Bool {
     guard root.utf8.elementsEqual(directory.utf8),
       ProcessInfo.processInfo.systemUptime - returned < 30
     else { return false }
-    var preview: UInt8 = 0
-    let n = Darwin.recv(descriptor, &preview, 1, MSG_PEEK | MSG_DONTWAIT)
-    return n < 0 && errno == EAGAIN
+    return connected
   }
 
   /// An immutable read may be cancelled while blocked in recv. A callback

@@ -75,8 +75,8 @@ struct DesktopLeases {
   }
 }
 
-/// Owns only the helper this app launched. An already listening CLI service or
-/// another app's helper may be used, but is never stopped by this instance.
+/// The app owns its child or a temporary CLI service it adopted in place.
+/// A manual service and another desktop's helper remain independent.
 final class DesktopService {
   static let shared = DesktopService()
 
@@ -113,21 +113,66 @@ final class DesktopService {
     deinit { try? lifetime.fileHandleForWriting.close() }
   }
 
+  private enum Managed {
+    case child(Child)
+    case adopted(DesktopChannel, Int, String)
+
+    var running: Bool {
+      switch self {
+      case .child(let child): return child.process.isRunning
+      case .adopted(let channel, _, _): return channel.connected
+      }
+    }
+
+    var identity: Object {
+      switch self {
+      case .child(let child): return ["pid": child.process.processIdentifier]
+      case .adopted(_, let pid, let instance): return ["pid": pid, "instance": instance]
+      }
+    }
+
+    func waitForExit() -> Bool {
+      switch self {
+      case .child(let child):
+        return child.exited.wait(timeout: .now() + 5) == .success
+          && child.process.terminationReason == .exit && child.process.terminationStatus == 0
+      case .adopted(let channel, _, _): return channel.waitForExit()
+      }
+    }
+  }
+
   private let lock = NSLock()
-  private var child: Child?
+  private var managed: Managed?
   private var quitting = false
 
-  /// Called off the main thread only when no reusable desktop channel exists.
-  /// Serialize first use across concurrently opening tabs and a pending quit.
+  /// Serialized with quit. A lost startup race only repeats discovery, never SQL.
   func prepare() throws {
     try lock.withLock {
       guard !quitting else { throw PierError(L("server.stopping")) }
-      if child?.process.isRunning == true { return }
-      child = nil
-      if try serviceExists() { return }
+      if managed?.running == true { return }
+      managed = nil
+      if try useExisting() { return }
       let next = Child()
-      if try next.launch() { child = next }
+      if try next.launch() {
+        managed = .child(next)
+      } else if try !useExisting() {
+        throw PierError(L("status.startFailed"))
+      }
     }
+  }
+
+  private func useExisting() throws -> Bool {
+    guard let status = try RPC.call(["op": "desktopPrepare"]) as? Object,
+      let running = status["running"] as? Bool
+    else { throw PierError(L("ui.invalid_result")) }
+    guard running else { return false }
+    guard status.num("desktopProtocol") == 1 else { throw PierError(L("query.incompatible")) }
+    if status.str("mode") == "cli" {
+      let pid = status.num("pid"), instance = status.str("instance")
+      let channel = try DesktopChannel.adopt(pid: pid, instance: instance)
+      managed = .adopted(channel, pid, instance)
+    }
+    return true
   }
 
   private func serviceExists() throws -> Bool {
@@ -155,8 +200,8 @@ final class DesktopService {
     return try lock.withLock {
       guard DispatchTime.now() < deadline else { throw PierError(L("server.localTimeout")) }
       guard !quitting else { throw PierError(L("server.stopping")) }
-      guard let running = child, running.process.isRunning else {
-        child = nil
+      guard let running = managed, running.running else {
+        managed = nil
         if !restarting && !leases.needsCheck && cleanupIssue == nil {
           quitting = true
           return .stopped
@@ -170,19 +215,19 @@ final class DesktopService {
       if let cleanupIssue { throw PierError(cleanupIssue) }
       do {
         let tabs = targets.map(\.identity)
-        let response = try RPC.call([
-          "op": "desktopQuit", "owner": getpid(), "pid": running.process.processIdentifier, "tabs": tabs,
-        ])
+        var request = running.identity
+        request["op"] = "desktopQuit"
+        request["owner"] = getpid()
+        request["tabs"] = tabs
+        let response = try RPC.call(request)
         guard response as? Bool == true else { return .unconfirmed }
       } catch let e as PierError where e.serverReply {
         throw e
       } catch {
         return .unconfirmed
       }
-      guard running.exited.wait(timeout: .now() + 5) == .success,
-        running.process.terminationReason == .exit, running.process.terminationStatus == 0
-      else { return .unconfirmed }
-      child = nil
+      guard running.waitForExit() else { return .unconfirmed }
+      managed = nil
       quitting = !restarting
       return .stopped
     }

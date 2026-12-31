@@ -9,6 +9,10 @@ struct Channel {
 
 impl Channel {
     fn open() -> Result<Self> {
+        Self::handshake(true)
+    }
+
+    fn handshake(allow_upgrade: bool) -> Result<Self> {
         let socket = match socket() {
             Err(e) if failed_with(&e, "service_offline") => {
                 // Autostart only before the handshake. Never reconnect a submitted command.
@@ -17,11 +21,26 @@ impl Channel {
             }
             other => other?,
         };
-        let hello = send(&socket, json!({"op":"cli.2.channel"}), mcp::REQUEST_BYTES)?;
+        let hello = send(
+            &socket,
+            json!({"op":"cli.2.channel","build":super::super::lifecycle::build()}),
+            mcp::REQUEST_BYTES,
+        )?;
         if hello["ok"] != true || hello["data"]["cli"] != 2 {
             return Err(error(
                 "cli_unavailable",
                 "CLI protocol unavailable. Check the running SQLPier service.",
+            ));
+        }
+        if !super::super::lifecycle::compatible(&hello["data"]) {
+            drop(socket);
+            if allow_upgrade && hello["data"]["mode"] == "cli" {
+                super::super::lifecycle::prepare()?;
+                return Self::handshake(false);
+            }
+            return Err(error(
+                "cli_unavailable",
+                "Incompatible service. Check sqlpier status and restart after finishing work.",
             ));
         }
         Ok(Self { socket, seq: 0 })

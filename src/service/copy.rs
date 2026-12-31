@@ -43,12 +43,18 @@ struct Status {
 }
 
 impl Registry {
-    pub(super) fn busy(&self) -> bool {
-        self.tasks
-            .lock()
-            .unwrap()
-            .values()
-            .any(|t| t.state.lock().unwrap().busy())
+    pub(super) fn work(&self) -> (usize, Option<Instant>) {
+        let mut running = 0;
+        let mut last = None;
+        for task in self.tasks.lock().unwrap().values() {
+            let status = task.state.lock().unwrap();
+            if status.busy() {
+                running += 1;
+            } else {
+                last = last.max(Some(status.touched));
+            }
+        }
+        (running, last)
     }
     pub(super) fn detach(&self, id: &str) {
         for task in self.tasks.lock().unwrap().values() {

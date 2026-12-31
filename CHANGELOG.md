@@ -1,5 +1,33 @@
 # 更新日志 / Changelog
 
+## 0.12.1 - 2026-12-31
+
+### zh-Hans
+
+#### 命令行与后台服务
+
+- 单独使用 CLI 时，临时后台不会开启 MCP。最后一个客户端断开且任务完成后，后台连续空闲 5 分钟会自动退出。
+- 桌面可以接管 CLI 启动的后台，保留已有会话和任务。通过菜单栏或 ⌘Q 退出时，桌面管理的后台和 MCP 会一起停止。手动启动的 sqlpier serve 保持独立运行。
+- 如果终端还有未结束的事务、待确认的操作或运行中的查询，桌面会暂停退出。后台停止后，空闲终端会在下次输入时提示重新连接。
+- 用 sqlpier status 查看后台启动方式、版本、进程号、会话、任务和空闲倒计时。支持表格、JSON 和 Markdown，查看状态不会启动后台。
+
+#### 稳定性
+
+- 改善了在建表窗口中首次滚动 SQL 预览时的稳定性。
+
+### en
+
+#### Command line and background service
+
+- Running the CLI on its own starts a temporary service with MCP off. Once the last client disconnects and all tasks finish, the service exits after 5 minutes of inactivity.
+- The desktop app can take over a service started by the CLI without interrupting sessions or tasks. Quitting from the menu bar or pressing ⌘Q stops the service managed by the app and its MCP endpoints. A manually started sqlpier serve keeps running independently.
+- The desktop app waits for you to resolve open terminal transactions, pending confirmations or running queries before quitting. After the service stops, idle terminals prompt you to reconnect on your next input.
+- Use sqlpier status to see how the service started, its version, process ID, sessions, tasks and time until idle shutdown. Choose table, JSON or Markdown output. Checking status leaves a stopped service offline.
+
+#### Stability
+
+- Improved stability when scrolling the SQL preview for the first time in the Create Table window.
+
 ## 0.12.0 - 2026-12-31
 
 ### zh-Hans

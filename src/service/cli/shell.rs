@@ -390,6 +390,15 @@ pub(super) fn run(cmd: Command) -> Result<()> {
             }
             Err(e) => return Err(e),
         };
+        if current.as_mut().is_some_and(Session::owner_lost) {
+            lists = Lists::default();
+            input.reset_scope()?;
+            eprintln!("Service disconnected. Use \\connect to reconnect.");
+            if !draft.is_empty() {
+                draft.clear();
+                continue;
+            }
+        }
         if draft.is_empty() && line.trim().is_empty() {
             continue;
         }

@@ -237,7 +237,7 @@ pub(super) struct Session {
     target: String,
     session: String,
     lease: String,
-    _owner: UnixStream,
+    owner: UnixStream,
 }
 
 /// Read-only completion target. Deliberately excludes the session and its lease.
@@ -330,7 +330,7 @@ impl Session {
             target,
             session: Uuid::new_v4().to_string(),
             lease: String::new(),
-            _owner: owner,
+            owner,
             readonly: p["readonly"].as_bool().context("Missing access mode")?,
             transaction: false,
             lost: false,
@@ -353,7 +353,16 @@ impl Session {
         Ok(())
     }
 
+    pub fn owner_lost(&mut self) -> bool {
+        if self.lost || !super::super::transport::disconnected(&self.owner) {
+            return false;
+        }
+        self.lost = true;
+        true
+    }
+
     pub fn query(&mut self, sql: &str) -> Result<Value> {
+        self.owner_lost();
         ensure!(
             !self.lost,
             "Session lost. Verify prior changes before reconnecting."

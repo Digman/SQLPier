@@ -140,6 +140,7 @@
       precondition(mark.isTemplate && mark.size.width == 18 && status.item?.menu === status.menu)
       precondition(StatusMenu.serviceTitle(nil) == L("status.unavailable"))
       precondition(StatusMenu.serviceTitle(["running": false]) == L("status.off"))
+      precondition(StatusMenu.serviceTitle(["running": true, "mode": "cli"]) == L("status.cliOnly"))
       status.install(true)
       precondition(button === status.item?.button)
       status.menuWillOpen(status.menu)

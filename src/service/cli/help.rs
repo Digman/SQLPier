@@ -336,20 +336,20 @@ const COMMANDS: &[Command] = &[
     ),
     command(
         "status",
-        "",
-        "Check whether the local service is running without starting it.",
+        "[--format table|json|markdown]",
+        "Inspect mode, clients and idle time without starting the service.",
         "status",
     ),
     command(
         "ping",
         "",
-        "Start the local service if needed and report its capabilities.",
+        "Start a temporary CLI service if needed and report capabilities.",
         "ping",
     ),
     command(
         "serve",
         "",
-        "Run a standalone service in the foreground.",
+        "Run a standalone foreground service with MCP and no idle timeout.",
         "serve",
     ),
     command(
@@ -515,6 +515,9 @@ pub(super) fn page(topic: &str) -> Result<String> {
         text.push_str(&format!("\nOPTIONS\n  {}\n", options.join("\n  ")));
     }
     let note = match name {
+        "status" => {
+            "CLI mode exits after 300 idle seconds. Only desktop and manual services\n  provide MCP. Output defaults to a table on a terminal and JSON in a pipe."
+        }
         "shell" => {
             r"Use \l to list favorites, \c #1 to connect, \? for help and \q to exit.
   Use Up/Down for history, Ctrl+R to search and Left/Right to edit.

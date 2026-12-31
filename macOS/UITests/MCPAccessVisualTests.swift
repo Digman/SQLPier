@@ -416,6 +416,13 @@
         ($0 as? NSTextField)?.stringValue == L("mcpTest.offline")
       })
       choose(0)
+      var temporary = online
+      temporary["mode"] = "cli"
+      temporary["desktopOwner"] = NSNull()
+      take("status")(.success(temporary))
+      precondition(panel.ready && !panel.access.loaded && !panel.access.grant.isEnabled && pending.isEmpty)
+      precondition(button("profiles.relaunch").toolTip == L("status.cliOnlyHelp"))
+      choose(0)
       take("status")(.success(online))
       take("list")(.failure(PierError("list unavailable")))
       precondition(panel.ready && !panel.access.loaded && !panel.access.grant.isEnabled && pending.isEmpty)

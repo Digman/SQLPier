@@ -804,21 +804,24 @@ final class Settings: NSWindowController, NSWindowDelegate {
         self.ready = true
         return
       }
+      let cliOnly = r.str("mode") == "cli"
       let owned = MCPProbe.owned(r)
       restart?.isEnabled = owned == true && !self.restarting
-      if owned == false { restart?.showTip(L("status.externalHelp")) }
-      let origin = L(owned == true ? "settings.active" : owned == false ? "status.external" : "settings.service")
+      let externalHelp = L(cliOnly ? "status.cliOnlyHelp" : "status.externalHelp")
+      if owned == false { restart?.showTip(externalHelp) }
+      let source = owned == true ? "settings.active" : owned == false ? "status.external" : "settings.service"
+      let origin = L(cliOnly ? "status.cliOnly" : source)
       version?.stringValue = "●  " + origin
         + (self.subpage == 1 ? "" : " · SQLPier \(release) · PID \(pid)")
-      version?.textColor = Design.positive
-      version?.toolTip = owned == false ? L("status.externalHelp") : version?.stringValue
-      let issue = MCPProbe.upgradeHint(r, owned: owned)
-      if let issue {
+      version?.textColor = cliOnly ? Design.muted : Design.positive
+      version?.toolTip = owned == false ? externalHelp : version?.stringValue
+      let issue = cliOnly ? externalHelp : MCPProbe.upgradeHint(r, owned: owned)
+      if let issue, !cliOnly {
         version?.stringValue = origin + " · " + L("perf.legacyBadge")
         version?.textColor = Design.text
         version?.toolTip = issue
       }
-      self.clients?.status(r, issue: issue)
+      self.clients?.status(cliOnly ? nil : r, issue: issue, offline: cliOnly)
       switch self.subpage {
       case 0:
         if let issue {

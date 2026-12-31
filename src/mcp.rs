@@ -603,6 +603,21 @@ impl Activity {
             .collect();
         Value::Array(rows)
     }
+    pub(crate) fn work(&self) -> (usize, Option<Instant>) {
+        let queue = self.0.lock().unwrap();
+        let mut running = 0;
+        let mut last = None;
+        for ticket in &queue.items {
+            let data = ticket.job.store.lock().unwrap();
+            if data.finished {
+                last = last.max(Some(data.touched));
+            } else {
+                running += 1;
+            }
+        }
+        (running, last)
+    }
+
     pub fn begin_shutdown(&self) -> Result<()> {
         let mut q = self.0.lock().unwrap();
         ensure!(q.items.iter().all(Self::idle), "有运行中的查询");

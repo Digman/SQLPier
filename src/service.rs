@@ -3,6 +3,8 @@ mod cli;
 mod copy;
 mod fields;
 mod library;
+mod lifecycle;
+use lifecycle::{Lifecycle, Startup};
 mod mcp_export;
 mod mcp_http;
 mod mcp_operations;
@@ -152,7 +154,7 @@ fn set_access(profile: &mut Profile, scope: McpScope) -> Result<()> {
 
 pub struct State {
     root: PathBuf,
-    desktop_owner: Option<u32>,
+    lifecycle: Lifecycle,
     catalogs: Catalogs,
     copies: copy::Registry,
     metadata: Mutex<metadata::Pool>,
@@ -357,14 +359,14 @@ fn edited_profile(old: &Profile, r: &Value) -> Result<Profile> {
 impl State {
     #[cfg(test)]
     pub fn new(root: PathBuf) -> Result<Arc<Self>> {
-        Self::open(root, None)
+        Self::open(root, Startup::Manual)
     }
-    fn open(root: PathBuf, desktop_owner: Option<u32>) -> Result<Arc<Self>> {
+    fn open(root: PathBuf, startup: Startup) -> Result<Arc<Self>> {
         let profiles = Profiles::load(&root)?;
         Ok(Arc::new(Self {
             audit: Mutex::new(audit::Audit::new(&root)),
             root,
-            desktop_owner,
+            lifecycle: Lifecycle::new(startup),
             catalogs: Catalogs::default(),
             copies: copy::Registry::default(),
             metadata: Mutex::default(),
@@ -1103,7 +1105,7 @@ impl State {
             // the terminal status. A runtime handle must not appear in audit.
             let workspace = profiles.live.get(&id);
             audit_source = workspace.and_then(|e| e.source.clone());
-            audit_origin = workspace.and_then(|e| e.terminal);
+            audit_origin = workspace.and_then(|e| e.terminal.as_ref().map(|(caller, _)| *caller));
             ensure!(terminal == audit_origin.is_some(), "Wrong workspace type");
             ensure!(
                 (pinned && !p.is_live())
@@ -1362,88 +1364,34 @@ impl State {
 
     fn handle(self: &Arc<Self>, r: Value, peer: &UnixStream) -> Result<Value> {
         let op = operation(field(&r, "op")?);
-        // A synchronous query or connection test holds no desktop job or lease.
-        // Refuse shutdown while a request is executing. A worker admitted just
-        // before shutdown must not dispatch work after the stop acknowledgement.
-        if matches!(op, "stop" | "desktopQuit") {
-            if op == "desktopQuit" {
-                ensure!(
-                    self.desktop_owner.is_some()
-                        && r["owner"].as_u64() == self.desktop_owner.map(u64::from)
-                        && r["pid"].as_u64() == Some(u64::from(std::process::id())),
-                    "服务进程已变更"
-                );
-            }
-            let _exclusive = self
-                .requests
-                .try_write()
-                .map_err(|_| anyhow::anyhow!("后台仍在处理请求，请稍后再试"))?;
-            ensure!(!self.quit.load(Ordering::Acquire), "服务正在关闭");
-            if op == "stop" {
-                ensure!(
-                    self.profiles.lock().unwrap().live.is_empty(),
-                    "请先关闭所有查询会话"
-                );
-            }
-            ensure!(!self.catalogs.busy(None), "有运行中的查询");
-            ensure!(!self.copies.busy(), "有运行中的查询");
-            let jobs = self.jobs.lock().unwrap();
-            ensure!(
-                jobs.values().all(|j| j.store.lock().unwrap().finished),
-                "有运行中的查询"
-            );
-            drop(jobs);
-            let mut sessions = self.sessions.lock().unwrap();
-            // Validate the entire reviewed set before releasing any transaction. A busy
-            // MCP request, a second client or a stale lease must leave every tab intact.
-            if op == "desktopQuit" {
-                let tabs = r["tabs"].as_array().context("Invalid desktop sessions")?;
-                let mut approved = HashMap::with_capacity(tabs.len());
-                for tab in tabs {
-                    let key = (field(tab, "id")?, field(tab, "session")?);
-                    ensure!(
-                        approved.insert(key, field(tab, "lease")?).is_none(),
-                        "Invalid desktop sessions"
-                    );
-                }
-                for ((profile, session), tab) in sessions.iter() {
-                    let lease = approved
-                        .get(&(profile.as_str(), session.as_str()))
-                        .context("请先关闭所有查询会话")?;
-                    ensure!(
-                        *lease == tab.lease,
-                        "Session changed. Open a new query tab."
-                    );
-                }
-            } else {
-                ensure!(sessions.is_empty(), "请先关闭所有查询会话");
-            }
-            self.activity.begin_shutdown()?;
-            self.quit.store(true, Ordering::Release);
-            let closing = std::mem::take(&mut *sessions);
-            drop(sessions);
-            drop(closing);
-            return Ok(json!(true));
+        if matches!(op, "stop" | "desktopQuit" | "retireCli") {
+            return self.shutdown(op, &r);
         }
         let _request = self.requests.read().unwrap();
         ensure!(!self.quit.load(Ordering::Acquire), "服务正在关闭");
+        let _usage = (!matches!(op, "ping" | "mcp" | "configureMcpHttp" | "schemaTrim"))
+            .then(|| self.lifecycle.usage());
         check_query(&r)?;
         match op {
             "ping" => {
-                let http = self.mcp_http.lock().unwrap().status();
+                let mut status = self.service_status();
                 let bridges = self.stdio.count();
                 let store = self.profiles.lock().unwrap();
                 let shared = store.items.iter().filter(|p| p.mcp.enabled());
                 let locked = shared.clone().filter(|p| store.locked(p)).count();
-                Ok(json!({
-                    "connectionLibrary":true,"auditPage":true,"version":env!("CARGO_PKG_VERSION"), "pid":std::process::id(),
-                    "desktopOwner":self.desktop_owner, "mcp":mcp::capabilities(false), "mcpHttp":http,
+                let capabilities = json!({
+                    "connectionLibrary":true,"auditPage":true,
+                    "mcp":mcp::capabilities(false),
                     "stdioBridges":bridges,
                     "databaseFilter":true,"transientRead":true,"presentation":true,"objectCatalog":true,
                     "desktopChannel":1, "desktopProtocol":1, "resultProjection":true,"resultPage":1,"catalogPreflight":true,"quickConnect":true,"workspaceBindings":true,
                     "batchPermissions":true,"sqlPermissions":true,"databaseCopy":1,
                     "deferredCells":true, "startReceipt":true, "queryProfiler":true, "editorProfiler":true, "sharedCount":shared.count(), "lockedSharedCount":locked
-                }))
+                });
+                if let Value::Object(mut fields) = capabilities {
+                    status.as_object_mut().unwrap().append(&mut fields);
+                }
+                Ok(status)
             }
             "connectionLibrary" | "setFolders" | "previewConnections" | "importConnections"
             | "exportConnections" | "reloadConnections" => self.library_request(op, &r),
@@ -1457,6 +1405,7 @@ impl State {
             "catalogCancel" | "catalogRelease" => self.catalogs.close(&r, op == "catalogRelease"),
             "permissions" => self.permissions(&r),
             "mcpOperations" => self.operation_permissions(r),
+            "configureMcpHttp" | "mcp" if self.lifecycle.temporary() => bail!("服务未运行"),
             "configureMcpHttp" => mcp_http::configure(self, &r),
             "list" => Ok(self.list()),
             "test" => {
@@ -1778,38 +1727,42 @@ fn spawn_heartbeat(
 fn socket(dir: &Path) -> PathBuf {
     dir.join("pier.sock")
 }
-fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
+fn serve(dir: &Path, startup: Startup) -> Result<()> {
+    let desktop = matches!(startup, Startup::Desktop(_));
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("service.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) if desktop_owner.is_some() => {
-            // A concurrent launch can own the lock before it binds the socket.
-            // Only probe readiness here. Never repeat the desktop request.
-            let path = socket(dir);
-            for _ in 0..100 {
+    let path = socket(dir);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock)
+                if !matches!(startup, Startup::Manual) && Instant::now() < deadline =>
+            {
+                // During startup the lock precedes the listener. On shutdown
+                // it outlives the listener. Only retry discovery and locking.
                 if path.exists()
                     && send_request(json!({"op":"status"}), false)
                         .is_ok_and(|r| r["data"]["running"] == true)
                 {
-                    io::stdout().write_all(b"0")?;
+                    if desktop {
+                        io::stdout().write_all(b"0")?;
+                    }
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(25));
             }
-            bail!("服务已经运行");
+            Err(e) => return Err(e).context("服务已经运行"),
         }
-        Err(e) => return Err(e).context("服务已经运行"),
     }
     // The default hook prints panic payloads, which can include database values.
     std::panic::set_hook(Box::new(|_| diagnostic(c"worker: internal exception")));
-    let state = State::open(dir.to_owned(), desktop_owner)?;
+    let state = State::open(dir.to_owned(), startup)?;
     let mut watcher = library::Watcher::new(dir)?;
     state.reload_connections();
-    let path = socket(dir);
     if path.exists() {
         ensure!(
             std::os::unix::fs::FileTypeExt::is_socket(&fs::symlink_metadata(&path)?.file_type()),
@@ -1820,7 +1773,7 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
     state.mcp_http.lock().unwrap().restore(&state);
-    if desktop_owner.is_some() {
+    if desktop {
         // The app retains the only writer of our stdin pipe. A single byte on
         // stdout announces readiness after both the lock and socket are ours.
         let mut ready = io::stdout().lock();
@@ -1832,6 +1785,9 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
     let mut last_reap = Instant::now();
     let mut heartbeats = Vec::new();
     while !state.quit.load(Ordering::Acquire) {
+        if state.expire_cli() {
+            break;
+        }
         state.trim_mcp(false);
         state.trim_metadata(false);
         if last_reap.elapsed().as_secs() > 60 {
@@ -1852,9 +1808,10 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
         }
     }
     drop(listener);
+    let desktop = state.lifecycle.owner().is_some();
     let http = state.mcp_http.lock().unwrap().stop();
     state.trim_mcp(true);
-    if desktop_owner.is_some() {
+    if desktop {
         // Owner EOF can interrupt a synchronous read. Signal the driver before
         // waiting for its worker, even when the calling socket has gone away.
         let reads = std::mem::take(&mut *state.reads.lock().unwrap());
@@ -1869,23 +1826,33 @@ fn serve(dir: &Path, desktop_owner: Option<u32>) -> Result<()> {
         server.drain();
     }
     let copies = state.copies.begin_shutdown();
-    if desktop_owner.is_some() {
+    if desktop {
         state.finish_desktop();
     }
     for worker in heartbeats.into_iter().chain(copies) {
         let _ = worker.join();
     }
     fs::remove_file(path)?;
+    drop(lock);
+    state.lifecycle.confirm_exit();
     Ok(())
 }
 pub fn request(req: Value) -> Result<Value> {
+    if !matches!(req["op"].as_str(), Some("mcp" | "status" | "stop" | "ping"))
+        && let Err(e) = lifecycle::prepare()
+    {
+        // A failed preflight is a definite refusal, even for a mutating request.
+        return Ok(transport::failure(e));
+    }
     send_request(req, true)
 }
 
 // Desktop requests are owned by the app. An MCP bridge is only a client,
 // including when an existing client reconnects after the app has quit.
 fn send_request(req: Value, allow_start: bool) -> Result<Value> {
-    let timeout = if req["op"] == "desktopQuit" || (!allow_start && req["op"] == "receipt") {
+    let timeout = if matches!(req["op"].as_str(), Some("retireCli" | "desktopQuit"))
+        || (!allow_start && req["op"] == "receipt")
+    {
         5
     } else {
         160
@@ -1905,7 +1872,15 @@ fn timed_request(req: Value, allow_start: bool, timeout: Duration) -> Result<Val
     let autostart = allow_start
         && !matches!(
             req["op"].as_str(),
-            Some("status" | "stop" | "desktopQuit" | "mcp" | "configureMcpHttp")
+            Some(
+                "status"
+                    | "stop"
+                    | "desktopQuit"
+                    | "desktopAttach"
+                    | "retireCli"
+                    | "mcp"
+                    | "configureMcpHttp"
+            )
         );
     let directory = root_path()?;
     if !ensure_directory(&directory, autostart)? {
@@ -1927,7 +1902,7 @@ fn timed_request(req: Value, allow_start: bool, timeout: Duration) -> Result<Val
             ensure!(autostart, "服务未运行");
             let mut child = Command::new(env::current_exe()?);
             child
-                .arg("serve")
+                .arg("cli-serve")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -2073,16 +2048,18 @@ pub fn run() -> Result<()> {
     };
     let req = match arg {
         "connections" => return library::cli(&a[2..]),
-        "serve" | "desktop-serve" => {
+        "serve" | "cli-serve" | "desktop-serve" => {
             no_arguments()?;
             let owner = if arg == "desktop-serve" {
                 // SAFETY: getppid has no preconditions. The pipe, not the PID, is
                 // authoritative for lifetime even if the parent PID is recycled.
                 let pid = unsafe { libc::getppid() };
                 ensure!(pid > 1, "服务进程已变更");
-                Some(pid as u32)
+                Startup::Desktop(pid as u32)
+            } else if arg == "cli-serve" {
+                Startup::Cli
             } else {
-                None
+                Startup::Manual
             };
             let dir = root_path()?;
             ensure_directory(&dir, true)?;
@@ -2106,7 +2083,8 @@ pub fn run() -> Result<()> {
             let sql = String::from_utf8(cli_input()?)?;
             json!({"op":"query","id":a.get(2).context("需要连接 ID")?,"sql":sql})
         }
-        "list" | "ping" | "status" | "audit" | "stop" => {
+        "status" => return cli::status(&a[2..]),
+        "list" | "ping" | "audit" | "stop" => {
             no_arguments()?;
             json!({"op":arg})
         }
@@ -2117,7 +2095,15 @@ pub fn run() -> Result<()> {
         }
         _ => bail!("Unknown command. See sqlpier --help"),
     };
-    let res = send_request(req, arg != "desktop-rpc")?;
+    let res = match arg {
+        "desktop-rpc" if req["op"] == "desktopPrepare" => match lifecycle::prepare() {
+            Ok(status) => json!({"ok":true,"data":status}),
+            Err(error) => transport::failure(error),
+        },
+        "desktop-rpc" => send_request(req, false)?,
+        "rpc" => send_request(req, true)?,
+        _ => request(req)?,
+    };
     if matches!(arg, "rpc" | "desktop-rpc") {
         println!("{}", serde_json::to_string(&res)?)
     } else {

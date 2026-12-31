@@ -1,4 +1,5 @@
 """Offline CLI, temporary service restart and local latency measurements."""
+import fcntl
 import json
 import os
 import pathlib
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 binary = pathlib.Path(os.environ.get("SQLPIER_BIN", "target/release/sqlpier")).resolve()
 
@@ -31,6 +33,148 @@ def stop():
             return
         time.sleep(.02)
     raise TimeoutError("The private service did not stop")
+
+
+def lifetime(request, accepted=True):
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(6)
+    sock.connect(str(home / "pier.sock"))
+    sock.sendall((json.dumps(request) + "\n").encode())
+    with sock.makefile("rb") as stream:
+        reply = json.loads(stream.readline())
+    assert reply["ok"] is accepted, reply.get("error")
+    return sock, reply.get("data")
+
+
+def adopt(info):
+    request = dict(op="desktopAttach", pid=info["pid"], instance=info["instance"], owner=os.getpid())
+    for changes in (dict(owner=1), dict(pid=1), dict(instance=str(uuid.uuid4()))):
+        lifetime(dict(request, **changes), False)[0].close()
+    assert rpc("status")["mode"] == "cli"
+    # Receiving the offer alone cannot hand off ownership or trigger cleanup.
+    probe, offer = lifetime(request)
+    assert offer["mode"] == "cli"
+    probe.close()
+    owner, offer = lifetime(request)
+    assert offer["mode"] == "cli" and rpc("status")["desktopOwner"] is None
+    owner.sendall(b"1")
+    with owner.makefile("rb") as reader:
+        response = json.loads(reader.readline())["data"]
+    assert response["desktopOwner"] == os.getpid() and response["mode"] == "desktop"
+    assert response["pid"] == info["pid"] and response["instance"] == info["instance"]
+    lifetime(request, False)[0].close()
+    return owner
+
+
+def handoff():
+    info = rpc("ping")
+    assert info["mode"] == "cli" and info["build"] > 0 and info["lifecycleProtocol"] == 1
+    assert 295 <= info["idleRemainingSeconds"] <= 300 and not info["mcpHttp"]["running"]
+    assert json.loads(cli("status", "--format", "json"))["instance"] == info["instance"]
+    assert "Idle exit in (s)" in cli("status", "--format", "table")
+    assert "Mode" in cli("status", "--format", "markdown")
+    assert json.loads(cli("mcp", data='{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))["error"]["code"] == -32603
+    assert not json.loads(cli("rpc", data='{"op":"configureMcpHttp","enabled":false}'))["ok"]
+    demo = rpc("list")[0]
+    binding, target = lifetime(dict(op="cli.2.open", id="demo", revision=demo["revision"],
+                                    viewRevision=demo["viewRevision"]))
+    tab = dict(id=target["workspace"], revision=demo["revision"], session="terminal",
+               lease="", database="main", confirmed=True)
+
+    def execute(sql):
+        query = rpc("cli.2.start", **tab, sql=sql, requestID=str(uuid.uuid4()))
+        tab["lease"] = query["lease"]
+        completed(query)
+
+    with binding:
+        execute("BEGIN")
+        active = rpc("status")
+        assert active["cliClients"] == 1 and active["sessions"] == 1
+        assert active["idleRemainingSeconds"] is None
+        retire = dict(op="retireCli", pid=info["pid"], instance=info["instance"], build=info["build"]+1)
+        assert not json.loads(cli("rpc", data=json.dumps(retire)))["ok"]
+        with adopt(info) as owner:
+            quit_request = dict(op="desktopQuit", pid=info["pid"], owner=os.getpid(), tabs=[], instance=info["instance"])
+            assert not json.loads(cli("desktop-rpc", data=json.dumps(quit_request)))["ok"]
+            assert not json.loads(cli("rpc", data=json.dumps(retire)))["ok"]
+            execute("ROLLBACK")
+            pending = rpc("cli.2.start", **tab, sql="SELECT 33", requestID=str(uuid.uuid4()))
+            assert rpc("page", job=pending["job"], waitMs=1000, observed=0)["done"]
+            assert not json.loads(cli("desktop-rpc", data=json.dumps(quit_request)))["ok"]
+            assert rpc("page", job=pending["job"])["rows"] == [["33"]]
+            rpc("release", job=pending["job"])
+            command, hello = lifetime(dict(op="cli.2.channel", build=info["build"]))
+            with command:
+                assert hello["instance"] == info["instance"]
+                assert not json.loads(cli("desktop-rpc", data=json.dumps(quit_request)))["ok"]
+            for _ in range(40):
+                if rpc("status")["cliClients"] == 1:
+                    break
+                time.sleep(.02)
+            wrong = dict(quit_request, instance=str(uuid.uuid4()))
+            assert not json.loads(cli("desktop-rpc", data=json.dumps(wrong)))["ok"]
+            assert json.loads(cli("desktop-rpc", data=json.dumps(quit_request)))["data"]
+            assert owner.recv(1) == b"1" and binding.recv(1) == b""
+    assert rpc("status") == {"running": False}
+    print("CLI ownership, transaction refusal, stale identity and idle terminal disconnect OK")
+
+
+def shell_disconnect():
+    from cli import terminal, exit_terminal
+    with terminal("-c", "demo", env=dict(env, TERM="dumb")) as (master, shell, prompt):
+        prompt()
+        initial = rpc("status")
+        with adopt(initial) as owner:
+            assert rpc("desktopQuit", pid=initial["pid"], instance=initial["instance"], owner=os.getpid(), tabs=[])
+            assert owner.recv(1) == b"1"
+        assert b"disconnected" in prompt(b"\\s\n", b"disconnected > ")
+        result = prompt(b"SELECT 1;\n", b"disconnected > ")
+        assert b"Session lost" in result and b"outcome_unknown" not in result
+        assert rpc("status") == {"running": False}
+        assert b"demo/main" in prompt(b"\\c demo\n")
+        assert rpc("status")["instance"] != initial["instance"]
+        exit_terminal(master, shell)
+    stop()
+    print("Terminal reported disconnect without dispatching SQL. Explicit reconnect OK")
+
+
+def startup_contention():
+    # The previous listener has closed but its workers are still draining.
+    for desktop in (False, True):
+        args = ["desktop-serve"] if desktop else ["-c", "demo", "-e", "SELECT 42"]
+        with (home / "service.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen([binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child:
+                time.sleep(.15)
+                assert not (home / "pier.sock").exists() and child.poll() is None
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                if desktop:
+                    assert select.select([child.stdout], [], [], 5)[0] and child.stdout.read(1) == b"1"
+                    assert rpc("status")["pid"] == child.pid
+                    child.stdin.close()
+                else:
+                    assert json.loads(child.communicate(timeout=5)[0])["rows"] == [["42"]]
+                    assert rpc("status")["mode"] == "cli"
+                    stop()
+                assert child.wait(timeout=5) == 0
+            assert rpc("status") == {"running": False}
+    print("First CLI and desktop starts both waited for the draining service lock")
+
+
+def idle_exit():
+    info = rpc("ping")
+    start = time.monotonic()
+    while time.monotonic() - start < 310:
+        status = rpc("status")
+        if not status["running"]:
+            assert 298 <= time.monotonic() - start < 310
+            assert not (home / "pier.sock").exists()
+            print("Temporary CLI service exited after five minutes despite status and MCP probes")
+            return
+        assert status["instance"] == info["instance"]
+        assert json.loads(cli("mcp", data='{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))["error"]["code"] == -32603
+        time.sleep(min(15, max(1, status["idleRemainingSeconds"])))
+    raise TimeoutError("Temporary service did not stop")
 
 
 def check_desktop_service(owner_lost=False):
@@ -61,6 +205,7 @@ def check_desktop_service(owner_lost=False):
                 reader.sendall((json.dumps(dict(op="query", id="demo", sql=read_sql)) + "\n").encode())
                 time.sleep(.1)
                 assert not select.select([reader], [], [], 0)[0]
+                assert rpc("status")["activeTasks"] >= 2
                 child.stdin.close()
                 assert child.wait(timeout=5) == 0
                 assert not json.loads(reader.makefile("rb").readline())["ok"]
@@ -161,6 +306,11 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
         probe = subprocess.run([binary, "desktop-rpc"], input='{"op":"list"}', text=True,
                                capture_output=True, env=offline, timeout=5)
         assert probe.returncode != 0 and not absent.exists()
+        handoff()
+        shell_disconnect()
+        startup_contention()
+        if "--cli-idle" in sys.argv:
+            idle_exit()
         check_desktop_service()
         check_desktop_service(owner_lost=True)
         print("Owner, pipe EOF, busy refusal, atomic lease validation and offline MCP OK")
@@ -232,6 +382,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
         assert all(not {"accessRevision", "mcp", "remember"} & row.keys() for row in doc["connections"])
         assert secret not in (home / "connection-state.json").read_text()
         second = rpc("ping")
+        owner = adopt(second)
         assert first["pid"] != second["pid"]
         records = {p["id"]:p for p in rpc("list")}
         kept = records[plain["id"]]
@@ -256,7 +407,9 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-lifecycle-") as temp, 
             rpc("remove",id=p["id"],revision=p["revision"],viewRevision=p["viewRevision"])
         assert len(rpc("list")) == 1
         stop()
+        owner.close()
         third = rpc("ping")
+        owner = adopt(third)
         assert third["pid"] != second["pid"] and third["sharedCount"] == 0
         assert not rpc("list")[0]["mcp"] and tool("list_connections")["structuredContent"]["connections"]==[]
         print("CLI / private restarts, grants and revocations persist, locked credentials, TLS defaults, invalid op OK")

@@ -20,7 +20,7 @@
 
 ### 本机命令通道
 
-私有套接字以 `{"op":"cli.2.channel"}` 开始，响应 `{"ok":true,"data":{"cli":2}}`。客户端不传调用者身份、授权、租约或任意管理 RPC。确认身份由服务逐通道产生。交互工作区和单次命令在审计中均记作 `cli`。交互会话的审计短标识由服务在创建工作区时独立生成，不能用作工作区或会话句柄。业务帧示例如下。
+私有套接字握手时发送当前客户端的构建号，例如 `{"op":"cli.2.channel","build":36}`，响应的 `data` 包含 `cli:2` 和服务身份（`pid`、`instance`、`mode`、`desktopOwner`、`version`、`build`、`lifecycleProtocol`）。构建号不匹配时只返回身份，不接收业务帧。客户端不传调用者身份、授权、租约或任意管理 RPC。确认身份由服务逐通道产生。交互工作区和单次命令在审计中均记作 `cli`。交互会话的审计短标识由服务在创建工作区时独立生成，不能用作工作区或会话句柄。业务帧示例如下。
 
 ```json
 {"seq":1,"request":{"action":"list_tables","args":{"connection":"demo","database":"main","limit":10}}}
@@ -188,9 +188,14 @@ MySQL 和 MariaDB 的 `test` 仍检查登录、指定的默认库和字符集设
 | configureMcpHttp | revision、enabled，启用时另需 tokenHash | 仅私有管理通道可用。要求当前 `mcpHttp.revision` 和布尔开关，启用时传令牌文本 UTF-8 的 SHA-256 摘要（标准 Base64）。返回变更后的 HTTP 状态。拒绝过期的 revision 和重复变更。执行 HTTP 请求期间拒绝关闭。关闭后等待已排队的回执发完，期间状态查询可见新版本的关闭状态，拒绝再次启用。不会拉起后台。 |
 | mcp | request 或 checkedRequest、bridge、bridgeProtocol，可选 negotiatedProtocol、toolset | stdio 助手填入客户端 UUID 和私有协议版本 `2`。初始化使用 `request`，其余消息使用 `checkedRequest`，防止不识别版本的旧后台分发工具请求。仅转发 MCP JSON-RPC，不能进入管理接口。 |
 | stop | 无 | 仍有工作区绑定、快速连接、查询会话或活动任务时拒绝停止。正常退出会丢弃未保存的临时凭据 |
-| desktopQuit | owner, pid, tabs | 桌面内部操作。仅接受匹配的应用和服务 PID。tabs 为已确认关闭的 id、session、lease 对象数组。包含其他活动会话、租约不符、仍有查询或请求时整批拒绝。成功返回 true，客户端继续等待子进程退出 |
+| desktopAttach | owner, pid, instance | 桌面在专用 Unix 连接上接管兼容的 CLI 临时服务。校验对端应用 PID、服务 PID 和本次启动 UUID。应用核对首帧身份后在原套接字发送字节 `1`，后台再次核对才完成接管并返回确认。接管前断开不影响原服务。保留该连接到应用退出 |
+| desktopQuit | owner, pid, tabs, instance | 桌面内部操作。核对应用和服务身份，接管时必须带 instance。tabs 为确认关闭的 id、session、lease 对象数组。仅允许额外的空闲、事务状态明确且可断开的终端会话。等待确认的命令和仍未释放结果的终端阻止关闭。其他会话、租约不符、仍有查询或请求时整批拒绝。成功返回 true，客户端继续等待退出确认 |
 
-`desktop-serve` 是应用内部入口。进程在取得目录锁并开始监听后向标准输出写入字节 `1`，标准输入管道关闭时停止接收请求。`ping` 与 `status` 的 `desktopOwner` 为启动它的应用 PID，独立服务返回 null。应用借用外部实例时不会重启或停止它。内部 `desktop-rpc` 不会自动启动新进程。普通管理 CLI 仍可按需启动独立服务。MCP 请求、状态检查及停止请求只访问现有服务。
+`desktop-serve` 取得目录锁并监听后向标准输出写入字节 `1`，已有实例就绪时返回 `0` 并由应用重新核对归属。直接启动时由标准输入管道、接管时由专用套接字维持应用生命期。失去持有者后停止接收请求。应用借用手动服务或其他桌面的实例时不会重启或停止它。内部 `desktop-rpc`、MCP、状态检查和停止只访问现有服务。
+
+`ping` 和运行中的 `status` 增加 `mode`（`cli`、`desktop`、`manual`）、`build`、`lifecycleProtocol`、`instance`、`uptimeSeconds`、`cliClients`、`sessions`、`activeTasks`、`idleRemainingSeconds`。倒计时仅在临时服务可回收时有值。`desktopOwner` 为持有者 PID，无持有者时为 null。离线状态仍只返回 `{"running":false}`。CLI 临时服务不启动 HTTP、不接受 MCP 请求和 HTTP 配置变更，桌面接管时才恢复保存的监听设置。
+
+客户端在业务操作前核对版本、构建和协议。仅允许按 PID 与实例 UUID 回收可确认空闲的旧版临时服务。忙碌、身份不符、手动启动或缺少必要身份信息时不自动停止。内部 `retireCli` 核对 `pid`、`instance` 和更高的 `build`，确认收尾并释放服务锁后才允许新版启动。服务变动或回执丢失不能触发 SQL 重发。
 
 桌面 `activity` 的 `elapsedMs` 从后台创建任务起计时，包含准备和执行，未完成时返回读取时的用时，结束后固定。它不含客户端传输，也不代表数据库端 SQL 耗时。旧后台缺失该字段时显示未知，不使用 `age` 代替。连接名由桌面按配置 ID 在本机解析。
 

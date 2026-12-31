@@ -127,24 +127,18 @@ impl Watcher {
         state: &State,
         next_ping: Option<Duration>,
     ) -> Result<()> {
-        // A desktop helper observes owner loss in the existing blocking poll.
-        // Standalone servers have no owner and ignore stdin, including /dev/null.
-        let owner = if state.desktop_owner.is_some() {
-            libc::STDIN_FILENO
+        let idle = if state.workers.load(Ordering::Acquire) == 0 {
+            60_000
         } else {
-            -1
+            200
         };
+        let owner = state.lifecycle.owner_fd();
         let mut events =
             [listener.as_raw_fd(), self.queue.as_raw_fd(), owner].map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-        let idle = if state.workers.load(Ordering::Acquire) == 0 {
-            60_000
-        } else {
-            200
-        };
         if state.quit.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -154,11 +148,17 @@ impl Watcher {
             .unwrap_or(idle);
         let metadata = state.metadata.lock().unwrap().remaining();
         let queries = state.mcp_pool.lock().unwrap().remaining();
-        let timeout = [metadata, queries, state.preview_wait(), next_ping]
-            .into_iter()
-            .flatten()
-            .min()
-            .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
+        let timeout = [
+            metadata,
+            queries,
+            state.preview_wait(),
+            next_ping,
+            state.lifecycle.wake_after(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
         let n = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
         if n < 0 {
             let err = io::Error::last_os_error();

@@ -68,6 +68,15 @@ final class DesktopChannelTests: XCTestCase {
       let second = try XCTUnwrap(pool.exchange(ping, progress: Progress(totalUnitCount: 1)))
       XCTAssertEqual(second.num("seq"), 2)
       XCTAssertEqual((second["data"] as? Object)?.num("pid"), Int(daemon.processIdentifier))
+      var preparations = 0
+      func active() throws -> Int {
+        let reply = try XCTUnwrap(pool.exchange(ping, progress: nil) { preparations += 1 })
+        return reply.num("seq")
+      }
+      XCTAssertEqual(try active(), 1)
+      XCTAssertEqual(try pool.exchange(ping, progress: nil)?.num("seq"), 2)
+      XCTAssertEqual(try active(), 3)
+      XCTAssertEqual(preparations, 1)
       let key = "\u{feff}abc"
       let query = try RPC.frame(["op": "query", "id": "demo", "sql": "SELECT '\(key)' AS id, 'abc', NULL"])
       let reply = try XCTUnwrap(pool.exchange(query, progress: nil))

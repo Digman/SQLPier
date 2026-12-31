@@ -8,7 +8,7 @@ pub(super) struct Entry {
     password: String,
     pub(super) source: Option<Arc<CatalogSource>>,
     // Never derive the visible audit identifier from a workspace handle or lease.
-    pub(super) terminal: Option<Caller>,
+    pub(super) terminal: Option<(Caller, UnixStream)>,
 }
 
 impl Profiles {
@@ -55,7 +55,11 @@ pub(super) struct Owner {
 impl State {
     /// Bind the current saved revision without accepting client-supplied parameters
     /// or making a second database connection. A stale ID cannot acquire a binding.
-    pub(super) fn open_workspace(self: &Arc<Self>, r: &Value) -> Result<(Owner, Value)> {
+    pub(super) fn open_workspace(
+        self: &Arc<Self>,
+        r: &Value,
+        peer: &UnixStream,
+    ) -> Result<(Owner, Value)> {
         let _request = self.requests.read().unwrap();
         ensure!(!self.quit.load(Ordering::Acquire), "服务正在关闭");
         let mut store = self.profiles.lock().unwrap();
@@ -103,7 +107,11 @@ impl State {
                 profile,
                 password,
                 source: Some(source),
-                terminal: terminal.then(|| Caller::Cli(Uuid::new_v4())),
+                terminal: if terminal {
+                    Some((Caller::Cli(Uuid::new_v4()), peer.try_clone()?))
+                } else {
+                    None
+                },
             },
         );
         Ok((
@@ -281,6 +289,7 @@ impl Drop for Owner {
         // finishes, but neither a stale lease nor a new tab may reconnect it.
         let mut profiles = state.profiles.lock().unwrap();
         profiles.live.remove(&self.id);
+        state.lifecycle.touch();
         state.copies.detach(&self.id);
         state.catalogs.forget(&state.root, &self.id);
         let mut pending: Vec<_> = state

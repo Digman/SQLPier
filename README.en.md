@@ -5,12 +5,14 @@
 <h1 align="center">SQLPier</h1>
 
 <p align="center">
-  <strong>A native macOS workbench for MySQL, MariaDB and SQLite.</strong><br>
-  Explore and edit tables on your Mac, run SQL in the terminal and choose which connections AI clients can use through MCP.
+  <strong>A native macOS database client for MySQL, MariaDB and SQLite.</strong><br>
+  Browse and edit tables on your Mac, run SQL in the terminal, and limit AI client access by connection and operation through MCP.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="docs/images/badges/license.svg" alt="MIT License"></a>
+  <a href="https://github.com/Digman/SQLPier/releases/latest"><img src="https://img.shields.io/github/v/release/Digman/SQLPier?display_name=tag&sort=semver" alt="Latest release"></a>
+  <a href="https://github.com/Digman/SQLPier/actions/workflows/macos.yml"><img src="https://github.com/Digman/SQLPier/actions/workflows/macos.yml/badge.svg" alt="macOS build"></a>
   <img src="docs/images/badges/macos.svg" alt="macOS 13+ · Apple silicon">
   <img src="docs/images/badges/swift.svg" alt="Swift · AppKit">
   <img src="docs/images/badges/rust.svg" alt="Rust · Core">
@@ -18,7 +20,7 @@
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
-  <a href="https://github.com/Digman/SQLPier/releases">Download</a> ·
+  <a href="https://github.com/Digman/SQLPier/releases/latest">Download latest release</a> ·
   <a href="docs/USER_GUIDE.en.md">User guide</a> ·
   <a href="docs/CLI.md">CLI</a> ·
   <a href="docs/PROTOCOL.md#mcp-clients">MCP</a> ·
@@ -33,9 +35,26 @@
 
 [Light screenshot](docs/images/workspace-en-light.png) · [Dark screenshot](docs/images/workspace-en-dark.png)
 
+## Why SQLPier
+
+| Desktop workbench | Terminal CLI | Permission-scoped MCP |
+| --- | --- | --- |
+| A native AppKit interface to browse, filter, sort and edit table data, inspect schemas and indexes. | Run `sqlpier` interactively and choose table, JSON or Markdown output. Saved connections and permissions are shared with the desktop app. | Read-only by default. Limit access by connection and scope it to schemas or samples; use stdio or local HTTP for AI clients. |
+
+## Try it in one minute
+
+No database server required: open the app, choose **Try the Sample Database**, then press **⌘R** in the SQL editor to run the query below. The built-in sample contains **1,250 orders**, and each demo tab uses its own in-memory database.
+
+```sql
+SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
+FROM orders
+GROUP BY region
+ORDER BY revenue DESC;
+```
+
 ## Install SQLPier
 
-SQLPier requires **an Apple silicon Mac running macOS 13 or later**. Download the `macOS-arm64.dmg` file and its matching `.dmg.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). In the download directory, run `shasum -a 256 -c SQLPier-VERSION-macOS-arm64.dmg.sha256`, replacing `VERSION` with the version in the filename, including any prerelease suffix. If the check reports `OK`, open the disk image, drag `SQLPier.app` to Applications and eject the image. For older releases distributed as an app ZIP, verify the matching `.zip.sha256` file and unzip the archive first.
+SQLPier requires **an Apple silicon Mac running macOS 13 or later**. Download the `macOS-arm64.dmg` file and its matching `.dmg.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases/latest). In the download directory, run `shasum -a 256 -c SQLPier-VERSION-macOS-arm64.dmg.sha256`, replacing `VERSION` with the version in the filename, including any prerelease suffix. If the check reports `OK`, open the disk image, drag `SQLPier.app` to Applications and eject the image. For older releases distributed as an app ZIP, verify the matching `.zip.sha256` file and unzip the archive first.
 
 The app uses ad hoc signing and has no Apple Developer ID signature or notarization. macOS may block the first launch. Verify the source of the download or build the app locally.
 

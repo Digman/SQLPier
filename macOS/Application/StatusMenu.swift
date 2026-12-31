@@ -136,6 +136,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
       return L("status.unavailable")
     }
     if !running { return L("status.off") }
+    if response.str("mode") == "cli" { return L("status.cliOnly") }
     let external = response.num("desktopOwner") != Int(getpid())
     let base = L("ui.mcp_service_running") + " · " + response.str("version")
       + (external ? " · " + L("status.external") : "")

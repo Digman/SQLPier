@@ -48,31 +48,36 @@ impl Bridges {
     }
 }
 
+pub(super) fn peer_pid(peer: &UnixStream) -> io::Result<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut size = size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: 只从已连接的 Unix socket 读取内核提供的 PID，输出缓冲区恰好容纳一个 pid_t。
+    let rc = unsafe {
+        libc::getsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            ptr::from_mut(&mut pid).cast(),
+            &mut size,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != size_of_val(&pid) || pid <= 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(pid)
+}
+
 impl Watch {
     fn register(&mut self, peer: &UnixStream) -> io::Result<()> {
-        let mut pid: libc::pid_t = 0;
-        let mut size = size_of_val(&pid) as libc::socklen_t;
-        // SAFETY: 只从已连接的 Unix socket 读取内核提供的 PID，输出缓冲区恰好容纳一个 pid_t。
-        let rc = unsafe {
-            libc::getsockopt(
-                peer.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                ptr::from_mut(&mut pid).cast(),
-                &mut size,
-            )
+        let pid = match peer_pid(peer) {
+            Ok(pid) => pid,
+            // A sender may disconnect before observation. Keep the other registrations.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => return Ok(()),
+            Err(e) => return Err(e),
         };
-        if rc < 0 {
-            let error = io::Error::last_os_error();
-            // 请求已送达但对端提前关闭时，Darwin 不再提供 PID。不能因此丢弃其他进程的统计。
-            if error.raw_os_error() == Some(libc::ENOTCONN) {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        if size as usize != size_of_val(&pid) || pid <= 0 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         // 先取走旧进程的退出通知，避免 PID 复用或同一 PID 重新 exec 时误删新登记。
         self.drain()?;
         let ident = pid as usize;

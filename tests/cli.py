@@ -526,7 +526,8 @@ def channel():
         sock.settimeout(8)
         sock.connect(str(Path(ENV["SQLPIER_HOME"]) / "pier.sock"))
         sock.sendall(packet(dict(op="cli.2.channel")))
-        assert json.loads(stream.readline())["data"] == {"cli": 2}
+        hello = json.loads(stream.readline())["data"]
+        assert hello["cli"] == 2 and hello["instance"] == rpc("status")["instance"]
         seq = 0
 
         def call(action, **args):
@@ -631,7 +632,7 @@ def delivery(root, pid, label):
                         server.connect(str(root / "pier.sock"))
                         with client.makefile("rb") as front, server.makefile("rb") as back:
                             handshake = front.readline()
-                            assert json.loads(handshake) == {"op": "cli.2.channel"}
+                            assert json.loads(handshake) == {"op": "cli.2.channel", "build": rpc("status")["build"]}
                             if mode == "unsupported":
                                 client.sendall(packet(dict(ok=False, code="error")))
                                 assert front.readline() == b""
@@ -680,6 +681,71 @@ def delivery(root, pid, label):
                     stop_fixture(child)
 
 
+def service_hello():
+    # Use the running fixture's protocol and build, including on version bumps.
+    return dict(rpc("status"), cli=2)
+
+
+def version_preflight(root):
+    current = service_hello()
+    old = dict(current, pid=os.getpid(), build=current["build"]-1, mode="cli",
+               instance=str(uuid4()), idleRemainingSeconds=150)
+    for mode in ("old", "manual", "busy", "legacy", "newer"):
+        with tempfile.TemporaryDirectory(dir=root) as temp, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(temp) / "pier.sock"
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(5)
+            env = dict(ENV, SQLPIER_HOME=temp)
+
+            def answer(op, data):
+                with listener.accept()[0] as client, client.makefile("rb") as stream:
+                    client.settimeout(5)
+                    request = json.loads(stream.readline())
+                    assert request["op"] == op, request["op"]
+                    client.sendall(packet(dict(ok=True, data=data)))
+                    return request
+
+            if mode != "old":
+                info = {"busy": dict(old, idleRemainingSeconds=None), "manual": dict(old, mode="manual"),
+                        "newer": dict(old, build=current["build"]+1),
+                        "legacy": dict(version=current["version"], pid=old["pid"])}[mode]
+                with subprocess.Popen([BIN, "connections", "add", "--request"], env=env,
+                                      stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                    try:
+                        child.stdin.write(packet(dict(profile=dict(name="Test", sqlite="test.db"))))
+                        child.stdin.close()
+                        answer("ping", info)
+                        assert child.wait(timeout=4) == 1 and not child.stdout.read()
+                        failure = json.loads(child.stderr.read())
+                        assert "Incompatible" in failure["message"] and failure["code"] != "operation_outcome_unknown"
+                        assert not select([listener], [], [], 0)[0]
+                    finally:
+                        stop_fixture(child)
+                continue
+            with (Path(temp)/"service.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with subprocess.Popen([BIN, "-c", "demo", "-e", "SELECT 42"], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        assert answer("cli.2.channel", old)["build"] == current["build"]
+                        answer("ping", old)
+                        retired = answer("retireCli", True)
+                        assert retired["instance"] == old["instance"] and retired["pid"] == old["pid"]
+                        listener.close()
+                        path.unlink()
+                        time.sleep(.15)
+                        assert child.poll() is None and not path.exists()
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        result, err = child.communicate(timeout=6)
+                        assert child.returncode == 0 and json.loads(result)["rows"] == [["42"]], err
+                    finally:
+                        stop_fixture(child)
+                        if path.is_socket():
+                            subprocess.run([BIN, "stop"], env=env, stdout=subprocess.PIPE, check=True, timeout=5)
+    print("Service compatibility, idle upgrade, delayed lock release and refusal before mutation passed")
+
+
 def operation_delivery(root):
     # Only a local response fixture is involved here. No SQL, file export or
     # server thread operation is dispatched to a database.
@@ -710,8 +776,8 @@ def operation_delivery(root):
                         assert child.stdin and child.stderr and reader
                         with listener.accept()[0] as client, client.makefile("rb") as stream:
                             client.settimeout(6)
-                            assert json.loads(stream.readline()) == {"op": "cli.2.channel"}
-                            client.sendall(packet(dict(ok=True, data=dict(cli=2))))
+                            assert json.loads(stream.readline()) == {"op": "cli.2.channel", "build": rpc("status")["build"]}
+                            client.sendall(packet(dict(ok=True, data=service_hello())))
                             initial = json.loads(stream.readline())
                             token = str(uuid4())
                             plan = dict(preview=True, expiresIn=60, confirmation=token, connection="demo", **target)
@@ -770,7 +836,7 @@ def page_consistency(root, pid):
                                      cachedRows=2, count=1, hasMore=True, done=True, sourceTruncated=False)
                         last = dict(first, offset=1, rows=[["2"]], nextOffset=None, hasMore=False)
                         last.update(change)
-                        for seq, data in enumerate(({"cli": 2}, {"task": "t"}, first, last)):
+                        for seq, data in enumerate((service_hello(), {"task": "t"}, first, last)):
                             assert json.loads(front.readline()).get("seq", 0) == seq
                             client.sendall(packet(dict(seq=seq, ok=True, data=data)))
                     out, err = child.communicate(timeout=4)
@@ -896,6 +962,7 @@ def terminal_receipt(root, pid):
 
             env = dict(ENV, SQLPIER_HOME=tmp, TERM="dumb")
             with terminal("-c", pid, env=env) as (master, child, prompt):
+                respond("ping", service_hello())
                 respond("list", [profile])
                 with listener.accept()[0] as owner, owner.makefile("rb") as stream:
                     owner.settimeout(5)
@@ -1565,6 +1632,7 @@ def main():
                     expiry(pid, label)
                 isolation(pid, label)
                 delivery(root, pid, label)
+                version_preflight(root)
                 operation_delivery(root)
                 page_consistency(root, pid)
                 terminal_receipt(root, pid)

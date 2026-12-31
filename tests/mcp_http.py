@@ -5,6 +5,7 @@ from contextlib import closing
 import hashlib
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -255,6 +256,38 @@ def check_delivery(home, action):
             assert not configure(False)["enabled"]
 
 
+def cli_handoff(home, port):
+    saved = (home / "mcp-http.json").read_bytes()
+    cli = rpc("ping")
+    assert cli["mode"] == "cli"
+    paused = cli["mcpHttp"]
+    assert paused["enabled"] and not paused["running"] and paused["problem"] is None
+    rejected("configureMcpHttp", enabled=False, revision=paused["revision"])
+    assert (home / "mcp-http.json").read_bytes() == saved
+    with socket.socket() as probe:
+        probe.settimeout(2)
+        assert probe.connect_ex((HOST, port)) != 0
+    with socket.socket(socket.AF_UNIX) as owner:
+        owner.settimeout(6)
+        owner.connect(str(home / "pier.sock"))
+        identity = dict(pid=cli["pid"], instance=cli["instance"], owner=os.getpid())
+        owner.sendall((json.dumps(dict(op="desktopAttach", **identity)) + "\n").encode())
+        with owner.makefile("rb") as reader:
+            assert json.loads(reader.readline())["data"]["mode"] == "cli"
+            assert not status()["running"]
+            owner.sendall(b"1")
+            assert json.loads(reader.readline())["data"]["mode"] == "desktop"
+        assert status()["running"] and status()["port"] == port
+        handshake(Client(port))
+        assert rpc("desktopQuit", **identity, tabs=[])
+        assert owner.recv(1) == b"1"
+    assert rpc("status") == {"running": False}
+    with socket.socket() as probe:
+        assert probe.connect_ex((HOST, port)) != 0
+    assert (home / "mcp-http.json").read_bytes() == saved
+    print("CLI left saved HTTP settings inactive. Desktop adoption restored the listener and quit released it.")
+
+
 def run(home):
     with service(home) as info:
         initial = info["mcpHttp"]
@@ -280,6 +313,7 @@ def run(home):
                                 == [["42"]], clients))
             assert rpc("status")["pid"] == info["pid"]
         assert first.session and TOKEN not in str(rpc("audit")) and first.session not in str(rpc("activity"))
+    cli_handoff(home, port)
     with service(home) as restarted:
         assert restarted["mcpHttp"]["port"] == port and status()["sessions"] == 0
         first.send(TOOLS, expect=404)
