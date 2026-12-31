@@ -109,6 +109,8 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     grid.dataSource = self
     rows.borderType = .bezelBorder
     sqlPane.borderType = .bezelBorder
+    // 首次滚动前启用高亮使用的 TextKit 1，避免切换布局引擎时遗留待执行的滚动回调。
+    _ = preview.layoutManager
     preview.isRichText = false
     preview.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     preview.textContainerInset = NSSize(width: 9, height: 6)

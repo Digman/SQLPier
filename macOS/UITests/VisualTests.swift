@@ -601,6 +601,8 @@
       ix.changeKind()
       precondition(ix.preview.string.contains("`region`(12), `created_at` DESC"))
       let designer = TableDesigner(database: "shop", lite: false)
+      // 读取 layoutManager 本身会触发兼容模式，必须在首次定位字段前检查。
+      precondition(designer.preview.textLayoutManager == nil && designer.preview.textStorage != nil)
       designer.tableName.stringValue = "products"
       designer.fields[1] = ColumnDraft(name: "title", type: "VARCHAR(150)", required: true)
       designer.fields.append(contentsOf: [
