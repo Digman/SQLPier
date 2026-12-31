@@ -1,8 +1,30 @@
-# SQLPier
+<p align="center">
+  <img src="design-system/art/AppIcon.png" width="128" height="128" alt="SQLPier">
+</p>
 
-[English](README.en.md) · [使用手册](docs/USER_GUIDE.md) · [菜单与快捷键](docs/MENUS.md) · [参与开发](CONTRIBUTING.md)
+<h1 align="center">SQLPier</h1>
 
-SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 SQLite**。在同一窗口切换服务器，编写 SQL、查看执行计划、编辑数据和表结构。Swift 与 AppKit 负责界面，Rust 服务管理会话，也可以独立为 MCP 客户端提供结构查询、数据分析和按连接授权的批量写入和表结构修改。
+<p align="center">
+  <strong>为 MySQL、MariaDB 和 SQLite 打造的原生 macOS 数据库工作台。</strong><br>
+  在桌面浏览和编辑数据，在终端运行 SQL，按连接授权 AI 客户端通过 MCP 访问。
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="docs/images/badges/license.svg" alt="MIT License"></a>
+  <img src="docs/images/badges/macos.svg" alt="macOS 13+ · Apple silicon">
+  <img src="docs/images/badges/swift.svg" alt="Swift · AppKit">
+  <img src="docs/images/badges/rust.svg" alt="Rust · Core">
+</p>
+
+<p align="center">
+  <a href="README.en.md">English</a> ·
+  <a href="https://github.com/Digman/SQLPier/releases">下载</a> ·
+  <a href="docs/USER_GUIDE.md">使用手册</a> ·
+  <a href="docs/CLI.md">命令行</a> ·
+  <a href="docs/PROTOCOL.md#mcp-clients">MCP</a> ·
+  <a href="docs/MENUS.md">菜单与快捷键</a> ·
+  <a href="CONTRIBUTING.md">参与开发</a>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-Hans-dark.png">
@@ -11,7 +33,7 @@ SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 
 
 [浅色截图](docs/images/workspace-zh-Hans-light.png) · [深色截图](docs/images/workspace-zh-Hans-dark.png)
 
-## 安装测试版
+## 安装 SQLPier
 
 适用于 **Apple 芯片 Mac，macOS 13 或更高版本**。在 [GitHub Releases](https://github.com/Digman/SQLPier/releases) 下载同一版本的 `macOS-arm64.dmg` 和 `.dmg.sha256` 文件。按[打包说明](docs/PACKAGING.md#校验下载)核对 SHA-256，打开磁盘映像，将 `SQLPier.app` 拖到「应用程序」，然后推出映像。旧版若只提供应用 ZIP，请下载对应的 `.zip.sha256` 校验后解压安装。
 
@@ -21,7 +43,7 @@ SQLPier 是一款原生 macOS 数据库工作台，支持 **MySQL、MariaDB 和 
 
 ## 从源码运行
 
-需要 macOS 13 或更高版本、Xcode（Swift 5.10 或更高版本）、Rust 1.89 或更高版本和 Python 3。本地验证使用 Apple 芯片 Mac。请在项目根目录运行，输出路径已有同名应用时换一个路径。
+在 Apple 芯片 Mac 上使用 Xcode 27.3（27C47，macOS SDK 27.3）、Rust 1.101.0 和 Python 3 构建。使用 rustup 时，项目根目录的 `rust-toolchain.toml` 会选定 Rust 版本。请从项目根目录运行，输出路径已有同名应用时换一个路径。构建出的应用仍支持 macOS 13 及以上。
 
 ```sh
 bash scripts/build.sh dist/SQLPier.app
@@ -45,7 +67,31 @@ ORDER BY revenue DESC;
 - **查询**　按 **⌘R** 执行选区或当前语句，按 **⇧⌘R** 运行全部语句。每个查询标签使用独立会话。
 - **浏览与编辑**　双击左侧表名打开「表数据」，在这里筛选、排序和编辑可写记录。「结果」保留 SQL 返回的数据。打开「结构」可以检查字段和索引、复制建表语句。
 
-## 让 AI 使用已授权的连接
+## 在终端使用 SQLPier
+
+从 0.12.0 起，可在「设置 → 通用 → 命令行」点击「安装命令」，将 `~/.local/bin/sqlpier` 链接到当前应用。运行 `sqlpier -h` 查看总览，`sqlpier query --help` 查看查询示例。在终端输入 `sqlpier` 即可进入交互模式。
+
+若只想从源码构建后临时试用，在项目根目录运行以下命令。这个 `PATH` 设置只对当前 Shell 生效。
+
+```sh
+export PATH="$PWD/dist/SQLPier.app/Contents/Helpers:$PATH"
+sqlpier
+```
+
+第一次使用可以输入 `\c demo` 连接内置示例库，依次试试 `\dt` 列出表、`\d orders` 查看表结构、`SELECT COUNT(*) FROM orders;` 统计订单。结果应为 **1,250**。输入 `\?` 看分类帮助，`\? con*` 搜索命令，`\? SELECT` 查看 SQL 示例，`\q` 退出。
+
+要使用自己的连接，用 `\l` 列出收藏，或用 `\l 商城` 搜索。核对名称、环境和库名后，用 `\c #1` 连接列表中编号为 `#1` 的收藏。也可以在系统终端直接查询并指定输出格式。
+
+```sh
+sqlpier -c demo -e 'SELECT COUNT(*) AS orders FROM orders' --format json
+sqlpier -c demo -e 'SELECT region, COUNT(*) AS orders FROM orders GROUP BY region' --format markdown
+```
+
+命令行与桌面共享收藏、解锁状态和读写权限，各自持有独立会话。可写连接中，交互输入的 SQL 以分号提交执行。一次性查询只读。写入、导出和终止语句的专用命令会先预览，再在同一进程确认。详见[命令速查和操作示例](docs/CLI.md)。
+
+## 通过 MCP 授权 AI 客户端
+
+能直接运行本机命令的程序拥有与桌面相同的数据库访问权限。要限制 AI 客户端能使用的连接和操作，请通过 MCP 接入，并限制其直接运行本机命令的权限。
 
 默认使用 **stdio**，每个客户端启动一个 `sqlpier mcp` 桥接进程。同时使用多个客户端时，可在「设置 → MCP 服务 → 客户端接入」启用**本机 HTTP**，让客户端直接连接同一后台。HTTP 默认关闭。旧的 `sqlpier http [port]` 命令已移除，迁移请看[接入指南](docs/USER_GUIDE.md#mcp-与服务)。
 

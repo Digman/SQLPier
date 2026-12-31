@@ -1,5 +1,47 @@
 # 更新日志 / Changelog
 
+## 0.12.0 - 2026-12-31
+
+### zh-Hans
+
+#### 命令行
+
+- 在「设置 → 通用 → 命令行」安装 sqlpier。直接运行即可进入交互模式，用方向键浏览历史，按 Tab 补全连接、库表和字段。
+- 在终端管理收藏、查看表结构、批量查询或运行后台任务。命令行沿用桌面权限，事务与桌面标签相互独立。审计日志会标出 CLI 来源。
+- 结果可选表格、JSON 或 Markdown。终端表格显示行数和耗时，JSON 在终端自动缩进，传给管道或文件时每个结果占一行。
+- 连续执行独立只读命令时，MySQL 和 MariaDB 可复用后台连接。空闲连接约每分钟保活一次，建连满五分钟后空闲即回收。
+
+#### 表数据与文件
+
+- 有可靠行键的表可按需读取大字段。支持分段查看、保存原始内容，以及从文件替换可写的非键文本或二进制字段。
+- 复制 UPDATE 时只读取行键和所选字段。页内查找可临时显示命中的隐藏列，结束后恢复原来的显示设置。
+- 导入大型平面 JSON 和 XML 文件时，先校验结构，再分批写入。含大字段的表页可逐行导出。
+
+#### 连接与查询
+
+- 点击密码框右侧的眼睛可显示或隐藏密码。查看钥匙串中的密码前需要通过 Mac 身份验证，离开窗口后自动隐藏。
+- 只读查询可读取更多 MySQL 和 MariaDB 诊断参数，包括 InnoDB 页大小、当前库字符集和排序规则。变量受限时会提示原因。
+
+### en
+
+#### Command line
+
+- Install sqlpier from Settings → General → Command Line. Run it without arguments for an interactive session. Use the arrow keys for history and Tab to complete connections, databases, tables and columns.
+- Manage favorites, inspect schemas, run batches of queries and track background tasks. The CLI uses desktop permissions and keeps transactions separate from desktop tabs. The audit log identifies CLI activity.
+- Choose table, JSON or Markdown output. Terminal tables show row counts and elapsed time. JSON is indented in the terminal and stays on one line per result when piped or redirected.
+- Separate read-only commands can reuse MySQL and MariaDB connections. Idle connections receive a keepalive about once a minute and close when idle after five minutes of total lifetime.
+
+#### Table data and files
+
+- Tables with reliable row keys can load large values on demand. View them in sections, save the original bytes or replace an editable non-key text or binary value from a file.
+- Copy UPDATE reads only the row keys and selected columns. Finding a match in a hidden column temporarily reveals it and restores the previous layout when you finish.
+- Large files of flat JSON or XML records are validated before import and written in batches. Table pages with large values can be exported one row at a time.
+
+#### Connections and queries
+
+- Use the eye button next to the password field to show or hide a password. Viewing a saved Keychain password requires Mac authentication. It is hidden again when the window loses focus.
+- Read-only queries can inspect more MySQL and MariaDB settings, including the InnoDB page size and the current database’s character set and collation. Restricted variables now come with an explanation.
+
 ## 0.11.0 - 2026-12-30
 
 ### zh-Hans

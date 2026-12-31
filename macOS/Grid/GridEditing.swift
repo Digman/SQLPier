@@ -9,6 +9,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     let source: GridSource
     let row: Int
     var model: RowMutation
+    var replacements = [Int: FieldReplacement]()
+    var dirty: Bool { model.dirty || !replacements.isEmpty }
   }
   struct Destination {
     let row: Int
@@ -45,7 +47,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
         var match: Int?
         for i in rows.indices
         where key.allSatisfy({ index, value in
-          rows[i].indices.contains(index) && FieldValue(rows[i][index]) == value
+          rows[i].indices.contains(index) && !(rows[i][index] is DeferredCell)
+            && FieldValue(rows[i][index]) == value
         }) {
           if match != nil { return nil }
           match = i
@@ -97,7 +100,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   }
   var hasEdits: Bool {
     guard let draft else { return false }
-    return draft.model.action != .update || draft.model.dirty || editorChanged
+    return draft.model.action != .update || draft.dirty || editorChanged
   }
 
   let status = label("", InterfaceType.caption)
@@ -249,7 +252,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       status.stringValue = message
     } else if needsManualSave && draft != nil {
       status.stringValue = L("gridEdit.manual")
-    } else if let draft, draft.model.action == .insert, !editorChanged, !draft.model.dirty {
+    } else if let draft, draft.model.action == .insert, !editorChanged, !draft.dirty {
       status.stringValue = L("gridEdit.newRow")
     } else {
       status.stringValue = hasEdits ? L("gridEdit.dirty") : reason(source)

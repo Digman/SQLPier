@@ -81,11 +81,17 @@
       let table = pane.preview.table
       let lease = pane.lease
       var writes = 0
+      var largeJob = ""
+      let board = NSPasteboard.withUniqueName()
+      let raw = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SQLPIER_TRANSFER_FIXTURE"]!)
+        .appendingPathComponent("large-record.bin")
+      precondition(raw.deletingLastPathComponent().deletingLastPathComponent().path == fixture.deletingLastPathComponent().path)
       var drop = false
       var dropCheck = false
       var skipWritePage = false
       var losePage = false
       var receiptLost = false
+      var uploadPreflight = ""
       pane.sendSubmission = { request, receive in
         if request.str("op") == "start" {
           precondition(request.str("session") == pane.session && request.str("lease") == lease)
@@ -136,7 +142,7 @@
         let index = ws.tree.row(forItem: object)
         precondition(index >= 0)
         ws.tree.selectRowIndexes([index], byExtendingSelection: false)
-        ws.browseSelection()
+        ws.activateObject(at: index)
       }
       func type(_ text: String, in grid: GridEditing) {
         guard let editor = grid.editor?.currentEditor() as? NSTextView else {
@@ -233,7 +239,7 @@
             print("Grid step", n, "writes", writes, editing.message)
             fflush(stdout)
           }
-          if pane.running || pane.previewLoading || editing.waitingFields || editing.borrowed != nil
+          if pane.running || (pane.previewLoading && n != 39) || editing.waitingFields || editing.borrowed != nil
           {
             return retry()
           }
@@ -672,6 +678,15 @@
             precondition(result.history.count == 1 && result.editor.string == sql && result.lastSQL == sql)
             precondition(result.display.count == 1 && cellText(result.display[0][2]) == "首行 🧭")
             if n == 58 { self.checkResultSwitches(w, result) }
+            if n == 59 {
+              result.grid.selectRowIndexes([0], byExtendingSelection: false)
+              result.grid.cellColumns = [2]
+              result.display[0][3] = DeferredCell(row: 0, column: 3, bytes: 20 << 20, kind: .binary)
+              result.copyUpdates(to: board)
+              let copied = board.string(forType: .string) ?? ""
+              precondition(result.selectionRead == nil && copied.contains("`note` = ") && !copied.contains("photo"))
+              precondition(copied.contains("`tenant`") && copied.contains("`sequence`"))
+            }
             ws.closeCurrent()
             guard let separate = w.tab, separate.isTablePage, separate.tableName == "composite" else { exit(238) }
             precondition(separate.editor.string.isEmpty && cellText(separate.preview.rows[0][2]) == "首行 🧭")
@@ -746,6 +761,160 @@
             print(
               "QA: native cell, Tab, Esc, multi-column save, constraints, JSON, lost receipt, lost preflight, insert, duplicate, delete, rollback, pagination, no key, view, separate table OK"
             )
+            ws.select(ws.tabs.firstIndex { $0 === pane }!)
+            largeJob = pane.job
+            writes = 0
+            pane.sendSubmission = { frame, reply in
+              if frame.str("op") == "start", frame.flag("confirmed") {
+                let sql = frame.str("sql")
+                precondition(sql.hasPrefix("UPDATE ") && sql.contains("label") && sql.contains("original"))
+                precondition(!sql.contains("payload") && !sql.contains("body") && !sql.contains("note"))
+                writes += 1
+              }
+              RPC.send(frame, reply)
+            }
+            select("large_records")
+          case 33:
+            guard pane.previewActive, rows.count == 100, pane.tableBar.more else { return retry() }
+            // 第 101 行只用于前瞻，第一页不应持有分块任务。
+            precondition(pane.tableSnapshot?.cache == nil && value(0, 0) == "1")
+            pane.showSection("classic.table_data", refresh: true, offset: 100)
+          case 34:
+            guard pane.previewActive, rows.count == 1, let snapshot = pane.tableSnapshot else { return retry() }
+            precondition(snapshot.request.offset == 100 && value(0, 0) == "101" && pane.canExportPreview)
+            precondition(snapshot.cache != nil && snapshot.source.job != largeJob)
+            let body = rows[0][2] as! DeferredCell
+            precondition(body.bytes == 4_550_000 && body.preview == String(repeating: "中文x", count: 18))
+            precondition(body.lookup?.sql.hasPrefix("SELECT `body` FROM ") == true)
+            precondition(!snapshot.request.sql.contains("SELECT * FROM"))
+            precondition((rows[0][3] as? DeferredCell)?.kind == .binary)
+            pane.findInPreview()
+            let label = table.tableColumns[table.visualIndex(1)]
+            table.layoutState.hide(1, true)
+            pane.previewFind.search.stringValue = "original"
+            pane.previewFind.update()
+            precondition(!label.isHidden && table.fieldColumn == table.visualIndex(1))
+            pane.previewFind.search.stringValue = "中文x"
+            pane.previewFind.update()
+            precondition(pane.previewFind.count.stringValue == "0" && label.isHidden)
+            table.layoutState.hide(1, false)
+            pane.previewFind.search.stringValue = ""
+            pane.previewFind.update()
+            doubleClick(table, 0, table.visualIndex(2))
+          case 35:
+            guard let viewer = pane.fieldSheet, !viewer.loading else { return retry() }
+            precondition(viewer.selection.stream?.source == pane.tableSnapshot?.source)
+            precondition(viewer.text.string.hasPrefix("中文x") && !viewer.text.isEditable)
+            viewer.move(1)
+          case 36:
+            guard let viewer = pane.fieldSheet, !viewer.loading, let stream = viewer.selection.stream
+            else { return retry() }
+            precondition(stream.ref.column == 3 && stream.ref.bytes == 4_500_000)
+            viewer.saveStream(stream, to: raw)
+          case 37:
+            guard let viewer = pane.fieldSheet, !viewer.loading else { return retry() }
+            precondition(FileManager.default.fileExists(atPath: raw.path))
+            viewer.cancel()
+          case 38:
+            guard pane.fieldSheet == nil && window.attachedSheet == nil else { return retry() }
+            pane.preview.copy(.cell, row: 0, column: table.visualIndex(2), to: board)
+            precondition(pane.selectionRead != nil)
+            pane.cancelSelectionRead()
+            pane.previewLoading = true
+            pane.previewPaging = true
+            pane.preview.copy(.cell, row: 0, column: table.visualIndex(2), to: board)
+            precondition(pane.selectionRead == nil)
+            pane.previewPaging = false
+            pane.preview.copy(.cell, row: 0, column: table.visualIndex(2), to: board)
+            precondition(pane.selectionRead != nil)
+          case 39:
+            guard pane.selectionRead == nil else { return retry() }
+            pane.previewLoading = false
+            precondition(board.string(forType: .string) == String(repeating: "中文x", count: 650_000))
+            board.releaseGlobally()
+            pane.sortTable(by: table.tableColumns[table.visualIndex(0)], extending: false)
+          case 40:
+            guard pane.previewActive, rows.count == 100 else { return retry() }
+            pane.sortTable(by: table.tableColumns[table.visualIndex(0)], extending: false)
+          case 41:
+            guard pane.previewActive, rows.count == 100 else { return retry() }
+            precondition(value(0, 0) == "101" && rows[0][2] is DeferredCell)
+            let filter = try! TableFilter.make(text: "", rules: [.init("id", .equal, "101")],
+              matchAny: false, columns: pane.tableSnapshot!.columns, lite: true)
+            pane.showSection("classic.table_data", refresh: true, tableFilter: filter)
+          case 42:
+            guard pane.previewActive, rows.count == 1, editing.ready else { return retry() }
+            doubleClick(table, 0, table.visualIndex(1))
+            precondition(pane.selectionRead == nil && editing.draft?.model.columns[2].original == nil)
+            type("saved", in: editing)
+            editing.begin(0, 4)
+          case 43:
+            guard let viewer = pane.fieldSheet, !viewer.loading else { return retry() }
+            precondition(viewer.value == .text(String(repeating: "片段", count: 25_000)))
+            precondition(viewer.selection.edit != nil && editing.hasEdits)
+            viewer.cancel()
+          case 44:
+            guard pane.fieldSheet == nil && window.attachedSheet == nil else { return retry() }
+            precondition(editing.hasEdits && editing.draft?.model.columns[3].original == nil)
+            editing.commit()
+          case 45:
+            guard pane.previewActive, !editing.pending, rows.count == 1 else { return retry() }
+            precondition(writes == 1 && value(0, 1) == "saved" && rows[0][2] is DeferredCell)
+            precondition(pane.job == largeJob && pane.lease == lease && cellText(pane.rows[0][0]) == "1")
+            pane.sendSubmission = RPC.send
+            print("QA: large table paging, sort, filter, copy, raw save, same-row draft and original result OK")
+            pane.showSection("classic.table_data", refresh: true, offset: 0)
+          case 46:
+            guard pane.previewActive, rows.count == 1, editing.ready else { return retry() }
+            precondition((rows[0][3] as? DeferredCell)?.lookup != nil)
+            doubleClick(table, 0, table.visualIndex(3))
+          case 47:
+            guard let viewer = pane.fieldSheet, !viewer.loading else { return retry() }
+            self.checkFieldActions(viewer)
+            precondition(!viewer.open.isHidden && viewer.open.isEnabled)
+            let replacement = raw.deletingLastPathComponent().appendingPathComponent("replacement.bin")
+            try! viewer.stageReplacement(TransferFile(replacement))
+          case 48:
+            guard pane.fieldSheet == nil, window.attachedSheet == nil else { return retry() }
+            precondition(editing.hasEdits && writes == 1 && editing.draft?.model.dirty == false)
+            precondition(GridCloseDraft(editing) != nil)
+            let before = WindowCloseTarget(w)
+            precondition(CloseRequest(w, [ws], only: [pane]).review != nil)
+            precondition(CloseRequest(w, [ws]).review != nil && CloseRequest(quitting: [w]).review != nil)
+            precondition(before == WindowCloseTarget(w) && writes == 1)
+            let staged = editing.draft!.replacements[3]!
+            try! editing.stageFile(staged.file, row: 0, column: 3)
+            precondition(before != WindowCloseTarget(w) && writes == 1)
+            let plan = try! editing.draft!.savePlan()
+            precondition(plan.sql.utf8.count < 1024 && plan.parameters.map(\.count) == [9_000_000, 4_500_000])
+            pane.sendSubmission = { frame, reply in
+              if frame.str("op") == "start", frame.flag("confirmed") {
+                precondition(frame.str("sql") == plan.sql && !frame.str("uploadJob").isEmpty)
+                writes += 1
+                uploadPreflight = frame.str("uploadJob")
+                receiptLost = true
+                RPC.send(frame) { _ in reply(.failure(PierError("lost upload acknowledgement"))) }
+              } else if frame.str("op") == "receipt", receiptLost {
+                receiptLost = false
+                reply(.failure(PierError("lost upload receipt")))
+              } else { RPC.send(frame, reply) }
+            }
+            editing.commit()
+          case 49:
+            guard editing.uncertain else { return retry() }
+            precondition(writes == 2 && pane.missingReceipt && !editing.save.isEnabled)
+            RPC.send(["op": "page", "job": uploadPreflight]) { result in
+              guard case .success(let page as Object) = result, page.flag("done") else { exit(238) }
+              pane.checkExecutionStatus()
+              wait(60)
+            }
+            return
+          case 60:
+            guard pane.previewActive, !editing.pending, rows.count == 1 else { return retry() }
+            precondition(writes == 2 && (rows[0][3] as? DeferredCell)?.bytes == 9_000_000)
+            precondition(pane.job == largeJob && pane.lease == lease)
+            pane.sendSubmission = RPC.send
+            print("QA: projected table, 9 MB file replacement, original bytes protected, lost receipt, one UPDATE OK")
             self.checkTransferJobs(pane.profile, fixture: fixture, done: done)
             return
           default: exit(238)

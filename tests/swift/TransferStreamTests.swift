@@ -15,6 +15,107 @@ final class TransferStreamTests: XCTestCase {
     return try TransferFile(file)
   }
 
+  func testLargeStructuredStreamsValidateAllRowsBeforeMapping() throws {
+    let text = String(repeating: "港x", count: 3000)
+    let shape = TableShape(database: "main", table: "items", lite: true, view: false)
+    let fields: Cells = [["a", "TEXT", "0", "", NSNull(), ""], ["late", "TEXT", "0", "", NSNull(), ""]]
+    let target = ImportTarget(shape: shape, columns: try DelimitedImport.schema(fields, lite: true).columns,
+      mapping: [0, 1], policy: .insert)
+    for format in [ImportFormat.json, .xml] {
+      let json = format == .json
+      let row = json ? "{\"a\":\"\(text)\"}," : "<row><a>\(text)</a></row>"
+      let last = json ? #"{"late":9007199254740993.00}]"# : "<row><late>9007199254740993.00</late></row></data>"
+      let data = Data(((json ? "[" : "<data>") + String(repeating: row, count: 380) + last).utf8)
+      let file = try source(data)
+      XCTAssertGreaterThan(file.size, Int64(TransferFile.inlineLimit))
+      let token = Progress(totalUnitCount: -1)
+      let spool = try StructuredStream.scan(file, format: format, tag: "row", progress: token)
+      let sample = try spool.preview()
+      XCTAssertEqual(sample.names, ["a", "late"])
+      XCTAssertEqual(sample.rows.first, [text, nil])
+      XCTAssertLessThanOrEqual(sample.rows.count, 100)
+      let stream = TransferSource(file: file, target: target, input: sample, stream: nil, structured: spool)
+      var batches = 0, total = 0
+      while let batch = try stream.next() {
+        XCTAssertEqual(batch.first, total + 1)
+        total = batch.last
+        batches += 1
+        if total == 381 { XCTAssertTrue(batch.sql.contains("9007199254740993.00")) }
+      }
+      XCTAssertEqual(total, 381)
+      XCTAssertGreaterThan(batches, 2)
+      var offset: UInt64 = 0
+      token.cancel()
+      XCTAssertThrowsError(try spool.next(file, offset: &offset, progress: token))
+      XCTAssertThrowsError(try StructuredStream.scan(try source(data.dropLast()), format: format,
+        tag: "row", progress: Progress(totalUnitCount: -1)))
+      try Data().write(to: file.url, options: .atomic)
+      XCTAssertThrowsError(try spool.next(file, offset: &offset, progress: Progress(totalUnitCount: -1)))
+    }
+  }
+
+  func testStructuredStreamRejectsMalformedTailAndPreservesExportPositions() throws {
+    func scan(_ text: String, _ format: ImportFormat = .json) throws -> DelimitedImport {
+      try StructuredStream.scan(source(Data(text.utf8)), format: format, tag: "row",
+        progress: Progress(totalUnitCount: -1)).preview()
+    }
+    let data = try scan(#"{"columns":["x","x"],"rows":[[null,"$null"],["", "a,}\"["]]}"#)
+    XCTAssertEqual(data.names, ["x", "x"])
+    XCTAssertEqual(data.rows, [[nil, "$null"], ["", "a,}\"["]])
+    let rowsFirst = #"{"rows":[[null,"$null"],["", "a,}\"["]],"columns":["x","x"]}"#
+    let reordered = try scan(String(repeating: " ", count: TransferFile.inlineLimit) + rowsFirst)
+    XCTAssertEqual(reordered.names, data.names)
+    XCTAssertEqual(reordered.rows, data.rows)
+    for bad in [
+      #"[{"a":1},]"#, #"[{"a":1,"a":2}]"#, #"[{"a":1}]bad"#, #"[{"a":{}}]"#,
+      #"{"columns":["x", ],"rows":[["a"]]}"#, #"{"columns":["x"],"rows":[["a", ]]}"#,
+      #"{"rows":[["a"]],"columns":["x","y"]}"#, #"{"rows":[["a"],["b","c"]],"columns":["x"]}"#,
+      #"{"rows":[["a"]],"rows":[["b"]],"columns":["x"]}"#, #"{"rows":[["a"]]}"#,
+      #"{"columns":["x"],"rows":[["a"]],"version":1}"#,
+      #"{"columns":["x"],"\u0063olumns":["y"],"rows":[["a"]]}"#
+    ] {
+      XCTAssertThrowsError(try StructuredRows.read(Data(bad.utf8), format: .json, rowTag: "row"))
+      XCTAssertThrowsError(try scan(bad))
+    }
+    XCTAssertThrowsError(try scan(String(repeating: " ", count: 4093) + "<!DOCTYPE row><row a='1'/>", .xml))
+    XCTAssertThrowsError(try scan("<?xml version='1.0' encoding='ISO-8859-1'?><row a='1'/>", .xml))
+  }
+
+  func testFieldUploadUsesVerifiedChunksAndNeverContinuesAfterFailure() throws {
+    let expected = Data(repeating: 65, count: FieldStream.chunkSize - 1) + Data("港".utf8)
+    let file = try source(expected)
+    let params: [FieldParameter] = [.file(file, binary: false), .bytes(Data([0, 255]))]
+    var received = Data()
+    try FieldParameter.upload(params, frame: [:], progress: Progress(totalUnitCount: -1)) { frame in
+      XCTAssertEqual(frame.num("offset"), received.count)
+      if received.isEmpty {
+        XCTAssertEqual(frame["sizes"] as? [Int], [expected.count, 2])
+        XCTAssertEqual(frame["textParameters"] as? [Bool], [true, false])
+      } else {
+        XCTAssertNil(frame["textParameters"])
+      }
+      let bytes = try XCTUnwrap(Data(base64Encoded: frame.str("data")))
+      XCTAssertLessThanOrEqual(bytes.count, FieldStream.chunkSize)
+      received += bytes
+      return ["next": received.count]
+    }
+    XCTAssertEqual(received, expected + Data([0, 255]))
+    for cancel in [true, false] {
+      var calls = 0
+      let token = Progress(totalUnitCount: -1)
+      XCTAssertThrowsError(try FieldParameter.upload(params, frame: [:], progress: token) { _ in
+        calls += 1
+        if cancel { token.cancel() }
+        return ["next": cancel ? FieldStream.chunkSize : 1]
+      })
+      XCTAssertEqual(calls, 1)
+    }
+    let bad = try source(Data([0xff, 0xe1]))
+    XCTAssertThrowsError(try FieldParameter.file(bad, binary: false).send(progress: Progress(totalUnitCount: -1)) { _ in XCTFail() })
+    try Data([1]).write(to: file.url, options: .atomic)
+    XCTAssertThrowsError(try FieldParameter.upload(params, frame: [:], progress: Progress(totalUnitCount: -1)) { _ in XCTFail(); return [:] as Object })
+  }
+
   func testEncodingAndMultilineAcrossRefills() throws {
     let sample = "id,name\r\n1,\"雪人 ☃️\r\nfish\"\r\n2,\\N\r\n3,\"\\N\""
     let data = Data([255, 254]) + sample.data(using: .utf16LittleEndian)!

@@ -218,6 +218,112 @@ final class GridEditingTests: XCTestCase {
     XCTAssertFalse(missing.edit)
   }
 
+  func testDeferredTablePageUsesPhysicalOriginAndReleasesAfterLastReader() throws {
+    for borrowed in [false, true] {
+      let done = expectation(description: "两个物理块")
+      var calls = [String]()
+      var rows = Cells()
+      var snapshot: TablePreview?
+      let reader = CatalogReader(profile: ["id": "fixture"], database: "shop", sql: "SELECT * FROM orders",
+        borrowing: borrowed ? ("tab", "lease") : nil, typed: true) { frame, reply in
+        let op = frame.str("op")
+        calls.append(op)
+        switch op {
+        case "start":
+          XCTAssertEqual(frame.strictFlag("confirmed"), false)
+          XCTAssertEqual(frame.flag("transient"), !borrowed)
+          XCTAssertTrue(frame.flag("tableCells"))
+          reply(.success(["job": "preview", "lease": borrowed ? "lease" : ""]))
+        case "page":
+          let i = frame.num("page")
+          XCTAssertTrue(frame.flag("typed"))
+          XCTAssertEqual(frame.str("job"), "preview")
+          let cell: Object = ["row": 0, "column": 1, "kind": "text", "bytes": 5000000,
+            "preview": "片段\(i)", "sourcePage": 99]
+          let data: Object = ["done": true, "pages": 2, "page": i, "count": 2,
+            "columns": ["id", "body"], "rows": [[String(i), ""]], "inlineLimit": 131072,
+            "binaryCells": [], "deferredCells": [cell]]
+          reply(.success(data))
+        case "release":
+          XCTAssertEqual(frame.str("job"), "preview")
+          reply(.success(true))
+        default: XCTFail(op)
+        }
+      }
+      reader.start { batch, last, error in
+        XCTAssertNil(error)
+        rows += batch
+        guard last else { return }
+        let shape = TableShape(database: "shop", table: "orders", lite: false, view: false)
+        var request = TablePreviewRequest(shape: shape, revision: 1, refresh: 0, offset: 500, limit: 100)
+        request.navigation = TableNavigation(order: "", predicate: nil, backwards: true)
+        snapshot = try? request.page(["columns": reader.headers, "rows": rows, "typed": true])
+        snapshot?.cache = reader.tableCache
+        done.fulfill()
+      }
+      wait(for: [done], timeout: 3)
+      XCTAssertEqual(reader.inlineLimit, 131072)
+      XCTAssertEqual(calls, ["start", "page", "page"])
+      var source = snapshot?.source
+      let ref = try XCTUnwrap(snapshot?.rows[0][1] as? DeferredCell)
+      XCTAssertEqual(ref.preview, "片段1")
+      XCTAssertEqual(ref.sourcePage, 1)
+      snapshot = nil
+      XCTAssertEqual(calls.last, "page")
+      let chunk = try FieldStream(source: XCTUnwrap(source), ref: ref).data(0..<3) { frame in
+        XCTAssertEqual(frame.str("job"), "preview")
+        XCTAssertEqual(frame.num("page"), 1)
+        XCTAssertEqual(frame.num("row"), 0)
+        XCTAssertEqual(frame.num("column"), 1)
+        return ["offset": 0, "bytes": ref.bytes, "data": "YWJj"] as Object
+      }
+      XCTAssertEqual(chunk, Data("abc".utf8))
+      source = nil
+      XCTAssertEqual(calls, ["start", "page", "page", "release"])
+    }
+  }
+
+  func testRejectedTablePageNeverHandsOffItsCache() {
+    for mode in ["cancel", "error", "origin", "limit", "lost"] {
+      let done = expectation(description: mode)
+      var calls = [String]()
+      let reader = CatalogReader(profile: ["id": "fixture"], database: "shop", sql: "SELECT * FROM orders",
+        borrowing: ("tab", "lease"), typed: true) { frame, reply in
+        let op = frame.str("op")
+        calls.append(op)
+        switch op {
+        case "start": reply(.success(["job": "preview", "lease": "lease"]))
+        case "page":
+          let i = frame.num("page")
+          let marker: Object = ["row": 0, "column": 0, "kind": "text", "bytes": 5000000]
+          var data: Object = ["done": i == 1, "page": i, "pages": i + 1, "columns": ["note"],
+            "inlineLimit": 131072, "binaryCells": [], "deferredCells": [marker], "rows": [[""]]]
+          if i == 1 {
+            if mode == "error" { data["error"] = "read failed" }
+            if mode == "origin" { data["page"] = 0 }
+            if mode == "limit" { data["inlineLimit"] = "bad" }
+            if mode == "lost" { data["sessionLost"] = true }
+          }
+          reply(.success(data))
+        case "cancel", "release": reply(.success(true))
+        default: XCTFail(op)
+        }
+      }
+      reader.onFinish = { _ in done.fulfill() }
+      reader.start { _, last, error in
+        if last {
+          XCTAssertNotEqual(mode, "cancel")
+          XCTAssertNotNil(error)
+          XCTAssertNil(reader.tableCache)
+        } else if mode == "cancel" { reader.cancel() }
+      }
+      wait(for: [done], timeout: 3)
+      XCTAssertEqual(calls.filter { $0 == "release" }.count, 1)
+      XCTAssertEqual(calls.last, "release")
+      XCTAssertEqual(reader.lostLease, mode == "lost")
+    }
+  }
+
   func testTypedPreviewReleasesOnlyTheReadAndNeverAggregatesPageTags() {
     let done = expectation(description: "two typed pages")
     var calls = [String]()

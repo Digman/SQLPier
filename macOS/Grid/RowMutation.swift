@@ -29,7 +29,7 @@ struct RowMutation {
     let rule: FieldRule
     let defaultText: String?
     let automatic: Bool
-    let original: FieldValue?
+    var original: FieldValue?
   }
   struct Issue: Error {
     let key: String
@@ -41,11 +41,13 @@ struct RowMutation {
   }
 
   let action: Action, target: String, lite: Bool
-  let columns: [Column], keys: [Int]
+  private(set) var columns: [Column]
+  let keys: [Int]
   let inlineLimit: Int
   /// Empty for a single record. For bulk edits this is the complete immutable
   /// selection, including the first record used by the common column editor.
-  let records: [[FieldValue]]
+  // nil 是未读字段，.null 才是 SQL NULL。更新不能写入或匹配未读值。
+  let records: [[FieldValue?]]
   let mixed: IndexSet
   var batch: Bool { !records.isEmpty }
 
@@ -61,23 +63,32 @@ struct RowMutation {
     guard !fields.isEmpty, !target.isEmpty, keys.allSatisfy(fields.indices.contains),
       action == .insert ? row == nil : row?.count == fields.count
     else { throw Issue("row.stale") }
-    if row?.contains(where: { $0 is DeferredCell }) == true { throw Issue("large.requiresRead") }
+    func original(_ raw: Any) throws -> FieldValue? {
+      if let ref = raw as? DeferredCell {
+        guard action == .update, ref.bytes >= inlineLimit else { throw Issue("large.requiresRead") }
+        return nil
+      }
+      return FieldValue(raw)
+    }
+    if action == .update, let row, keys.contains(where: { row[$0] is DeferredCell }) {
+      throw Issue("large.requiresRead")
+    }
     if action == .update,
       keys.isEmpty || keys.contains(where: { row?[$0] is NSNull })
     {
       throw Issue("row.needKey")
     }
-    var snapshots = [[FieldValue]]()
+    var snapshots = [[FieldValue?]]()
     var differing = IndexSet()
     if !additionalRows.isEmpty {
       guard action == .update, let row, RowBudget.changes.contains(additionalRows.count + 1),
-        additionalRows.allSatisfy({ $0.count == fields.count }), !additionalRows.containsDeferred
+        additionalRows.allSatisfy({ $0.count == fields.count })
       else { throw Issue("row.batchLimit") }
       var seen = Set<[ComparedValue]>()
       for source in [row] + additionalRows {
         let key = try keys.map { try ComparedValue(source[$0]) }
         guard !key.contains(.null), seen.insert(key).inserted else { throw Issue("row.nonUnique") }
-        let typed = source.map(FieldValue.init)
+        let typed = try source.map(original)
         if let first = snapshots.first {
           for i in typed.indices where typed[i] != first[i] { differing.insert(i) }
         }
@@ -96,7 +107,7 @@ struct RowMutation {
       return Column(
         name: cellText(field[0]), type: type, primary: primary, rule: rule,
         defaultText: field[4] is NSNull ? nil : cellText(field[4]),
-        automatic: auto, original: differing.contains(i) ? nil : row.map { FieldValue($0[i]) })
+        automatic: auto, original: differing.contains(i) ? nil : try row.flatMap { try original($0[i]) })
     }
     self.inlineLimit = inlineLimit
     self.action = action
@@ -112,9 +123,17 @@ struct RowMutation {
     inputs = initial
   }
 
+  /// 同一草稿切换到另一列时，只补齐该列原值，不重建或覆盖已编辑的列。
+  mutating func loadOriginal(_ value: FieldValue, at i: Int) {
+    guard action == .update, !batch, columns[i].original == nil else { return }
+    columns[i].original = value
+  }
+
   func modes(at i: Int) -> [Mode] {
     let c = columns[i]
-    if c.rule.generated || (batch && c.primary) { return [.omit] }
+    if c.rule.generated || (batch && c.primary) || (action == .update && !batch && c.original == nil) {
+      return [.omit]
+    }
     var modes = [Mode.omit]
     if initial[i].mode == .source { modes.append(.source) }
     modes.append(.text)
@@ -170,7 +189,8 @@ struct RowMutation {
     guard batch && lite else { return input }
     var common: FieldValue?
     for row in records where row[i] != .null {
-      let next = row[i].replacing(input)
+      guard let old = row[i] else { throw Issue("large.requiresRead", i) }
+      let next = old.replacing(input)
       if let common, common != next { throw Issue("row.mixedStorage", i) }
       common = next
     }
@@ -267,10 +287,7 @@ struct RowMutation {
     let sql: String
     if updating {
       guard !values.isEmpty else { throw Issue("row.noChange") }
-      let row = try columns.map { column in
-        guard let old = column.original else { throw Issue("row.stale") }
-        return old
-      }
+      let row = columns.map(\.original)
       let plan = RowStatements(target: target, names: columns.map(\.name), keys: keys, lite: lite,
         types: columns.map(\.type))
       sql = try plan.update(values, records: [row], allowKeyChange: true)

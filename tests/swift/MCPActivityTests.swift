@@ -86,6 +86,7 @@ final class MCPActivityTests: XCTestCase {
     XCTAssertEqual(accepted.status, .accepted)
     XCTAssertEqual(accepted.text(.duration, names: [:]), "< 1 ms")
     XCTAssertEqual(accepted.text(.source, names: [:]), "HTTP")
+    XCTAssertEqual(Row(["source": "cli"], audit: true).text(.source, names: [:]), "CLI")
     XCTAssertEqual(accepted.text(.client, names: [:]), "daffabb9")
     XCTAssertEqual(accepted.text(.affected, names: [:]), "—")
     let rolled = Row(["status": "rolled_back", "ok": false, "affectedRows": 0], audit: true)

@@ -8,13 +8,19 @@
 
 - `Conn::handshake_version()` 返回握手中已解析的版本和 MariaDB 标记。优先采用 MariaDB 的真实版本，无法识别时不开放依赖版本的只读函数。
 - `Conn::last_status_flags()` 供 SQLPier 核对当前命令最后一个成功响应的事务状态。
+- `Conn::ping()` 解析本次 [COM_PING 回执](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_ping.html)，更新状态标记。只读连接池据此检查自动提交和事务状态，不能沿用上条 SQL 的回执。
+- `Conn::exec_iter_streaming()` 仅用于表数据的文件替换。按参数顺序用 `COM_STMT_SEND_LONG_DATA` 发送字节，最后发送一次 `COM_STMT_EXECUTE`。未执行时发生本地错误或取消，关闭该预编译语句以丢弃服务端已收的参数。连接错误后不再复用该连接。升级驱动时使用 `tests/catalog.py` 核对分包、取消和执行回执。
 - `Conn::reset_once()` 只按已识别的握手版本选择一种重置命令。支持原生重置时，失败即丢弃连接。旧版服务器使用一次 `COM_CHANGE_USER`。版本无法识别时跳过复用。上游 `Conn::reset()` 的回退行为保持不变。
 
 升级时先检查上游是否已提供等价接口，再核对依赖锁、许可、`tests/transport.py` 的事务用例及 `tests/mcp_pool.py` 的重置和撤权用例。
 
 ## Rust 与系统组件
 
-以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 129 个包，含构建期依赖。普通 Swift 构建仅使用系统框架。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
+`Cargo.toml` 要求 Rust 1.101 或更新版本。[工具链文件](../rust-toolchain.toml)为 rustup 和 GitHub 构建固定 Rust 1.101.0 及配套的 rustfmt、Clippy。Release 构建使用 Cargo 的 `trim-paths = "object"` 清理产物中的源码路径，不改写编译器诊断。原生链接器和 Swift 产物另做[验包检查](PACKAGING.md#macos-sdk-选择)。
+
+`rustyline` 只用于交互终端，关闭默认功能中的文件历史和目录查找。提示符、编辑行与结果表共用 `unicode-width` 和 `unicode-segmentation`，按完整字符计算列宽并换行。
+
+以下清单来自 `Cargo.lock` 和 `aarch64-apple-darwin` 目标，共 136 个包，含构建期依赖。普通 Swift 构建仅使用系统框架。对于提供多个许可选项的依赖，清单保留原表达式，第三方声明优先收录 MIT 文本及附加声明。
 
 `libsqlite3-sys` 编译随包提供的 SQLite 3.54.1。项目的 [Cargo 配置](../.cargo/config.toml) 默认启用 [SQLite 内置数学函数](https://www.sqlite.org/lang_mathfunc.html)，供编辑器和 MCP 使用。若自行设置 `LIBSQLITE3_FLAGS`，请保留 `SQLITE_ENABLE_MATH_FUNCTIONS`。
 
@@ -36,6 +42,7 @@
 | [bytes](https://crates.io/crates/bytes/1.12.2) | 1.12.2 | MIT |
 | [cc](https://crates.io/crates/cc/1.15.0) | 1.15.0 | MIT OR Apache-2.0 |
 | [cfg-if](https://crates.io/crates/cfg-if/1.0.5) | 1.0.5 | MIT OR Apache-2.0 |
+| [cfg_aliases](https://crates.io/crates/cfg_aliases/0.2.2) | 0.2.2 | MIT |
 | [core-foundation](https://crates.io/crates/core-foundation/0.10.1) | 0.10.1 | MIT OR Apache-2.0 |
 | [core-foundation-sys](https://crates.io/crates/core-foundation-sys/0.8.7) | 0.8.7 | MIT OR Apache-2.0 |
 | [cpufeatures](https://crates.io/crates/cpufeatures/0.2.17) | 0.2.17 | MIT OR Apache-2.0 |
@@ -82,6 +89,7 @@
 | [libc](https://crates.io/crates/libc/0.2.192) | 0.2.192 | MIT OR Apache-2.0 |
 | [libsqlite3-sys](https://crates.io/crates/libsqlite3-sys/0.40.0) | 0.40.0 | MIT |
 | [litemap](https://crates.io/crates/litemap/0.8.3) | 0.8.3 | Unicode-3.0 |
+| [log](https://crates.io/crates/log/0.4.35) | 0.4.35 | MIT OR Apache-2.0 |
 | [lru](https://crates.io/crates/lru/0.18.5) | 0.18.5 | MIT |
 | [memchr](https://crates.io/crates/memchr/2.8.4) | 2.8.4 | Unlicense OR MIT |
 | [miniz_oxide](https://crates.io/crates/miniz_oxide/0.9.1) | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
@@ -89,6 +97,7 @@
 | [mysql](https://crates.io/crates/mysql/28.0.4) | 28.0.4 | MIT/Apache-2.0 |
 | [mysql_common](https://crates.io/crates/mysql_common/0.37.3) | 0.37.3 | MIT OR Apache-2.0 |
 | [native-tls](https://crates.io/crates/native-tls/0.2.18) | 0.2.18 | MIT OR Apache-2.0 |
+| [nix](https://crates.io/crates/nix/0.31.4) | 0.31.4 | MIT |
 | [num-bigint](https://crates.io/crates/num-bigint/0.4.8) | 0.4.8 | MIT OR Apache-2.0 |
 | [num-integer](https://crates.io/crates/num-integer/0.1.47) | 0.1.47 | MIT OR Apache-2.0 |
 | [num-traits](https://crates.io/crates/num-traits/0.2.19) | 0.2.19 | MIT OR Apache-2.0 |
@@ -107,6 +116,7 @@
 | [rustc_version](https://crates.io/crates/rustc_version/0.4.1) | 0.4.1 | MIT OR Apache-2.0 |
 | [rustix](https://crates.io/crates/rustix/1.1.7) | 1.1.7 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [rustversion](https://crates.io/crates/rustversion/1.0.23) | 1.0.23 | MIT OR Apache-2.0 |
+| [rustyline](https://crates.io/crates/rustyline/18.0.1) | 18.0.1 | MIT |
 | [saturating](https://crates.io/crates/saturating/0.1.0) | 0.1.0 | MIT |
 | [security-framework](https://crates.io/crates/security-framework/3.7.0) | 3.7.0 | MIT OR Apache-2.0 |
 | [security-framework-sys](https://crates.io/crates/security-framework-sys/2.17.0) | 2.17.0 | MIT OR Apache-2.0 |
@@ -133,8 +143,11 @@
 | [twox-hash](https://crates.io/crates/twox-hash/2.1.5) | 2.1.5 | MIT |
 | [typenum](https://crates.io/crates/typenum/1.20.1) | 1.20.1 | MIT OR Apache-2.0 |
 | [unicode-ident](https://crates.io/crates/unicode-ident/1.0.27) | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| [unicode-segmentation](https://crates.io/crates/unicode-segmentation/1.14.0) | 1.14.0 | MIT OR Apache-2.0 |
+| [unicode-width](https://crates.io/crates/unicode-width/0.2.3) | 0.2.3 | MIT OR Apache-2.0 |
 | [url](https://crates.io/crates/url/2.5.9) | 2.5.9 | MIT OR Apache-2.0 |
 | [utf8_iter](https://crates.io/crates/utf8_iter/1.1.0) | 1.1.0 | Apache-2.0 OR MIT |
+| [utf8parse](https://crates.io/crates/utf8parse/0.2.2) | 0.2.2 | Apache-2.0 OR MIT |
 | [utf_types](https://crates.io/crates/utf_types/1.0.0) | 1.0.0 | Apache-2.0 OR MIT |
 | [uuid](https://crates.io/crates/uuid/1.26.1) | 1.26.1 | Apache-2.0 OR MIT |
 | [vcpkg](https://crates.io/crates/vcpkg/0.2.15) | 0.2.15 | MIT/Apache-2.0 |

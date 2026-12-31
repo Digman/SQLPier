@@ -46,6 +46,7 @@ final class TableColumns: NSObject {
   private var applying = false
   private var write: DispatchWorkItem?
   private var frozen: PinnedColumn?
+  private weak var revealed: NSTableColumn?
   private(set) var pinned: Int?
 
   init(_ table: PreviewTable) {
@@ -60,6 +61,7 @@ final class TableColumns: NSObject {
   func begin() {
     applying = true
     key = nil
+    revealed = nil
     frozen?.removeFromSuperview()
     frozen = nil
     pinned = nil
@@ -97,6 +99,7 @@ final class TableColumns: NSObject {
   func reset() {
     guard let table, defaults.count == table.numberOfColumns else { return }
     applying = true
+    revealed = nil
     defer { applying = false }
     apply(TableColumnLayout(order: Array(defaults.indices), widths: defaults, hidden: [], pinned: nil))
     write?.cancel()
@@ -104,11 +107,33 @@ final class TableColumns: NSObject {
     table.scrollColumnToVisible(0)
   }
 
+  /// 查找只临时显示命中列，不改变用户保存的隐藏状态。
+  func revealForFind(_ column: NSTableColumn) {
+    if revealed === column { return }
+    endFind()
+    guard column.isHidden else { return }
+    revealed = column
+    column.isHidden = false
+  }
+
+  func endFind() {
+    guard let revealed else { return }
+    self.revealed = nil
+    guard let table, let index = table.tableColumns.firstIndex(of: revealed) else { return }
+    revealed.isHidden = true
+    if table.fieldColumn == index {
+      table.fieldColumn = table.tableColumns.firstIndex { !$0.isHidden } ?? 0
+    }
+  }
+
   func hide(_ field: Int, _ hidden: Bool) {
     guard let table, !hidden || table.visibleFields.count > 1 else { return }
     let index = table.visualIndex(field)
     guard table.tableColumns.indices.contains(index) else { return }
     if hidden && pinned == field { setPin(nil) }
+    if table.tableColumns[index] === revealed || (hidden && table.visibleFields.count == 2) {
+      revealed = nil
+    }
     table.tableColumns[index].isHidden = hidden
     if hidden && table.fieldColumn == index {
       table.fieldColumn = table.tableColumns.firstIndex { !$0.isHidden } ?? 0
@@ -121,6 +146,7 @@ final class TableColumns: NSObject {
     if let field {
       let from = table.visualIndex(field)
       guard table.tableColumns.indices.contains(from) else { return }
+      if table.tableColumns[from] === revealed { revealed = nil }
       table.tableColumns[from].isHidden = false
       if from != 0 { table.moveColumn(from, toColumn: 0) }
       table.scrollColumnToVisible(0)
@@ -154,7 +180,9 @@ final class TableColumns: NSObject {
     guard let key else { return }
     let columns = table.tableColumns
     let layout = TableColumnLayout(order: columns.compactMap { Int($0.identifier.rawValue) },
-      widths: columns.map(\.width), hidden: columns.compactMap { $0.isHidden ? Int($0.identifier.rawValue) : nil },
+      widths: columns.map(\.width), hidden: columns.compactMap {
+        $0.isHidden || $0 === revealed ? Int($0.identifier.rawValue) : nil
+      },
       pinned: pinned)
     guard layout.valid(columns.count) else { return }
     write?.cancel()

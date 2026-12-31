@@ -26,7 +26,7 @@
 | B08 | 分页与多结果，NULL、空串、二进制、容量上限，过期缓存释放 | B01 | 通过 | src/store.rs | [验收记录](VERIFICATION.md#b08) |
 | B09 | 读写权限、表格修改确认、取消、超时、断线不重试和不确定状态提示 | B01 | 通过 | tests/transport.py | [验收记录](VERIFICATION.md#b09) |
 | B10 | 连接时兼容缺失或异常的服务器标识，核对取消目标和目录缓存，后台异常及并发上限后可恢复 | B01,B09 | 通过 | src/service.rs | [验收记录](VERIFICATION.md#b10) |
-| C01 | CLI 启停、列表、管道查询、版本及异常路径，独立服务与应用服务分开管理 | B01 | 通过 | tests/lifecycle.py | [验收记录](VERIFICATION.md#c01) |
+| C01 | CLI 快捷方式、离线帮助、启停、无参交互、桌面同权、连接管理、结构、查询任务、事务、写入、导出、进程操作与回执，独立服务与应用服务分开管理 | B01 | 通过 | tests/cli.py | [验收记录](VERIFICATION.md#c01) |
 | C02 | stdio 初始化、工具列表、查询、撤销与多个客户端，消息不串流 | C01 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c02) |
 | C03 | stdio 升级兼容、工具刷新、后台重连、旧命令退出及写入回执丢失 | C01 | 通过 | tests/mcp_compat.py | [验收记录](VERIFICATION.md#c03) |
 | C04 | MCP 默认拒绝、授权范围与撤销、专用只读会话、限制和审计脱敏 | B09 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c04) |
@@ -63,7 +63,7 @@
 | D27 | 大库名称流、首次精确查找、授权缓存、分页对象树与后台核对，切库和刷新隔离 | D01 | 通过 | src/catalog.rs | [验收记录](VERIFICATION.md#d27) |
 | D28 | 数据库范围留空、单库与分号多库，表单、对象树、下拉与恢复一致，指定库不枚举全库 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d28) |
 | D29 | 对象树分组双击及回车展开收起，具体表和视图打开数据，字段与索引定位，空白无操作 | D01 | 通过 | macOS/Application/Workspace.swift | [验收记录](VERIFICATION.md#d29) |
-| D30 | 使用中可直接修改名称、加载方式与环境标签。读写权限或连接参数改变后，先测试并确认，再原位重连 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d30) |
+| D30 | 名称、加载方式与环境标签可直接更新。保存技术参数或权限后已有工作区保留原绑定，仅主动重连时复核并替换选中的工作区 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d30) |
 | D31 | 菜单栏开关、收起、恢复、关窗重建、退出时停止自有服务与 MCP 离线处理 | D01,C01 | 通过 | macOS/Application/StatusMenu.swift | [验收记录](VERIFICATION.md#d31) |
 | D32 | 对象树字段图标，18 类统一轮廓、尺寸、线宽、居中和选中态，双语和深浅色 | D01 | 通过 | macOS/Catalog/FieldIcon.swift | [验收记录](VERIFICATION.md#d32) |
 | D33 | 设置内搜索、多选、全选当前筛选结果、开启与关闭预览、逐连接回读和状态栏汇总 | D31,C06 | 通过 | macOS/Settings/MCPAccess.swift | [验收记录](VERIFICATION.md#d33) |
@@ -114,7 +114,7 @@
 | D78 | 高级页区分 TLS 与 SSH，支持选择、粘贴或拖入单个 CA 文件，两页共用 TLS 状态 | D60,D76 | 通过 | macOS/Connections/CertificatePathField.swift | [验收记录](VERIFICATION.md#d78) |
 | D79 | 中英文导入导出窗口、连接文件与收藏解析、分组预览、过滤、选择、重复、取消和变更刷新 | D21,C07 | 通过 | macOS/Connections/ConnectionTransferSheet.swift | [验收记录](VERIFICATION.md#d79) |
 | D80 | 读取本机原始收藏并按用户选择迁移钥匙串密码 | D79 | 通过 | macOS/Connections/ConnectionTransfer.swift | [验收记录](VERIFICATION.md#d80) |
-| D81 | 连接表单的普通文字、占位符和密码圆点在编辑及失焦时垂直居中 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d81) |
+| D81 | 连接表单的输入、占位符、密码和加载提示垂直居中。支持显隐输入密码，查看钥匙串密码前须验证身份 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d81) |
 | D82 | 两个工作区一键并排，多个工作区按名称和库选择，标签可指定另一侧 | D18 | 通过 | macOS/Application/MainWindow.swift | [验收记录](VERIFICATION.md#d82) |
 | D83 | 建库表单读取服务器默认值，独立会话直接创建一次，核对回执、范围和新库定位 | D18 | 通过 | macOS/Schema/DatabaseSheet.swift | [验收记录](VERIFICATION.md#d83) |
 | D84 | 统一改库与删库入口，固定目标并生成草稿，复制表可选数据 | D18 | 通过 | macOS/Application/Commands.swift | [验收记录](VERIFICATION.md#d84) |

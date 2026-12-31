@@ -71,11 +71,8 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
     if #available(macOS 27, *) {
       tabBand.fill = .clear
       titleTabs.layoutAttribute = .leading
-      let host = ConnectionTitlebar(frame: NSRect(x: 0, y: 0, width: 100, height: connectionBarHeight))
-      tabBand.frame = host.bounds
-      tabBand.autoresizingMask = [.width, .minYMargin]
-      host.addSubview(tabBand)
-      titleTabs.view = host
+      tabBand.frame = NSRect(x: 0, y: 0, width: 100, height: connectionBarHeight)
+      titleTabs.view = tabBand
     } else {
       tabBand.edges = .minYEdge
       workbench.addSubview(tabBand)

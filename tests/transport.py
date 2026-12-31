@@ -54,7 +54,7 @@ def certificates(home):
             "-CAcreateserial", "-out", name + ".pem", "-days", "1", "-extfile", ext.name)
 
 
-def receive(stream):
+def receive(stream, *, limit=8192):
     def exact(length):
         buf = bytearray()
         while len(buf) < length:
@@ -65,7 +65,7 @@ def receive(stream):
         return bytes(buf)
 
     size = int.from_bytes(exact(3), "little")
-    if not 0 < size <= 8192:
+    if not 0 < size <= limit:
         raise ValueError("Invalid fixture packet size")
     return exact(1)[0], exact(size)
 
@@ -74,7 +74,8 @@ def send(stream, n, payload):
     stream.sendall(len(payload).to_bytes(3, "little") + bytes([n]) + payload)
 
 
-def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, seq=1, fail_end=False):
+def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, seq=1, fail_end=False,
+           binary=()):
     def short(s):
         size = len(s)
         if size > 65535:
@@ -86,7 +87,8 @@ def result(stream, values, interrupt=False, *, extra=(), warnings=0, status=2, s
     for i in range(len(values)):
         seq += 1
         desc = b"\x03def\0\0\0" + short(str(i).encode()) + b"\0"
-        send(stream, seq, desc + b"\x0c\x2d\0\xff\0\0\0\xfd\0\0\0\0\0")
+        charset, kind = (63, 0xfb) if i in binary else (45, 0xfd)
+        send(stream, seq, desc + struct.pack("<BHIB5x", 12, charset, 255, kind))
     send(stream, seq + 1, end)
     seq += 1
     for current in (values, *extra):
@@ -715,7 +717,7 @@ def check(home, service):
                        port=peer.port, tls=True, ca=trusted, remember=False)
         saved = call("save", profile=profile, password="")
         with bind(home, saved) as old, bind(home, saved) as new:
-            scope = dict(id=old, revision=0, session="flags")
+            scope: dict[str, Any] = dict(id=old, revision=0, session="flags")
 
             def check(sql, active, auto, *, measure=False):
                 reply = run(scope, sql, confirmed=True, editor=True, measure=measure)
@@ -728,7 +730,8 @@ def check(home, service):
             check(Peer.SELECT, True, True, measure=True)
             check(b"COMMIT AND CHAIN", True, True)
             check(b"COMMIT; START TRANSACTION", True, True)
-            change = dict(id=old, target=new, tabs=[{k: scope[k] for k in ("id", "session", "lease")}])
+            change: dict[str, Any] = dict(id=old, target=new,
+                                          tabs=[{k: scope[k] for k in ("id", "session", "lease")}])
             call("checkReconnect", ok=False, **change)
             check(b"ALTER TABLE t ADD n INT", False, True)
             check(b"SET autocommit=0", False, False)

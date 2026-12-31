@@ -184,6 +184,28 @@ final class ResultFileTests: XCTestCase {
     XCTAssertTrue(text.contains("\\`x\\`"))
   }
 
+  func testTableExportReadsOriginalColumnsBeforeReordering() throws {
+    let cache = TableCellCache(job: "table-read") { _, callback in callback(.success(true)) }
+    let origin = ResultPage(job: cache.job, set: 0, page: 6, tableCache: cache)
+    let text = DeferredCell(row: 3, column: 1, bytes: 6, kind: .text, sourcePage: 1, preview: "片段")
+    let skipped = DeferredCell(row: 3, column: 2, bytes: 90 << 20, kind: .binary, sourcePage: 1)
+    let export = ResultExport(source: origin, names: ["id", "body", "bytes"], indexes: [0, 1],
+      snapshot: [["9", text, skipped], ["8", "", NSNull()]], typed: true, allPages: nil,
+      expected: 2, truncated: false, columnOrder: [1, 0])
+    let file = ResultFile(.json, columns: ["body", "id"], target: "", lite: true)
+    var reads = 0
+    let result = try export.clipboardText(file, progress: Progress(totalUnitCount: 2)) { frame in
+      reads += 1
+      XCTAssertEqual(frame.str("op"), "cell")
+      XCTAssertEqual(frame.str("job"), "table-read")
+      XCTAssertEqual([frame.num("page"), frame.num("row"), frame.num("column")], [1, 3, 1])
+      return ["offset": 0, "bytes": 6, "data": Data("原值".utf8).base64EncodedString()]
+    }
+    XCTAssertEqual(reads, 1)
+    let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? Object)
+    XCTAssertEqual(parsed.rows as? [[String]], [["原值", "9"], ["", "8"]])
+  }
+
   func testPagedProjectionAndRollback() throws {
     let request = ResultExport(
       source: source, names: headers, indexes: [1], snapshot: [],

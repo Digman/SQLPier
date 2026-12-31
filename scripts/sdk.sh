@@ -1,42 +1,23 @@
 #!/bin/bash
-release_sdk=26.5
-clt_sdks=/Library/Developer/CommandLineTools/SDKs
-
-# Shared by the app build and the offline checks. Only --local prefers the release SDK.
+# 本机与 CI 只使用同一套 Xcode 自带的 SDK，不拼接其他工具链的 SDK。
 select_macos_sdk() {
-    local prefer_release=${1:-0} requested=${SQLPIER_SDK:-} directory candidate
-    if (( prefer_release )) && [[ -z $requested ]]; then requested=$release_sdk; fi
-    if [[ -n $requested && ! $requested =~ ^[0-9]+\.[0-9]+$ ]]; then
-        echo 'SQLPIER_SDK must be an exact macOS SDK version, for example 26.5.' >&2
+    local xcode
+    xcode=$(xcodebuild -version)
+    sdk=$(xcrun --sdk macosx --show-sdk-version)
+    if [[ $xcode != $'Xcode 27.3\nBuild version 27C47' || $sdk != 27.3 || ${SQLPIER_SDK:-27.3} != 27.3 ]]; then
+        printf 'Expected Xcode 27.3 (27C47) and macOS SDK 27.3. Check DEVELOPER_DIR and SQLPIER_SDK.\nFound %s, SDK %s.\n' "$xcode" "$sdk" >&2
         return 1
     fi
-    default_sdk=$(xcrun --sdk macosx --show-sdk-path)
-    SDKROOT=$default_sdk
-    sdk=$(plutil -extract Version raw -o - "$SDKROOT/SDKSettings.plist")
-    if [[ -n $requested && $sdk != "$requested" ]]; then
-        for directory in "${SDKROOT%/*}" "$clt_sdks"; do
-            candidate="$directory/MacOSX$requested.sdk"
-            [[ -d $candidate ]] || continue
-            SDKROOT=$candidate
-            sdk=$(plutil -extract Version raw -o - "$SDKROOT/SDKSettings.plist")
-            break
-        done
-        if [[ $SDKROOT == "$default_sdk" && -z ${SQLPIER_SDK:-} ]]; then
-            echo "macOS SDK $requested unavailable. Using the default SDK $sdk." >&2
-        elif [[ $sdk != "$requested" ]]; then
-            echo "Requested macOS SDK $requested is unavailable (found $sdk)." >&2
-            return 1
-        fi
-    fi
-    swift_sdk=(--sdk "$SDKROOT")
-    # Swift Build can override --sdk with Xcode's default when compiling sources.
-    if [[ $SDKROOT != "$default_sdk" ]]; then swift_sdk+=(--build-system native); fi
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
     export SDKROOT MACOSX_DEPLOYMENT_TARGET=13.0
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/sdk-$sdk"
-    echo "macOS minimum $MACOSX_DEPLOYMENT_TARGET, SDK $sdk ($SDKROOT)"
+    # 构建、集成测试和装包必须使用同一目标，不能误取另一目录的旧二进制。
+    export CARGO_BUILD_TARGET=aarch64-apple-darwin
+    export SQLPIER_BIN="$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/sqlpier"
+    echo "macOS minimum $MACOSX_DEPLOYMENT_TARGET, SDK $sdk"
 }
 
-# Opt-in window checks. Never run the database suites a second time for another SDK.
+# 布局测试使用独立应用与截图目录，不重复运行数据库套件。
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -euo pipefail
     cd -P "$(dirname "$0")/.."
@@ -44,33 +25,9 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         echo 'Usage: bash scripts/sdk.sh --check-layout' >&2
         exit 2
     fi
-    versions=()
-    if [[ -n ${SQLPIER_SDK:-} ]]; then
-        versions+=("$SQLPIER_SDK")
-    else
-        active=$(xcrun --sdk macosx --show-sdk-path)
-        for major in 26 27; do
-            selected=
-            for path in "$active" "${active%/*}"/MacOSX"$major".*.sdk "$clt_sdks"/MacOSX"$major".*.sdk; do
-                [[ -d $path ]] || continue
-                version=$(plutil -extract Version raw -o - "$path/SDKSettings.plist")
-                [[ $version == "$major".* ]] || continue
-                if [[ -z $selected || $version == "$release_sdk" ]]; then selected=$version; fi
-            done
-            if [[ -n $selected ]]; then
-                versions+=("$selected")
-            else
-                echo "SKIP: macOS SDK $major not installed."
-            fi
-        done
-    fi
-    (( ${#versions[@]} )) || exit 2
     unset SQLPIER_GRID_REVIEW
     mkdir -p target
     out=$(mktemp -d target/layout-XXXXXXXX)
-    for version in "${versions[@]}"; do
-        app="$out-${version//./-}.app"
-        SQLPIER_SDK=$version bash scripts/build.sh "$app" --ui-tests
-        SQLPIER_LAYOUT_REVIEW=1 bash scripts/visual.sh "$app" "$out/$version"
-    done
+    bash scripts/build.sh "$out.app" --ui-tests
+    SQLPIER_LAYOUT_REVIEW=1 bash scripts/visual.sh "$out.app" "$out"
 fi

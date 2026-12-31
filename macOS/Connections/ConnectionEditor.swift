@@ -9,8 +9,9 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   let original: Object?
   let isCopy: Bool
   let root = Panel(Design.canvas), group = Panel(Design.canvas)
-  let name = field(), host = field("127.0.0.1"), port = field("3306"), user = field(),
-    password = NSSecureTextField()
+  let name = field(), host = field("127.0.0.1"), port = field("3306"), user = field()
+  lazy var passwordField = ConnectionPassword(self)
+  var password: NSTextField { passwordField.input }
   let database = field("", L("catalog.placeholder")), ssh = field("", "user@host")
   let ca = CertificatePathField(frame: .zero)
   let caBrowse = NSButton(title: L("profiles.browse"), target: nil, action: nil)
@@ -90,6 +91,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     row.leading([(test, 118)])
   }
   private func changed() {
+    passwordField.refresh()
     editRevision += 1
     if !dirty { manager?.replayWhenReady() }
     guard !testing && !saving && !uncertain else { return }
@@ -139,7 +141,6 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     isCopy = duplicate
     super.init()
     root.box(0, 0, 589, 536)
-    password.bezelStyle = .roundedBezel
     name.stringValue =
       path.isEmpty ? L("profile.local_mysql") : URL(fileURLWithPath: path).lastPathComponent
     tls.state = .off
@@ -219,7 +220,8 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     transportIcon.image = NSImage(systemSymbolName: "lock.open", accessibilityDescription: nil)
     transportIcon.contentTintColor = .systemOrange
     transportIcon.box(14, 66, 16, 16)
-    transportNote.box(36, 64, 532, 20)
+    let noteHeight = ceil(transportNote.intrinsicContentSize.height)
+    transportNote.box(36, transportIcon.frame.midY - noteHeight / 2, 532, noteHeight)
     transportNote.toolTip = transportNote.stringValue
     transportNote.textColor = .secondaryLabelColor
     for (button, key, action) in [
@@ -308,6 +310,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
   }
   func select(_ index: Int) {
     guard pageButtons.indices.contains(index) else { return }
+    passwordField.hide()
     for view in group.subviews { view.removeFromSuperview() }
     page = index
     layoutPages()
@@ -327,7 +330,8 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
         row("ui.host", host, 219, inputWidth)
         row("ui.port", port, 219, secondaryWidth, x: 577 - secondaryWidth, labelWidth: envWidth)
         row("ui.user", user, 174)
-        row("ui.password", password, 129)
+        row("ui.password", password, 129, 469 - ToolbarGeometry.button - 8)
+        passwordField.attach(to: group)
         if initialKeep == .on {
           checkbox(keep, 101, width: 210)
           checkbox(remember, 101, x: 334, width: 243)
@@ -504,9 +508,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     ca.isEnabled = tls.state == .on && !testing && !saving && !uncertain
     caBrowse.isEnabled = ca.isEnabled
     updateCertificateHelp()
-    password.isEnabled = keep.state != .on && !testing && !saving
-    password.placeholderString = keep.state == .on ? "••••••••" : nil
-    if keep.state == .on { password.stringValue = "" }
+    passwordField.refresh()
     refreshActions()
   }
   @objc func dismiss() {
@@ -514,9 +516,13 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     // Disarm the commit before a discard alert can re-enter the event loop.
     pendingSave = false
     guard manager?.canSwitch() == true else { return }
-    dismissed = true
-    password.stringValue = ""
+    discardPassword()
     manager?.finish(nil)
+  }
+  func discardPassword() {
+    dismissed = true
+    passwordField.hide()
+    password.stringValue = ""
   }
   var usesQuickConnect: Bool { original == nil || needsSave }
 
@@ -568,7 +574,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
     status.preferredMaxLayoutWidth = available
     let height = min(show ? 34 : 48, ceil(status.intrinsicContentSize.height))
     status.box(busy ? 40 : 13, center - height / 2, available, height)
-    spinner.box(13, show ? 99 : 94, 18, 18)
+    spinner.box(13, status.frame.midY - 9, 18, 18)
   }
   func update(_ message: String, error: Bool = false) {
     status.stringValue = message
@@ -599,8 +605,14 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
       "ssh": ssh.stringValue, "remember": remember.state == .on, "sqlite": path,
     ]
   }
+  func sameEndpoint(_ target: Object) -> Bool {
+    ["host", "user", "port", "tls", "ca", "ssh"].allSatisfy {
+      (before[$0] as? NSObject) == (target[$0] as? NSObject)
+    }
+  }
   private func submit(_ action: Action) {
     guard !testing, !saving, !dismissed, manager?.owner?.reopening != true, !uncertain || action == .test else { return }
+    passwordField.hide()
     let unlock = action == .connect && original?.flag("locked") == true
     let shouldSave = action == .save || action == .saveAndConnect || unlock
     let open = action != .test && action != .save
@@ -645,11 +657,7 @@ final class ConnectionEditor: NSObject, NSTextFieldDelegate {
         return
       }
     }
-    if keep.state == .on,
-      ["host", "user", "port", "tls", "ca", "ssh"].contains(where: {
-        (before[$0] as? NSObject) != (p[$0] as? NSObject)
-      })
-    {
+    if keep.state == .on, !sameEndpoint(p) {
       select(0)
       update(L("profiles.password"), error: true)
       return

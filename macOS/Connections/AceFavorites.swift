@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Security
 
 /// A credential address is derived only from the installed application's own
 /// favorites. A user-supplied file is never a source of Keychain lookups.
@@ -9,21 +8,7 @@ struct AceCredential: Hashable {
   let account: String
 
   func read() throws -> String? {
-    #if SQLPIER_UI_TESTS
-      if previewFolder != nil { throw CancellationError() }
-    #endif
-    let query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword, kSecAttrService: service,
-      kSecAttrAccount: account, kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne,
-    ]
-    var raw: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &raw)
-    if status == errSecItemNotFound { return nil }
-    if status == errSecUserCanceled { throw CancellationError() }
-    guard status == errSecSuccess, let data = raw as? Data,
-      let text = String(data: data, encoding: .utf8)
-    else { throw PierError(L("transfer.denied")) }
-    return text
+    try readKeychainPassword(service: service, account: account)
   }
 }
 

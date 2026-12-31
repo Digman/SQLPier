@@ -70,8 +70,14 @@ extension GridEditing {
     let cell = GridField(labelWithString: "")
     cell.font = TextRole.result.font
     cell.textColor = Design.muted
+    if let replacement = draft.replacements[column] {
+      cell.show(replacement.title)
+      cell.textColor = Design.positive
+      return cell
+    }
     let model = draft.model
     let changed = model.inputs[column] != model.initial[column]
+    if model.action == .update, model.columns[column].original == nil { return nil }
     if let value = model.displayValue(at: column) {
       cell.show(value.gridValue)
     } else {
@@ -128,7 +134,7 @@ extension GridEditing {
       if !error { note(L("gridEdit.manual"), problem: true) }
       return false
     }
-    if draft.model.action == .insert && !draft.model.dirty {
+    if draft.model.action == .insert && !draft.dirty {
       discard()
       return true
     }
@@ -158,16 +164,124 @@ extension GridEditing {
     }
     table.selectRowIndexes([row], byExtendingSelection: false)
     setColumn(column)
-    if draft != nil {
-      startInput(column, typing: typing, sheet: sheet)
+    if rows.indices.contains(row), let ref = rows[row][column] as? DeferredCell,
+      (ref.bytes > FieldCodec.pageThreshold && !(sheet && ref.kind == .text && ref.bytes < FieldCodec.fileLimit))
+        || source.keys.contains(where: { rows[row][$0] is DeferredCell })
+        || FieldRule(source.fields[column], primary: source.keys.contains(column), lite: source.shape.lite)?.generated == true {
+      tab.inspect(row: row, column: visualColumn(column))
       return
     }
-    let values = rows[row]
-    resolve([values], source: source) { editor, data in
+    withDraft(row, column, source: source) { editor in
+      editor.startInput(column, typing: typing, sheet: sheet)
+    }
+  }
+
+  private func replacementTarget(_ row: Int, _ column: Int) -> (source: GridSource, rule: FieldRule)? {
+    guard browsing, tab.profile.num("tableFields") == 1, !saving, !tab.previewLoading,
+      let source = GridSource(tab), !source.keys.isEmpty, !source.keys.contains(column),
+      rows.indices.contains(row), source.fields.indices.contains(column),
+      source.keys.allSatisfy({ !(rows[row][$0] is NSNull) && !(rows[row][$0] is DeferredCell) }),
+      draft == nil || draft?.row == row,
+      let rule = FieldRule(source.fields[column], primary: false, lite: source.shape.lite),
+      !rule.generated, rule.type == .text || rule.type == .binary
+    else { return nil }
+    return (source, rule)
+  }
+
+  func canReplaceFile(_ row: Int, _ column: Int) -> Bool {
+    replacementTarget(row, column) != nil
+  }
+
+  func chooseReplacement(row: Int, column: Int) {
+    guard ready, let window = tab.window, let source = replacementTarget(row, column)?.source,
+      table.selectedRow == row else { return }
+    finishEditor()
+    let id = draft?.id
+    let dialog = NSOpenPanel()
+    dialog.allowsMultipleSelection = false
+    dialog.canChooseDirectories = false
+    dialog.beginSheetModal(for: window) { [weak self] result in
+      guard result == .OK, let url = dialog.url, let self, self.draft?.id == id,
+        self.tab.workspace?.current === self.tab, self.tab.workspace?.owner?.active === self.tab.workspace,
+        source.matches(self.tab), self.table.selectedRow == row else { return }
+      do {
+        let file = try TransferFile(url)
+        if let ref = self.rows[row][column] as? DeferredCell, ref.lookup != nil,
+          let snapshot = self.tab.tableSnapshot {
+          self.captureOriginal(file, stream: FieldStream(source: snapshot.source, ref: ref),
+            source: source, row: row, column: column, snapshot: snapshot.snapshotID)
+        } else {
+          try self.stageFile(file, row: row, column: column)
+        }
+      } catch { self.note(error.localizedDescription, problem: true) }
+    }
+  }
+
+  /// 从右键菜单直接替换时也要在暂存前取得原值。只读一字节即可让后台固化整格。
+  private func captureOriginal(_ file: TransferFile, stream: FieldStream, source: GridSource,
+    row: Int, column: Int, snapshot: UUID) {
+    tab.cancelSelectionRead()
+    let token = Progress(totalUnitCount: -1)
+    let selected = MarkdownSelection(tab)
+    let draftID = draft?.id
+    tab.selectionRead = (token, tab.summary.stringValue)
+    tab.summary.stringValue = L("large.read")
+    DispatchQueue.global(qos: .userInitiated).async { [weak self, weak pane = tab] in
+      let result = Result { try stream.data(0..<1, progress: token) }
+      DispatchQueue.main.async { [weak self, weak pane] in
+        guard let self, let pane, pane.selectionRead?.progress === token else { return }
+        pane.cancelSelectionRead()
+        guard self.ready, self.draft?.id == draftID, self.editor == nil, source.matches(pane),
+          selected == MarkdownSelection(pane), pane.tableSnapshot?.snapshotID == snapshot else { return }
+        do {
+          _ = try result.get()
+          try self.stageFile(file, row: row, column: column)
+        } catch { self.note(error.localizedDescription, problem: true) }
+      }
+    }
+  }
+
+  func stageFile(_ file: TransferFile, row: Int, column: Int) throws {
+    guard let (source, rule) = replacementTarget(row, column), table.selectedRow == row,
+      draft?.source.matches(tab) != false, editor == nil else { throw PierError(L("row.stale")) }
+    guard file.size <= FieldParameter.uploadLimit else { throw PierError(L("field.uploadLimit")) }
+    let raw = rows[row][column]
+    let ref = raw as? DeferredCell
+    let original = ref.flatMap { marker in tab.tableSnapshot.map { FieldStream(source: $0.source, ref: marker) } }
+    let binary = rule.type == .binary || ref?.kind == .binary || (raw as? BinaryCell)?.textStorage == false
+    if draft == nil {
+      do { draft = Draft(source: source, row: row, model: try source.mutation(.update, row: rows[row])) }
+      catch let issue as RowMutation.Issue { throw PierError(L(issue.key)) }
+    }
+    draft?.model.inputs[column] = .init(mode: .omit)
+    draft?.replacements[column] = FieldReplacement(file: file, binary: binary, original: original)
+    drawRow(row)
+    note()
+  }
+
+  func withDraft(_ row: Int, _ column: Int, source: GridSource, use: @escaping (GridEditing) -> Void) {
+    if let draft {
+      guard draft.row == row, draft.source.matches(tab) else { return }
+      guard draft.model.action == .update, draft.model.columns[column].original == nil else {
+        use(self)
+        return
+      }
+      let id = draft.id
+      tab.withValues([rows[row]], columns: [column]) { [weak self] tab, records in
+        guard let self, self.ready, self.draft?.id == id, self.editor == nil,
+          source.matches(tab), self.table.selectedRow == row, let value = records.first?[column],
+          !(value is DeferredCell) else { return }
+        self.draft?.model.loadOriginal(FieldValue(value), at: column)
+        use(self)
+      }
+      return
+    }
+    guard rows.indices.contains(row) else { return }
+    resolve([rows[row]], source: source, updating: [column]) { editor, data in
       guard let record = data.first, editor.table.selectedRow == row else { return }
       let model = try source.mutation(.update, row: record)
       editor.draft = Draft(source: source, row: row, model: model)
-      editor.startInput(column, typing: typing, sheet: sheet)
+      use(editor)
     }
   }
 
@@ -196,7 +310,8 @@ extension GridEditing {
   }
 
   func resolve(
-    _ values: Cells, source: GridSource, action: @escaping (GridEditing, Cells) throws -> Void
+    _ values: Cells, source: GridSource, updating columns: IndexSet? = nil,
+    action: @escaping (GridEditing, Cells) throws -> Void
   ) {
     let accept: (QueryPane, Cells) -> Void = { [weak self] tab, records in
       guard let self, self.ready, self.draft == nil, source.matches(tab) else { return }
@@ -204,11 +319,9 @@ extension GridEditing {
         self.note(L(issue.key), problem: true)
       } catch { self.note(error.localizedDescription, problem: true) }
     }
-    if values.containsDeferred {
-      tab.withValues(values, columns: IndexSet(source.fields.indices), use: accept)
-    } else {
-      accept(tab, values)
-    }
+    // UPDATE 只需要行键和修改列的原值。复制行和删除仍要求完整数据。
+    let needed = columns.map { $0.union(IndexSet(source.keys)) } ?? IndexSet(source.fields.indices)
+    tab.withValues(values, columns: needed, use: accept)
   }
 
   private func startInput(_ i: Int, typing: NSEvent?, sheet: Bool = false) {
@@ -290,6 +403,7 @@ extension GridEditing {
         input = .init(mode: .hex, text: FieldCodec.hex(data))
       case .text, .number: input = .init(mode: .text, text: value.raw)
       }
+      self.draft?.replacements[index] = nil
       self.draft?.model.stage(input, at: index)
       self.drawRow(draft.row)
       self.note()
@@ -309,7 +423,7 @@ extension GridEditing {
   }
 
   func endEmptyDraft() {
-    if let draft, draft.model.action == .update && !draft.model.dirty && editor == nil {
+    if let draft, draft.model.action == .update && !draft.dirty && editor == nil {
       self.draft = nil
       needsManualSave = false
     }
@@ -327,6 +441,7 @@ extension GridEditing {
     (input.superview as? ChoiceInput)?.dismissDate()
     input.superview?.removeFromSuperview()
     if !cancel && modified {
+      self.draft?.replacements[editingColumn] = nil
       self.draft?.model.stage(.init(mode: .text, text: text), at: editingColumn)
       message = ""
       error = false
@@ -356,7 +471,7 @@ extension GridEditing {
     switch selector {
     case #selector(NSResponder.cancelOperation(_:)):
       finishEditor(cancel: true)
-      if draft.model.action == .insert && !draft.model.dirty { discard() }
+      if draft.model.action == .insert && !draft.dirty { discard() }
       tab.window?.makeFirstResponder(table)
       return true
     case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):

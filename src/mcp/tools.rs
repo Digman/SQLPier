@@ -19,7 +19,8 @@ pub(super) const READ_BATCH: usize = 32;
 pub(crate) const WRITE_BATCH: usize = 100;
 const MAX_COLUMNS: usize = 32;
 const MAX_NAME: usize = 256;
-pub(super) const SQL_MAX: usize = 1 << 20;
+pub(crate) const SQL_MAX: usize = 1 << 20;
+pub(super) const READ_PARAMS: usize = 999;
 // JSON clients commonly use IEEE 754 numbers. Large integers and exact decimals travel as text.
 const EXACT_INTEGER: i64 = (1 << 53) - 1;
 
@@ -523,7 +524,7 @@ fn valid_sql(value: &Value) -> bool {
         .is_some_and(|sql| !sql.trim().is_empty() && sql.len() <= SQL_MAX && !sql.contains('\0'))
 }
 
-fn valid_params(value: &Value, limit: usize) -> bool {
+pub(super) fn valid_params(value: &Value, limit: usize) -> bool {
     value.as_array().is_some_and(|items| {
         items.len() <= limit
             && items.iter().all(|v| {
@@ -582,7 +583,7 @@ impl Tool {
         if self.name == "execute_sql" {
             32_766
         } else {
-            999
+            READ_PARAMS
         }
     }
 
@@ -935,9 +936,14 @@ impl Problem {
                 issue.hint(),
             ),
             Self::Rejected(issue) => {
+                let message = if issue.reason == crate::policy::Reason::Variable {
+                    format!("Read rejected. {issue}")
+                } else {
+                    format!("Read rejected at character {}.", issue.position)
+                };
                 return json!({
                     "code":"read_rejected", "reason":issue.reason, "position":issue.position,
-                    "message":format!("Read rejected at character {}.", issue.position), "hint":issue.hint()
+                    "message":message, "hint":issue.hint()
                 });
             }
             Self::TooLarge => (

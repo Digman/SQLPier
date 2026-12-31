@@ -186,15 +186,20 @@ extension QueryPane {
     use: @escaping (QueryPane, Cells) -> Void
   ) {
     cancelSelectionRead()
+    guard chosen.allSatisfy({ row in columns.allSatisfy(row.indices.contains) }) else { return }
     guard chosen.contains(where: { row in columns.contains { row[$0] is DeferredCell } }) else {
       use(self, chosen)
       return
     }
-    let source = resultPage
+    let snapshot = mode == "classic.table_data" ? tableSnapshot : nil
+    // 同页刷新期间仍可复制屏幕上的快照；翻页和编辑不借用在途页面。
+    if mode == "classic.table_data" {
+      guard previewActive, !previewPaging, board != nil || !previewLoading, snapshot?.cache != nil else { return }
+    }
+    let source = snapshot?.source ?? resultPage
+    let snapshotID = snapshot?.snapshotID
     let request = Progress(totalUnitCount: -1)
-    let version = gridVersion
-    let selected = grid.selectedRowIndexes
-    let rectangle = grid.cellColumns
+    let selected = MarkdownSelection(self)
     let count = board?.changeCount
     selectionRead = (request, summary.stringValue)
     summary.stringValue = L("large.read")
@@ -208,11 +213,14 @@ extension QueryPane {
       DispatchQueue.main.async { [weak self] in
         guard let self, request === self.selectionRead?.progress else { return }
         self.cancelSelectionRead()
-        guard self.canUseGrid, self.resultPage == source, self.gridVersion == version,
+        guard selected == MarkdownSelection(self), !self.closedSession,
           self.workspace?.current === self, self.workspace?.activeTool == nil, self.workspace?.owner?.active === self.workspace,
-          self.grid.selectedRowIndexes == selected, self.grid.cellColumns == rectangle,
           board?.changeCount == count, self.window?.attachedSheet == nil
         else { return }
+        if let snapshotID {
+          guard self.previewActive, !self.previewPaging, board != nil || !self.previewLoading,
+            self.tableSnapshot?.snapshotID == snapshotID else { return }
+        } else if !self.canUseGrid || self.resultPage != source { return }
         do { use(self, try result.get()) } catch { notice(error.localizedDescription) }
       }
     }

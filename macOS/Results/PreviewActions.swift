@@ -129,7 +129,15 @@ extension PreviewGrid {
       let key = table.tableColumns[column].identifier.rawValue
       if key == "#" { QueryPane.publishText(String(r + 1), to: board) }
       else if let index = Int(key), rows[r].indices.contains(index) {
-        QueryPane.publishText(cellText(valueAt(r, index)), to: board)
+        let value = valueAt(r, index)
+        if value is DeferredCell {
+          guard let tab = table.output, tab.preview === self, tab.mode == "classic.table_data" else { return }
+          tab.withValues([rows[r]], columns: [index], board: board) { _, resolved in
+            QueryPane.publishText(cellText(resolved[0][index]), to: board)
+          }
+        } else {
+          QueryPane.publishText(cellText(value), to: board)
+        }
       }
     case .name:
       guard let column, table.tableColumns.indices.contains(column) else { return }
@@ -150,10 +158,19 @@ extension PreviewGrid {
       guard !indices.isEmpty, indices.allSatisfy(rows.indices.contains),
         indices.allSatisfy({ row in order.allSatisfy(rows[row].indices.contains) })
       else { return }
-      let data = GridTransfer(
-        names: titles, rows: indices.map { row in order.map { FieldValue(valueAt(row, $0)) } })
-      do { try data.write(to: board, headers: headers, typed: table.output?.mode == "classic.table_data") } catch {
-        notice(error.localizedDescription)
+      if let tab = table.output, tab.preview === self, tab.mode == "classic.table_data" {
+        guard tab.previewActive, let page = tab.tableSnapshot else { return }
+        let typed = page.typed
+        tab.withValues(indices.map { rows[$0] }, columns: IndexSet(order), board: board) { _, resolved in
+          let data = GridTransfer(names: titles, rows: resolved.map { row in order.map { FieldValue(row[$0]) } })
+          do { try data.write(to: board, headers: headers, typed: typed) }
+          catch { notice(error.localizedDescription) }
+        }
+      } else {
+        let data = GridTransfer(
+          names: titles, rows: indices.map { row in order.map { FieldValue(valueAt(row, $0)) } })
+        do { try data.write(to: board, headers: headers, typed: false) }
+        catch { notice(error.localizedDescription) }
       }
     }
   }
@@ -220,7 +237,7 @@ extension QueryPane {
     }
     if source == "classic.table_data" && !gridEditing.pending {
       menu.divide()
-      let value = cell ? FieldValue(rows[row][field]) : nil
+      let value = cell && !(rows[row][field] is DeferredCell) ? FieldValue(rows[row][field]) : nil
       tableBar.filtering.addCommands(to: menu, column: cell ? field : nil, value: value)
       if cell, let child = tableSortMenu(for: table.tableColumns[column], onHeader: false) {
         let item = NSMenuItem(title: child.title, action: nil, keyEquivalent: "")

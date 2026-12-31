@@ -1,4 +1,6 @@
 pub(crate) mod copy;
+mod field_upload;
+pub(crate) use field_upload::FieldUpload;
 mod mcp_admin;
 pub(crate) use mcp_admin::Statement;
 mod mcp_transaction;
@@ -156,13 +158,19 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    pub(crate) const DEMO_WORKSPACE: &str = "workspace:demo:";
+
+    fn is_demo(&self) -> bool {
+        self.id == "demo" || self.id.starts_with(Self::DEMO_WORKSPACE)
+    }
+
     /// The built-in demo uses an in-memory SQLite database without a file path.
     pub(crate) fn is_sqlite(&self) -> bool {
-        self.id == "demo" || !self.sqlite.is_empty()
+        self.is_demo() || !self.sqlite.is_empty()
     }
 
     pub(crate) fn allows_mcp_writes(&self) -> bool {
-        !self.readonly && self.id != "demo"
+        !self.readonly && !self.is_demo()
     }
 
     pub(crate) fn mcp_writable(&self) -> bool {
@@ -524,6 +532,17 @@ impl Server {
         socket.set_write_timeout(self.opts.get_write_timeout().copied())
     }
 
+    fn ping(&mut self, socket: &TcpStream) -> bool {
+        // COM_PING 也可能改变服务器保留的上一条命令诊断。
+        self.diagnostics_ready = false;
+        socket
+            .set_read_timeout(Some(CONTROL_TIMEOUT))
+            .and_then(|_| socket.set_write_timeout(Some(CONTROL_TIMEOUT)))
+            .is_ok()
+            && self.conn.ping().is_ok()
+            && self.restore_timeouts(socket).is_ok()
+    }
+
     fn autocommit_idle(&self) -> bool {
         use mysql::consts::StatusFlags as Flags;
         self.conn.last_status_flags().is_some_and(|flags| {
@@ -662,7 +681,10 @@ pub(crate) enum LinkUse {
     Metadata,
     /// Only a transient desktop job executing a complete fixed report.
     Report,
-    /// MCP reads additionally require the restricted SQLite access mode.
+    /// Unpooled local reads, including SQLite with the desktop policy.
+    CliRead,
+    /// MCP reads and reusable CLI MySQL reads share strict database and identity checks.
+    /// Only MCP uses this restricted mode for SQLite.
     Mcp,
     /// 只供服务生成的 SQLite 结构查询使用，允许读取生成列与索引列。
     McpSchema,
@@ -680,8 +702,44 @@ pub(crate) enum DesktopSql {
     Schema(String),
 }
 
+#[derive(PartialEq)]
+pub(crate) enum TableOrigin {
+    MySql(Identity, String),
+    File(u64, u64),
+}
+
+impl Link {
+    pub(crate) fn read_table_field(&mut self, read: &policy::ReadSql<'_>, job: &Job) -> Result<()> {
+        let sql = read.for_engine(matches!(self.backend, Backend::Sample(_)))?;
+        read.check_server(self.handshake())?;
+        ensure!(
+            self.usage == LinkUse::Session && job.store.lock().unwrap().single_field,
+            "Invalid table field"
+        );
+        self.execute(sql, true, job, false, &[], ReadCheck::Checked)
+    }
+
+    pub(crate) fn table_origin(&self, profile: &Profile) -> Option<TableOrigin> {
+        match &self.backend {
+            Backend::My(server) => server
+                .identity
+                .verified()
+                .map(|id| TableOrigin::MySql(id.clone(), profile.database.clone())),
+            Backend::Sample(_) => {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(&profile.sqlite).ok()?;
+                Some(TableOrigin::File(meta.dev(), meta.ino()))
+            }
+        }
+    }
+}
+
 pub struct Job {
     pub store: Mutex<Store>,
+    pub(crate) table_origin: OnceLock<TableOrigin>,
+    pub(crate) field_read: Mutex<()>,
+    pub(crate) upload: Mutex<Option<FieldUpload>>,
+    pub(crate) bindings: Mutex<Option<FieldUpload>>,
     published: Condvar,
     pub cancel: Arc<AtomicBool>,
     local_cancel_only: AtomicBool,
@@ -714,6 +772,10 @@ impl Job {
     pub fn new(profile: String, session: String, limit: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             store: Mutex::new(Store::new(limit)?),
+            table_origin: OnceLock::new(),
+            field_read: Mutex::new(()),
+            upload: Mutex::new(None),
+            bindings: Mutex::new(None),
             published: Condvar::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             local_cancel_only: AtomicBool::new(false),
@@ -1133,6 +1195,35 @@ impl Link {
         Ok(())
     }
 
+    /// A constraint error may leave the transaction open or roll it back.
+    /// Do not reuse flags from before the error or reconnect to sample status.
+    pub(crate) fn refresh_terminal_error(&mut self, job: &Job) {
+        match &mut self.backend {
+            Backend::Sample(conn) => {
+                let mut store = job.store.lock().unwrap();
+                store.transaction_active = Some(!conn.is_autocommit());
+                store.transaction_rechecked = true;
+            }
+            Backend::My(server) if !server.session_lost => {
+                // Read the terminator without fetching or clearing the user's warnings.
+                let flags = server
+                    .conn
+                    .query_drop("SHOW WARNINGS LIMIT 0")
+                    .ok()
+                    .and_then(|_| server.conn.last_status_flags());
+                let mut store = job.store.lock().unwrap();
+                if let Some(flags) = flags {
+                    server.pending_transaction = store.set_mysql_status(flags);
+                    store.transaction_rechecked = true;
+                } else {
+                    server.session_lost = true;
+                    store.session_lost = true;
+                }
+            }
+            Backend::My(_) => {}
+        }
+    }
+
     /// 空闲探测只触及原套接字，不申请凭据、不登录、不提交用户 SQL。
     pub(crate) fn keep_alive(&mut self) {
         let Backend::My(server) = &mut self.backend else {
@@ -1144,17 +1235,18 @@ impl Link {
         let Some(socket) = server.socket() else {
             return;
         };
-        // COM_PING 也可能改变服务器保留的上一条命令诊断。
-        server.diagnostics_ready = false;
-        let ping = socket
-            .set_read_timeout(Some(CONTROL_TIMEOUT))
-            .and_then(|_| socket.set_write_timeout(Some(CONTROL_TIMEOUT)))
-            .is_ok()
-            && server.conn.ping().is_ok();
-        if !ping || server.restore_timeouts(&socket).is_err() {
+        if !server.ping(&socket) {
             server.ping_failed = true;
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// 只读池的心跳不能改变事务状态。失败时由持有者丢弃连接。
+    pub(crate) fn ping_read(&mut self, socket: &TcpStream) -> bool {
+        let Backend::My(server) = &mut self.backend else {
+            return false;
+        };
+        server.ping(socket) && server.autocommit_idle()
     }
 
     /// 原租约只允许在用户 SQL 发送前、无状态读取的预检断线时重建一次。
@@ -1486,7 +1578,10 @@ impl Link {
     }
 
     pub(crate) fn open(p: &Profile, pass: String, usage: LinkUse) -> Result<Self> {
-        let mcp = matches!(usage, LinkUse::Mcp | LinkUse::McpSchema | LinkUse::McpWrite);
+        let nofollow = matches!(
+            usage,
+            LinkUse::CliRead | LinkUse::Mcp | LinkUse::McpSchema | LinkUse::McpWrite
+        );
         if !p.sqlite.is_empty() {
             p.check()?;
             use rusqlite::OpenFlags;
@@ -1496,7 +1591,7 @@ impl Link {
                 OpenFlags::SQLITE_OPEN_READ_WRITE
             };
             let flags = mode | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let flags = if mcp {
+            let flags = if nofollow {
                 flags | OpenFlags::SQLITE_OPEN_NOFOLLOW
             } else {
                 flags
@@ -1519,7 +1614,7 @@ impl Link {
                 usage,
             });
         }
-        if p.id == "demo" {
+        if p.is_demo() {
             let mut conn = Connection::open_in_memory()?;
             conn.execute_batch(r#"CREATE TABLE orders(id INTEGER PRIMARY KEY, customer TEXT, region TEXT, amount REAL, status TEXT, details TEXT);
         CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT, city TEXT);
@@ -1583,7 +1678,10 @@ impl Link {
             .local_infile_handler(Some(LocalInfileHandler::new(|_, _| {
                 Err(std::io::Error::other("LOCAL INFILE disabled"))
             })));
-        if matches!(usage, LinkUse::Metadata | LinkUse::Mcp | LinkUse::McpWrite) {
+        if matches!(
+            usage,
+            LinkUse::Metadata | LinkUse::CliRead | LinkUse::Mcp | LinkUse::McpWrite
+        ) {
             // 元数据和 MCP 单行最多 4 MiB，MCP 整个请求最多 8 MiB。
             // 客户端按包限制，分页结果不受整批大小影响，省去一次服务器变量探测。
             b = b.max_allowed_packet(Some(12 << 20));
@@ -1765,7 +1863,11 @@ impl Link {
         ensure!(
             matches!(
                 self.usage,
-                LinkUse::OneShot | LinkUse::Metadata | LinkUse::Mcp | LinkUse::McpSchema
+                LinkUse::OneShot
+                    | LinkUse::Metadata
+                    | LinkUse::CliRead
+                    | LinkUse::Mcp
+                    | LinkUse::McpSchema
             ),
             "Invalid read connection"
         );
@@ -1784,12 +1886,25 @@ impl Link {
     ) -> Result<()> {
         let safe_read = !matches!(check, ReadCheck::Interactive);
         ensure!(
-            params.is_empty() || (self.usage == LinkUse::Mcp && readonly && !collect),
+            params.is_empty()
+                || (matches!(self.usage, LinkUse::CliRead | LinkUse::Mcp) && readonly && !collect),
             "Invalid parameter scope"
         );
         policy::check_sql_size(sql)?;
         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
         let mut batch = Batch::new(job);
+        let upload = job.bindings.lock().unwrap().take();
+        if upload.is_some() {
+            ensure!(
+                self.usage == LinkUse::Session
+                    && !readonly
+                    && !safe_read
+                    && !collect
+                    && params.is_empty()
+                    && sql.starts_with("UPDATE "),
+                "Invalid field update"
+            );
+        }
         let collect = collect && profiler::select(sql) && safe_read;
         match &mut self.backend {
             Backend::My(server) => {
@@ -1828,12 +1943,33 @@ impl Link {
                         }
                         ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
                     }
-                    if self.usage == LinkUse::Mcp {
+                    if matches!(self.usage, LinkUse::Mcp | LinkUse::CliRead) {
                         ensure!(!job.credentials_expired(), "MCP credentials unavailable");
                         let _ = job.mcp_started.set(Instant::now());
                     }
                     let mut report = collect.then(|| Report::start("mysql"));
-                    let read = if params.is_empty() {
+                    let mut execution_started = upload.is_none();
+                    let read = if let Some(mut upload) = upload {
+                        let stmt = server.conn.prep(sql)?;
+                        ensure!(
+                            stmt.num_columns() == 0
+                                && usize::from(stmt.num_params()) == upload.parameter_count(),
+                            "Invalid field update"
+                        );
+                        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                        server
+                            .conn
+                            .exec_iter_streaming(&stmt, |index, send| {
+                                upload.stream_parameter(index, |bytes| {
+                                    ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                                    Ok(send(bytes)?)
+                                })?;
+                                ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                                execution_started = index + 1 == upload.parameter_count();
+                                Ok(())
+                            })
+                            .and_then(|result| batch.mysql_results(result, None))
+                    } else if params.is_empty() {
                         batch.mysql(&mut server.conn, sql, report.as_mut())
                     } else {
                         let values: Vec<_> = params.iter().map(mcp_write::mysql_value).collect();
@@ -1845,7 +1981,7 @@ impl Link {
                     };
                     // 仅在原 SQL 已开始发送、且回执丢失时，才将结果标为未知。
                     if let Err(error) = &read {
-                        if connection_error(error) {
+                        if execution_started && connection_error(error) {
                             job.store.lock().unwrap().outcome_unknown = true;
                         }
                         // 服务器返回的 SQL 错误仍然可用 SHOW WARNINGS 诊断。
@@ -1891,8 +2027,37 @@ impl Link {
                 let cancel = job.cancel.clone();
                 c.progress_handler(1000, Some(move || cancel.load(Ordering::Acquire)))?;
                 use rusqlite::fallible_iterator::FallibleIterator;
-                if self.usage == LinkUse::Mcp {
+                if matches!(self.usage, LinkUse::Mcp | LinkUse::CliRead) {
                     let _ = job.mcp_started.set(Instant::now());
+                }
+                if let Some(mut upload) = upload {
+                    let mut statements = rusqlite::Batch::new(c, sql);
+                    let mut stmt = statements.next()?.context("Invalid field update")?;
+                    ensure!(
+                        statements.next()?.is_none()
+                            && !stmt.readonly()
+                            && stmt.column_count() == 0
+                            && stmt.parameter_count() == upload.parameter_count(),
+                        "Invalid field update"
+                    );
+                    ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                    // SQLite 按数据库编码解释直接转为 TEXT 的 BLOB。通过文本参数绑定
+                    // UTF-8，让引擎在 UTF-16 库内转换字符，二进制参数保持原始字节。
+                    for index in 0..upload.parameter_count() {
+                        let (bytes, text) = upload.parameter(index)?;
+                        let param = rusqlite::types::ToSqlOutput::Borrowed(if text {
+                            ValueRef::Text(&bytes)
+                        } else {
+                            ValueRef::Blob(&bytes)
+                        });
+                        stmt.raw_bind_parameter(index + 1, param)?;
+                        ensure!(!job.cancel.load(Ordering::Acquire), "已停止");
+                    }
+                    let affected = stmt.raw_execute()?;
+                    let mut store = job.store.lock().unwrap();
+                    store.begin(Vec::new(), affected as u64)?;
+                    store.transaction_active = Some(!c.is_autocommit());
+                    return Ok(());
                 }
                 let mut report = collect.then(|| Report::start("sqlite"));
                 let mut statements = rusqlite::Batch::new(c, sql);

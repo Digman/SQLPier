@@ -11,6 +11,8 @@ pub(crate) struct Page {
     pub(super) timing: bool,
     pub(super) result_index: Option<usize>,
     pub(super) window: bool,
+    pub(super) wait: bool,
+    pub(super) redact: bool,
 }
 impl Page {
     pub fn new(args: &Value) -> Self {
@@ -24,6 +26,8 @@ impl Page {
             timing: args["timing"] == true,
             result_index: args["resultIndex"].as_u64().map(|n| n as usize),
             window: args.get("offset").is_some() || args.get("limit").is_some(),
+            wait: false,
+            redact: true,
         }
     }
 
@@ -82,7 +86,9 @@ impl Page {
         if more {
             result["task"] = json!(task.to_string());
         }
-        super::mask(&mut result);
+        if self.redact {
+            super::mask(&mut result);
+        }
         Ok(result)
     }
 
@@ -110,6 +116,64 @@ impl Page {
 
 pub(super) fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+fn escape_like(word: &str) -> String {
+    word.replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}
+
+pub(crate) enum Names<'a> {
+    Databases,
+    Tables,
+    Columns(&'a str),
+}
+
+impl Names<'_> {
+    /// Completion uses a separate desktop reader. Its default database can
+    /// differ from the shell's current database, so always scope objects explicitly.
+    pub(crate) fn sql(self, lite: bool, database: &str, prefix: &str) -> Option<String> {
+        if !prefix.is_empty() && !super::valid_name(prefix) {
+            return None;
+        }
+        let db = literal(database);
+        let (name, source) = match self {
+            Self::Databases if lite => return Some("SELECT 'main'".into()),
+            Self::Databases => (
+                "SCHEMA_NAME",
+                "information_schema.SCHEMATA WHERE 1=1".into(),
+            ),
+            Self::Tables if lite => (
+                "name",
+                "sqlite_schema WHERE type IN ('table','view')".into(),
+            ),
+            Self::Tables if super::valid_name(database) => (
+                "TABLE_NAME",
+                format!("information_schema.TABLES WHERE TABLE_SCHEMA={db}"),
+            ),
+            Self::Columns(table) if super::valid_name(table) => {
+                let t = literal(table);
+                if lite {
+                    ("name", format!("pragma_table_info({t}) WHERE 1=1"))
+                } else if super::valid_name(database) {
+                    (
+                        "COLUMN_NAME",
+                        format!(
+                            "information_schema.COLUMNS WHERE TABLE_SCHEMA={db} AND TABLE_NAME={t}"
+                        ),
+                    )
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let pattern = literal(&format!("{}%", escape_like(prefix)));
+        Some(format!(
+            "SELECT {name} FROM {source} AND {name} LIKE {pattern} ESCAPE '!' ORDER BY {name} LIMIT {PAGE_DEFAULT}"
+        ))
+    }
 }
 
 /// Rank before LIMIT. The default search treats spaces literally and keeps the
@@ -157,10 +221,7 @@ fn search(args: &Value, lite: bool, columns: bool) -> String {
     let mut sql = base.to_owned();
     let mut scores = Vec::new();
     for word in words {
-        let escaped = word
-            .replace('!', "!!")
-            .replace('%', "!%")
-            .replace('_', "!_");
+        let escaped = escape_like(word);
         let contains = format!("LIKE {} ESCAPE '!'", literal(&format!("%{escaped}%")));
         sql.push_str(&format!(" AND ({name} {contains}"));
         if let Some(field) = comment {
@@ -363,7 +424,14 @@ mod tests {
         for lite in [true, false] {
             for name in ["search_schema", "search_columns"] {
                 let sql = query(name, &args, lite, "fixture").unwrap().0;
-                super::super::dispatch::check_read(lite, "fixture", name, &sql).unwrap();
+                super::super::dispatch::check_read(
+                    crate::service::Caller::Stdio(uuid::Uuid::nil()),
+                    lite,
+                    "fixture",
+                    name,
+                    &sql,
+                )
+                .unwrap();
                 assert!(sql.contains("!%''!_!!"));
                 assert_eq!(sql.matches("CASE WHEN").count(), 4);
                 assert!(sql.ends_with(" LIMIT 4 OFFSET 9"));
@@ -394,8 +462,14 @@ mod tests {
                 "explain_query",
             ] {
                 let (sql, page) = query(name, &args, lite, "fixture").unwrap();
-                let checked = super::super::dispatch::check_read(lite, "fixture", name, &sql)
-                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let checked = super::super::dispatch::check_read(
+                    crate::service::Caller::Stdio(uuid::Uuid::nil()),
+                    lite,
+                    "fixture",
+                    name,
+                    &sql,
+                )
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 assert_eq!(checked.for_engine(lite).unwrap(), sql, "{name}");
                 assert_eq!(sql.ends_with(" LIMIT 21 OFFSET 30"), page.is_some());
                 if name == "sample_table" {

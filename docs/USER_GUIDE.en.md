@@ -1,6 +1,6 @@
 # SQLPier user guide
 
-[Project home](../README.en.md) · [简体中文](USER_GUIDE.md) · [Menus and shortcuts](MENUS.md) · [Connections](CONNECTION_LIBRARY.md) · [Packaging](PACKAGING.md) · [Data and privacy](../SECURITY.md)
+[Project home](../README.en.md) · [简体中文](USER_GUIDE.md) · [Menus and shortcuts](MENUS.md) · [CLI](CLI.md) · [Connections](CONNECTION_LIBRARY.md) · [Packaging](PACKAGING.md) · [Data and privacy](../SECURITY.md)
 
 ## Start
 
@@ -29,6 +29,8 @@ FROM orders GROUP BY region ORDER BY revenue DESC;
 - Choose SQLPier → Settings (⌘,) → General → Language and relaunch to switch languages. Use View to switch appearance or show and hide panels.
 
 ## Import and edit connections
+
+Click the eye beside the password field to show or hide what you typed. With **Keep the current password** selected, authenticate on your Mac to view a password saved in Keychain. Switching pages or leaving the window hides it again. Passwords held only in service memory cannot be displayed.
 
 - Open **File → Import & Export Connections**. Import local favorites or use **Choose Connection File…** for an exported favorites plist or SQLPier JSON file. Filter by folder or keyword and review duplicates and skipped entries. SQLPier keeps the folder structure by default. Password transfer is optional. New connections have no MCP access by default.
 - If macOS asks for access, choose the original `Favorites.plist` on this Mac. To bring over passwords, select the password transfer option when importing favorites. SQLPier checks the original local favorites before requesting Keychain access. You can skip this step and enter a password when you first connect.
@@ -243,16 +245,26 @@ Copy uses separate connections. Commit source changes first. InnoDB uses a consi
 
 ### Large values, batch edits and files
 
-- Double-click to load a large field on demand. For values over 4 MiB, page through text or hex, jump to a page, or save all the original bytes. The cached value belongs to its result. Markers never stand in for data during export, copy or SQL generation.
-- Copy UPDATE creates a draft only. The draft can contain more than 100 rows, up to 8 MiB in total. Each statement checks the original key and values.
+- Double-click a table in the sidebar to open Table Data. Large values show their type and size, with a short preview for plain text. Double-click a field to inspect it. For values over 4 MiB, page through text or hex, jump to a page, or save all the original bytes. The 4 MiB threshold is not a limit on SQLite database file size.
+- For tables with a reliable row key, the list can fetch only a summary of each large value. The first view, copy, comparison or export loads the field and caches it for this page. Refresh if the row disappeared, the key is ambiguous, or the length or prefix changed. Edits that preserve the summary may be visible on first access. For a single point-in-time result, run a SELECT and use Results. Views, tables without a reliable key and reads inside transactions use the full cache.
+- Find on Page skips these fields. Use a table filter to search their contents. You can edit another field without opening large values. Right-click a writable non-key text or binary field and choose **Replace from File…**. Use UTF-8 for text. Check the staged file before saving the row. Staging makes no database changes. Saving checks the original value and sends one update. The original and replacement parameters share a 512 MiB budget, subject to database limits.
+- Copy UPDATE creates a draft using only the row key and selected writable columns. It does not load unrelated large fields. The draft can contain more than 100 rows, up to 8 MiB in total. Each statement checks the original key and values.
 - In a dedicated table tab, select up to 100 rows of a base table to change multiple fields together. The columns used to identify rows and generated columns stay locked. Each batch update or deletion is a single statement. Reduce the selection if it exceeds the limit. Review the key and old value predicates. Concurrent changes may cause only part of the selection to match. Check the affected count and the refreshed rows.
 - Select a starting cell and use the context menu to preview pasting over a rectangle. Columns follow the visible order. Columns used to identify rows and generated columns are locked. Internal copies preserve SQLite storage classes.
-- Choose a header, encoding, delimiter, quoting rules, NULL marker, skipped records and import method. The default unquoted `\N` denotes NULL. Flat JSON and XML documents are supported up to 4 MiB. Small files can open as SQL drafts. Larger CSV and TSV files stream in batches. Check the mapping and first batch before execution. REPLACE may delete an existing row.
+- Choose a header, encoding, delimiter, quoting rules, NULL marker, skipped records and import method. The default unquoted `\N` denotes NULL. Small files can open as SQL drafts. SQLPier's JSON table format requires exactly two top-level keys, `columns` and `rows`, each appearing once in either order. CSV, TSV, flat JSON and XML files of 4 MiB or more use batch import. JSON and XML are scanned before execution so that even columns appearing in the last record are available for mapping. Structured input supports up to one million cells. Each record and generated SQL batch must fit in 8 MiB. Check the mapping and first batch before execution. REPLACE may delete an existing row.
 - The SQLite editor sends at most 128 statements per run and rejects larger batches before sending any SQL. If MySQL or MariaDB backslash escaping changes statement boundaries, automatic statement selection and file splitting stop. Check the session mode and select the intended SQL explicitly or use doubled quotes.
 - Run SQL files separately from the File menu. The runner supports MySQL DELIMITER directives and SQLite triggers. Each statement is limited to 8 MiB. File jobs use separate sessions. Stop does not undo committed batches. Scripts control their own transactions. Closing the session rolls back uncommitted work. Executed statements may still be uncommitted. Check the last range and the target before retrying.
 - During an import or script run, **Check Receipt** checks only the original job. It does not resend SQL or start the next batch. If prompted, **Commit transaction** commits only the current import batch. Review the preview and destination before choosing **Continue** to resume the remaining batches or statements. While paused for commit confirmation, **Stop** closes the transfer session without sending `COMMIT`, rolling back uncommitted work. During execution, **Stop** waits for the current operation to finish, so the batch in progress may still be committed.
-- Select columns and export the selection, the filtered page or all cached pages without repeating the original query. Formats include CSV, TSV, JSON, SQL, Markdown, HTML, XML and Excel 2003 XML. Each batch can load up to 64 MiB. Reduce the number of columns or save a single large value from the field viewer.
+- Select columns and export the selection, the filtered page or all cached pages without repeating the original query. Formats include CSV, TSV, JSON, SQL, Markdown, HTML, XML and Excel 2003 XML. Each batch can load up to 64 MiB. Table Data pages with large fields export one row at a time. If a single row exceeds the budget, select fewer columns or save a large value from the field viewer.
 - CSV and TSV protect formula-like text with a leading apostrophe. Imports treat `base64:` values as text. Export SQL to preserve binary types.
+
+## Run a query in the terminal
+
+Choose **Settings → General → Command Line → Install Command** to create a link to this app at `~/.local/bin/sqlpier`. Existing files are preserved. In your terminal, use `sqlpier -h` for an overview or `sqlpier query -h` for examples. If the shell cannot find the command, run `~/.local/bin/sqlpier` directly. See the [installation guide](CLI.md#安装命令).
+
+After installing the command, run `sqlpier` to start an interactive session. Use `\l` to find saved connections. Review the target, then enter `\c #1` for the connection marked `#1`. To try the in-memory sample, enter `\c demo`. Use `\dt` to list tables, `\d orders` to inspect columns, `\?` for help and `\q` to quit.
+
+The terminal executes one statement at a time with desktop permissions. Check the database and environment before ending a statement with a semicolon on a writable connection. Transactions are independent of desktop tabs. See the [CLI guide](CLI.md) for JSON and Markdown output, confirmation and batch operations.
 
 ## MCP and service
 
@@ -378,7 +390,7 @@ Check ports, CA, SSH trust and database permissions when troubleshooting. Never 
 
 See [Contributing](../CONTRIBUTING.md), [safety and privacy](../SECURITY.md) and [packaging](PACKAGING.md).
 
-Use macOS 13 or later with Xcode (Swift 5.10 or later), Rust 1.89 or later and Python 3. From the project root, choose an unused output path and run the following commands.
+To build from source, use an Apple silicon Mac with Xcode 27.3 (27C47, macOS SDK 27.3), Rust 1.101.0 and Python 3. The installed app runs on macOS 13 or later without developer tools. From the project root, choose an unused output path and run the following commands.
 
 ```sh
 bash scripts/build.sh dist/SQLPier.app

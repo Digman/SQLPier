@@ -13,8 +13,13 @@ struct TablePreviewRequest: Equatable {
   var sort: TableSort = .none
   var navigation: TableNavigation?
 
-  var sql: String {
-    var statement = "SELECT * FROM " + shape.target + filter.clause
+  var projection: TableFieldProjection?
+
+  var sql: String { select(projection?.list ?? "*") }
+  var fullSQL: String { select("*") }
+
+  private func select(_ columns: String) -> String {
+    var statement = "SELECT " + columns + " FROM " + shape.target + filter.clause
     if let cursor = navigation?.predicate {
       statement += (filter.isEmpty ? " WHERE " : " AND ") + cursor
     }
@@ -58,6 +63,11 @@ struct TablePreview {
   let rows: Cells
   let more: Bool
   var typed: Bool = false
+  var inlineLimit = Int.max
+  var cache: TableCellCache?
+  var source: ResultPage {
+    ResultPage(job: cache?.job ?? "", set: 0, page: request.offset / request.limit, tableCache: cache)
+  }
   var fields: Cells = []
   var rowIDColumn: Int?
   var uniqueKey = [Int]()
@@ -472,20 +482,21 @@ extension QueryPane {
       }
       var ordered = request
       ordered.navigation = TableNavigation.make(request, fields: fields, from: previous, uniqueKey: unique)
-      let planned = ordered
-      readTablePage(planned) { result in
-        done(result.flatMap { raw in
-          guard let data = raw as? Object else { return .failure(PierError(L("ui.invalid_result"))) }
-          do {
-            var output = try planned.page(data)
-            output.metadataIssue = issue
-            if fields.map({ cellText($0[0]) }).elementsEqual(output.columns, by: SQL.sameName) {
-              output.uniqueKey = unique
-              output.fields = fields
-              output.rowIDColumn = alias
-            }
-            return .success(output)
-          } catch { return .failure(error) }
+      if profile.num("tableFields") == 1, profile.str("id") != "demo" {
+        let budget = RowBudget.bytes - ordered.fullSQL.utf8.count + 1  // 替换 SELECT 中的 *
+        ordered.projection = TableFieldProjection(shape: request.shape, fields: fields, alias: alias,
+          unique: unique, budget: budget)
+      }
+      readTablePage(ordered) { result in
+        done(result.map { page in
+          var output = page
+          output.metadataIssue = issue
+          if fields.map({ cellText($0[0]) }).elementsEqual(output.columns, by: SQL.sameName) {
+            output.uniqueKey = unique
+            output.fields = fields
+            output.rowIDColumn = alias
+          }
+          return output
         })
       }
     }
@@ -592,6 +603,8 @@ extension QueryPane {
 
   private func presentTablePreview(_ page: TablePreview) {
     let focused = window?.firstResponder === detail
+    let interruptedCopy = selectionRead != nil && tableSnapshot?.snapshotID != page.snapshotID
+    if interruptedCopy { cancelSelectionRead() }
     tableSnapshot = page
     tableBar.show(page.request, page: page)
     preview.table.deselectAll(nil)
@@ -606,6 +619,7 @@ extension QueryPane {
     detailBox.isHidden = true
     preview.boxView.isHidden = false
     gridEditing.didLoad(page)
+    if interruptedCopy { gridEditing.note(L("report.changed")) }
     previewFind.search.stringValue = ""
     previewFind.update()
     marks.needsDisplay = true

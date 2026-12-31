@@ -1,5 +1,6 @@
 #if SQLPIER_UI_TESTS
   import AppKit
+  import LocalAuthentication
 
   /// 用原生按钮走完 AppKit 的默认转发。重复收到事件时停止，避免回归测试耗尽主线程栈。
   private final class TitlebarEventProbe: NSButton {
@@ -131,18 +132,17 @@
         if w.workspaces.count > 1 {
           let tools = w.nativeBar.visibleItems?.compactMap { $0.view as? ToolButton } ?? []
           precondition(!tools.isEmpty)
-          let centers = tools.map { button in
+          for button in tools {
             let box = button.convert(button.bounds, to: frame)
             let center = NSPoint(x: box.midX, y: box.midY)
             guard let hit = frame.hitTest(center), hit === button || hit.isDescendant(of: button) else {
               print("Toolbar button obscured", button.accessibilityIdentifier(), box)
               exit(203)
             }
-            return center
-          }
-          if #available(macOS 27, *) {
-            let host = w.titleTabs.view.convert(w.titleTabs.view.bounds, to: frame)
-            precondition(host.height <= w.connectionBarHeight || centers.contains(where: host.contains))
+            if #available(macOS 27, *) {
+              let tabFrame = w.tabBand.convert(w.tabBand.bounds, to: frame)
+              precondition(!tabFrame.contains(center), "Connection tabs cover a toolbar button")
+            }
           }
         }
         let visible = tabs.subviews.filter { tabs.visibleRect.contains($0.frame) }
@@ -200,6 +200,222 @@
           precondition(abs(rect.midY - field.bounds.midY) <= 1, "Shifted field editor")
         }
       }
+    }
+
+    private func checkConnectionPassword(_ form: ConnectionEditor, window: NSWindow, folder: String) {
+      let view = form.passwordField, original = form.host.stringValue
+      for remote in [false, true] {
+        form.host.stringValue = remote ? "example.invalid" : "localhost"
+        form.testing = !remote
+        form.saving = remote
+        form.update(L("ui.connecting"))
+        precondition(form.transportNote.isHidden == !remote)
+        precondition(abs(form.transportNote.frame.midY - 74) < 0.5)
+        precondition(abs(form.status.frame.midY - form.spinner.frame.midY) < 0.5)
+        precondition(form.spinner.frame.maxX < form.status.frame.minX && !view.button.isEnabled)
+        snapshot(form.root, remote ? "connecting-remote" : "connecting-local", folder)
+      }
+      form.testing = false
+      form.saving = false
+      form.host.stringValue = original
+      form.update("")
+      let value = "a港🦦end"
+      form.password.stringValue = value
+      let revision = form.editRevision
+      let selection = NSRange(location: 1, length: 3)
+      precondition(view.button.isEnabled && window.makeFirstResponder(form.password))
+      form.password.currentEditor()?.selectedRange = selection
+      view.button.performClick(nil)
+      precondition(form.password === view.plain && form.password.stringValue == value)
+      precondition(view.masked.stringValue.isEmpty && form.password.currentEditor()?.selectedRange == selection)
+      precondition(view.button.accessibilityLabel() == L("profiles.hidePassword"))
+      precondition(view.button.frame.minX > form.password.frame.maxX && view.button.frame.maxX == form.user.frame.maxX)
+      precondition(abs(view.button.frame.midY - form.password.frame.midY) < 0.5)
+      checkConnectionFields(form)
+      view.button.performClick(nil)
+      precondition(form.password === view.masked && view.plain.stringValue.isEmpty)
+      precondition(form.password.currentEditor()?.selectedRange == selection && form.password.stringValue == value)
+      precondition(form.editRevision == revision && view.button.accessibilityLabel() == L("profiles.showPassword"))
+      view.button.performClick(nil)
+      guard let editor = form.password.currentEditor() as? NSTextView else { exit(177) }
+      editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: selection)
+      view.button.performClick(nil)
+      precondition(editor.hasMarkedText() && form.password === view.plain)
+      editor.insertText("中", replacementRange: editor.markedRange())
+      precondition(form.dirty && form.editRevision > revision)
+      form.select(1)
+      form.select(0)
+      precondition(form.password === view.masked && form.password.stringValue == "a中end" && view.plain.stringValue.isEmpty)
+      precondition(window.makeFirstResponder(nil))
+      form.password.stringValue = ""
+      form.showUsage()
+      precondition(!form.dirty)
+      print("QA: password editing, selection, visibility, draft isolation and both progress layouts OK")
+    }
+
+    private func checkSavedPassword(_ manager: Connections, profile: Object) {
+      var stored = profile
+      let id = UUID().uuidString
+      stored["id"] = id
+      stored["revision"] = 7
+      stored["remember"] = true
+      guard let owner = manager.owner else { exit(178) }
+      owner.profiles.append(stored)
+      manager.profiles.append(stored)
+      defer {
+        manager.profiles.removeLast()
+        owner.profiles.removeLast()
+      }
+      manager.showEditor(stored, path: "")
+      let form = manager.editor!, view = form.passwordField
+      var finish: ((Result<String, Error>) -> Void)?
+      var count = 0
+      view.verify = { _, complete in complete(.success(())) }
+      view.request = { _, account, complete in
+        precondition(account == "sqlpier-\(id)-7")
+        count += 1
+        finish = complete
+      }
+      precondition(form.keep.state == .on && !form.dirty && view.button.isEnabled)
+      view.button.performClick(nil)
+      precondition(!view.button.isEnabled && count == 1 && view.plain.isHidden)
+      finish?(.failure(CancellationError()))
+      precondition(view.plain.isHidden && view.button.isEnabled && !form.dirty)
+      view.button.performClick(nil)
+      finish?(.failure(PierError("synthetic")))
+      precondition(view.plain.isHidden && form.status.stringValue == L("profiles.showPasswordFailed"))
+      view.button.performClick(nil)
+      finish?(.success("fixture-only"))
+      precondition(!view.plain.isHidden && !view.plain.isEditable && view.plain.stringValue == "fixture-only")
+      precondition(form.status.stringValue != L("profiles.showPasswordFailed"))
+      precondition(form.password.stringValue.isEmpty && !form.dirty && form.values()["password"] == nil)
+      NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: form.root.window)
+      precondition(view.plain.isHidden && view.plain.stringValue.isEmpty)
+      view.button.performClick(nil)
+      let stale = finish
+      form.select(1)
+      form.select(0)
+      view.button.performClick(nil)
+      stale?(.success("old"))
+      precondition(view.plain.isHidden && !view.button.isEnabled)
+      finish?(.success("fixture-only"))
+      precondition(!view.plain.isHidden)
+      view.button.performClick(nil)
+      precondition(view.plain.isHidden && count == 5 && view.plain.stringValue.isEmpty)
+      form.host.stringValue = "changed.invalid"
+      form.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: form.host))
+      precondition(!view.button.isEnabled)
+      form.host.stringValue = stored.str("host")
+      form.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: form.host))
+      form.name.stringValue += " draft"
+      form.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: form.name))
+      precondition(form.dirty)
+      view.button.performClick(nil)
+      owner.profiles[owner.profiles.count - 1]["revision"] = 8
+      manager.refreshPending = true
+      finish?(.success("outdated"))
+      precondition(view.plain.isHidden && view.plain.stringValue.isEmpty && !view.button.isEnabled)
+      owner.profiles[owner.profiles.count - 1] = stored
+      manager.refreshPending = false
+      form.name.stringValue = stored.str("name")
+      form.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: form.name))
+      precondition(!form.dirty && view.button.isEnabled)
+      form.update("test status")
+      view.button.performClick(nil)
+      finish?(.success("fixture-only"))
+      precondition(!view.plain.isHidden && form.status.stringValue == "test status")
+      owner.profiles[owner.profiles.count - 1]["locked"] = true
+      manager.refreshPending = true
+      precondition(view.plain.isHidden && view.plain.stringValue.isEmpty && !view.button.isEnabled)
+      owner.profiles[owner.profiles.count - 1] = stored
+      manager.refreshPending = false
+      form.showUsage()
+      view.button.performClick(nil)
+      manager.showEditor(profile, path: "")
+      finish?(.success("late"))
+      precondition(form.dismissed && view.plain.isHidden && view.plain.stringValue.isEmpty)
+      precondition(manager.editor?.passwordField.button.isEnabled == false && count == 8)
+      checkPasswordReactivation(manager, stored: stored)
+      manager.showEditor(profile, path: "")
+      print("QA: synthetic Keychain reveal, cancel, failure, stale callbacks, reuse and window privacy OK")
+    }
+
+    private func checkPasswordReactivation(_ manager: Connections, stored: Object) {
+      var second = stored
+      let id = UUID().uuidString
+      second["id"] = id
+      guard let owner = manager.owner else { exit(178) }
+      owner.profiles.append(second)
+      manager.profiles.append(second)
+      defer {
+        manager.profiles.removeLast()
+        owner.profiles.removeLast()
+      }
+      manager.showEditor(second, path: "")
+      let form = manager.editor!, view = form.passwordField
+      let center = NotificationCenter.default
+      var verify: ((Result<Void, Error>) -> Void)?
+      var finish: ((Result<String, Error>) -> Void)?
+      var contexts: [LAContext] = []
+      var reads = 0
+      view.verify = { context, complete in
+        precondition(!contexts.contains { $0 === context })
+        contexts.append(context)
+        verify = complete
+      }
+      view.request = { [weak view] context, account, complete in
+        precondition(contexts.last === context && account == "sqlpier-\(id)-7" && view?.testActive == true)
+        reads += 1
+        finish = complete
+      }
+      func waiting() {
+        view.button.performClick(nil)
+        view.testActive = false
+        center.post(name: NSWindow.didResignKeyNotification, object: form.root.window)
+        verify?(.success(()))
+        precondition(!view.button.isEnabled && view.plain.isHidden && view.plain.stringValue.isEmpty)
+      }
+      view.button.performClick(nil)
+      center.post(name: NSWindow.didBecomeKeyNotification, object: manager.panel)
+      center.post(name: NSWindow.didBecomeKeyNotification, object: form.root.window)
+      verify?(.success(()))
+      precondition(reads == 0 && view.button.isEnabled && view.plain.isHidden)
+      view.button.performClick(nil)
+      verify?(.failure(CancellationError()))
+      precondition(reads == 0 && view.button.isEnabled && view.plain.isHidden)
+      for (index, name) in [NSWindow.didBecomeKeyNotification, NSApplication.didBecomeActiveNotification].enumerated() {
+        waiting()
+        precondition(reads == index)
+        view.testActive = true
+        let sender: Any? = index == 0 ? form.root.window : NSApp
+        center.post(name: name, object: sender)
+        center.post(name: name, object: sender)
+        precondition(reads == index + 1)
+        finish?(.success("second-fixture"))
+        precondition(!view.plain.isHidden && view.plain.stringValue == "second-fixture" && !form.dirty)
+        center.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        precondition(view.plain.isHidden && view.plain.stringValue.isEmpty)
+      }
+      view.button.performClick(nil)
+      verify?(.success(()))
+      center.post(name: NSWindow.didResignKeyNotification, object: form.root.window)
+      finish?(.success("after-resign"))
+      precondition(view.plain.isHidden && view.plain.stringValue.isEmpty && reads == 3)
+      view.focusTimeout = 0.02
+      waiting()
+      RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+      precondition(view.button.isEnabled && form.status.stringValue == L("profiles.showPasswordFailed"))
+      view.testActive = true
+      center.post(name: NSWindow.didBecomeKeyNotification, object: form.root.window)
+      precondition(reads == 3 && view.plain.isHidden)
+      view.focusTimeout = 1
+      waiting()
+      manager.showEditor(stored, path: "")
+      view.testActive = true
+      center.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+      precondition(form.dismissed && reads == 3 && view.plain.isHidden && view.plain.stringValue.isEmpty)
+      precondition(manager.editor?.passwordField.plain.isHidden == true)
+      print("QA: repeated authentication, focus return, single read, timeout, window and account switch OK")
     }
 
     func captureLayout(
@@ -353,6 +569,7 @@
         blank.password.stringValue = ""
         blank.user.stringValue = ""
         precondition(!blank.dirty)
+        self.checkConnectionPassword(blank, window: window, folder: folder)
         blank.pageButtons[1].performClick(nil)
         self.captureLayout(w, "metadata", folder)
         blank.pageButtons[2].performClick(nil)
@@ -567,6 +784,7 @@
         "filtered µs", (searched - emptySearch) / 1000)
       manager.search.stringValue = ""
       manager.library = savedLibrary
+      checkSavedPassword(manager, profile: w.profiles[1])
       let local = manager.library.create(zh ? "本地开发" : "Development", under: "")!
       let qa = manager.library.create(zh ? "测试环境" : "Testing", under: "")!
       for (id, parent) in [("local", local), ("sqlite", local), ("orders", qa), ("reports", qa)] {

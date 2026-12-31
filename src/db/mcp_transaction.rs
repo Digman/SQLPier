@@ -23,10 +23,10 @@ pub(crate) struct TransactionItem<'a> {
 
 impl WriteRequest<'_> {
     /// 静态摘要不连接数据库，不返回 SQL 或参数。客户端仍须展示完整原始请求。
-    pub(crate) fn preview(&self, database: &str) -> Option<Value> {
+    pub(crate) fn preview(&self, database: &str, always: bool) -> Option<Value> {
         let mut value = json!({"database":database});
         match self {
-            Self::Single(plan, _) if !plan.confirm => return None,
+            Self::Single(plan, _) if !always && !plan.confirm => return None,
             Self::Single(..) => (),
             Self::Transaction(items) => {
                 value["transaction"] = json!("not_started");

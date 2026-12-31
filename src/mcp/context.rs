@@ -1,6 +1,7 @@
 //! 每页按请求顺序读取固定的元数据。多次读取不共用用户事务，也不宣称是原子快照。
 mod path;
 
+use super::Caller;
 use super::{
     Ticket, dispatch,
     metadata::{self, Page, literal},
@@ -13,11 +14,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
 
 struct Reader<'a> {
     state: &'a State,
-    client: Uuid,
+    client: Caller,
     tool: &'a str,
     lite: bool,
     // 保留首个票据，防止后续读取或序列化期间撤权、换密后交付拼接的结果。
@@ -226,7 +226,7 @@ impl Reader<'_> {
 pub(super) fn read(
     s: &State,
     p: &Profile,
-    client: Uuid,
+    client: Caller,
     tool: &str,
     args: &Value,
 ) -> Result<Value, Problem> {

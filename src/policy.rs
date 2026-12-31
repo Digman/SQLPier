@@ -57,7 +57,7 @@ pub(crate) fn schema_sql(sql: &str, no_escapes: bool) -> Result<Cow<'_, str>> {
     Ok(Cow::Owned(output))
 }
 
-/// 只返回固定原因和从 1 开始的字符位置，不向客户端回显 SQL、对象名或参数。
+/// 只返回固定提示、已知系统变量标签和从 1 开始的字符位置，不回显 SQL、对象名或参数。
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
@@ -84,6 +84,15 @@ pub(crate) enum Reason {
 pub(crate) struct ReadIssue {
     pub reason: Reason,
     pub position: usize,
+    variable: Option<VariableIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VariableIssue {
+    Scope(&'static str),
+    Restricted(&'static str),
+    Unlisted,
+    Assignment(&'static str),
 }
 
 impl ReadIssue {
@@ -91,6 +100,7 @@ impl ReadIssue {
         Self {
             reason,
             position: sql[..byte].chars().count() + 1,
+            variable: None,
         }
     }
 
@@ -108,9 +118,17 @@ impl ReadIssue {
             Reason::ExecutableComment => {
                 "Executable comments are not allowed. Ordinary comments and optimizer hints are supported."
             }
-            Reason::Variable => {
-                "Use supported MySQL or MariaDB environment variables such as @@hostname or @@session.time_zone. User variables and assignments are not allowed."
-            }
+            Reason::Variable => match self.variable {
+                Some(VariableIssue::Scope(_)) => "Invalid scope. Use @@name or @@global.name.",
+                Some(VariableIssue::Restricted(_)) => "This server setting is restricted.",
+                Some(VariableIssue::Unlisted) => "Unrecognized or unsupported system variable.",
+                Some(VariableIssue::Assignment(_)) => {
+                    "Variable assignment is not allowed in a read."
+                }
+                None => {
+                    "Only supported MySQL and MariaDB system variables can be read. User variables and assignments are not allowed."
+                }
+            },
             Reason::Symbol => "Check this character and quote special identifiers.",
             Reason::ProcessData => {
                 "Use the authorized process_list report instead of reading raw process data."
@@ -141,46 +159,95 @@ impl ReadIssue {
 
 impl std::fmt::Display for ReadIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "At character {}. {}", self.position, self.hint())
+        write!(f, "At character {}", self.position)?;
+        if let Some(
+            VariableIssue::Scope(name)
+            | VariableIssue::Restricted(name)
+            | VariableIssue::Assignment(name),
+        ) = self.variable
+        {
+            write!(f, " (@@{})", name.to_ascii_lowercase())?;
+        }
+        write!(f, ". {}", self.hint())
     }
 }
 impl std::error::Error for ReadIssue {}
 
 type Checked<T> = std::result::Result<T, ReadIssue>;
 
-/// 只公开会话和服务器的常规诊断值。不从前缀推断权限，插件配置、路径等默认不可读。
-fn mysql_environment(name: &str) -> bool {
+/// 精确匹配作用域和诊断项。拒绝时只能引用静态表中的名称，不能回传用户输入。
+fn mysql_environment(name: &str, assignment: bool) -> Result<(), VariableIssue> {
+    const GLOBAL: &[&str] = &[
+        "HOSTNAME",
+        "PORT",
+        "SERVER_ID",
+        "VERSION",
+        "VERSION_COMMENT",
+        "READ_ONLY",
+        "SUPER_READ_ONLY",
+        "SYSTEM_TIME_ZONE",
+        "LOWER_CASE_TABLE_NAMES",
+        "INNODB_PAGE_SIZE",
+        "INNODB_DEFAULT_ROW_FORMAT",
+        "INNODB_FILE_PER_TABLE",
+        "INNODB_BUFFER_POOL_SIZE",
+        "MAX_CONNECTIONS",
+        "LOG_BIN",
+    ];
+    const BOTH: &[&str] = &[
+        "AUTOCOMMIT",
+        "TIME_ZONE",
+        "SQL_MODE",
+        "CHARACTER_SET_CLIENT",
+        "CHARACTER_SET_CONNECTION",
+        "CHARACTER_SET_RESULTS",
+        "CHARACTER_SET_SERVER",
+        "CHARACTER_SET_DATABASE",
+        "COLLATION_CONNECTION",
+        "COLLATION_SERVER",
+        "COLLATION_DATABASE",
+        "TRANSACTION_ISOLATION",
+        "TX_ISOLATION",
+        "TRANSACTION_READ_ONLY",
+        "TX_READ_ONLY",
+        "DEFAULT_STORAGE_ENGINE",
+        "MAX_ALLOWED_PACKET",
+        "WAIT_TIMEOUT",
+        "INTERACTIVE_TIMEOUT",
+        "INNODB_LOCK_WAIT_TIMEOUT",
+        "LOCK_WAIT_TIMEOUT",
+        "BINLOG_FORMAT",
+        "BINLOG_ROW_IMAGE",
+    ];
+    // 这些名称只用于区分已知限制与拼写错误。未列出的变量一律拒绝。
+    const RESTRICTED: &[&str] = &[
+        "DATADIR",
+        "SECURE_FILE_PRIV",
+        "INIT_CONNECT",
+        "GENERAL_LOG_FILE",
+        "SLOW_QUERY_LOG_FILE",
+        "LOG_ERROR",
+        "PLUGIN_DIR",
+        "SOCKET",
+    ];
     let (scope, name) = name
         .split_once('.')
         .map_or((None, name), |(s, n)| (Some(s), n));
-    match name {
-        "HOSTNAME"
-        | "PORT"
-        | "SERVER_ID"
-        | "VERSION"
-        | "VERSION_COMMENT"
-        | "READ_ONLY"
-        | "SUPER_READ_ONLY"
-        | "SYSTEM_TIME_ZONE"
-        | "LOWER_CASE_TABLE_NAMES" => {
-            matches!(scope, None | Some("GLOBAL"))
-        }
-        "AUTOCOMMIT"
-        | "TIME_ZONE"
-        | "SQL_MODE"
-        | "CHARACTER_SET_CLIENT"
-        | "CHARACTER_SET_CONNECTION"
-        | "CHARACTER_SET_RESULTS"
-        | "CHARACTER_SET_SERVER"
-        | "COLLATION_CONNECTION"
-        | "COLLATION_SERVER"
-        | "TRANSACTION_ISOLATION"
-        | "TX_ISOLATION"
-        | "TRANSACTION_READ_ONLY"
-        | "TX_READ_ONLY" => {
-            matches!(scope, None | Some("SESSION" | "LOCAL" | "GLOBAL"))
-        }
-        _ => false,
+    let known = |names: &'static [&'static str]| names.iter().copied().find(|&n| n == name);
+    let (label, session) = if let Some(label) = known(GLOBAL) {
+        (label, false)
+    } else if let Some(label) = known(BOTH) {
+        (label, true)
+    } else if let Some(label) = known(RESTRICTED) {
+        return Err(VariableIssue::Restricted(label));
+    } else {
+        return Err(VariableIssue::Unlisted);
+    };
+    match scope {
+        _ if assignment => Err(VariableIssue::Assignment(label)),
+        None | Some("GLOBAL") => Ok(()),
+        Some("SESSION" | "LOCAL") if session => Ok(()),
+        _ => Err(VariableIssue::Scope(label)),
     }
 }
 
@@ -188,6 +255,9 @@ fn mysql_environment(name: &str) -> bool {
 enum Purpose {
     Read,
     Write,
+    // Locate the end of an interactive draft only. Never authorizes execution.
+    Terminal,
+    Interactive,
     // 仅用于已执行语句的回读判断，不能授权执行 SQL。
     UsedDatabase,
 }
@@ -219,7 +289,7 @@ fn statement(input: &str, sqlite: bool, purpose: Purpose) -> Checked<Scanned<'_>
                 let close = if c == '[' { ']' } else { c };
                 loop {
                     let (pos, ch) = chars.next().ok_or_else(|| issue(Reason::QuotedText))?;
-                    if ch == '\\' && !sqlite {
+                    if ch == '\\' && !sqlite && purpose != Purpose::Terminal {
                         return Err(ReadIssue::at(input, pos, Reason::Escaping));
                     }
                     if ch == close && (c == '[' || chars.next_if(|&(_, next)| next == c).is_none())
@@ -253,7 +323,11 @@ fn statement(input: &str, sqlite: bool, purpose: Purpose) -> Checked<Scanned<'_>
                     && (sqlite || tail.as_bytes().get(2).is_none_or(u8::is_ascii_whitespace))) =>
             {
                 let end = if let Some(body) = tail.strip_prefix("/*") {
-                    if body.starts_with('!') || body.starts_with("M!") || body.starts_with("m!") {
+                    if purpose != Purpose::Terminal
+                        && (body.starts_with('!')
+                            || body.starts_with("M!")
+                            || body.starts_with("m!"))
+                    {
                         return Err(issue(Reason::ExecutableComment));
                     }
                     i + 4
@@ -267,14 +341,20 @@ fn statement(input: &str, sqlite: bool, purpose: Purpose) -> Checked<Scanned<'_>
                 upper[i..end].fill(b' ');
                 last_comment = end;
             }
+            _ if matches!(purpose, Purpose::Terminal | Purpose::Interactive) => {}
             '@' if purpose == Purpose::Read && !sqlite && tail.starts_with("@@") => {
                 chars.next(); // 第二个 @
                 while chars.next_if(|&(_, ch)| word(ch) || ch == '.').is_some() {}
                 let end = chars.peek().unwrap().0;
                 let name =
                     std::str::from_utf8(&upper[i + 2..end]).map_err(|_| issue(Reason::Variable))?;
-                if !mysql_environment(name) || input[end..].starts_with(":=") {
-                    return Err(issue(Reason::Variable));
+                if let Err(problem) =
+                    mysql_environment(name, input[end..].trim_start().starts_with(":="))
+                {
+                    return Err(ReadIssue {
+                        variable: Some(problem),
+                        ..issue(Reason::Variable)
+                    });
                 }
                 // 保留一个独立的值标记和原始位置；GLOBAL 等限定词不是管理命令。
                 upper[i + 1..end].fill(b' ');
@@ -325,7 +405,7 @@ fn word(c: char) -> bool {
 }
 
 /// 标识符、字符串和注释不参与关键字匹配。位置始终指向原始 SQL 的字节边界。
-fn read_tokens(upper: &str, sqlite: bool) -> impl Iterator<Item = Token<'_>> + Clone {
+pub(crate) fn read_tokens(upper: &str, sqlite: bool) -> impl Iterator<Item = Token<'_>> + Clone {
     let mut chars = upper.char_indices().peekable();
     std::iter::from_fn(move || {
         loop {
@@ -486,6 +566,7 @@ impl ReadSql<'_> {
                 return Err(ReadIssue {
                     reason: Reason::FunctionVersion,
                     position,
+                    variable: None,
                 });
             }
         }
@@ -907,6 +988,30 @@ pub(crate) fn use_statement(sql: &str) -> bool {
 /// User-supplied MCP reads use their own additional restrictions on the same base policy.
 pub fn desktop_read(sql: &str, sqlite: bool) -> Checked<ReadSql<'_>> {
     checked_read(sql, sqlite, true, None)
+}
+
+/// The shell and desktop share editor permissions. Unlike the desktop, the
+/// shell never accepts a script. Reject ambiguous escapes and executable comments.
+pub(crate) fn interactive(sql: &str, sqlite: bool) -> Checked<Cow<'_, str>> {
+    statement(sql, sqlite, Purpose::Interactive).map(|s| s.sql)
+}
+
+/// A terminal only submits a completed line. The server still checks the entire
+/// statement, including any text following an unquoted separator.
+pub(crate) fn terminal_complete(sql: &str, sqlite: bool) -> bool {
+    if !sql.contains(';') {
+        return false;
+    }
+    match statement(sql, sqlite, Purpose::Terminal) {
+        Ok(scanned) => scanned.upper.contains(&b';'),
+        Err(issue) => matches!(issue.reason, Reason::MultipleStatements),
+    }
+}
+
+/// 供终端高亮和补全定位，保留字节位置，屏蔽注释和引号中的内容。不授权执行。
+pub(crate) fn terminal_code(sql: &str, sqlite: bool) -> Option<String> {
+    let scanned = statement(sql, sqlite, Purpose::Terminal).ok()?;
+    String::from_utf8(scanned.upper).ok()
 }
 
 /// 按方言和用途判定可读内置函数。补全还包含锁、等待、会话写入等操作，不能作为授权依据。
@@ -2096,6 +2201,9 @@ mod tests {
             "SELECT @@session.autocommit, @@local.tx_isolation, @@transaction_isolation, @@session.transaction_read_only, @@tx_read_only",
             "SELECT @@character_set_client, @@character_set_connection, @@collation_connection, @@sql_mode",
             "SELECT @@session.character_set_server, @@session.collation_server, @@global.time_zone",
+            "SELECT @@InnoDB_Page_Size, @@global.innodb_default_row_format, @@innodb_file_per_table, @@global.innodb_buffer_pool_size, @@max_connections, @@log_bin",
+            "SELECT @@session.character_set_database, @@local.collation_database, @@default_storage_engine, @@global.max_allowed_packet, @@wait_timeout, @@interactive_timeout",
+            "SELECT @@session.innodb_lock_wait_timeout, @@local.lock_wait_timeout, @@global.binlog_format, @@binlog_row_image",
             "/* route */ WITH env AS (SELECT @@HoStNaMe AS host) SELECT host, COALESCE(@@port, ?) FROM env",
             "EXPLAIN SELECT @@port WHERE @@global.port = ?",
             "SELECT 'x@y', '@@datadir', `user@host`, CURRENT_USER /* note */ ()",
@@ -2116,6 +2224,12 @@ mod tests {
             "@@session.init_connect",
             "@@global.general_log_file",
             "@@session.hostname",
+            "@@SESSION.innodb_page_size",
+            "@@local.innodb_buffer_pool_size",
+            "@@innodb_page_size_extra",
+            "@@session.collation_database.other",
+            "@@innodb_page_size := 4096",
+            "@@session.wait_timeout:=1",
             "@@unknown.time_zone",
             "@@global.`hostname`",
             "@@port:=42",

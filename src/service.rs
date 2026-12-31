@@ -1,5 +1,7 @@
 mod audit;
+mod cli;
 mod copy;
+mod fields;
 mod library;
 mod mcp_export;
 mod mcp_http;
@@ -11,9 +13,7 @@ mod quick;
 mod stdio;
 mod transport;
 
-pub(crate) use audit::{
-    APPLICATION_ID as AUDIT_APPLICATION_ID, Event as AuditEvent, Origin as AuditOrigin,
-};
+pub(crate) use audit::{APPLICATION_ID as AUDIT_APPLICATION_ID, Event as AuditEvent};
 pub(crate) use transport::diagnostic;
 
 use crate::{
@@ -212,7 +212,7 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 // dispatch, even on the one-shot transport. Public RPC names remain available.
 fn operation(op: &str) -> &str {
     match op {
-        "desktop.1.start" => "start",
+        "desktop.1.start" | "desktop.1.fieldWrite" | "cli.2.start" => "start",
         "desktop.1.query" => "query",
         "desktop.1.schemaRead" => "schemaRead",
         other => other,
@@ -238,6 +238,42 @@ fn key(p: &Profile) -> String {
         format!("sqlpier-{}-{}", p.id, p.revision)
     }
 }
+/// 由本机套接字或 MCP 桥指定，业务参数不能选择来源。只有显式保留的
+/// 本机任务可通过同一私有服务的后续 CLI 命令访问。确认始终绑定原通道。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Stdio(Uuid),
+    Http(Uuid),
+    Cli(Uuid),
+    CliTask(Uuid),
+}
+
+impl Caller {
+    pub(crate) fn id(self) -> Uuid {
+        match self {
+            Self::Stdio(id) | Self::Http(id) | Self::Cli(id) | Self::CliTask(id) => id,
+        }
+    }
+
+    pub(crate) fn local(self) -> bool {
+        matches!(self, Self::Cli(_) | Self::CliTask(_))
+    }
+
+    pub(crate) fn owns(self, task: Self) -> bool {
+        // Only a CLI command can pick up a retained task on a new channel.
+        // The task registry also matches the original profile.
+        self == task || matches!((self, task), (Self::Cli(_), Self::CliTask(_)))
+    }
+
+    fn current(self, now: &Profile, snapshot: &Profile) -> bool {
+        if self.local() {
+            now.id == snapshot.id && now.revision == snapshot.revision
+        } else {
+            same_mcp_grant(now, snapshot)
+        }
+    }
+}
+
 fn same_mcp_grant(p: &Profile, snapshot: &Profile) -> bool {
     p.id == snapshot.id
         && p.mcp.enabled()
@@ -371,26 +407,26 @@ impl State {
             .collect();
         Value::Array(profiles)
     }
-    pub(crate) fn shared_profile(&self, id: &str) -> Result<Profile> {
+    pub(crate) fn operation_profile(&self, client: Caller, id: &str) -> Result<Profile> {
         self.profiles
             .lock()
             .unwrap()
             .items
             .iter()
-            .find(|p| p.id == id && p.mcp.enabled())
+            .find(|p| p.id == id && (client.local() || p.mcp.enabled()))
             .cloned()
             .context("Connection is not shared")
     }
 
     /// 在撤权使用的同一把锁下核对并登记，旧快照不能跟随撤权后重新共享的连接。
-    pub(crate) fn admit_mcp(
+    pub(crate) fn admit(
         &self,
-        client: Uuid,
+        client: Caller,
         snapshot: &Profile,
         name: &str,
     ) -> Result<Arc<mcp::Ticket>, mcp::Problem> {
         let profiles = self.profiles.lock().unwrap();
-        if !profiles.items.iter().any(|p| same_mcp_grant(p, snapshot)) {
+        if !profiles.items.iter().any(|p| client.current(p, snapshot)) {
             return Err(mcp::Problem::NotShared);
         }
         self.activity
@@ -529,7 +565,7 @@ impl State {
         for idx in changes {
             let id = &store.items[idx].id;
             self.forget_mcp(id, &mut closing);
-            self.activity.revoke(id);
+            self.activity.revoke_mcp(id);
         }
         drop(store);
         let action = match scope {
@@ -648,7 +684,7 @@ impl State {
             }
             if previous.is_some() {
                 store.invalidate_catalog(self, &p.id);
-                self.forget_mcp(&p.id, &mut closing);
+                self.forget_profile(&p.id, &mut closing);
                 self.activity.revoke(&p.id);
             }
             if p.remember || deferred {
@@ -718,7 +754,7 @@ impl State {
                 if store.volatile.get(id).is_some_and(|old| old != pass) {
                     ensure!(!self.catalogs.busy(Some(id)), "请先停止当前查询");
                     store.invalidate_catalog(self, id);
-                    self.forget_mcp(id, &mut closing);
+                    self.forget_profile(id, &mut closing);
                     self.activity.credentials_changed(id);
                 }
                 store.volatile.insert(id.to_owned(), pass.into());
@@ -739,7 +775,7 @@ impl State {
             _ => bail!("不支持的操作"),
         }
         store.file.save_without(&self.root, &items, id)?;
-        self.forget_mcp(id, &mut closing);
+        self.forget_profile(id, &mut closing);
         self.activity.revoke(id);
         let previous = std::mem::replace(&mut store.items, items);
         self.catalogs.forget(&self.root, id);
@@ -813,14 +849,15 @@ impl State {
             audit.prune();
         }
     }
-    /// 只调度仍由工作区持有的空闲连接。网络等待不占服务循环或会话表锁；
-    /// 弱引用避免排队的心跳延长已关闭标签及 SSH 隧道的寿命。
+    /// 网络等待不占服务循环或会话表锁。工作区使用弱引用，避免心跳延长
+    /// 已关闭标签的寿命。独立命令的探测和到期时间由读取池单独计算。
     fn keep_alive(
         &self,
         now: Instant,
         workers: &mut Vec<thread::JoinHandle<()>>,
     ) -> Option<Duration> {
         workers.retain(|worker| !worker.is_finished());
+        self.keep_cli_alive(now, workers);
         let mut due = Vec::new();
         let mut wait = None;
         for tab in self.sessions.lock().unwrap().values_mut() {
@@ -838,21 +875,15 @@ impl State {
             wait = Some(wait.map_or(left, |w: Duration| w.min(left)));
         }
         for weak in due {
-            let launch = thread::Builder::new()
-                .name("sqlpier-keepalive".into())
-                .spawn(move || {
-                    if let Some(link) = weak.upgrade()
-                        && let Ok(mut slot) = link.try_lock()
-                        && Arc::strong_count(&link) == 2
-                        && let Some(conn) = slot.as_mut()
-                    {
-                        conn.keep_alive();
-                    }
-                });
-            match launch {
-                Ok(worker) => workers.push(worker),
-                Err(_) => diagnostic(c"keepalive: thread unavailable"),
-            }
+            spawn_heartbeat(workers, move || {
+                if let Some(link) = weak.upgrade()
+                    && let Ok(mut slot) = link.try_lock()
+                    && Arc::strong_count(&link) == 2
+                    && let Some(conn) = slot.as_mut()
+                {
+                    conn.keep_alive();
+                }
+            });
         }
         wait
     }
@@ -909,6 +940,31 @@ impl State {
     /// transaction or lease. Only finished results can be released.
     fn start(self: &Arc<Self>, r: &Value) -> Result<Value> {
         let id = field(r, "id")?.to_owned();
+        let terminal = r["op"] == "cli.2.start";
+        if terminal {
+            ensure!(
+                id.starts_with("workspace:")
+                    && r.as_object()
+                        .is_some_and(|map| map.keys().all(|key| matches!(
+                            key.as_str(),
+                            "op" | "id"
+                                | "revision"
+                                | "session"
+                                | "lease"
+                                | "database"
+                                | "sql"
+                                | "requestID"
+                                | "confirmed"
+                        )))
+                    && r["revision"].is_u64()
+                    && r["database"]
+                        .as_str()
+                        .is_some_and(|db| db.is_empty() || mcp::valid_name(db))
+                    && r["confirmed"].is_boolean()
+                    && (r["confirmed"] != true || r.get("requestID").is_some()),
+                "Invalid terminal request"
+            );
+        }
         let transient = r["transient"] == true;
         let receipt = if r.get("requestID").is_some() {
             ensure!(!transient, "Invalid transient read");
@@ -945,7 +1001,7 @@ impl State {
         } else {
             self.profile(&id, false)?
         };
-        if let Some(db) = r["database"].as_str().filter(|s| !s.is_empty())
+        if let Some(db) = r["database"].as_str().filter(|s| terminal || !s.is_empty())
             && !p.is_sqlite()
         {
             p.database = db.to_string();
@@ -965,8 +1021,26 @@ impl State {
             && r["profileQuery"] == true
             && (r["confirmed"] != true || r["editorRun"] == true);
         let sqlite = p.is_sqlite();
+        if terminal && sqlite {
+            ensure!(r["database"] == "main", "Invalid SQLite database");
+        }
         let report = transient && crate::policy::desktop_report(sql, sqlite);
-        let editor = !transient && r["editorRun"] == true;
+        let editor = !transient && (terminal || r["editorRun"] == true);
+        let field_write = r["op"] == "desktop.1.fieldWrite";
+        if field_write {
+            ensure!(
+                pinned
+                    && p.is_live()
+                    && !ro
+                    && !editor
+                    && receipt.is_some()
+                    && sql.starts_with("UPDATE ")
+                    && r.get("ddlEscapes").is_none()
+                    && r.get("deferCells").is_none()
+                    && r.get("tableCells").is_none(),
+                "Invalid field update"
+            );
+        }
         let sql = if r.get("ddlEscapes").is_some() {
             ensure!(
                 r["ddlEscapes"] == true
@@ -983,21 +1057,54 @@ impl State {
             DesktopSql::Report(sql.to_owned())
         } else if ro {
             DesktopSql::Read(crate::policy::desktop_read(sql, sqlite)?.into_owned())
+        } else if terminal {
+            DesktopSql::Interactive(crate::policy::interactive(sql, sqlite)?.into_owned())
         } else {
             DesktopSql::Interactive(sql.to_owned())
         };
         let token = Uuid::new_v4().to_string();
-        let j = Job::new(id.clone(), session.clone(), 2_000_000)?;
-        if r["deferCells"] == true {
+        let rows = if terminal { mcp::QUERY_ROWS } else { 2_000_000 };
+        let j = Job::new(id.clone(), session.clone(), rows)?;
+        if r["tableCells"] == true {
+            // 仅改变桌面表数据的结果布局，不改变只读检查、租约或写入回执。
+            ensure!(
+                r["op"] == "desktop.1.start"
+                    && r["confirmed"] == false
+                    && (transient || pinned)
+                    && !report
+                    && r["editorRun"] != true
+                    && receipt.is_none()
+                    && r["deferCells"] != true,
+                "Invalid table read"
+            );
+            j.store.lock().unwrap().enable_table_cells()?;
+        } else if r["deferCells"] == true {
             ensure!(!transient, "Invalid transient read");
             j.store.lock().unwrap().enable_deferred()?;
         }
+        let fallback = if let Some(full) = r.get("tableFields") {
+            ensure!(
+                transient && r["tableCells"] == true && p.is_live(),
+                "Invalid table read"
+            );
+            let full = full.as_str().context("Invalid table read")?;
+            crate::policy::check_sql_size(full)?;
+            Some(DesktopSql::Read(
+                crate::policy::desktop_read(full, sqlite)?.into_owned(),
+            ))
+        } else {
+            None
+        };
         let audit_source;
+        let audit_origin;
         let (link, lease) = {
             let profiles = self.profiles.lock().unwrap();
             // Capture the stable favorite while admitted, even if EOF precedes
             // the terminal status. A runtime handle must not appear in audit.
-            audit_source = profiles.live.get(&id).and_then(|e| e.source.clone());
+            let workspace = profiles.live.get(&id);
+            audit_source = workspace.and_then(|e| e.source.clone());
+            audit_origin = workspace.and_then(|e| e.terminal);
+            ensure!(terminal == audit_origin.is_some(), "Wrong workspace type");
             ensure!(
                 (pinned && !p.is_live())
                     || profiles
@@ -1033,6 +1140,23 @@ impl State {
                     );
                     if let (Some(prev), Some(next)) = (&tab.latest, receipt) {
                         ensure!(prev.request_id != next, "Duplicate request ID");
+                    }
+                    if field_write {
+                        let source = field(r, "uploadJob")?;
+                        ensure!(
+                            tab.latest.as_ref().is_some_and(|v| v.job == source),
+                            "Table field changed"
+                        );
+                        let preflight = jobs.get(source).context("Table field changed")?;
+                        let mut upload = preflight.upload.lock().unwrap();
+                        ensure!(
+                            upload
+                                .as_ref()
+                                .zip(receipt)
+                                .is_some_and(|(u, id)| u.complete(id)),
+                            "Incomplete upload"
+                        );
+                        *j.bindings.lock().unwrap() = upload.take();
                     }
                 } else {
                     ensure!(
@@ -1087,7 +1211,23 @@ impl State {
                         *slot = Some(Link::open(&p, pass, usage)?)
                     }
                     let conn = slot.as_mut().unwrap();
-                    conn.execute_desktop(&sql, &p, &j, collect, editor, || {
+                    let selected = match fallback.as_ref() {
+                        Some(full) => match conn.table_origin(&p) {
+                            Some(origin) => {
+                                let _ = j.table_origin.set(origin);
+                                &sql
+                            }
+                            None => full,
+                        },
+                        None => &sql,
+                    };
+                    if terminal
+                        && let DesktopSql::Interactive(text) = selected
+                        && crate::policy::use_statement(text)
+                    {
+                        conn.check_reconnect()?;
+                    }
+                    let result = conn.execute_desktop(selected, &p, &j, collect, editor, || {
                         let store = state.profiles.lock().unwrap();
                         let live = store.live.get(&id).context("Workspace expired")?;
                         ensure!(
@@ -1099,7 +1239,11 @@ impl State {
                             "Connection changed"
                         );
                         store.live_password(&id)
-                    })
+                    });
+                    if terminal && result.is_err() {
+                        conn.refresh_terminal_error(&j);
+                    }
+                    result
                 });
                 // Until the worker drops the link it is protected against expiry.
                 // Measure idle time from completion, including failed statements.
@@ -1112,6 +1256,7 @@ impl State {
                     if ro { "query" } else { "confirmed_sql" },
                     result.is_ok(),
                 );
+                event.origin = audit_origin;
                 {
                     let store = j.store.lock().unwrap();
                     event.elapsed = Some(store.started.elapsed());
@@ -1395,6 +1540,8 @@ impl State {
                 }
                 self.read_job(job, field(&r, "sql")?, r["revision"].as_u64())
             }
+            "desktop.1.tableField" => self.table_field(&r, peer),
+            "desktop.1.fieldUpload" => self.upload_field(&r),
             "start" => self.start(&r),
             "receipt" => self.receipt(&r),
             "close" => {
@@ -1615,6 +1762,19 @@ fn record_launch(job: &Job, launch: io::Result<thread::JoinHandle<()>>) {
     }
 }
 
+fn spawn_heartbeat(
+    workers: &mut Vec<thread::JoinHandle<()>>,
+    ping: impl FnOnce() + Send + 'static,
+) {
+    let launch = thread::Builder::new()
+        .name("sqlpier-keepalive".into())
+        .spawn(ping);
+    match launch {
+        Ok(worker) => workers.push(worker),
+        Err(_) => diagnostic(c"keepalive: thread unavailable"),
+    }
+}
+
 fn socket(dir: &Path) -> PathBuf {
     dir.join("pier.sock")
 }
@@ -1725,6 +1885,15 @@ pub fn request(req: Value) -> Result<Value> {
 // Desktop requests are owned by the app. An MCP bridge is only a client,
 // including when an existing client reconnects after the app has quit.
 fn send_request(req: Value, allow_start: bool) -> Result<Value> {
+    let timeout = if req["op"] == "desktopQuit" || (!allow_start && req["op"] == "receipt") {
+        5
+    } else {
+        160
+    };
+    timed_request(req, allow_start, Duration::from_secs(timeout))
+}
+
+fn timed_request(req: Value, allow_start: bool, timeout: Duration) -> Result<Value> {
     if let Err(error) = check_query(&req) {
         return Ok(transport::failure(error));
     }
@@ -1800,12 +1969,7 @@ fn send_request(req: Value, allow_start: bool) -> Result<Value> {
         }
         return Ok(response);
     }
-    let timeout = if req["op"] == "desktopQuit" || (!allow_start && req["op"] == "receipt") {
-        5
-    } else {
-        160
-    };
-    transport::exchange(&s, &data, 64 << 20, Duration::from_secs(timeout))
+    transport::exchange(&s, &data, 64 << 20, timeout)
 }
 
 const INVALID_BATCH_PAGE: &str = "Invalid result page";
@@ -1895,10 +2059,22 @@ pub fn run() -> Result<()> {
         libc::umask(0o077);
     }
     let a: Vec<String> = env::args().collect();
+    if cli::try_help(&a[1..])? {
+        return Ok(());
+    }
+    if cli::handles(&a[1..]) {
+        return cli::run(&a[1..]);
+    }
     let arg = a.get(1).map(String::as_str).unwrap_or("help");
+    // Reject stray options before a service command reads stdin or takes effect.
+    let no_arguments = || -> Result<()> {
+        ensure!(a.len() == 2, "Unexpected argument. See sqlpier --help");
+        Ok(())
+    };
     let req = match arg {
         "connections" => return library::cli(&a[2..]),
         "serve" | "desktop-serve" => {
+            no_arguments()?;
             let owner = if arg == "desktop-serve" {
                 // SAFETY: getppid has no preconditions. The pipe, not the PID, is
                 // authoritative for lifetime even if the parent PID is recycled.
@@ -1912,26 +2088,34 @@ pub fn run() -> Result<()> {
             ensure_directory(&dir, true)?;
             return serve(&dir, owner);
         }
-        "mcp" => return mcp::stdio(),
+        "mcp" => {
+            no_arguments()?;
+            return mcp::stdio();
+        }
         "page-batch" => {
+            no_arguments()?;
             let reply = cached_pages(io::stdin())?;
             serde_json::to_writer(io::stdout().lock(), &reply)?;
             return Ok(());
         }
-        "rpc" | "desktop-rpc" => serde_json::from_slice(&cli_input()?)?,
+        "rpc" | "desktop-rpc" => {
+            no_arguments()?;
+            serde_json::from_slice(&cli_input()?)?
+        }
         "query" => {
             let sql = String::from_utf8(cli_input()?)?;
             json!({"op":"query","id":a.get(2).context("需要连接 ID")?,"sql":sql})
         }
-        "list" | "ping" | "status" | "audit" | "stop" => json!({"op":arg}),
-        "help" | "-h" | "--help" | "-V" | "--version" => {
-            println!(
-                "SQLPier {} • serve | status | ping | list | connections | query ID < query.sql | audit | mcp | stop | rpc",
-                env!("CARGO_PKG_VERSION")
-            );
+        "list" | "ping" | "status" | "audit" | "stop" => {
+            no_arguments()?;
+            json!({"op":arg})
+        }
+        "-V" | "--version" => {
+            no_arguments()?;
+            println!("SQLPier {} (CLI protocol 2)", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        _ => bail!("未知命令，请查看 sqlpier --help"),
+        _ => bail!("Unknown command. See sqlpier --help"),
     };
     let res = send_request(req, arg != "desktop-rpc")?;
     if matches!(arg, "rpc" | "desktop-rpc") {
@@ -2057,7 +2241,7 @@ mod tests {
     fn old_access_cannot_register_after_regrant() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let state = State::new(dir.path().to_path_buf())?;
-        let client = Uuid::new_v4();
+        let client = Caller::Stdio(Uuid::new_v4());
         let access = |scope, expected, revision| {
             json!({"op":"permissions","scope":scope,"targets":[{
                 "id":"demo","revision":0,"viewRevision":0,
@@ -2066,18 +2250,14 @@ mod tests {
         };
         let old = access("read", "off", 0);
         state.permissions(&old)?;
-        let snapshot = state.shared_profile("demo")?;
+        let snapshot = state.operation_profile(client, "demo")?;
         state.permissions(&access("off", "read", 1))?;
         assert!(state.permissions(&old).is_err());
         state.permissions(&access("read", "off", 2))?;
-        assert!(
-            state
-                .admit_mcp(client, &snapshot, "compare_schema")
-                .is_err()
-        );
-        let mut current = state.shared_profile("demo")?;
+        assert!(state.admit(client, &snapshot, "compare_schema").is_err());
+        let mut current = state.operation_profile(client, "demo")?;
         current.revision += 1;
-        assert!(state.admit_mcp(client, &current, "start_query").is_err());
+        assert!(state.admit(client, &current, "start_query").is_err());
         assert_eq!(state.activity.list(None), json!([]));
         Ok(())
     }

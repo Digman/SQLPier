@@ -1,4 +1,4 @@
-//! Plain requests are one-shot. Only a desktopChannel handshake opts into
+//! Plain requests are one-shot. Only a desktop or CLI handshake opts into
 //! persistent sequenced framing. A refused request has not
 //! run. A lost reply or a worker exception never authorizes a replay.
 use super::{FRAME, State};
@@ -13,6 +13,7 @@ use std::{
     thread,
     time::Duration,
 };
+use uuid::Uuid;
 
 const MAX_WORKERS: usize = 24;
 const DISCONNECTED: &str = "后台连接中断，未收到完整响应";
@@ -53,13 +54,13 @@ impl Drop for Worker {
 }
 
 enum Frame {
-    Request,
+    Request(u64),
     Response(u64),
 }
 
 fn receive(socket: &UnixStream, frame: Frame) -> Result<Value> {
     let limit = match frame {
-        Frame::Request => FRAME,
+        Frame::Request(bytes) => bytes,
         Frame::Response(bytes) => bytes,
     };
     let mut data = Vec::new();
@@ -76,8 +77,8 @@ fn receive(socket: &UnixStream, frame: Frame) -> Result<Value> {
     if data.last() != Some(&b'\n') {
         let full = data.len() as u64 == limit;
         match frame {
-            Frame::Request if full => bail!("请求过大"),
-            Frame::Request => bail!("请求传输中断"),
+            Frame::Request(_) if full => bail!("请求过大"),
+            Frame::Request(_) => bail!("请求传输中断"),
             Frame::Response(_) if full => bail!("后台响应超过大小限制"),
             Frame::Response(_) => bail!(DISCONNECTED),
         }
@@ -139,11 +140,17 @@ fn reply(work: impl FnOnce() -> Result<Value>) -> Value {
 /// One desktop channel has one reader and at most one in-flight request.
 /// Reserve idle descriptors separately so a sleeping GUI cannot exhaust
 /// request permits or prevent the daemon from shutting down.
-struct Channel(Arc<State>);
+struct Channel {
+    state: Arc<State>,
+    cli: Option<Uuid>,
+}
 
 impl Channel {
     fn acquire(state: &Arc<State>) -> Option<Self> {
-        let slot = Self(state.clone());
+        let slot = Self {
+            state: state.clone(),
+            cli: None,
+        };
         if state.channels.fetch_add(1, Ordering::AcqRel) >= 12 {
             return None;
         }
@@ -152,7 +159,10 @@ impl Channel {
 }
 impl Drop for Channel {
     fn drop(&mut self) {
-        self.0.channels.fetch_sub(1, Ordering::AcqRel);
+        self.state.channels.fetch_sub(1, Ordering::AcqRel);
+        if let Some(client) = self.cli {
+            self.state.close_cli(client);
+        }
     }
 }
 
@@ -210,9 +220,12 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             // An already closed client may have submitted a complete request.
             socket.set_nonblocking(true)?;
         }
-        let request = receive(&socket, Frame::Request)?;
+        let request = receive(&socket, Frame::Request(FRAME))?;
         worker.received();
-        if matches!(request["op"].as_str(), Some("quickOpen" | "workspaceOpen")) {
+        if matches!(
+            request["op"].as_str(),
+            Some("quickOpen" | "workspaceOpen" | "cli.2.open")
+        ) {
             socket.set_read_timeout(None)?;
             let (owner, data) = if request["op"] == "quickOpen" {
                 worker.0.open_quick(&request)?
@@ -222,9 +235,13 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             lifetime = Some(owner);
             return Ok(data);
         }
-        if request["op"] == "desktopChannel" {
+        if request["op"] == "desktopChannel" || request["op"] == "cli.2.channel" {
             channel = Channel::acquire(&worker.0);
             ensure!(channel.is_some(), "后台仍在处理请求，请稍后再试");
+            if request["op"] == "cli.2.channel" {
+                channel.as_mut().unwrap().cli = Some(Uuid::new_v4());
+                return Ok(json!({"cli":2}));
+            }
             return Ok(json!({"channel":1}));
         }
         mcp = request["op"] == "mcp";
@@ -247,24 +264,30 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
         return;
     }
     let Some(channel) = channel else { return };
+    // CLI previews may wait up to 60 seconds for a confirmation.
+    let (idle, limit) = if channel.cli.is_some() {
+        (65, crate::mcp::REQUEST_BYTES)
+    } else {
+        (45, FRAME)
+    };
     if socket
-        .set_read_timeout(Some(Duration::from_secs(45)))
+        .set_read_timeout(Some(Duration::from_secs(idle)))
         .is_err()
     {
         return;
     }
     // No pipelining. The client waits for seq=N before sending seq=N+1.
     for seq in 1..=u64::MAX {
-        if channel.0.quit.load(Ordering::Acquire) {
+        if channel.state.quit.load(Ordering::Acquire) {
             break;
         }
-        let Ok(mut packet) = receive(&socket, Frame::Request) else {
+        let Ok(mut packet) = receive(&socket, Frame::Request(limit)) else {
             break;
         };
         if packet["seq"].as_u64() != Some(seq) || !packet["request"].is_object() {
             break;
         }
-        let Some(mut slot) = Worker::acquire(&channel.0) else {
+        let Some(mut slot) = Worker::acquire(&channel.state) else {
             write_reply(
                 &socket,
                 &json!({"ok":false,"code":"busy","error":"后台仍在处理请求，请稍后再试","seq":seq}),
@@ -272,8 +295,14 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
             break;
         };
         slot.received();
-        let mcp = packet["request"]["op"] == "mcp";
+        let prepare_read = channel.cli.is_some() || packet["request"]["op"] == "mcp";
         let mut out = reply(|| {
+            if let Some(client) = channel.cli {
+                // Neither the identity nor a management operation can come from a command.
+                let _guard = slot.0.requests.read().unwrap();
+                ensure!(!slot.0.quit.load(Ordering::Acquire), "服务正在关闭");
+                return crate::mcp::command::cli(&slot.0, client, packet["request"].take());
+            }
             ensure!(
                 !matches!(
                     packet["request"]["op"].as_str(),
@@ -285,7 +314,7 @@ fn run(mut worker: Worker, mut socket: UnixStream) {
         });
         out["seq"] = json!(seq);
         let delivered = write_reply(&socket, &out);
-        if mcp {
+        if prepare_read {
             slot.0.prepare_mcp_session();
         }
         if !delivered {

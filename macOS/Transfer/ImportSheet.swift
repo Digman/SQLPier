@@ -59,7 +59,8 @@ final class ImportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
   let database: String, lite: Bool
   private let inputFile: TransferFile
   private let format: ImportFormat
-  private var streaming: Bool { format == .delimited && inputFile.size >= TransferFile.inlineLimit }
+  private var streaming: Bool { inputFile.size >= TransferFile.inlineLimit }
+  private var structured: StructuredStream?
   private var parseProgress: Progress?
   private let rowTag = field("row")
   private let rowTagLabel = label(L("dataRun.rowTag"), 11.5, .medium)
@@ -322,6 +323,8 @@ extension ImportSheet {
   }
 
   func controlTextDidChange(_ notification: Notification) {
+    if let field = notification.object as? NSTextField,
+      (field.currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
     if notification.object as? NSComboBox === target {
       if !tableName.utf8.elementsEqual(target.stringValue.utf8) {
         clearTable()
@@ -455,28 +458,33 @@ extension ImportSheet {
     parseProgress?.cancel()
     let progress = Progress(totalUnitCount: -1)
     parseProgress = progress
+    structured = nil
     inputs = nil
     mapping = []
     parsing = true
     parseIssue = nil
     update()
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let result = Result { () throws -> DelimitedImport in
+      let result = Result { () throws -> (DelimitedImport, StructuredStream?) in
+        if stream && format != .delimited {
+          let records = try StructuredStream.scan(file, format: format, tag: tag, progress: progress)
+          return (try records.preview(), records)
+        }
         if stream {
           let reader = try DelimitedStream(file, options: options, progress: progress)
           guard let input = try reader.next(limit: 100) else { throw PierError(L("file.noRows")) }
-          return input
+          return (input, nil)
         }
         let data = try file.smallData()
         if progress.isCancelled { throw CancellationError() }
-        if format == .delimited { return try DelimitedImport(data: data, options: options) }
-        return DelimitedImport(structured: try StructuredRows.read(data, format: format, rowTag: tag))
+        if format == .delimited { return (try DelimitedImport(data: data, options: options), nil) }
+        return (DelimitedImport(structured: try StructuredRows.read(data, format: format, rowTag: tag)), nil)
       }
       DispatchQueue.main.async { [weak self] in
         guard let self, token == self.sequence else { return }
         self.parsing = false
         do {
-          self.inputs = try result.get()
+          (self.inputs, self.structured) = try result.get()
           self.restoreMapping()
         } catch {
           self.parseIssue = error.localizedDescription
@@ -672,8 +680,9 @@ extension ImportSheet {
     }
     let shape = TableShape(database: database, table: tableName, lite: lite, view: false)
     let target = ImportTarget(shape: shape, columns: targets, mapping: mapping, policy: method)
+    guard !streaming || format == .delimited || structured != nil else { return }
     let source = TransferSource(file: inputFile, target: target, input: inputs,
-      stream: streaming ? options : nil)
+      stream: streaming && format == .delimited ? options : nil, structured: structured)
     TransferPage(ws, source: source).show()
   }
 

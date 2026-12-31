@@ -44,12 +44,16 @@ class PackageReleaseTests(unittest.TestCase):
             release.package(self.app, self.output, "beta.1")
             self.assertEqual(check.call_count, 2)
 
-    def test_installed_licenses_and_copyright(self):
+    def fixture_bundle(self):
         subprocess.run([sys.executable, "-B", ROOT / "scripts/resources.py", self.app], check=True)
         base = self.app / "Contents"
         for path in ("MacOS/SQLPier", "Helpers/sqlpier", "_CodeSignature/CodeResources", "Resources/AppIcon.icns"):
             (base / path).parent.mkdir(exist_ok=True)
             (base / path).touch()
+        return base
+
+    def test_installed_licenses_and_copyright(self):
+        base = self.fixture_bundle()
         info = release.verify(self.app)
         copyright = info["NSHumanReadableCopyright"]
         self.assertIn(copyright.replace("©", "Copyright (c)"), (ROOT / "LICENSE").read_text())
@@ -68,6 +72,27 @@ class PackageReleaseTests(unittest.TestCase):
         (base / "Info.plist").write_bytes(plistlib.dumps(info))
         with self.assertRaisesRegex(SystemExit, "Copyright differs"):
             release.verify(self.app)
+
+    def test_rejects_build_paths_in_both_executables_and_debug_sidecars(self):
+        base = self.fixture_bundle()
+        env = {key: f"/isolated/{key}" for key in ("HOME", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR",
+                                                    "GITHUB_WORKSPACE", "RUNNER_TEMP", "TMPDIR")}
+        with mock.patch.dict(os.environ, env):
+            for binary in (base / "MacOS/SQLPier", base / "Helpers/sqlpier"):
+                for root in ("/Users/fixture", "/private/var/folders/fixture", str(ROOT), *env.values()):
+                    with self.subTest(binary=binary.name, source=Path(root).name):
+                        binary.write_bytes(b"\x00" + os.fsencode(root) + b"/src/main.rs\x00")
+                        with self.assertRaises(SystemExit) as failure:
+                            release.verify(self.app)
+                        self.assertEqual(str(failure.exception), "Local build path embedded in executable")
+                binary.write_bytes(b"./src/main.rs\0/cargo/registry/fixture/src/lib.rs\0/rustc/fixture/library")
+            release.verify(self.app)
+        for suffix in (".trim-paths.json", ".dSYM"):
+            extra = base / "Helpers" / ("sqlpier" + suffix)
+            extra.touch()
+            with self.assertRaisesRegex(SystemExit, "Bundle content mismatch"):
+                release.verify(self.app)
+            extra.unlink()
 
     def test_contents_and_checksum(self):
         self.package()

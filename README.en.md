@@ -1,8 +1,30 @@
-# SQLPier
+<p align="center">
+  <img src="design-system/art/AppIcon.png" width="128" height="128" alt="SQLPier">
+</p>
 
-[简体中文](README.md) · [User guide](docs/USER_GUIDE.en.md) · [Menus and shortcuts](docs/MENUS.md) · [Contributing](CONTRIBUTING.md)
+<h1 align="center">SQLPier</h1>
 
-SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch servers in one window, run SQL, inspect query plans and edit tables. The Swift and AppKit interface connects to a Rust service that also provides schema inspection, queries and optional bulk writes and table changes for MCP clients.
+<p align="center">
+  <strong>A native macOS workbench for MySQL, MariaDB and SQLite.</strong><br>
+  Explore and edit tables on your Mac, run SQL in the terminal and choose which connections AI clients can use through MCP.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="docs/images/badges/license.svg" alt="MIT License"></a>
+  <img src="docs/images/badges/macos.svg" alt="macOS 13+ · Apple silicon">
+  <img src="docs/images/badges/swift.svg" alt="Swift · AppKit">
+  <img src="docs/images/badges/rust.svg" alt="Rust · Core">
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> ·
+  <a href="https://github.com/Digman/SQLPier/releases">Download</a> ·
+  <a href="docs/USER_GUIDE.en.md">User guide</a> ·
+  <a href="docs/CLI.md">CLI</a> ·
+  <a href="docs/PROTOCOL.md#mcp-clients">MCP</a> ·
+  <a href="docs/MENUS.md">Menus and shortcuts</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-en-dark.png">
@@ -11,7 +33,7 @@ SQLPier is a native macOS workbench for **MySQL, MariaDB and SQLite**. Switch se
 
 [Light screenshot](docs/images/workspace-en-light.png) · [Dark screenshot](docs/images/workspace-en-dark.png)
 
-## Install a beta
+## Install SQLPier
 
 SQLPier requires **an Apple silicon Mac running macOS 13 or later**. Download the `macOS-arm64.dmg` file and its matching `.dmg.sha256` file from [GitHub Releases](https://github.com/Digman/SQLPier/releases). In the download directory, run `shasum -a 256 -c SQLPier-VERSION-macOS-arm64.dmg.sha256`, replacing `VERSION` with the version in the filename, including any prerelease suffix. If the check reports `OK`, open the disk image, drag `SQLPier.app` to Applications and eject the image. For older releases distributed as an app ZIP, verify the matching `.zip.sha256` file and unzip the archive first.
 
@@ -21,7 +43,7 @@ For in-app updates, install a release with **SQLPier → Check for Updates…** 
 
 ## Build and run
 
-You need macOS 13 or later, Xcode with Swift 5.10 or later, Rust 1.89 or later and Python 3. Local testing uses an Apple Silicon Mac. Run these commands from the project root. Choose a different output path if the app already exists.
+Build on Apple silicon with Xcode 27.3 (27C47, macOS SDK 27.3), Rust 1.101.0 and Python 3. With rustup, `rust-toolchain.toml` selects the Rust version. Run these commands from the project root. Choose a different output path if the app already exists. The built app still runs on macOS 13 or later.
 
 ```sh
 bash scripts/build.sh dist/SQLPier.app
@@ -45,7 +67,31 @@ ORDER BY revenue DESC;
 - **Query.** Press **⌘R** for the selection or current statement and **⇧⌘R** to run the entire script. Each query tab has its own session.
 - **Browse and edit.** Double-click a table to filter, sort and edit writable rows in **Table Data**. **Results** keeps the SQL output. Open **Structure** to inspect columns and indexes or copy the table definition.
 
-## Connect an AI client
+## Use SQLPier in the terminal
+
+Starting with 0.12.0, choose **Settings → General → Command Line → Install Command** to link `~/.local/bin/sqlpier` to the current app. Run `sqlpier -h` for an overview or `sqlpier query --help` for examples. Run `sqlpier` without arguments in a terminal to start an interactive session.
+
+To try a source build without installing the link, run these commands from the project root. The `PATH` change lasts for the current shell.
+
+```sh
+export PATH="$PWD/dist/SQLPier.app/Contents/Helpers:$PATH"
+sqlpier
+```
+
+Start with `\c demo` to connect to the built-in sample database. Type `\dt` to list tables, `\d orders` to inspect the schema and `SELECT COUNT(*) FROM orders;` to count the orders. Expect **1,250**. Use `\?` to browse help, `\? con*` to search commands, `\? SELECT` for SQL examples and `\q` to quit.
+
+For your own connections, use `\l` to list favorites or `\l shop` to search. Check the name, environment and database, then type `\c #1` to connect to the entry marked `#1`. You can also choose an output format directly from your system shell.
+
+```sh
+sqlpier -c demo -e 'SELECT COUNT(*) AS orders FROM orders' --format json
+sqlpier -c demo -e 'SELECT region, COUNT(*) AS orders FROM orders GROUP BY region' --format markdown
+```
+
+The CLI shares saved connections, unlock state and database permissions with the desktop app. Each session is independent. On a writable connection, ending interactive SQL with a semicolon executes it. One-shot queries are read-only. The dedicated write, export and kill commands require a preview and confirmation in the same process. See the [CLI reference and examples](docs/CLI.md).
+
+## Grant AI clients access through MCP
+
+Programs that can run local commands have the same database access as the desktop app. To limit an AI client to selected connections and operations, use MCP and restrict the client's access to local shell commands.
 
 **stdio** is the default. Each client starts a `sqlpier mcp` bridge. To share one service across clients without separate bridges, enable **local HTTP** in **Settings → MCP Service → Client access**. HTTP is off by default. The old `sqlpier http [port]` command remains retired. See the [connection guide](docs/USER_GUIDE.en.md#mcp-and-service).
 

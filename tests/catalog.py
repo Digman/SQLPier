@@ -3,6 +3,7 @@
 No database, stored credentials or user profiles. The peer accepts an empty
 fixture login on loopback and deliberately withholds the first metadata row.
 """
+import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -15,7 +16,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Callable, Optional
+import uuid
+from typing import Any, Callable, Optional
 
 from transport import Peer, receive, result, send, stop_fixture
 
@@ -101,11 +103,15 @@ class Handler(socketserver.BaseRequestHandler):
         readonly = prepared = False
         initial = True
         while True:
-            seq, request = receive(stream)
+            seq, request = receive(stream, limit=server.packet_limit)
             first, initial = initial, False
             if request == b"\x01":
                 return
             assert seq == 0
+            if request == b"\x0e":
+                assert server.ping and readonly
+                server.ping(stream)
+                continue
             if request[0] in (0x1F, 0x11):
                 assert server.metadata and readonly
                 # COM_CHANGE_USER carries authentication data. Record only its command byte.
@@ -124,7 +130,7 @@ class Handler(socketserver.BaseRequestHandler):
                 readonly = prepared = False
                 send(stream, 1, Peer.OK)
                 continue
-            if server.prepared and request[0] in (0x16, 0x17, 0x19):
+            if server.prepared and request[0] in (0x16, 0x17, 0x18, 0x19):
                 server.prepared(stream, request, readonly)
                 continue
             if request[0] == 0x16:
@@ -224,6 +230,10 @@ class Handler(socketserver.BaseRequestHandler):
                 elif sql == b"SET SESSION TRANSACTION READ ONLY":
                     readonly = True
                     send(stream, 1, Peer.OK)
+                elif sql == b"SET SESSION TRANSACTION READ WRITE" and server.packet_limit > 8192:
+                    assert readonly
+                    readonly = False
+                    send(stream, 1, Peer.OK)
                 elif sql == b"KILL QUERY 99":
                     server.killed.set()
                     if server.probe.is_set():
@@ -274,8 +284,10 @@ class CatalogPeer(socketserver.ThreadingTCPServer):
         self.host = b"local"
         self.logins = 0
         self.login_hook: Optional[Callable] = None
+        self.ping: Optional[Callable] = None
         self.metadata: Optional[Callable] = None
         self.prepared: Optional[Callable] = None
+        self.packet_limit = 8192
         self.default_database: list[bool] = []
         self.other_database: set[socket.socket] = set()
         self.roundtrip = 0.0
@@ -524,7 +536,202 @@ def check_delayed_first_row(binary):
             assert sizes == [21], (delay, sizes)
 
 
+def check_table_cells(binary):
+    sql = b"SELECT * FROM `fixture`.`large_records` LIMIT 101"
+    text = "中文x".encode() * 650_000
+    blob = b"\0\xff\x01" * 1_500_000
+    for version in (b"8.4.0-catalog", b"5.5.5-10.11.18-MariaDB"):
+        with fixture(binary) as (peer, rpc, profile, env, _):
+            reads = []
+
+            def respond(stream, statement, readonly):
+                if statement != sql:
+                    return False
+                assert readonly
+                reads.append(statement)
+                result(stream, [b"1", text, blob, None, b""], binary=(2,))
+                return True
+
+            peer.version = version
+            peer.metadata = respond
+            start = rpc("desktop.1.start", id=profile["id"], revision=0, database="fixture",
+                        sql=sql.decode(), confirmed=False, transient=True, tableCells=True)
+            job = start["job"]
+            assert not start["lease"]
+            deadline = time.monotonic() + 5
+            page = rpc("page", job=job, typed=True, observed=0, waitMs=350)
+            while not page["done"]:
+                assert time.monotonic() < deadline
+                page = rpc("page", job=job, typed=True, observed=page["pages"], waitMs=350)
+            assert not page["error"] and page["rows"] == [["1", "", "", None, ""]], page["error"]
+            assert page["deferredCells"] == [
+                dict(row=0, column=1, bytes=len(text), kind="text", preview="中文x" * 18),
+                dict(row=0, column=2, bytes=len(blob), kind="binary")]
+            for column, data in enumerate((text, blob), 1):
+                for offset in range(0, len(data), 262144):
+                    chunk = rpc("cell", job=job, set=0, page=0, row=0, column=column,
+                                offset=offset, length=262144)
+                    assert chunk["offset"] == offset and chunk["bytes"] == len(data)
+                    assert base64.b64decode(chunk["data"]) == data[offset:offset + 262144]
+            assert rpc("release", job=job) and reads == [sql]
+            print("Table cells:", version.decode(), "single read, exact TEXT and BLOB bytes OK")
+
+            from workspace_connections import bind
+            summary = (b"SELECT `id`, CASE WHEN OCTET_LENGTH(`payload`) >= 131072 THEN NULL ELSE `payload` "
+                       b"END AS `__pier_value_1`, CASE WHEN OCTET_LENGTH(`payload`) >= 131072 THEN "
+                       b"CONCAT('b',OCTET_LENGTH(`payload`),':',HEX(SUBSTRING(CAST(`payload` AS BINARY),1,128))) "
+                       b"ELSE NULL END AS `__pier_1` FROM `fixture`.`large_records` ORDER BY `id` ASC LIMIT 101 OFFSET 0")
+            lookup = (b"SELECT `payload` FROM `fixture`.`large_records` WHERE `id` = 1 "
+                      b"AND CAST(`id` AS BINARY) = '1' LIMIT 2")
+
+            def project(stream, statement, readonly):
+                if statement == b"SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()":
+                    result(stream, [b"fixture", b"1", b"fixture@localhost"])
+                    return True
+                if statement not in (summary, lookup):
+                    return False
+                assert readonly
+                reads.append(statement)
+                if statement == summary:
+                    result(stream, [b"1", None, f"b{len(blob)}:{blob[:128].hex().upper()}".encode()])
+                else:
+                    result(stream, [blob], binary=(0,))
+                return True
+
+            peer.metadata = project
+            reads.clear()
+            with bind(Path(env["SQLPIER_HOME"]), profile) as handle:
+                job = rpc("desktop.1.start", id=handle, revision=0, database="fixture", sql=summary.decode(),
+                          confirmed=False, transient=True, tableCells=True, tableFields=sql.decode())["job"]
+                deadline = time.monotonic() + 5
+                while True:
+                    page = rpc("page", job=job, typed=True, observed=0, waitMs=350)
+                    if page["done"]:
+                        break
+                    assert time.monotonic() < deadline
+                assert not page["error"] and reads == [summary] and len(json.dumps(page)) < 1024, page["error"]
+                args = dict(job=job, set=0, page=0, row=0, column=1, length=128, offset=0,
+                            sql=lookup.decode(), binary=True, bytes=len(blob),
+                            prefix=base64.b64encode(blob[:128]).decode())
+                rpc("cell", **args, reject=True)
+                assert reads == [summary]
+                for off in (0, len(blob) - 128):
+                    args["offset"] = off
+                    chunk = rpc("desktop.1.tableField", **args)
+                    assert base64.b64decode(chunk["data"]) == blob[off:off+128]
+                assert reads == [summary, lookup] and rpc("release", job=job)
+                rpc("desktop.1.tableField", **args, reject=True)
+                print("On demand:", version.decode(), "summary only, one lookup, cached last block and expiry OK")
+
+
+def check_field_upload(binary, size, *, interrupt=None):
+    from workspace_connections import bind, field_page
+    parts = [b"\xff\0x" * (size // 3), b"", "原值\0".encode()]
+    value = b"".join(parts)
+    sizes = list(map(len, parts))
+    sql = "UPDATE `fixture`.`t` SET `payload` = ?, `extra` = ? WHERE `id` = 1 AND `note` = ?"
+    for version in (b"8.4.0-catalog", b"5.5.5-10.11.18-MariaDB"):
+        with fixture(binary) as (peer, rpc, _, env, _):
+            peer.version = version
+            peer.packet_limit = 262144 + 7
+            commands = []
+            sent = [0] * len(parts)
+            entered = threading.Event()
+            resume = threading.Event()
+            closed = threading.Event()
+
+            def prepare(stream, req, readonly):
+                assert not readonly
+                if req[0] == 0x19:
+                    closed.set()
+                    return
+                commands.append(req[0])
+                if req[0] == 0x16:
+                    assert req[1:] == sql.encode()
+                    send(stream, 1, struct.pack("<BIHHBH", 0, 9, 0, len(parts), 0, 0))
+                    for seq in range(2, 2 + len(parts)):
+                        send(stream, seq, COL)
+                    send(stream, len(parts) + 2, EOF)
+                elif req[0] == 0x18:
+                    statement, index = struct.unpack("<IH", req[1:7])
+                    assert statement == 9 and index < len(parts)
+                    start = sent[index]
+                    sent[index] += len(req) - 7
+                    assert parts[index][start:sent[index]] == req[7:]
+                    if interrupt and not entered.is_set():
+                        entered.set()
+                        if interrupt == "disconnect":
+                            stream.shutdown(socket.SHUT_RDWR)
+                        else:
+                            assert resume.wait(8)
+                else:
+                    assert req == struct.pack("<BIBIBB", 0x17, 9, 0, 1, 0, 1) + b"\xfd\0" * len(parts)
+                    assert sent == sizes
+                    if interrupt == "lost":
+                        stream.shutdown(socket.SHUT_RDWR)
+                        return
+                    send(stream, 1, b"\0\x01\0\x02\0\0\0")
+
+            def setup(stream, statement, readonly):
+                if statement == b"SELECT @@max_allowed_packet":
+                    result(stream, [b"67108864"])
+                elif statement == b"SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()":
+                    result(stream, [b"fixture", b"1", peer.account])
+                elif statement == b"SHOW SESSION VARIABLES WHERE Variable_name IN ('transaction_read_only','tx_read_only')":
+                    result(stream, [b"transaction_read_only", b"OFF"])
+                else:
+                    return False
+                return True
+
+            peer.prepared, peer.metadata = prepare, setup
+            profile = rpc("save", profile=dict(name="Upload fixture", host="127.0.0.1", port=peer.server_address[1],
+                          user="fixture", database="fixture", readonly=False, remember=False), password="")
+            with bind(Path(env["SQLPIER_HOME"]), profile) as handle:
+                scope: dict[str, Any] = dict(id=handle, session="file", revision=0, database="fixture")
+                pre = rpc("desktop.1.start", **scope, sql="SELECT 1", confirmed=False, requestID=str(uuid.uuid4()))
+                field_page(rpc, pre["job"])
+                ticket = str(uuid.uuid4())
+                for start in range(0, len(value), 262144):
+                    block = value[start:start + 262144]
+                    ack = rpc("desktop.1.fieldUpload", **scope, job=pre["job"], lease=pre["lease"], requestID=ticket,
+                              offset=start, sizes=sizes, data=base64.b64encode(block).decode())
+                    assert ack["next"] == start + len(block)
+                assert not commands
+                write = rpc("desktop.1.fieldWrite", **scope, lease=pre["lease"], requestID=ticket,
+                            confirmed=True, uploadJob=pre["job"], sql=sql)
+                if interrupt:
+                    try:
+                        assert entered.wait(3)
+                        if interrupt == "cancel":
+                            assert rpc("cancel", job=write["job"])
+                    finally:
+                        resume.set()
+                    deadline = time.monotonic() + 7
+                    while True:
+                        status = rpc("page", job=write["job"], typed=True, observed=0, waitMs=200)
+                        if status["done"]:
+                            break
+                        assert time.monotonic() < deadline
+                    assert status["error"] and bool(status.get("outcomeUnknown")) == (interrupt == "lost")
+                    assert commands.count(0x17) == int(interrupt == "lost")
+                    assert bool(status.get("sessionLost")) == (interrupt != "cancel")
+                    if interrupt == "cancel":
+                        assert closed.wait(5)
+                else:
+                    status = field_page(rpc, write["job"])
+                    assert status["affected"] == 1 and not status["transactionActive"]
+                    blocks = sum(max(1, (length + 262143) // 262144) for length in sizes)
+                    assert commands == [0x16] + [0x18] * blocks + [0x17]
+                assert rpc("close", id=handle, session="file", lease=pre["lease"])
+            print("Bound file:", version.decode(), len(value), interrupt or "exact bytes, one prepare and one execute OK")
+
+
 def check(binary, count):
+    for size in (9_000_000, 18_000_000):
+        check_field_upload(binary, size)
+    for mode in ("cancel", "disconnect", "lost"):
+        check_field_upload(binary, 9_000_000, interrupt=mode)
+    check_table_cells(binary)
     check_delayed_first_row(binary)
     check_cancel_on_exit(binary)
     check_optional_identity(binary)

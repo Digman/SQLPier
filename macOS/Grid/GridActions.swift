@@ -10,11 +10,12 @@ extension GridEditing {
       return
     }
     do {
-      let plan = try draft.model.plan()
+      let plan = try draft.savePlan()
       let target = (destination ?? Destination(row: draft.row, column: column))
         .anchored(in: rows, keys: draft.source.keys)
       GridSave(
-        self, source: draft.source, sql: plan.sql, expected: plan.expected, destination: target
+        self, source: draft.source, sql: plan.sql, expected: plan.expected, destination: target,
+        parameters: plan.parameters
       ).start()
     } catch let issue as RowMutation.Issue {
       if let column = issue.column { table.scrollColumnToVisible(visualColumn(column)) }
@@ -26,7 +27,11 @@ extension GridEditing {
     finishEditor()
     guard !saving, let draft else { return }
     do {
-      showText(L("gridEdit.sql"), try draft.model.statement())
+      let plan = try draft.savePlan()
+      let files = draft.replacements.sorted { $0.key < $1.key }.map { index, replacement in
+        SQL.ident(draft.model.columns[index].name) + " · " + replacement.title
+      }
+      showText(L("gridEdit.sql"), ([plan.sql] + files).joined(separator: "\n\n"))
     } catch let issue as RowMutation.Issue {
       note(L(issue.key), problem: true)
     } catch { note(error.localizedDescription, problem: true) }
@@ -115,8 +120,14 @@ extension GridEditing {
       let field = source.fields[column]
       let key = source.keys.contains(column)
       let rule = FieldRule(field, primary: key, lite: source.shape.lite)
+      let large = valid && ((rows[row][column] as? DeferredCell)?.bytes ?? 0) > FieldCodec.pageThreshold
       menu.entry("ui.edit_cell", "pencil", enabled && rule?.generated == false) { [weak self] in
-        self?.begin(row, column)
+        self?.begin(row, column, sheet: large)
+      }
+      if canUpdate && canReplaceFile(row, column) {
+        menu.entry("field.replaceFile", "doc", enabled) { [weak self] in
+          self?.chooseReplacement(row: row, column: column)
+        }
       }
       let modes = RowMutation.quickModes(field, primary: key, lite: source.shape.lite)
         .filter { !newRow || $0 != .databaseDefault }
@@ -162,21 +173,12 @@ extension GridEditing {
       ).contains(mode)
     else { return }
     finishEditor()
-    func stage(_ editing: GridEditing) {
+    withDraft(row, column, source: source) { editing in
+      editing.draft?.replacements[column] = nil
       editing.draft?.model.stage(.init(mode: mode), at: column)
       editing.endEmptyDraft()
       editing.table.reloadData(forRowIndexes: [row], columnIndexes: [editing.visualColumn(column)])
       editing.note()
-    }
-    if draft != nil {
-      stage(self)
-      return
-    }
-    guard rows.indices.contains(row) else { return }
-    resolve([rows[row]], source: source) { editing, values in
-      let model = try source.mutation(.update, row: values.first)
-      editing.draft = Draft(source: source, row: row, model: model)
-      stage(editing)
     }
   }
 }

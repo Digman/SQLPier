@@ -76,6 +76,37 @@ final class RowMutationTests: XCTestCase {
     XCTAssertEqual(FieldValue.number(.integer(100)).pageBytes(lite: true, inlineLimit: 1), 3)
   }
 
+  func testUpdatesOmitUnloadedFieldsButNeverMatchTheirPreview() throws {
+    var a = original, b = original
+    let ref = DeferredCell(row: 0, column: 3, bytes: 80 << 20, kind: .binary, sourcePage: 2)
+    a[3] = ref
+    b[0] = SQLiteNumber.integer(2)
+    b[3] = NSNull()
+    let writer = RowStatements(target: "items", names: fields.map { cellText($0[0]) }, keys: [0, 1], lite: true)
+    for extra: Cells in [[], [b]] {
+      var row = try RowMutation(action: .update, target: "items", lite: true, fields: fields,
+        keys: [0, 1], row: a, inlineLimit: 131072, additionalRows: extra)
+      row.stage(.init(mode: .text, text: "new"), at: 2)
+      let plan = try row.plan()
+      XCTAssertEqual(plan.expected, 1 + extra.count)
+      XCTAssertTrue(plan.sql.contains("`label` = '' COLLATE BINARY"))
+      XCTAssertTrue(plan.sql.contains("COUNT(*)"))
+      XCTAssertFalse(plan.sql.contains("`bytes`"))
+      XCTAssertFalse(plan.sql.contains("BLOB"))
+      row.inputs[3] = .init(mode: .null)
+      XCTAssertThrowsError(try row.plan())
+      let block = GridTransfer(names: [], rows: Array(repeating: [.text("change")], count: 1 + extra.count))
+      let paste = try writer.rectangle(block, positions: [2], records: [a] + extra, fields: fields, inlineLimit: 131072)
+      XCTAssertFalse(paste.sql.contains("`bytes`"))
+      XCTAssertThrowsError(try writer.rectangle(block, positions: [3], records: [a] + extra, fields: fields, inlineLimit: 131072))
+    }
+    XCTAssertThrowsError(try RowMutation(action: .duplicate, target: "items", lite: true,
+      fields: fields, keys: [0, 1], row: a, inlineLimit: 131072))
+    a[0] = ref
+    XCTAssertThrowsError(try RowMutation(action: .update, target: "items", lite: true,
+      fields: fields, keys: [0, 1], row: a, inlineLimit: 131072))
+  }
+
   func testSerializedSQLLimitIsCheckedBeforeSending() throws {
     let size = 6 << 20
     let quoted = String(repeating: "\"", count: size)

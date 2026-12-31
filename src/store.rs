@@ -9,7 +9,7 @@ pub type Row = Vec<Option<String>>;
 /// Block-local row, column and whether the stored value still needs encoding.
 pub type BinaryMark = (usize, usize, bool);
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize)]
 pub(crate) struct CellRequest {
     set: usize,
     page: usize,
@@ -19,7 +19,7 @@ pub(crate) struct CellRequest {
     length: usize,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CellFormat {
     Text,
@@ -33,6 +33,8 @@ struct DeferredCell {
     column: usize,
     kind: CellFormat,
     bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
     #[serde(skip)]
     position: u64,
 }
@@ -61,6 +63,9 @@ pub struct Store {
     mcp_pages: bool,
     typed_pages: bool,
     defer_cells: bool,
+    table_cells: bool,
+    pub(crate) single_field: bool,
+    loaded_fields: HashMap<(usize, usize, usize), DeferredCell>,
     pending_cells: Vec<DeferredCell>,
     sets: Vec<Set>,
     projection: Option<projection::Index>,
@@ -70,6 +75,8 @@ pub struct Store {
     pub finished: bool,
     /// Sampled on this job's connection after the last result, before profiling.
     pub(crate) transaction_active: Option<bool>,
+    /// Only the terminal refreshes this state on the original link after an error.
+    pub(crate) transaction_rechecked: bool,
     /// MySQL's post-execution mode. Independent of transaction_active.
     pub(crate) auto_commit: Option<bool>,
     /// Legacy hint for writable MySQL commands, sampled before dispatch.
@@ -92,6 +99,9 @@ impl Store {
             mcp_pages: false,
             typed_pages: true,
             defer_cells: false,
+            table_cells: false,
+            single_field: false,
+            loaded_fields: HashMap::new(),
             pending_cells: Vec::new(),
             sets: vec![],
             projection: None,
@@ -100,6 +110,7 @@ impl Store {
             touched: Instant::now(),
             finished: false,
             transaction_active: None,
+            transaction_rechecked: false,
             auto_commit: None,
             manual_commit: false,
             database: None,
@@ -153,7 +164,7 @@ impl Store {
     fn byte_limit(&self) -> u64 {
         if self.mcp_pages {
             64 << 20
-        } else if self.limit <= 50_000 {
+        } else if self.limit <= 50_000 && !self.single_field {
             4 << 20
         } else {
             512 << 20
@@ -169,8 +180,24 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn enable_table_cells(&mut self) -> Result<()> {
+        self.enable_deferred()?;
+        self.table_cells = true;
+        Ok(())
+    }
+
+    pub(crate) fn enable_field_read(&mut self) -> Result<()> {
+        self.enable_deferred()?;
+        self.single_field = true;
+        self.limit = 2;
+        Ok(())
+    }
+
     /// Leave room in the 4 MiB inline row for Base64, fixed-width scalars and prefixes.
     pub(crate) fn inline_limit(&self, width: usize) -> usize {
+        if self.single_field {
+            return 1;
+        }
         if !self.defer_cells {
             return usize::MAX;
         }
@@ -207,10 +234,19 @@ impl Store {
             return Ok(());
         }
         let position = self.append(Cow::Borrowed(data))?;
+        // 表格随标记带回短预览，避免悬停或滚动逐格读取。只截取完整 UTF-8 字符。
+        let preview = if self.table_cells && matches!(kind, CellFormat::Text) {
+            let prefix = &data[..data.len().min(128)];
+            let end = std::str::from_utf8(prefix).map_or_else(|e| e.valid_up_to(), str::len);
+            Some(std::str::from_utf8(&prefix[..end])?.to_owned())
+        } else {
+            None
+        };
         self.pending_cells.push(DeferredCell {
             row,
             column,
             kind,
+            preview,
             bytes: data.len(),
             position,
         });
@@ -232,6 +268,109 @@ impl Store {
         Ok(())
     }
 
+    fn find_cell(&self, request: CellRequest) -> Option<&DeferredCell> {
+        if request.set == 0
+            && let Some(cell) = self
+                .loaded_fields
+                .get(&(request.page, request.row, request.column))
+        {
+            return Some(cell);
+        }
+        self.sets
+            .get(request.set)?
+            .deferred
+            .get(&request.page)?
+            .iter()
+            .find(|item| item.row == request.row && item.column == request.column)
+    }
+
+    /// 只对已发布的空占位补读，普通 SQL 结果不能因此触发数据库访问。
+    pub(crate) fn needs_field(&mut self, request: CellRequest, bytes: usize) -> Result<bool> {
+        ensure!(
+            self.table_cells
+                && self.finished
+                && self.error.is_none()
+                && !self.clipped
+                && self.sets.len() == 1
+                && request.set == 0
+                && (1..=262144).contains(&request.length)
+                && request.offset < bytes,
+            "Invalid table field"
+        );
+        if let Some(cell) = self.find_cell(request) {
+            ensure!(bytes == cell.bytes, "Invalid table field");
+            return Ok(false);
+        }
+        let page = self.read_page(0, request.page, true)?;
+        ensure!(
+            page["rows"]
+                .get(request.row)
+                .and_then(|r| r.get(request.column))
+                == Some(&Value::Null),
+            "Invalid table field"
+        );
+        ensure!(
+            bytes as u64 <= self.byte_limit() - self.bytes,
+            "结果超出缓存上限，请缩小查询范围"
+        );
+        Ok(true)
+    }
+
+    pub(crate) fn cache_field(
+        &mut self,
+        request: CellRequest,
+        source: &Self,
+        bytes: usize,
+        binary: bool,
+        prefix: &[u8],
+    ) -> Result<()> {
+        const CHANGED: &str = "Table field changed";
+        ensure!(
+            source.total == 1 && source.sets.len() == 1 && source.sets[0].names.len() == 1,
+            CHANGED
+        );
+        let value = source.sets[0]
+            .deferred
+            .get(&0)
+            .and_then(|cells| cells.first())
+            .context(CHANGED)?;
+        ensure!(
+            value.bytes == bytes && matches!(value.kind, CellFormat::Binary) == binary,
+            CHANGED
+        );
+        ensure!(
+            prefix.len() == bytes.min(128)
+                && source.cache.read(value.position, prefix.len())?.as_ref() == prefix,
+            CHANGED
+        );
+        let position = self.bytes;
+        // 大字段分块转入原表缓存，避免从匿名文件再次整格分配。失败只回收本次尾部。
+        ensure!(
+            bytes as u64 <= self.byte_limit() - position,
+            "结果超出缓存上限，请缩小查询范围"
+        );
+        if let Err(error) = self
+            .cache
+            .copy_value(position, &source.cache, value.position, bytes)
+        {
+            self.cache.truncate(position)?;
+            return Err(error);
+        }
+        self.bytes += bytes as u64;
+        self.loaded_fields.insert(
+            (request.page, request.row, request.column),
+            DeferredCell {
+                row: request.row,
+                column: request.column,
+                kind: value.kind,
+                bytes,
+                position,
+                preview: None,
+            },
+        );
+        Ok(())
+    }
+
     /// A request names a cell, never a file position. Even the last chunk
     /// is bounded to the original value and cannot include an adjacent cell.
     pub(crate) fn cell(&mut self, request: CellRequest) -> Result<Value> {
@@ -240,23 +379,15 @@ impl Store {
             (1..=262_144).contains(&request.length),
             "Invalid cell length"
         );
-        let cell = self
-            .sets
-            .get(request.set)
-            .and_then(|set| set.deferred.get(&request.page))
-            .and_then(|fields| {
-                fields
-                    .iter()
-                    .find(|item| item.row == request.row && item.column == request.column)
-            })
-            .context("Cell unavailable")?;
+        let cell = self.find_cell(request).context("Cell unavailable")?;
         ensure!(request.offset < cell.bytes, "Invalid cell offset");
         let chunk = self.cache.read(
             cell.position + request.offset as u64,
             request.length.min(cell.bytes - request.offset),
         )?;
+        let bytes = cell.bytes;
         self.touched = Instant::now();
-        Ok(json!({"offset":request.offset,"bytes":cell.bytes,
+        Ok(json!({"offset":request.offset,"bytes":bytes,
             "data":base64::engine::general_purpose::STANDARD.encode(chunk)}))
     }
 
@@ -438,7 +569,7 @@ impl Store {
         }
         if typed
             && self.finished
-            && self.error.is_none()
+            && (self.error.is_none() || self.transaction_rechecked)
             && !self.session_lost
             && let Some(active) = self.transaction_active
         {

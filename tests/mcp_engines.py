@@ -32,6 +32,19 @@ def exercise(pid, name):
         host, port, database, user = identity["rows"][0]
         assert (host, port, database, user.split("@")[0]) == (name, "3306", "sqlpier_ci", "pier")
 
+        diagnostics = call("run_query", connection=pid, database=database, statements=[
+            dict(sql="SELECT @@innodb_page_size, @@GLOBAL.innodb_default_row_format, "
+                     "@@innodb_file_per_table, @@innodb_buffer_pool_size, @@max_connections, @@log_bin"),
+            dict(sql="SELECT @@character_set_database, @@session.collation_database, "
+                     "@@default_storage_engine, @@max_allowed_packet, @@wait_timeout, @@interactive_timeout, "
+                     "@@innodb_lock_wait_timeout, @@lock_wait_timeout, @@binlog_format, @@binlog_row_image"),
+            dict(sql="SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME "
+                     "FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=DATABASE()"),
+        ])
+        engine, session, schema = [item["rows"][0] for item in diagnostics["results"]]
+        assert int(engine[0]) > 0 and len(engine) == 6 and len(session) == 10
+        assert session[:2] == schema and all(schema)
+
         def batch(items, error=None):
             preview = call("execute_sql", connection=pid, statements=items)
             assert preview["preview"] and preview["statementCount"] == len(items)

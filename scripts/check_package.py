@@ -1,4 +1,5 @@
 """Reject unexpected bundle content, including repository documentation."""
+import os
 from pathlib import Path
 import plistlib
 import sys
@@ -19,6 +20,21 @@ def copyright_line() -> str:
     lines = notice_bytes(ROOT / "LICENSE").decode("utf-8").splitlines()
     author, = (line.removeprefix(prefix) for line in lines if line.startswith(prefix))
     return "© " + author
+
+
+def check_paths(binary: bytes) -> None:
+    # Cargo 路径还原不覆盖原生链接器。检查最终字节，错误消息不回显机器路径。
+    prefixes = {b"/Users/", b"/var/folders/"}
+    roots = [ROOT, Path.home()]
+    for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "GITHUB_WORKSPACE", "RUNNER_TEMP", "TMPDIR"):
+        if path := os.environ.get(key):
+            roots.append(Path(path).absolute())
+    for root in roots:
+        for path in (root, root.resolve()):
+            if path not in (Path("/"), Path("/tmp"), Path("/private/tmp")):
+                prefixes.add(os.fsencode(path) + b"/")
+    if any(prefix in binary for prefix in prefixes):
+        raise SystemExit("Local build path embedded in executable")
 
 
 def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
@@ -67,8 +83,8 @@ def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
     if (base/"Resources/StatusMark.svg").read_bytes() != mark.read_bytes():
         raise SystemExit("Menu bar template differs from the supplied brand mark")
     binary = (base / "MacOS/SQLPier").read_bytes()
-    if any(b"/Users/" in executable for executable in (binary, (base/"Helpers/sqlpier").read_bytes())):
-        raise SystemExit("Local home directory path embedded in executable")
+    check_paths(binary)
+    check_paths((base / "Helpers/sqlpier").read_bytes())
     markers = (b"SQLPIER_TEST_PORT", b"/tmp/sqlpier-lab.", b"SQLPIER_LAYOUT_REVIEW")
     if any(testing != (marker in binary) for marker in markers) or b"SQLPIER_TEST_ENGINE" in binary:
         raise SystemExit("Unexpected test entry points or missing UI test build")
@@ -78,6 +94,10 @@ def verify(app: Path, *, testing: bool = False, local: bool = False) -> dict:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--helper":
+        check_paths(Path(sys.argv[2]).read_bytes())
+        print("Helper OK: no local build paths detected")
+        sys.exit(0)
     modes = sys.argv[2:]
     info = verify(Path(sys.argv[1]), testing="--ui-tests" in modes, local="--local" in modes)
     if modes and ("--updates" in modes) != ("SUFeedURL" in info):

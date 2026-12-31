@@ -78,23 +78,10 @@ if [[ -e "$app" || -L "$app" ]]; then
     exit 1
 fi
 source scripts/sdk.sh
-select_macos_sdk "$local_build"
+select_macos_sdk
 python3 scripts/check_locales.py --self-test
-# Rust embeds source file names in diagnostics, including paths to dependencies.
-# Keep the toolchain and registry locations out of distributed executables.
-flags=()
-if [[ -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
-    IFS=$'\x1f' read -r -a flags <<< "$CARGO_ENCODED_RUSTFLAGS"
-elif [[ -n ${RUSTFLAGS:-} ]]; then
-    read -r -a flags <<< "$RUSTFLAGS"
-fi
-flags+=("--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$PWD=/src/sqlpier")
-encoded=$(printf '%s\x1f' "${flags[@]}")
-# Only remap target artifacts. Host proc macros need their real build paths.
-host=$(rustc -vV | awk '/^host: / {print $2}')
-test -n "$host"
-CARGO_ENCODED_RUSTFLAGS="${encoded%$'\x1f'}" cargo build --release --locked --target "$host"
-build=(swift build -c release "${swift_sdk[@]}")
+cargo build --release --locked
+build=(swift build -c release --sdk "$SDKROOT")
 variant=app
 if (( local_build )); then
     build+=(-Xswiftc -DSQLPIER_LOCAL)
@@ -109,15 +96,11 @@ if (( updates )); then
     variant+=-updates
 fi
 build+=(--scratch-path "target/sdk-$sdk/$variant")
-# Swift Build can stamp the deployment target as the SDK, changing AppKit layout.
-# With an alternate SDK, keep the native linker's version and verify it below.
-if [[ $SDKROOT == "$default_sdk" ]]; then
-    build+=(-Xlinker -platform_version -Xlinker macos -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk")
-fi
+# 防止 Swift Build 将最低系统版本写为链接 SDK，改变 AppKit 的标题栏布局。
+build+=(-Xlinker -platform_version -Xlinker macos -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk")
 "${build[@]}"
 bin=$("${build[@]}" --show-bin-path)
-helper_bin="$CARGO_TARGET_DIR/$host/release/sqlpier"
-for binary in "$bin/SQLPier" "$helper_bin"; do
+for binary in "$bin/SQLPier" "$SQLPIER_BIN"; do
     linked=$(xcrun vtool -show-build "$binary")
     if [[ ! -x $binary || $(xcrun lipo -archs "$binary") != arm64 ]] ||
         ! awk -v target="$MACOSX_DEPLOYMENT_TARGET" -v sdk="$sdk" '
@@ -134,7 +117,7 @@ mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 # Swift's debug map contains absolute paths. Remove it before signing the bundle.
 xcrun strip -S -o "$app/Contents/MacOS/SQLPier" "$bin/SQLPier"
-cp "$helper_bin" "$app/Contents/Helpers/sqlpier"
+cp "$SQLPIER_BIN" "$app/Contents/Helpers/sqlpier"
 if (( updates )); then
     mkdir "$app/Contents/Frameworks"
     ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"

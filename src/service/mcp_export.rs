@@ -1,4 +1,4 @@
-//! 只导出完整的、按 MCP 规则遮盖后的结果。目录固定在当前服务的私有数据目录下。
+//! 只导出完整结果，MCP 另按列名遮盖。目录固定在当前服务的私有数据目录下。
 use super::mcp_operations::Target;
 use super::*;
 use mcp::Problem;
@@ -78,10 +78,10 @@ fn csv_line(out: &mut impl Write, fields: &[Value]) -> Result<()> {
         }
         let text = v.as_str().context("Invalid CSV cell")?;
         out.write_all(b"\"")?;
-        if text
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-            .starts_with(['=', '+', '-', '@'])
-            || text.starts_with(['\t', '\r', '\n'])
+        let significant = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if text.starts_with(['\t', '\r', '\n'])
+            || (significant.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
+                && !text.parse::<f64>().is_ok_and(f64::is_finite))
         {
             out.write_all(b"'")?;
         }
@@ -97,8 +97,29 @@ fn csv_line(out: &mut impl Write, fields: &[Value]) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn csv_protects_formula_prefixes_but_keeps_finite_numbers() -> Result<()> {
+    let mut out = Vec::new();
+    let row = json!([
+        "\u{feff} ＝1",
+        "＠SUM(A1)",
+        "＋1",
+        "－1",
+        "\t=5",
+        "+1+2",
+        "-41.2",
+        "+42"
+    ]);
+    csv_line(&mut out, row.as_array().unwrap())?;
+    assert_eq!(
+        String::from_utf8(out)?,
+        "\"'\u{feff} ＝1\",\"'＠SUM(A1)\",\"'＋1\",\"'－1\",\"'\t=5\",\"'+1+2\",\"-41.2\",\"+42\"\r\n"
+    );
+    Ok(())
+}
+
 /// JSON 保留列序、重名列和 NULL；CSV 以 CRLF 分行并保护表头和数据中的公式。
-fn encode(job: &Job, out: &fs::File, csv: bool) -> Result<usize> {
+fn encode(job: &Job, out: &fs::File, csv: bool, mask: bool) -> Result<usize> {
     let mut out = io::BufWriter::new(out);
     let mut offset = 0;
     loop {
@@ -108,7 +129,9 @@ fn encode(job: &Job, out: &fs::File, csv: bool) -> Result<usize> {
             page["sets"] == 1 && page["truncated"] == false && page["error"].is_null(),
             "Incomplete result"
         );
-        mcp::mask(&mut page);
+        if mask {
+            mcp::mask(&mut page);
+        }
         if offset == 0 {
             if csv {
                 csv_line(&mut out, page["columns"].as_array().context("No columns")?)?;
@@ -145,9 +168,9 @@ fn encode(job: &Job, out: &fs::File, csv: bool) -> Result<usize> {
 
 impl State {
     /// 预览不执行 SQL、不创建目录。确认后才查询一次，持有授权锁时只发布已写完的文件。
-    pub(crate) fn export_mcp(
+    pub(crate) fn export_results(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         args: &Value,
         sql: &ReadSql<'_>,
@@ -164,7 +187,7 @@ impl State {
             self.preview(client, p, args, Target::Export(name), &mut result, None)?;
             return Ok(result);
         }
-        let ticket = self.admit_mcp(client, p, "export_results")?;
+        let ticket = self.admit(client, p, "export_results")?;
         let result = run_background(|| Ok(self.run_export(client, p, args, sql, params, &ticket)))
             .unwrap_or(Err(Problem::OperationUnknown));
         ticket.finish_operation(&result, "Export failed");
@@ -173,7 +196,7 @@ impl State {
 
     fn run_export(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         args: &Value,
         sql: &ReadSql<'_>,
@@ -213,10 +236,10 @@ impl State {
         }
         let format = args["format"].as_str().unwrap_or("json");
         let staged = Staged::new(&folder).map_err(|_| Problem::OperationFailed)?;
-        let encoded = encode(&ticket.job, &staged.file, format == "csv");
+        let encoded = encode(&ticket.job, &staged.file, format == "csv", !client.local());
         let store = self.profiles.lock().unwrap();
         ticket.check_read()?;
-        if !self.operation_current(&store, p) {
+        if !self.operation_current(client, &store, p) {
             return Err(Problem::NotShared);
         }
         let count = encoded.map_err(|_| Problem::OperationFailed)?;

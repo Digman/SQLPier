@@ -25,20 +25,32 @@ pub(super) enum Target {
 }
 
 pub(super) struct Preview {
-    connection: String,
-    client: Uuid,
+    pub(super) connection: String,
+    pub(super) client: Caller,
     token: Uuid,
     created: Instant,
     digest: [u8; 32],
     target: Target,
 }
 
-// 请求只保留摘要，不另存 SQL、参数或凭据。连接、显示身份或授权变化均使预览失效。
-fn digest(p: &Profile, args: &Value) -> [u8; 32] {
+impl Preview {
+    pub(super) fn belongs_to(&self, client: Caller) -> bool {
+        self.client == client
+    }
+
+    pub(super) fn holds_link(&self) -> bool {
+        matches!(self.target, Target::Statement(..))
+    }
+}
+
+// 预览只保存摘要。授权版本只参与 MCP 确认，连接和显示版本参与所有确认。
+fn digest(client: Caller, p: &Profile, args: &Value) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(p.revision.to_be_bytes());
     hasher.update(p.view_revision.to_be_bytes());
-    hasher.update(p.access_revision.to_be_bytes());
+    if !client.local() {
+        hasher.update(p.access_revision.to_be_bytes());
+    }
     // JSON 对象键按名称排序；只借用字段，避免克隆整份查询及其参数。
     let fields: std::collections::BTreeMap<_, _> = args
         .as_object()
@@ -88,7 +100,7 @@ impl State {
         store.file.save_access(&self.root, &items, expands)?;
         store.items = items;
         self.forget_mcp(&change.id, &mut closing);
-        self.activity.revoke(&change.id);
+        self.activity.revoke_mcp(&change.id);
         drop(store);
         self.log(AuditEvent::local(
             &change.id,
@@ -105,15 +117,12 @@ impl State {
     /// 在既有服务循环里回收预览。调用方持有的收藏锁释放后再关闭连接和 SSH 隧道。
     pub(super) fn retire_previews(
         &self,
-        id: Option<&str>,
-        trim_links: bool,
+        matches: impl Fn(&Preview) -> bool,
         closing: &mut Vec<Link>,
     ) {
         let mut previews = self.previews.lock().unwrap();
         let retired = previews.extract_if(.., |entry| {
-            id == Some(entry.connection.as_str())
-                || entry.created.elapsed() >= LIFETIME
-                || (trim_links && matches!(entry.target, Target::Statement(..)))
+            matches(entry) || entry.created.elapsed() >= LIFETIME
         });
         for entry in retired {
             if let Target::Statement(_, link) = entry.target {
@@ -133,7 +142,7 @@ impl State {
 
     pub(super) fn preview(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         args: &Value,
         target: Target,
@@ -146,12 +155,12 @@ impl State {
             client,
             token,
             created: Instant::now(),
-            digest: digest(p, args),
+            digest: digest(client, p, args),
             target,
         };
         // 与撤权/换密使用相同锁序，在检查和登记之间不能插入对旧预览的清理。
         let store = self.profiles.lock().unwrap();
-        if !self.operation_current(&store, p)
+        if !self.operation_current(client, &store, p)
             || job.is_some_and(|j| j.cancel.load(Ordering::Acquire))
         {
             return Err(Problem::NotShared);
@@ -165,6 +174,11 @@ impl State {
         drop(previews);
         drop(store);
         drop(evicted);
+        if client.local() {
+            result["connection"] = json!(p.id);
+            result["environment"] = json!(p.environment);
+            result["name"] = json!(p.name);
+        }
         result["preview"] = json!(true);
         result["confirmation"] = json!(token.to_string());
         result["expiresIn"] = json!(LIFETIME.as_secs());
@@ -174,7 +188,7 @@ impl State {
     /// 在任何有副作用的请求前消费；拒绝、失联或调用失败均不恢复令牌。
     pub(super) fn consume(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         args: &Value,
         ticket: &mcp::Ticket,
@@ -195,38 +209,38 @@ impl State {
         };
         if preview.created.elapsed() >= LIFETIME
             || preview.connection != p.id
-            || preview.digest != digest(p, args)
+            || preview.digest != digest(client, p, args)
         {
             return Err(Problem::Confirmation);
         }
         Ok((preview.target, preview.created + LIFETIME))
     }
 
-    pub(super) fn operation_current(&self, store: &Profiles, p: &Profile) -> bool {
+    pub(super) fn operation_current(&self, client: Caller, store: &Profiles, p: &Profile) -> bool {
         !self.quit.load(Ordering::Acquire)
             && store
                 .items
                 .iter()
-                .any(|now| same_mcp_grant(now, p) && now.view_revision == p.view_revision)
+                .any(|now| client.current(now, p) && now.view_revision == p.view_revision)
     }
 
     /// 破坏性单句和所有事务必须先预览。整批只消费一次确认，不在等待确认时占用数据库连接。
     /// 每次独占新连接；驱动发出命令后失联不能重发。
-    pub(crate) fn write_mcp(
+    pub(crate) fn write_sql(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         args: &Value,
         request: crate::db::WriteRequest<'_>,
     ) -> Result<Value, Problem> {
         use crate::db::WriteRequest;
         if args.get("confirmation").is_none()
-            && let Some(mut result) = request.preview(&p.database)
+            && let Some(mut result) = request.preview(&p.database, client.local())
         {
             self.preview(client, p, args, Target::Sql, &mut result, None)?;
             return Ok(result);
         }
-        let ticket = self.admit_mcp(client, p, "execute_sql")?;
+        let ticket = self.admit(client, p, "execute_sql")?;
         let job = &ticket.job;
         let execute = || -> Result<Value, Problem> {
             let expires = if args.get("confirmation").is_some() {
@@ -239,7 +253,7 @@ impl State {
                 None
             };
             let check = |store: &Profiles| {
-                if !self.operation_current(store, p) {
+                if !self.operation_current(client, store, p) {
                     return Err(Problem::WriteDenied);
                 }
                 if job.credentials_expired() {
@@ -287,9 +301,9 @@ impl State {
     }
 
     /// 进程管理始终使用独立会话。进程 ID 只作查找键，提交必须再次匹配服务端、线程和事件。
-    pub(crate) fn admin_mcp(
+    pub(crate) fn server_operation(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         name: &str,
         args: &Value,
@@ -300,15 +314,15 @@ impl State {
         let ops = p.mcp.operations;
         let allowed = match name {
             "server_info" => true,
-            "process_list" => ops.process_list,
-            "kill_query" => ops.process_list && ops.kill_query && !p.readonly,
+            "process_list" => client.local() || ops.process_list,
+            "kill_query" => !p.readonly && (client.local() || (ops.process_list && ops.kill_query)),
             _ => false,
         };
-        if !allowed || p.mcp.scope() < McpScope::Read {
+        if !allowed || (!client.local() && p.mcp.scope() < McpScope::Read) {
             return Err(Problem::OperationDenied);
         }
         let action = mcp::action_name(name, args);
-        let ticket = self.admit_mcp(client, p, action)?;
+        let ticket = self.admit(client, p, action)?;
         let result = run_background(|| {
             mcp_pool::timed(&ticket.job, || {
                 Ok(self.run_admin(client, p, action, args, &ticket))
@@ -325,7 +339,7 @@ impl State {
 
     fn run_admin(
         &self,
-        client: Uuid,
+        client: Caller,
         p: &Profile,
         action: &str,
         args: &Value,
@@ -344,7 +358,7 @@ impl State {
         };
         let pass = {
             let store = self.profiles.lock().unwrap();
-            if !self.operation_current(&store, p) || job.cancel.load(Ordering::Acquire) {
+            if !self.operation_current(client, &store, p) || job.cancel.load(Ordering::Acquire) {
                 return Err(Problem::NotShared);
             }
             keypass(p, &store).map_err(|_| Problem::Locked)?
@@ -382,7 +396,7 @@ impl State {
             }
         })?;
         if let Some((original, expires)) = original {
-            if !self.operation_current(&self.profiles.lock().unwrap(), p)
+            if !self.operation_current(client, &self.profiles.lock().unwrap(), p)
                 || job.cancel.load(Ordering::Acquire)
             {
                 return Err(Problem::NotShared);
@@ -411,7 +425,7 @@ impl State {
 fn expired_batch_preview_cannot_be_consumed() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state = State::new(dir.path().to_path_buf())?;
-    let client = Uuid::new_v4();
+    let client = Caller::Stdio(Uuid::new_v4());
     let mut p = Profile::demo();
     p.id = Uuid::new_v4().to_string();
     let mut request =
@@ -422,7 +436,7 @@ fn expired_batch_preview_cannot_be_consumed() -> Result<()> {
         client,
         token,
         created: Instant::now() - LIFETIME,
-        digest: digest(&p, &request),
+        digest: digest(client, &p, &request),
         target: Target::Sql,
     });
     request["confirmation"] = json!(token.to_string());

@@ -42,7 +42,9 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
   var profiles: [Object], shown: [Object]
   var library = FavoriteFolders()
   var savingFolders = false
-  var refreshPending = false
+  var refreshPending = false {
+    didSet { if refreshPending { editor?.passwordField.refresh() } }
+  }
   lazy var warning = Button("", "exclamationmark.triangle.fill") { [weak self] in self?.explainFileIssue() }
   lazy var transfer: Button = Button("", "arrow.down.doc", tip: L("transfer.manage")) { [weak self] in
     guard let self else { return }
@@ -247,8 +249,7 @@ final class Connections: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegat
     panel.sheetParent?.endSheet(panel)
   }
   func clearEditor() {
-    editor?.dismissed = true
-    editor?.password.stringValue = ""
+    editor?.discardPassword()
     editor = nil
   }
   private func resetDetail() {

@@ -82,6 +82,10 @@ final class CatalogReader {
   private let send: Sender
   private(set) var headers: [String] = []
   private(set) var hasCellTypes = true
+  private(set) var inlineLimit = Int.max
+  private(set) var tableCache: TableCellCache?
+  private var hasDeferred = false
+  private let projection: TableFieldProjection?
   // 即使取消了数据交付，借用方仍须知道原租约已失效。
   private(set) var lostLease = false
   private let typed: Bool, lite: Bool
@@ -101,8 +105,9 @@ final class CatalogReader {
   init(
     profile: Object, database: String, sql: String, cleanupTimeout: TimeInterval = 8,
     borrowing: (session: String, lease: String)? = nil, typed: Bool = false,
-    send: @escaping Sender = RPC.catalog
+    table: TablePreviewRequest? = nil, send: @escaping Sender = RPC.catalog
   ) {
+    self.projection = table?.projection
     self.cleanupTimeout = cleanupTimeout
     self.typed = typed
     lite = profile.lite
@@ -112,11 +117,14 @@ final class CatalogReader {
     // metadata result, never close the caller's connection on any path.
     session = borrowing?.session ?? UUID().uuidString
     borrowedLease = borrowing?.lease
-    request = [
+    var frame: Object = [
       "op": "start", "id": id, "revision": profile.num("revision"), "session": session,
       "database": database, "sql": sql, "confirmed": false, "transient": borrowing == nil,
       "lease": borrowing?.lease ?? "",
     ]
+    if typed { frame["tableCells"] = true }
+    if let table, table.projection != nil { frame["tableFields"] = table.fullSQL }
+    request = frame
   }
 
   func start(_ deliver: @escaping Delivery) {
@@ -204,6 +212,13 @@ final class CatalogReader {
       return
     }
     releasing = true
+    // 终态交付时快照可接管结果；普通页和失败路径仍先等待原清理回执。
+    if hasDeferred, !cancelled, error == nil, cleanupFailure == nil {
+      tableCache = TableCellCache(job: token, send: send)
+      finish(rows, error: nil, cleanup: nil)
+      tableCache = nil
+      return
+    }
     boundCleanup()
     send(endRequest) { result in
       switch result {
@@ -264,14 +279,32 @@ final class CatalogReader {
           }
           return
         }
-        if self.headers.isEmpty { self.headers = response.columns }
+        if self.headers.isEmpty, !response.columns.isEmpty {
+          self.headers = self.projection?.names ?? response.columns
+        }
         var rows = response.rows
-        if self.typed, !rows.isEmpty {
-          let decoded = TypedRows(response, lite: self.lite)
-          guard decoded.validWidth, self.headers.elementsEqual(response.columns, by: SQL.sameName)
+        if self.typed, !response.columns.isEmpty, response["inlineLimit"] != nil || self.inlineLimit != .max {
+          guard let limit = response.strictInt("inlineLimit"), (1...(128 << 10)).contains(limit),
+            self.inlineLimit == .max || self.inlineLimit == limit
           else { throw PierError(L("ui.invalid_result")) }
+          self.inlineLimit = limit
+        }
+        if self.typed, !rows.isEmpty || response["deferredCells"] != nil {
+          let decoded = TypedRows(response, lite: self.lite)
+          guard decoded.validWidth else { throw PierError(L("ui.invalid_result")) }
           if !decoded.reliable { self.hasCellTypes = false }
-          rows = decoded.rows
+          if response["deferredCells"] != nil || self.projection != nil {
+            guard self.inlineLimit != .max, response.strictInt("page") == page,
+              page < response.num("pages"), self.borrowedLease != nil || self.lease.isEmpty
+            else { throw PierError(L("ui.invalid_result")) }
+          }
+          rows = response["deferredCells"] == nil ? decoded.rows : decoded.rows(fromPage: page)
+          if let projection = self.projection, response.columns.count != projection.names.count {
+            rows = try projection.decode(rows, headers: response.columns, page: page)
+          } else if !self.headers.elementsEqual(response.columns, by: SQL.sameName) {
+            throw PierError(L("ui.invalid_result"))
+          }
+          if rows.containsDeferred { self.hasDeferred = true }
         }
         let total = response.num("pages")
         let next = (response["nextPage"] as? Int) ?? (page < total ? page + 1 : page)

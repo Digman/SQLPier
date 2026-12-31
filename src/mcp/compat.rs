@@ -87,7 +87,7 @@ pub(crate) fn route(s: &Arc<State>, frame: &Value, client: Uuid, observe: impl F
         );
     }
     observe();
-    respond(s, r, super::AuditOrigin::Stdio(client))
+    respond(s, r, super::Caller::Stdio(client))
 }
 
 pub(super) struct Bridge {
@@ -142,7 +142,19 @@ fn transaction_receipt(reply: &Value, items: &[Value], database: Option<&str>) -
             );
     }
     let result = &reply["result"];
-    let receipt = &result["structuredContent"];
+    let Some(failed) = result["isError"].as_bool() else {
+        return false;
+    };
+    transaction_outcome(&result["structuredContent"], failed, items, database)
+}
+
+/// The CLI and both MCP transports must agree before reporting a transaction outcome.
+pub(crate) fn transaction_outcome(
+    receipt: &Value,
+    failed: bool,
+    items: &[Value],
+    database: Option<&str>,
+) -> bool {
     let state = receipt["transaction"].as_str();
     // 分发前的拒绝可以没有库名。确认提交必须有目标库，显式选库时还须与请求一致。
     if state == Some("committed") || receipt.get("database").is_some() {
@@ -154,9 +166,9 @@ fn transaction_receipt(reply: &Value, items: &[Value], database: Option<&str>) -
         }
     }
     if state == Some("committed") {
-        return result["isError"] == false && committed_receipt(receipt, items);
+        return !failed && committed_receipt(receipt, items);
     }
-    if result["isError"] != true
+    if !failed
         || receipt["preview"] == true
         || !["code", "message", "hint", "phase"]
             .iter()

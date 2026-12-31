@@ -16,6 +16,10 @@ final class GridSave {
   private var fields: Cells = []
   private var verificationStep = 0
   private var writing = false
+  private let parameters: [FieldParameter]
+  private var upload: Progress?
+  private var uploadJob: String?
+  private let writeID = UUID().uuidString
   private var recoveringCheck = false
   private var cancelled = false
   private var priorRisk = SessionCloseRisk()
@@ -23,8 +27,9 @@ final class GridSave {
 
   init(
     _ editing: GridEditing, source: GridSource, sql: String, expected: Int,
-    destination: GridEditing.Destination
+    destination: GridEditing.Destination, parameters: [FieldParameter] = []
   ) {
+    self.parameters = parameters
     self.editing = editing
     self.source = source
     self.sql = sql
@@ -37,6 +42,8 @@ final class GridSave {
       sender = nil
     #endif
   }
+
+  deinit { releaseUpload() }
 
   var canStop: Bool { !writing && !unknown && !cancelled }
 
@@ -61,7 +68,40 @@ final class GridSave {
   func stop() {
     guard canStop else { return }
     cancelled = true
+    upload?.cancel()
     if !job.isEmpty { RPC.send(["op": "cancel", "job": job]) { _ in } }
+  }
+
+  /// 上传沿用最后一个验证任务。后台只在正式受理时取走参数，失联只查询原写入回执。
+  private func prepareUpload(_ token: String) {
+    guard let editing else { return }
+    let tab = editing.tab
+    let progress = Progress(totalUnitCount: -1)
+    upload = progress
+    uploadJob = token
+    editing.note(L("field.upload"))
+    let frame: Object = ["op": "desktop.1.fieldUpload", "id": tab.profile.executionID,
+      "session": tab.session, "lease": tab.lease, "job": token, "requestID": writeID]
+    let parameters = self.parameters
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = Result { try FieldParameter.upload(parameters, frame: frame, progress: progress) }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.upload === progress else { return }
+        self.upload = nil
+        guard !self.cancelled else { self.finish(error: L("row.cancelled")); return }
+        do {
+          try result.get()
+          self.writing = true
+          self.send(self.sql)
+        } catch { self.finish(error: error.localizedDescription) }
+      }
+    }
+  }
+
+  private func releaseUpload() {
+    guard let uploadJob else { return }
+    self.uploadJob = nil
+    RPC.send(["op": "release", "job": uploadJob]) { _ in }
   }
 
   private func send(_ statement: String) {
@@ -75,7 +115,13 @@ final class GridSave {
       return
     }
     do {
-      let frame = try tab.startRequest(statement, origin: writing ? .rowEditor : .reader, deferCells: false)
+      var frame = try tab.startRequest(statement, origin: writing ? .rowEditor : .reader, deferCells: false)
+      if writing, let uploadJob {
+        var request = frame.request
+        request["uploadJob"] = uploadJob
+        request["requestID"] = writeID
+        frame = try RPC.Prepared(request)
+      }
       if writing {
         priorRisk = tab.closeRisk
         tab.closeRisk.willSend(confirmed: true)
@@ -86,12 +132,14 @@ final class GridSave {
         let pane = editing.tab
         switch outcome {
         case .unknown:
+          // 后台可能还在受理请求。找回写入任务或放弃本次操作前保留预检任务。
           self.pause()
         case .refused(let error):
           if self.writing { pane.closeRisk = self.priorRisk }
           if error.invalidLease { pane.markDisconnected() }
           self.finish(error: error.localizedDescription)
         case .accepted(let token, let lease):
+          if self.writing { self.releaseUpload() }
           self.delivery = nil
           self.job = token
           self.page = 0
@@ -164,7 +212,9 @@ final class GridSave {
         }
         pane.closeRisk.completed(job: token, page: result, lite: pane.profile.lite)
       }
-      RPC.send(["op": "release", "job": token]) { _ in }
+      defer {
+        if self.uploadJob != token { RPC.send(["op": "release", "job": token]) { _ in } }
+      }
       self.job = ""
       if !error.isEmpty || result.flag("truncated") || self.cancelled {
         let reason =
@@ -195,6 +245,8 @@ final class GridSave {
         self.fields.removeAll()
         if let next = verification.query(self.verificationStep) {
           self.send(next)
+        } else if !self.parameters.isEmpty {
+          self.prepareUpload(token)
         } else {
           self.writing = true
           self.send(self.sql)
@@ -246,6 +298,7 @@ final class GridSave {
   }
 
   private func finish(error: String?) {
+    releaseUpload()
     guard let editing, editing.operation === self else { return }
     editing.operation = nil
     let tab = editing.tab

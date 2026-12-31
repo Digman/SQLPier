@@ -49,6 +49,20 @@ struct TypedRows {
     }
   }
 
+  /// 合并多个物理块时先绑定原始页；显示顺序、前后翻页都不改变该坐标。
+  func rows(fromPage page: Int) -> Cells {
+    var bound = rows
+    for r in bound.indices {
+      for c in bound[r].indices {
+        if var ref = bound[r][c] as? DeferredCell {
+          ref.sourcePage = page
+          bound[r][c] = ref
+        }
+      }
+    }
+    return bound
+  }
+
   private static func decode(_ page: Object, lite: Bool) -> Cells? {
     guard let positions = page["binaryCells"] as? [[Int]] else { return nil }
     var values = page.rows
@@ -73,6 +87,10 @@ struct TypedRows {
           (1...(512 << 20)).contains(ref.bytes),
           let placeholder = values[ref.row][ref.column] as? String, placeholder.isEmpty
         else { return nil }
+        if let preview = ref.preview {
+          guard ref.kind == .text, preview.utf8.count <= min(128, ref.bytes), !preview.utf8.contains(0)
+          else { return nil }
+        }
         // Preserve SQLite TEXT storage only for SQLite. MySQL text with NUL
         // or undecodable bytes follows the same hex literal path as inline bytes.
         values[ref.row][ref.column] =

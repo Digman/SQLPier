@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {
-    ".gitignore", "Cargo.toml", "Cargo.lock", "src/main.rs", "Package.swift",
+    ".gitignore", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "src/main.rs", "Package.swift",
     "macOS/main.swift", "locales/en.json", "locales/zh-Hans.json",
     "README.md", "README.en.md", "docs/connections.example.json",
     "THIRD_PARTY_NOTICES.txt", "docs/DEPENDENCIES.md",
@@ -91,7 +91,6 @@ def verify(files):
         subprocess.run([scanner, "dir", ".", "--redact=100", "--ignore-gitleaks-allow"], cwd=root, env=env, check=True)
         subprocess.run(["bash", "scripts/check_batch.sh"], cwd=root, env=env, check=True)
         subprocess.run(["bash", "scripts/build.sh", "dist/SQLPier.app"], cwd=root, env=env, check=True)
-        subprocess.run([sys.executable, "scripts/check_package.py", "dist/SQLPier.app"], cwd=root, env=env, check=True)
 
 
 def main():

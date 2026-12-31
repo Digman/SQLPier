@@ -28,9 +28,6 @@ extension QueryPane {
   func findInPreview(next: Bool = false) {
     guard previewActive, gridEditing.canLeave() else { return }
     if previewFind.isHidden {
-      let title = L(mode == "classic.table_data" ? "browse.findPage" : "grid.findPreview")
-      previewFind.search.placeholderString = title
-      previewFind.search.setAccessibilityLabel(title)
       previewFind.isHidden = false
       layoutRegions()
       previewFind.update()
@@ -51,6 +48,9 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
   let count = label("", 11)
   private var hits = [Int]()
   private var position = 0
+  override var isHidden: Bool {
+    didSet { if isHidden { tab?.preview.table.layoutState.endFind() } }
+  }
   private lazy var back = Button("", "chevron.up", tip: L("grid.previousMatch")) { [weak self] in
     self?.step(-1)
   }
@@ -86,14 +86,23 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     search.box(right - 148 - width, 4, width, 24)
   }
   func update() {
-    guard let preview = tab?.preview else { return }
+    guard let tab else { return }
+    let preview = tab.preview
     needsLayout = true
     let query = search.stringValue
+    if query.isEmpty && !isHidden {
+      let table = tab.mode == "classic.table_data"
+      let deferred = table && tab.tableSnapshot?.cache != nil
+      let title = L(deferred ? "large.filter" : table ? "browse.findPage" : "grid.findPreview")
+      search.toolTip = deferred ? L("grid.searchDeferred") : nil
+      search.placeholderString = title
+      search.setAccessibilityLabel(title)
+    }
     hits =
       query.isEmpty
       ? []
       : preview.rows.indices.filter { index in
-        preview.rows[index].contains { cellText($0).localizedCaseInsensitiveContains(query) }
+        preview.rows[index].contains { !($0 is DeferredCell) && cellText($0).localizedCaseInsensitiveContains(query) }
       }
     position = 0
     displayCurrent()
@@ -107,6 +116,7 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     back.isEnabled = hits.count > 1
     next.isEnabled = hits.count > 1
     guard let tab, tab.previewActive, hits.indices.contains(position) else {
+      self.tab?.preview.table.layoutState.endFind()
       count.stringValue = search.stringValue.isEmpty ? "" : "0"
       if !search.stringValue.isEmpty { self.tab?.preview.table.deselectAll(nil) }
       return
@@ -119,16 +129,18 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     table.scrollRowToVisible(row)
     if tab.mode == "classic.info" { tab.infoPane?.reveal(.fields) }
     if let column = tab.preview.rows[row].firstIndex(where: {
-      cellText($0).localizedCaseInsensitiveContains(search.stringValue)
+      !($0 is DeferredCell) && cellText($0).localizedCaseInsensitiveContains(search.stringValue)
     }) {
       let visual = table.visualIndex(column)
       guard table.tableColumns.indices.contains(visual) else { return }
-      if table.tableColumns[visual].isHidden { table.layoutState.hide(column, false) }
+      table.layoutState.revealForFind(table.tableColumns[visual])
       table.fieldColumn = visual
       table.scrollColumnToVisible(visual)
     }
   }
-  func controlTextDidChange(_ obj: Notification) { update() }
+  func controlTextDidChange(_ obj: Notification) {
+    if (search.currentEditor() as? NSTextView)?.hasMarkedText() != true { update() }
+  }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy action: Selector) -> Bool {
     guard !textView.hasMarkedText() else { return false }
     switch action {

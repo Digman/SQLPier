@@ -31,19 +31,20 @@ struct RowStatements {
     numbers.isEmpty ? nil : numbers[column]
   }
 
-  private func match(_ row: [FieldValue], checking columns: [Int]) throws -> RowMatch {
+  func match(_ row: [FieldValue?], checking columns: [Int]) throws -> RowMatch {
     guard !keys.isEmpty, !target.isEmpty, row.count == names.count,
       keys.allSatisfy({ row.indices.contains($0) && row[$0] != .null }),
       columns.allSatisfy(row.indices.contains)
     else { throw Issue("row.needKey") }
     let selected = keys + columns.filter { !keys.contains($0) }
-    return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: selected.map {
-      .init(names[$0], row[$0], number: number($0))
+    return RowMatch(target: target, lite: lite, keyCount: keys.count, terms: try selected.map {
+      guard let value = row[$0] else { throw Issue("large.requiresRead", $0) }
+      return .init(names[$0], value, number: number($0))
     })
   }
 
   private func guarded(
-    _ start: String, checking columns: [Int], records: [[FieldValue]], budget: Int
+    _ start: String, checking columns: [Int], records: [[FieldValue?]], budget: Int
   ) throws -> String {
     guard RowBudget.changes.contains(records.count) else { throw Issue("row.batchLimit") }
     var sql = start + "\nWHERE "
@@ -58,14 +59,14 @@ struct RowStatements {
     return sql
   }
 
-  func delete(_ records: [[FieldValue]]) throws -> String {
+  func delete(_ records: [[FieldValue?]]) throws -> String {
     try guarded(
       "DELETE FROM \(target)", checking: Array(names.indices), records: records,
       budget: RowBudget.bytes)
   }
 
   func update(
-    _ changes: [(Int, RowMutation.Assignment)], records: [[FieldValue]], budget: Int = RowBudget.bytes,
+    _ changes: [(Int, RowMutation.Assignment)], records: [[FieldValue?]], budget: Int = RowBudget.bytes,
     allowKeyChange: Bool = false
   ) throws -> String {
     guard !changes.isEmpty else { throw Issue("row.noChange") }
@@ -90,7 +91,7 @@ struct RowStatements {
 
   /// Clipboard templates retain each original value. They are never run as
   /// a batch by the row editor, which uses one guarded statement instead.
-  func copyUpdates(_ records: [[FieldValue]], columns: IndexSet) throws -> String {
+  func copyUpdates(_ records: [[FieldValue?]], columns: IndexSet) throws -> String {
     let indexes = columns.filter { !keys.contains($0) }
     guard !indexes.isEmpty, indexes.allSatisfy(names.indices.contains) else {
       throw Issue("row.noWrite")
@@ -100,7 +101,10 @@ struct RowStatements {
     for row in records {
       guard row.count == names.count else { throw Issue("row.stale") }
       if !sql.isEmpty { sql += "\n" }
-      let changes = indexes.map { ($0, RowMutation.Assignment.literal(row[$0])) }
+      let changes = try indexes.map { i in
+        guard let value = row[i] else { throw Issue("large.requiresRead", i) }
+        return (i, RowMutation.Assignment.literal(value))
+      }
       sql += try update(changes, records: [row], budget: RowBudget.bytes - sql.utf8.count)
     }
     return sql
@@ -114,15 +118,17 @@ extension RowMutation {
       return (i, value)
     }
     let changes = Dictionary(uniqueKeysWithValues: assignments)
-    var pending = [[FieldValue]]()
-    for record in records where assignments.contains(where: { i, assignment in
-      guard let next = assignment.literalValue else { return true }
-      return !unchanged(next, from: record[i], at: i)
-    }) {
+    var pending = [[FieldValue?]]()
+    for record in records {
+      guard assignments.allSatisfy({ record[$0.0] != nil }) else { throw Issue("large.requiresRead") }
+      guard assignments.contains(where: { i, assignment in
+        guard let next = assignment.literalValue, let old = record[i] else { return true }
+        return !unchanged(next, from: old, at: i)
+      }) else { continue }
       var bytes = 0
       for i in record.indices {
-        bytes += (changes[i]?.literalValue ?? record[i]).pageBytes(
-          lite: lite, inlineLimit: inlineLimit)
+        guard let value = changes[i]?.literalValue ?? record[i] else { continue }
+        bytes += value.pageBytes(lite: lite, inlineLimit: inlineLimit)
         guard bytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
       }
       pending.append(record)
@@ -150,18 +156,20 @@ extension RowStatements {
     guard positions.allSatisfy({ !baseline.columns[$0].rule.generated }) else {
       throw Issue("row.generatedSelection")
     }
-    var original: [[FieldValue]] = []
+    var original: [[FieldValue?]] = []
     var changes = [[(Int, RowMutation.Assignment)]]()
     for (r, pasted) in block.rows.enumerated() {
-      let row = baseline.batch ? baseline.records[r] : baseline.columns.compactMap(\.original)
+      let row = baseline.batch ? baseline.records[r] : baseline.columns.map(\.original)
       var values = [RowMutation.Assignment?](repeating: nil, count: names.count)
       for (column, value) in zip(positions, pasted) {
-        values[column] = try baseline.paste(value, at: column, over: row[column], typed: !block.names.isEmpty)
+        guard let old = row[column] else { throw Issue("large.requiresRead", column) }
+        values[column] = try baseline.paste(value, at: column, over: old, typed: !block.names.isEmpty)
       }
       guard values.contains(where: { $0 != nil }) else { continue }
       var bytes = 0
       for i in row.indices {
-        bytes += (values[i]?.literalValue ?? row[i]).pageBytes(lite: lite, inlineLimit: inlineLimit)
+        guard let value = values[i]?.literalValue ?? row[i] else { continue }
+        bytes += value.pageBytes(lite: lite, inlineLimit: inlineLimit)
         guard bytes <= FieldCodec.rowLimit else { throw Issue("row.pageLimit", i) }
       }
       original.append(row)

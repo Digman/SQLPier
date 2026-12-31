@@ -34,7 +34,7 @@ struct Failure {
 
 pub(super) fn read(
     state: &Arc<State>,
-    origin: super::AuditOrigin,
+    origin: super::Caller,
     profile: Profile,
     name: &str,
     items: &[Value],
@@ -44,26 +44,27 @@ pub(super) fn read(
     for (i, item) in items.iter().enumerate() {
         let sql = item["sql"].as_str().unwrap();
         let params = item["params"].as_array().cloned().unwrap_or_default();
-        let read = match dispatch::check_read(profile.is_sqlite(), &profile.database, name, sql)
-            .and_then(|read| {
-                (read.bindings == Some(params.len()))
-                    .then_some(read)
-                    .ok_or(Problem::Arguments)
-            }) {
-            Ok(read) => read.into_owned(),
-            Err(error) => {
-                let mut value = error.details();
-                value["failedAt"] = json!(i + 1);
-                return Ok(value);
-            }
-        };
+        let read =
+            match dispatch::check_read(origin, profile.is_sqlite(), &profile.database, name, sql)
+                .and_then(|read| {
+                    (read.bindings == Some(params.len()))
+                        .then_some(read)
+                        .ok_or(Problem::Arguments)
+                }) {
+                Ok(read) => read.into_owned(),
+                Err(error) => {
+                    let mut value = error.details();
+                    value["failedAt"] = json!(i + 1);
+                    return Ok(value);
+                }
+            };
         plan.push(ReadItem {
             sql: read,
             params,
             first_page: Page::with_default(item, tools::QUERY_PAGE),
         });
     }
-    let ticket = state.admit_mcp(origin.client(), &profile, name)?;
+    let ticket = state.admit(origin, &profile, name)?;
     if name == "start_query" {
         return dispatch::start_query(state, &ticket, origin, move |state, worker| {
             execute(state, worker, &profile, plan).is_ok()
@@ -166,7 +167,9 @@ impl ReadReport {
         let mut rows = Vec::with_capacity(self.count);
         for (slot, info) in self.sets.iter().enumerate() {
             if remaining != 0 {
-                let value = info.page(store, slot, info.first_page, task, remaining)?;
+                let mut first = info.first_page;
+                first.redact = page.redact;
+                let value = info.page(store, slot, first, task, remaining)?;
                 let size = serde_json::to_vec(&value)
                     .map_err(|_| Problem::Failed)?
                     .len();
@@ -234,7 +237,7 @@ impl ResultInfo {
 #[test]
 fn expired_batch_does_not_recover_cached_pages() -> anyhow::Result<()> {
     let activity = super::Activity::default();
-    let client = Uuid::new_v4();
+    let client = super::Caller::Stdio(Uuid::new_v4());
     let ticket = activity.register(client, "demo", "run_query")?;
     let id = ticket.id;
     let _ = ticket.batch.set(ReadReport {

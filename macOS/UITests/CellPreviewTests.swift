@@ -307,17 +307,24 @@
       ws.newTab(sql: "SELECT 2")
       let other = ws.current!
       start?(.success(["job": "preview-job", "lease": "fixture-lease"]))
+      start = nil
       precondition(actions == ["start", "cancel", "page", "release"])
       precondition(ws.current === other && other.job.isEmpty && !other.canStop)
       ws.display(originalPage)
       precondition(tab.detail.string == L("query.stoppedPreview") && actions.count == 4)
       precondition(tab.gridEditing.borrowed == nil && !tab.previewLoading && !tab.sessionLost)
       precondition(tab.job == "hover-fixture" && tab.closeRisk.mayRollback)
-      start = nil
-      tab.showSection("classic.table_data", refresh: true)
-      waitFor { start != nil }
-      tab.stop()
-      start?(.failure(PierError("lost receipt")))
+      weak var cancelledReader: CatalogReader?
+      autoreleasepool {
+        tab.showSection("classic.table_data", refresh: true)
+        waitFor { start != nil }
+        cancelledReader = tab.gridEditing.borrowed
+        precondition(cancelledReader != nil)
+        tab.stop()
+        start?(.failure(PierError("lost receipt")))
+        start = nil
+      }
+      precondition(cancelledReader == nil)
       precondition(tab.sessionLost && !tab.canRunEditor && !tab.previewLoading)
       precondition(tab.detail.string == L("catalog.unconfirmed") && actions.last == "start")
       tab.lease = ""

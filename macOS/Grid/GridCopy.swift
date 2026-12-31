@@ -62,12 +62,14 @@ struct MarkdownSelection: Equatable {
   let generation: Int, version: Int, request: Int
   let rows: IndexSet, columns: IndexSet
   let previewOrder: [NSUserInterfaceItemIdentifier]?
+  let previewColumn: Int?
 
   init(_ tab: QueryPane) {
     page = tab.resultPage
     generation = tab.generation
     version = tab.gridVersion
     request = tab.requestNumber
+    previewColumn = tab.previewActive ? tab.preview.table.fieldColumn : nil
     if tab.previewActive {
       rows = tab.preview.table.selectedRowIndexes
       columns = []
@@ -222,17 +224,17 @@ extension QueryPane {
     let columns = table.tableColumns
     let order = columns.compactMap { Int($0.identifier.rawValue) }
     guard !selected.isEmpty, !order.isEmpty, order.count == columns.count,
+      order.allSatisfy(page.columns.indices.contains),
       selected.allSatisfy(preview.rows.indices.contains),
       selected.allSatisfy({ row in order.allSatisfy(preview.rows[row].indices.contains) })
     else { return }
     let request = requestNumber
-    let rows = selected.map { row in order.map { preview.rows[row][$0] } }
+    let rows = selected.map { preview.rows[$0] }
     let snapshot = ResultExport(
-      source: ResultPage(job: "", set: 0, page: page.request.offset / page.request.limit),
-      names: columns.map(\.title), indexes: IndexSet(order.indices), snapshot: rows,
-      typed: page.typed, allPages: nil, expected: rows.count, truncated: false)
+      source: page.source, names: page.columns, indexes: IndexSet(order), snapshot: rows,
+      typed: page.typed, allPages: nil, expected: rows.count, truncated: false, columnOrder: order)
     copySnapshot(snapshot, as: kind, headers: true, to: board) { tab in
-      tab.canExportPreview && tab.requestNumber == request
+      tab.canExportPreview && tab.requestNumber == request && tab.tableSnapshot?.snapshotID == page.snapshotID
         && tab.preview.table.selectedRowIndexes == selected
         && tab.preview.table.tableColumns == columns
     }
@@ -244,7 +246,7 @@ extension QueryPane {
   ) {
     cancelSelectionRead()
     let change = board.changeCount
-    let titles = snapshot.indexes.map { snapshot.names[$0] }
+    let titles = snapshot.outputColumns.map { snapshot.names[$0] }
     var options = ResultFile(kind, columns: titles, target: "", lite: profile.lite)
     options.header = headers
     options.crlf = false

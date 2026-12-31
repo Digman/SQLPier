@@ -151,19 +151,21 @@ struct SessionCloseReview {
 struct GridCloseDraft: Equatable {
   let id: UUID
   let inputs: [RowMutation.Input]
+  let replacements: [Int: UUID]
 
   init?(_ grid: GridEditing) {
-    guard let draft = grid.draft else { return nil }
-    var row = draft.model
+    guard var draft = grid.draft else { return nil }
     if let editor = grid.editor {
       let input = editor.currentEditor()?.string ?? editor.stringValue
       if grid.editorChanged || !SQL.sameName(input, grid.originalInput) {
-        row.stage(.init(mode: .text, text: input), at: grid.editingColumn)
+        draft.replacements[grid.editingColumn] = nil
+        draft.model.stage(.init(mode: .text, text: input), at: grid.editingColumn)
       }
     }
-    guard row.action != .update || row.dirty else { return nil }
+    guard draft.model.action != .update || draft.dirty else { return nil }
     id = draft.id
-    inputs = row.inputs
+    inputs = draft.model.inputs
+    replacements = draft.replacements.mapValues(\.id)
   }
 }
 

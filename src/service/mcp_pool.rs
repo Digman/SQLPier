@@ -1,4 +1,4 @@
-//! 仅借出同桥接、同授权和同库的独占读取连接。用户查询执行后须先重置，失败即关闭。
+//! 本机 CLI 和各 MCP 客户端独占借用各自的只读连接。用户查询执行后须先重置，失败即关闭。
 use super::*;
 use crate::db::{McpResetTiming, PendingLogin};
 use mcp::{ConnectionState, ConnectionTiming};
@@ -24,38 +24,53 @@ pub(super) fn timed<T>(job: &Job, work: impl FnOnce() -> Result<T>) -> Result<T>
     })
 }
 
-const IDLE: Duration = Duration::from_secs(60);
+const IDLE: Duration = KEEP_ALIVE;
 const LIFETIME: Duration = Duration::from_secs(300);
 const LIMIT: usize = 2;
 
+// CLI 通道随命令退出。只复用本机私有服务的物理连接，任务和确认仍按 Caller 归属。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Cli,
+    Mcp { client: Uuid, access: u64 },
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
-    client: Uuid,
+    owner: Owner,
     id: String,
     revision: u64,
-    access: u64,
     database: String,
 }
 
 impl Key {
     fn for_read(t: &mcp::Ticket, p: &Profile) -> Option<Self> {
-        if p.is_sqlite() {
+        if p.is_sqlite() || !t.can_borrow() {
             return None;
         }
+        let owner = if t.client.local() {
+            Owner::Cli
+        } else {
+            Owner::Mcp {
+                client: t.client.id(),
+                access: p.access_revision,
+            }
+        };
         Some(Self {
-            client: t.borrow_client()?,
+            owner,
             id: p.id.clone(),
             revision: p.revision,
-            access: p.access_revision,
             database: p.database.clone(),
         })
     }
 
     fn authorized(&self, p: &Profile) -> bool {
         p.id == self.id
-            && p.mcp.enabled()
             && p.revision == self.revision
-            && p.access_revision == self.access
+            && match self.owner {
+                Owner::Cli => true,
+                Owner::Mcp { access, .. } => p.mcp.enabled() && p.access_revision == access,
+            }
     }
 }
 
@@ -65,6 +80,13 @@ struct Idle {
     born: Instant,
     seen: Instant,
     demand: Demand,
+}
+
+impl Idle {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.born) >= LIFETIME
+            || (self.key.owner != Owner::Cli && now.saturating_duration_since(self.seen) >= IDLE)
+    }
 }
 
 // 连续两次实际等待才准备备用连接。忽略本机调度抖动，慢查询之间的空档不累计。
@@ -92,11 +114,14 @@ impl Demand {
     }
 }
 
+// 心跳保留上次重置的计时。固定读取没有重置计时。
+type Prepared = (Link, Option<McpResetTiming>);
+
 /// 元数据连接可直接使用。用户 SQL 的连接只能在重置成功后交给下一个请求。
 enum Session {
     Ready(Link, Option<McpResetTiming>),
     Used(Link, thread::ThreadId, Arc<TcpStream>),
-    Resetting(Receiver<(Link, McpResetTiming)>, Weak<TcpStream>),
+    Preparing(Receiver<Prepared>, Weak<TcpStream>),
     // 只占一个空闲名额。借用者不等待建连，失效时移除此名额即可阻止发布。
     Opening(Arc<PendingLogin>),
 }
@@ -107,28 +132,46 @@ fn interrupt(socket: &Weak<TcpStream>) {
     }
 }
 
-fn reset(mut link: Link, socket: Arc<TcpStream>) -> Option<(Link, McpResetTiming)> {
+fn reset(mut link: Link, socket: Arc<TcpStream>) -> Option<Prepared> {
     if !link.socket_idle() {
         return None;
     }
     let timing = link.reset_mcp(&socket).ok()?;
     // 发布连接前解除可中断状态。若撤权正在并发中断它，则直接丢弃。
     Arc::into_inner(socket)?;
-    Some((link, timing))
+    Some((link, Some(timing)))
 }
 
 impl Session {
+    fn prepare(&mut self, socket: Weak<TcpStream>) -> (Self, mpsc::Sender<Prepared>) {
+        let (tx, rx) = mpsc::channel();
+        let pending = Self::Preparing(rx, socket);
+        (std::mem::replace(self, pending), tx)
+    }
+
+    // 只收取已经完成的重置或心跳。工作线程未归还连接即退出表示该连接已失效。
+    fn poll(&mut self) -> bool {
+        if let Self::Preparing(rx, _) = self {
+            match rx.try_recv() {
+                Ok((link, timing)) => *self = Self::Ready(link, timing),
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        true
+    }
+
     fn stale(&self, pass: &str) -> bool {
         match self {
             Self::Ready(link, _) | Self::Used(link, ..) => !link.mcp_matches(pass),
-            Self::Resetting(..) | Self::Opening(_) => false, // 交给借用方时再核对。
+            Self::Preparing(..) | Self::Opening(_) => false, // 交给借用方时再核对。
         }
     }
 
     fn retire(self) -> Option<Link> {
         match self {
             Self::Ready(link, _) | Self::Used(link, ..) => Some(link),
-            Self::Resetting(rx, socket) => {
+            Self::Preparing(rx, socket) => {
                 interrupt(&socket);
                 rx.try_recv().ok().map(|(link, _)| link)
             }
@@ -154,7 +197,7 @@ impl Session {
             }
             // 后续请求可能先于原工作线程取走连接，此时由借用方负责重置。
             Self::Used(link, _, socket) => (ConnectionState::ResetInline, reset(link, socket)),
-            Self::Resetting(rx, socket) => {
+            Self::Preparing(rx, socket) => {
                 let result = rx
                     .recv_timeout(crate::db::CONTROL_TIMEOUT)
                     .inspect_err(|_| interrupt(&socket))
@@ -168,8 +211,12 @@ impl Session {
         if !link.mcp_matches(pass) || !link.socket_idle() {
             return None;
         }
-        timing.state = state;
-        timing.reset = cleanup;
+        if let Some(cleanup) = cleanup {
+            timing.state = state;
+            timing.reset = cleanup;
+        } else {
+            timing.state = ConnectionState::Ready;
+        }
         Some(link)
     }
 }
@@ -184,8 +231,8 @@ pub(super) struct Pool {
     idle: Vec<Idle>,
     // 即使预留名额被回收，同时也只允许一个后台建连。
     opening: Weak<PendingLogin>,
-    // 借用方移除槽位后，仍须能中断正在等待的重置。只记录弱引用，最多 LIMIT 条。
-    resetting: Vec<(String, Weak<TcpStream>)>,
+    // 借用方移除槽位后，仍须能中断正在等待的重置或心跳。只记录弱引用，最多 LIMIT 条。
+    pending: Vec<(Key, Weak<TcpStream>)>,
     generation: u64,
 }
 
@@ -198,19 +245,9 @@ impl Pool {
             if &slot.key != key {
                 continue;
             }
-            if remaining(slot.born, slot.seen, now).is_zero() {
+            if slot.expired(now) || !slot.session.poll() {
                 closing.extend(self.idle.remove(i).session.retire());
                 continue;
-            }
-            if let Session::Resetting(rx, _) = &slot.session {
-                match rx.try_recv() {
-                    Ok((link, timing)) => slot.session = Session::Ready(link, Some(timing)),
-                    Err(TryRecvError::Disconnected) => {
-                        self.idle.remove(i);
-                        continue;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
             }
             if let Session::Ready(link, _) = &slot.session {
                 if link.mcp_matches(pass) && link.socket_idle() {
@@ -224,6 +261,16 @@ impl Pool {
             .iter()
             .position(|s| &s.key == key && !matches!(s.session, Session::Opening(_)))?;
         Some(self.idle.remove(i))
+    }
+
+    fn control(&mut self, key: &Key, link: &Link) -> Option<Arc<TcpStream>> {
+        self.pending.retain(|(_, s)| s.strong_count() > 0);
+        if self.pending.len() >= LIMIT {
+            return None;
+        }
+        let socket = Arc::new(link.mcp_socket()?);
+        self.pending.push((key.clone(), Arc::downgrade(&socket)));
+        Some(socket)
     }
 
     fn reservation(&self, token: &Arc<PendingLogin>) -> Option<usize> {
@@ -274,31 +321,86 @@ impl Pool {
 }
 
 impl State {
+    pub(super) fn close_cli(&self, channel: Uuid) {
+        self.activity.close_cli(channel);
+        let mut closing = Vec::new();
+        self.retire_previews(|entry| entry.belongs_to(Caller::Cli(channel)), &mut closing);
+    }
+
+    pub(super) fn forget_profile(&self, id: &str, closing: &mut Vec<Link>) {
+        self.retire_previews(|entry| entry.connection == id, closing);
+        self.forget_reads(closing, |key| key.id == id);
+    }
+
     /// 修改收藏时已持有 profiles。调用方必须在解锁后再销毁取出的连接及其 SSH 子进程。
     pub(super) fn forget_mcp(&self, id: &str, closing: &mut Vec<Link>) {
-        self.retire_previews(Some(id), false, closing);
+        self.retire_previews(
+            |entry| entry.connection == id && !entry.client.local(),
+            closing,
+        );
+        self.forget_reads(closing, |key| key.id == id && key.owner != Owner::Cli);
+    }
+
+    fn forget_reads(&self, closing: &mut Vec<Link>, matches: impl Fn(&Key) -> bool) {
         // 单个收藏的在途请求由授权版本和任务取消标记失效，不影响其他收藏。
         let mut pool = self.mcp_pool.lock().unwrap();
-        for (_, socket) in pool.resetting.iter().filter(|(owner, _)| owner == id) {
+        for (_, socket) in pool.pending.iter().filter(|(key, _)| matches(key)) {
             interrupt(socket);
         }
-        pool.retire(closing, |s| s.key.id == id);
+        pool.retire(closing, |s| matches(&s.key));
     }
 
     pub(super) fn trim_mcp(&self, all: bool) {
         let mut closing = Vec::new();
-        self.retire_previews(None, all, &mut closing);
+        self.retire_previews(|entry| all && entry.holds_link(), &mut closing);
         let mut pool = self.mcp_pool.lock().unwrap();
         if all {
             pool.generation = pool.generation.wrapping_add(1);
-            for (_, socket) in &pool.resetting {
+            for (_, socket) in &pool.pending {
                 interrupt(socket);
             }
         }
         let now = Instant::now();
-        pool.retire(&mut closing, |s| {
-            all || remaining(s.born, s.seen, now).is_zero()
-        });
+        pool.retire(&mut closing, |s| all || s.expired(now));
+    }
+
+    /// 心跳期间借用方沿用重置的限时等待和失效机制。只更新下次探测时间，
+    /// 不延长连接寿命，也不把空闲连接提到最近使用的位置。
+    pub(super) fn keep_cli_alive(&self, now: Instant, workers: &mut Vec<thread::JoinHandle<()>>) {
+        let mut closing = Vec::new();
+        let mut due = Vec::new();
+        let mut pool = self.mcp_pool.lock().unwrap();
+        for i in (0..pool.idle.len()).rev() {
+            let slot = &pool.idle[i];
+            if slot.key.owner != Owner::Cli || now.saturating_duration_since(slot.seen) < IDLE {
+                continue;
+            }
+            let mut slot = pool.idle.remove(i);
+            if !slot.expired(now)
+                && slot.session.poll()
+                && let Session::Ready(link, _) = &slot.session
+                && let Some(socket) = pool.control(&slot.key, link)
+            {
+                let (ready, tx) = slot.session.prepare(Arc::downgrade(&socket));
+                slot.seen = now;
+                pool.idle.insert(i, slot);
+                due.push((ready, socket, tx));
+            } else {
+                closing.extend(slot.session.retire());
+            }
+        }
+        drop(pool);
+        for (ready, socket, tx) in due {
+            spawn_heartbeat(workers, move || {
+                if let Session::Ready(mut link, timing) = ready
+                    && link.socket_idle()
+                    && link.ping_read(&socket)
+                    && Arc::into_inner(socket).is_some()
+                {
+                    let _ = tx.send((link, timing));
+                }
+            });
+        }
     }
 
     /// 已完成的异步查询不再占用任务名额。退出仍需等清理线程释放连接和 SSH 隧道。
@@ -332,10 +434,8 @@ impl State {
             let Session::Used(_, _, socket) = &slot.session else {
                 unreachable!()
             };
-            let (tx, rx) = mpsc::channel();
-            let pending = Session::Resetting(rx, Arc::downgrade(socket));
-            let Session::Used(link, _, socket) = std::mem::replace(&mut slot.session, pending)
-            else {
+            let (used, tx) = slot.session.prepare(Arc::downgrade(socket));
+            let Session::Used(link, _, socket) = used else {
                 unreachable!()
             };
             (link, socket, tx, pool.reserve_spare(i))
@@ -419,11 +519,24 @@ impl State {
         let mut closing = Vec::new();
         let (p, pass, key, idle, generation) = {
             let store = self.profiles.lock().unwrap();
-            let (mut p, pass) = Self::resolve(&store, &job.profile, true).inspect_err(|_| {
-                self.forget_mcp(&job.profile, &mut closing);
-            })?;
+            let (mut p, pass) = if t.client.local() {
+                let p = store
+                    .items
+                    .iter()
+                    .find(|p| p.id == job.profile)
+                    .context("Access revoked")?;
+                let pass = keypass(p, &store)
+                    .inspect_err(|_| self.forget_profile(&job.profile, &mut closing))
+                    .context("MCP credentials unavailable")?;
+                (p.clone(), pass)
+            } else {
+                Self::resolve(&store, &job.profile, true).inspect_err(|_| {
+                    self.forget_mcp(&job.profile, &mut closing);
+                })?
+            };
+            p.readonly = true;
             ensure!(
-                same_mcp_grant(&p, snapshot) && !job.cancel.load(Ordering::Acquire),
+                t.client.current(&p, snapshot) && !job.cancel.load(Ordering::Acquire),
                 "Access revoked"
             );
             // 收藏中的数据库列表只约束 GUI。MCP 的默认库只对本次请求生效。
@@ -447,7 +560,7 @@ impl State {
             }
             ensure!(
                 !job.cancel.load(Ordering::Acquire)
-                    && profiles.items.iter().any(|p| same_mcp_grant(p, snapshot)),
+                    && profiles.items.iter().any(|p| t.client.current(p, snapshot)),
                 "Access revoked"
             );
             ensure!(!job.credentials_expired(), "MCP credentials unavailable");
@@ -456,11 +569,11 @@ impl State {
         // 仅在发送本次 SQL 之前可以更换连接。认证、重置及查询都不持有全局锁。
         let mut timing = ConnectionTiming::default();
         let idle = idle.and_then(|slot| {
-            if remaining(slot.born, slot.seen, Instant::now()).is_zero() {
+            if slot.expired(Instant::now()) {
                 return None;
             }
             let link = slot.session.checkout(&pass, &mut timing)?;
-            let demand = slot.demand.after(if t.query() {
+            let demand = slot.demand.after(if t.query() && !t.client.local() {
                 timing.pool_wait
             } else {
                 Duration::ZERO
@@ -472,7 +585,9 @@ impl State {
             None => {
                 recheck()?;
                 let born = Instant::now();
-                let usage = if t.detailed_schema() && p.is_sqlite() {
+                let usage = if t.client.local() && key.is_none() {
+                    LinkUse::CliRead
+                } else if t.detailed_schema() && p.is_sqlite() {
                     LinkUse::McpSchema
                 } else {
                     LinkUse::Mcp
@@ -534,10 +649,15 @@ impl State {
             return;
         };
         let Ok(pass) = keypass(p, &store) else {
-            self.forget_mcp(&key.id, &mut closing);
+            self.forget_profile(&key.id, &mut closing);
             return;
         };
         let mut pool = self.mcp_pool.lock().unwrap();
+        // Channel teardown marks the job before retiring this client's entries.
+        // It may have finished while keypass was waiting on the credential store.
+        if job.cancel.load(Ordering::Acquire) {
+            return;
+        }
         if !link.mcp_matches(&pass) {
             // 旧请求可能晚于新凭据的连接完成。只淘汰已经不匹配的会话。
             pool.retire(&mut closing, |s| {
@@ -561,15 +681,9 @@ impl State {
             return;
         }
         let session = if t.requires_reset() {
-            pool.resetting.retain(|(_, s)| s.strong_count() > 0);
-            if pool.resetting.len() >= LIMIT {
-                return;
-            }
-            let Some(control) = link.mcp_socket().map(Arc::new) else {
+            let Some(control) = pool.control(&key, &link) else {
                 return;
             };
-            pool.resetting
-                .push((key.id.clone(), Arc::downgrade(&control)));
             Session::Used(link, thread::current().id(), control)
         } else {
             Session::Ready(link, None)

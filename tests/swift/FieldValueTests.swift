@@ -175,6 +175,14 @@ final class FieldValueTests: XCTestCase {
     XCTAssertEqual(FieldValue.encodedText(Data(original.utf8)).readable, original)
     try Data(original.utf8).write(to: utf8, options: .withoutOverwriting)
     XCTAssertEqual(try FieldCodec.load(utf8, asBinary: false), .text(original))
+    let large = dir.appendingPathComponent("large")
+    let text = String(repeating: "a", count: 5 << 20)
+    try Data(text.utf8).write(to: large, options: .withoutOverwriting)
+    XCTAssertEqual(try FieldCodec.load(large, asBinary: false), .text(text))
+    let change = FieldEdit(target: "t", column: "txt", lite: true, original: .text("a"),
+      keys: [("id", .number(.integer(1)))], nullable: false, type: .text, inlineLimit: 131072)
+    XCTAssertNotNil(change.statement(.text(text)))
+    XCTAssertNil(change.statement(.text(String(repeating: "'", count: 5 << 20))))
     let huge = dir.appendingPathComponent("oversize")
     try Data(repeating: 1, count: FieldCodec.fileLimit + 1).write(
       to: huge, options: .withoutOverwriting)

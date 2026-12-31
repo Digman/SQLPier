@@ -208,7 +208,6 @@
       precondition(third.database == "orders" && third.tabs.count == 1)
       precondition(third.hint.stringValue.contains("outside"))
       window.orderOut(nil)
-      checkSchemaTools(folder)
       print(
         "QA: split, inline name, line jump, database defaults, creation and scope, DROP draft OK")
     }

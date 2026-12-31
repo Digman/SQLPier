@@ -36,6 +36,13 @@ def verify(app: Path, home: Path, background=False):
         return json.loads(subprocess.check_output(
             [cli, op], env=env, text=True, input=data, timeout=10))
 
+    def local_query(server):
+        result = subprocess.check_output(
+            [cli, "-c", "demo", "-e", "SELECT COUNT(*) FROM orders", "--format", "json"],
+            env=env, text=True, timeout=10)
+        assert json.loads(result)["rows"] == [["1250"]]
+        assert run("status")["pid"] == server
+
     def change(enable):
         rows = run("list")
         assert len(rows) == 1 and rows[0]["id"] == "demo"
@@ -123,6 +130,7 @@ def verify(app: Path, home: Path, background=False):
         client = subprocess.Popen([cli, "mcp"], env=env, text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         read(client, 1, False)
+        local_query(server)
         change(True)
         read(client, 2)
         if background:
@@ -149,6 +157,7 @@ def verify(app: Path, home: Path, background=False):
         read(client, 5)
         change(False)
         read(client, 6, False)
+        local_query(status["pid"])
         if background:
             step("close", "menu")
             step("restart", "menu")
@@ -227,7 +236,7 @@ def verify(app: Path, home: Path, background=False):
         status = ready()
         assert status["pid"] == standalone.pid and status["desktopOwner"] is None
         quit_gui(ui, owned=False)
-        assert run("status")["pid"] == standalone.pid
+        local_query(standalone.pid)
         read(client, 11, False)
         assert run("stop") and standalone.wait(timeout=6) == 0
         print("App released its leases and left a separately launched service alone.")

@@ -36,6 +36,12 @@ final class DeferredCellTests: XCTestCase {
     ] {
       reject(["deferredCells": [ref.merging([key: raw]) { _, v in v }]])
     }
+    for invalid: Object in [
+      ["preview": String(repeating: "中", count: 43)], ["preview": "a\0b"],
+      ["preview": "x", "kind": "encodedText"], ["preview": "ab", "bytes": 1],
+    ] {
+      reject(["deferredCells": [ref.merging(invalid) { _, v in v }]])
+    }
     reject(["deferredCells": [ref, ref]])
     reject(["deferredCells": []])
     reject(["deferredCells": NSNull()])

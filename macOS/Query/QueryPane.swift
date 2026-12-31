@@ -1078,6 +1078,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     discardInfo()
     stopRequest = nil
     tabButton?.showActivity(at: nil)
+    tableSnapshot = nil
     invalidateFilter()
     cancelSelectionRead()
     generation += 1

@@ -21,9 +21,7 @@ class BuildSigningTests(unittest.TestCase):
         script = (ROOT / "scripts/build.sh").read_text()
         # 仅在副本中替换系统工具路径；真实脚本不允许 PATH 指向另一个签名程序。
         self.script.write_text(script.replace("/usr/bin/security", "security").replace("/usr/bin/codesign", "codesign"))
-        sdk = (ROOT / "scripts/sdk.sh").read_text()
-        self.script.with_name("sdk.sh").write_text(
-            sdk.replace("/Library/Developer/CommandLineTools/SDKs", '"$PWD/CLT"'))
+        self.script.with_name("sdk.sh").write_text((ROOT / "scripts/sdk.sh").read_text())
         self.default_sdk = self.root / "Xcode SDKs/MacOSX.sdk"
         self.default_sdk.mkdir(parents=True)
         self.sdk_version = self.default_sdk / "SDKSettings.plist"
@@ -38,13 +36,19 @@ class BuildSigningTests(unittest.TestCase):
             "security": 'printf \'  1) %s "Apple Development: Fixture"\\n\' "$PIN"',
             "codesign": '[[ -z ${FAIL:-} || $* != *"$FAIL"* ]]',
             "python3": ":",
-            "rustc": "printf 'host: fixture\\n'",
-            "cargo": 'echo "Rust $SDKROOT $CARGO_TARGET_DIR" >> calls; '
-                     'bin="$CARGO_TARGET_DIR/fixture/release"; mkdir -p "$bin"; touch "$bin/sqlpier"; chmod +x "$bin/sqlpier"; '
+            "xcodebuild": "printf 'Xcode 27.3\\nBuild version %s\\n' \"${XCODE_BUILD:-27C47}\"",
+            "cargo": 'echo "Rust $SDKROOT $CARGO_TARGET_DIR/$CARGO_BUILD_TARGET" >> calls; '
+                     'bin="$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release"; mkdir -p "$bin"; '
+                     'touch "$bin/sqlpier"; chmod +x "$bin/sqlpier"; '
                      'if [[ -n ${DRIFT:-} ]]; then printf "%s\\n" "$DRIFT" > .config/sqlpier/signing-identity; fi',
             "xcrun": """
                 case $1 in
-                    --sdk) echo "$PWD/Xcode SDKs/MacOSX.sdk" ;;
+                    --sdk)
+                        case $3 in
+                            --show-sdk-path) echo "$PWD/Xcode SDKs/MacOSX.sdk" ;;
+                            --show-sdk-version) cat "$PWD/Xcode SDKs/MacOSX.sdk/SDKSettings.plist" ;;
+                            *) exit 1 ;;
+                        esac ;;
                     vtool)
                         version=$(cat "$SDKROOT/SDKSettings.plist")
                         if [[ $3 == */sqlpier ]]; then version=${HELPER_SDK:-$version}; fi
@@ -67,12 +71,6 @@ class BuildSigningTests(unittest.TestCase):
             tool.write_text(f'#!/bin/bash\nset -eu\nprintf "%s\\n" "{name} $*" >> calls\n{action}\n')
             tool.chmod(0o700)
 
-    def install_sdk(self, version, directory="CLT"):
-        sdk = self.root / directory / f"MacOSX{version}.sdk"
-        sdk.mkdir(parents=True)
-        (sdk / "SDKSettings.plist").write_text(version)
-        return sdk
-
     def build(self, *args, success=True, **env):
         self.log.write_text("")
         result = subprocess.run(["/bin/bash", self.script, *args], cwd=self.root, env={**self.env, **env},
@@ -81,68 +79,41 @@ class BuildSigningTests(unittest.TestCase):
         self.assertEqual("Built " in result.stdout, success)
         return self.log.read_text()
 
-    def test_default_and_local_with_only_one_sdk(self):
-        for version in ("27.3", "26.5"):
-            self.sdk_version.write_text(version)
-            for variant, flags in (("app", ()), ("local", ("--local",))):
-                with self.subTest(version=version, variant=variant):
-                    calls = self.build(f"{version}-{variant}.app", *flags)
-                    self.assertIn(f"--sdk {self.default_sdk}", calls)
-                    self.assertIn(f"--scratch-path target/sdk-{version}/{variant}", calls)
-                    self.assertIn(f"-Xlinker 13.0 -Xlinker {version}", calls)
-                    self.assertNotIn("--build-system native", calls)
+    def test_all_variants_share_xcode_sdk_and_deployment_target(self):
+        for variant, flags in (("app", ()), ("local", ("--local",)), ("ui", ("--ui-tests",))):
+            with self.subTest(variant=variant):
+                calls = self.build(f"target/{variant}.app", *flags, CARGO_BUILD_TARGET="x86_64-pc-windows-gnu")
+                target = self.root / "target/sdk-27.3/aarch64-apple-darwin"
+                self.assertIn(f"Rust {self.default_sdk} {target}", calls)
+                self.assertIn(f"vtool -show-build {target}/release/sqlpier", calls)
+                self.assertIn(f"--sdk {self.default_sdk}", calls)
+                self.assertIn(f"--scratch-path target/sdk-27.3/{variant}", calls)
+                self.assertIn("-Xlinker 13.0 -Xlinker 27.3", calls)
 
-    def test_local_prefers_release_sdk_and_explicit_selection_wins(self):
-        external = self.install_sdk("26.5")
-        for args, options in [(("local.app", "--local"), {}),
-                              (("target/Test.app", "--ui-tests"), {"SQLPIER_SDK": "26.5"})]:
-            calls = self.build(*args, **options)
-            self.assertIn(f"Rust {external} {self.root}/target/sdk-26.5", calls)
-            self.assertIn(f"--sdk {external} --build-system native", calls)
-            self.assertNotIn("-platform_version", calls)
-            self.assertIn("--scratch-path target/sdk-26.5/", calls)
-        for calls in (self.build("normal.app"), self.build("manual.app", "--local", SQLPIER_SDK="27.3")):
-            self.assertIn("target/sdk-27.3/", calls)
-            self.assertNotIn(str(external), calls)
-
-    def test_current_xcode_precedes_command_line_tools(self):
-        self.install_sdk("26.5")
-        matching = self.install_sdk("26.5", "Xcode SDKs")
-        calls = self.build("selected.app", SQLPIER_SDK="26.5")
-        self.assertIn(f"--sdk {matching}", calls)
-        self.assertIn(f"Rust {matching} ", calls)
-
-    def test_layout_checks_skip_absent_sdks_and_keep_explicit_selection(self):
+    def test_layout_checks_build_one_instrumented_bundle(self):
         self.script.with_name("visual.sh").write_text(
-            '[[ $SQLPIER_LAYOUT_REVIEW == 1 && -d $1 ]] || exit 1\n'
-            'echo "layout ${2##*/}" >> calls\n')
+            '[[ $SQLPIER_LAYOUT_REVIEW == 1 && -d $1 && -d $2 && $1 == "$2.app" ]] || exit 1\n'
+            'echo layout >> calls\n')
+        subprocess.run(["/bin/bash", self.script.with_name("sdk.sh"), "--check-layout"],
+                       cwd=self.root, env=self.env, check=True, capture_output=True, timeout=20)
+        calls = self.log.read_text()
+        self.assertEqual(calls.splitlines().count("layout"), 1)
+        self.assertEqual(calls.count("cargo build --release --locked"), 1)
+        self.assertIn("-DSQLPIER_UI_TESTS", calls)
 
-        def check(expected, **env):
-            self.log.write_text("")
-            result = subprocess.run(
-                ["/bin/bash", self.script.with_name("sdk.sh"), "--check-layout"],
-                cwd=self.root, env={**self.env, **env}, text=True, capture_output=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            calls = self.log.read_text().splitlines()
-            self.assertEqual([s for s in calls if s.startswith("layout ")], expected)
-            return result.stdout
-
-        self.assertIn("SKIP: macOS SDK 26", check(["layout 27.3"]))
-        self.sdk_version.write_text("26.5")
-        self.assertIn("SKIP: macOS SDK 27", check(["layout 26.5"]))
-        self.install_sdk("27.3")
-        check(["layout 26.5", "layout 27.3"])
-        check(["layout 26.5"], SQLPIER_SDK="26.5")
-
-    def test_missing_or_mismatched_sdk_stops_before_compilation(self):
-        self.install_sdk("26.5").joinpath("SDKSettings.plist").write_text("26.4")
-        for version in ("26.5", "29.1", "../26.5"):
-            calls = self.build("invalid.app", success=False, SQLPIER_SDK=version)
-            self.assertNotIn("cargo ", calls)
-            self.assertNotIn("swift ", calls)
+    def test_mismatched_toolchain_stops_before_compilation(self):
+        for version, env in (("27.2", {}), ("27.2", {"SQLPIER_SDK": "27.3"}),
+                             ("27.3", {"SQLPIER_SDK": "27.2"}), ("27.3", {"XCODE_BUILD": "other"})):
+            self.sdk_version.write_text(version)
+            for args in (("out.app",), ("local.app", "--local"), ("target/UI.app", "--ui-tests")):
+                with self.subTest(version=version, env=env, args=args):
+                    calls = self.build(*args, success=False, **env)
+                    self.assertNotIn("cargo ", calls)
+                    self.assertNotIn("swift ", calls)
+                    self.assertNotIn("codesign ", calls)
 
     def test_incompatible_binaries_stop_before_signing(self):
-        for env in ({"HELPER_SDK": "26.5"}, {"MIN_OS": "14.0"}, {"ARCH": "x86_64"}):
+        for env in ({"HELPER_SDK": "27.2"}, {"MIN_OS": "14.0"}, {"ARCH": "x86_64"}):
             calls = self.build("invalid.app", success=False, **env)
             self.assertNotIn("codesign ", calls)
             self.assertFalse((self.root / "invalid.app").exists())

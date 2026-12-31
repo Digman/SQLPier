@@ -3,7 +3,7 @@ import AppKit
 extension QueryPane {
   /// A typed table page is independent of the editor result. After a write,
   /// read on the same live connection so a manual transaction sees its values.
-  func readTablePage(_ request: TablePreviewRequest, done: @escaping PreviewReadQueue.Completion) {
+  func readTablePage(_ request: TablePreviewRequest, done: @escaping (Result<TablePreview, Error>) -> Void) {
     if sampleWriting || sampleChanged && (!canReadSample || !sampleReads.isEmpty) {
       done(.failure(PierError(L("tableChange.busy"))))
       return
@@ -21,9 +21,12 @@ extension QueryPane {
     #else
       let send = RPC.catalog
     #endif
+    // 事务、示例与写后回读不能拿另一条连接补读。保留当前会话的完整快照。
+    var plan = request
+    if local { plan.projection = nil }
     let reader = CatalogReader(
-      profile: profile, database: request.shape.database, sql: request.sql,
-      borrowing: local ? (session, lease) : nil, typed: true, send: send)
+      profile: profile, database: plan.shape.database, sql: plan.sql,
+      borrowing: local ? (session, lease) : nil, typed: true, table: plan, send: send)
     var rows: Cells = []
     var remaining = 64 << 20
     if local { gridEditing.borrowed = reader }
@@ -67,11 +70,19 @@ extension QueryPane {
         done(.failure(error))
         return
       }
-      guard remaining >= 0, rows.count <= request.limit + 1 else {
+      guard remaining >= 0, reader.finalCount == nil || reader.finalCount == rows.count else {
         done(.failure(PierError(L("browse.clipped"))))
         return
       }
-      done(.success(["columns": reader.headers, "rows": rows, "typed": reader.hasCellTypes]))
+      do {
+        var page = try plan.page(["columns": reader.headers, "rows": rows, "typed": reader.hasCellTypes])
+        page.inlineLimit = reader.inlineLimit
+        if page.rows.containsDeferred {
+          guard let cache = reader.tableCache else { throw PierError(L("ui.invalid_result")) }
+          page.cache = cache
+        }
+        done(.success(page))
+      } catch { done(.failure(error)) }
     }
   }
 }
@@ -111,7 +122,7 @@ struct GridSource {
       fields = snapshot.fields
       keys = snapshot.uniqueKey.isEmpty ? RowKey.primary(fields) : snapshot.uniqueKey
       shape = snapshot.request.shape
-      inlineLimit = .max
+      inlineLimit = snapshot.inlineLimit
     } else {
       guard tab.mode.isEmpty, !tab.textMode, tab.typedPage, !tab.failed, tab.baseTableMetadata,
         !tab.job.isEmpty, !tab.lease.isEmpty, tab.filterIssue == nil

@@ -11,6 +11,9 @@ struct ResultExport {
   let allPages: Int?
   let expected: Int
   let truncated: Bool
+  // 表格拖动列只改变输出顺序，读取延迟值必须使用原列号。
+  var columnOrder: [Int]?
+  var outputColumns: [Int] { columnOrder ?? Array(indexes) }
 
   func write(
     _ format: ResultFile, to outputFile: AtomicOutput, progress: Progress,
@@ -46,8 +49,10 @@ struct ResultExport {
     _ format: ResultFile, progress: Progress, fetch: FieldStream.Fetch?, copyLimit: Int? = nil,
     emit: (String) throws -> Void
   ) throws -> Int {
+    let order = outputColumns
     guard !indexes.isEmpty, indexes.allSatisfy(names.indices.contains),
-      indexes.map({ names[$0] }).elementsEqual(
+      order.count == indexes.count, columnOrder == nil || IndexSet(order) == indexes,
+      order.map({ names[$0] }).elementsEqual(
         format.columns, by: { $0.utf8.elementsEqual($1.utf8) }),
       expected >= 0
     else { throw PierError(L("ui.invalid_result")) }
@@ -67,16 +72,23 @@ struct ResultExport {
           }
         }
       }
-      // Bound each batch independently. Never accumulate a million-row file in memory.
-      var remaining = 64 << 20
-      let loaded = try id.resolve(
-        rows, columns: indexes, remaining: &remaining,
-        overflow: L("file.pageLimit"), progress: progress, fetch: fetch)
-      let selected = loaded.map { row in indexes.map { row[$0] } }
-      let block = try output.append(selected, typed: typed)
-      if progress.isCancelled { throw CancellationError() }
-      try emit(block)
-      progress.completedUnitCount = Int64(output.count)
+      // 含分块字段的表页逐行输出，不同时展开整页的原始值和 Base64。
+      func write(_ batch: Cells) throws {
+        var remaining = 64 << 20
+        let loaded = try id.resolve(
+          batch, columns: indexes, remaining: &remaining,
+          overflow: L("file.pageLimit"), progress: progress, fetch: fetch)
+        let selected = loaded.map { row in order.map { row[$0] } }
+        let block = try output.append(selected, typed: typed)
+        if progress.isCancelled { throw CancellationError() }
+        try emit(block)
+        progress.completedUnitCount = Int64(output.count)
+      }
+      if id.tableCache != nil {
+        for row in rows { try autoreleasepool { try write([row]) } }
+      } else {
+        try write(rows)
+      }
     }
     progress.totalUnitCount = Int64(expected)
     try emit(try output.start())

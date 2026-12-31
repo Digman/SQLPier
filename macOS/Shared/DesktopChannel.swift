@@ -82,6 +82,7 @@ final class WorkspaceConnection {
     else { throw PierError(L("profiles.changed")) }
     profile["workspaceID"] = handle
     profile["schemaRead"] = result["schemaRead"]
+    profile["tableFields"] = result["tableFields"]
     profile["serverVersion"] = saved["serverVersion"]
     profile["catalogTicket"] = saved["catalogTicket"]
     return WorkspaceConnection(profile, channel)
@@ -99,6 +100,7 @@ final class WorkspaceConnection {
       profile.lite == submitted.lite else { throw PierError(L("ui.invalid_result")) }
     var live = ConnectionProbe(result).workspaceProfile(profile)
     live["schemaRead"] = result["schemaRead"]
+    live["tableFields"] = result["tableFields"]
     return WorkspaceConnection(live, channel)
   }
 }

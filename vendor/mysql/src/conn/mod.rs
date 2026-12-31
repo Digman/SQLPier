@@ -287,6 +287,51 @@ impl Conn {
             .or_else(|| self.0.server_version.map(|version| (version, false)))
     }
 
+    /// Send one or more chunks per byte parameter, then execute the statement once.
+    /// A caller error discards the prepared statement and all accumulated bytes.
+    /// As with exec_iter, a transport error requires dropping the connection.
+    pub fn exec_iter_streaming<E: From<Error>>(
+        &mut self,
+        stmt: &Statement,
+        mut stream: impl FnMut(usize, &mut dyn FnMut(&[u8]) -> Result<()>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<QueryResult<'_, '_, '_, Binary>, E> {
+        for index in 0..stmt.num_params() {
+            let mut failed = false;
+            let result = stream(usize::from(index), &mut |chunk| {
+                let packet = ComStmtSendLongData::new(stmt.id(), index, Cow::Borrowed(chunk));
+                self.write_command_raw(&packet)
+                    .inspect_err(|_| failed = true)
+            });
+            if let Err(error) = result {
+                if !failed {
+                    self.close(stmt.clone())?;
+                }
+                return Err(error);
+            }
+        }
+
+        // The server already holds every parameter, including zero-length values.
+        // Only the non-NULL bitmap and the VAR_STRING parameter types follow the header.
+        let count = usize::from(stmt.num_params());
+        let mut execute = Vec::with_capacity(10 + count.div_ceil(8) + count * 2);
+        execute.extend_from_slice(&stmt.id().to_le_bytes());
+        execute.push(0);
+        execute.extend_from_slice(&1_u32.to_le_bytes());
+        if count != 0 {
+            execute.resize(execute.len() + count.div_ceil(8), 0);
+            execute.push(1);
+            for _ in 0..count {
+                execute.extend_from_slice(&[
+                    crate::consts::ColumnType::MYSQL_TYPE_VAR_STRING as u8,
+                    0,
+                ]);
+            }
+        }
+        self.write_command(Command::COM_STMT_EXECUTE, &execute)?;
+        let meta = self.handle_result_set()?.into_statement_meta(self, stmt);
+        Ok(QueryResult::new(ConnMut::Mut(self), meta))
+    }
+
     /// Returns connection identifier.
     pub fn connection_id(&self) -> u32 {
         self.0.connection_id
@@ -1271,10 +1316,11 @@ impl Conn {
     }
 
     /// Executes [`COM_PING`](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_ping.html)
-    /// on `Conn`. Return `true` on success or `false` on error.
+    /// on `Conn` and records the status flags from this command's OK packet.
     pub fn ping(&mut self) -> Result<(), Error> {
         self.write_command(Command::COM_PING, &[])?;
-        self.drop_packet()
+        let packet = self.read_packet()?;
+        self.handle_ok::<CommonOkPacket>(&packet).map(drop)
     }
 
     /// Executes [`COM_INIT_DB`](https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_init_db.html)
@@ -1407,7 +1453,10 @@ impl Conn {
     /// Call only after fully consuming a successful command, before issuing
     /// another one. Missing status must not be interpreted as an idle session.
     pub fn last_status_flags(&self) -> Option<StatusFlags> {
-        self.0.ok_packet.as_ref().map(|packet| packet.status_flags())
+        self.0
+            .ok_packet
+            .as_ref()
+            .map(|packet| packet.status_flags())
     }
 
     #[cfg(feature = "binlog")]

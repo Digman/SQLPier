@@ -1,5 +1,5 @@
 use super::{
-    AuditEvent, AuditOrigin, Ticket, mask, metadata,
+    AuditEvent, Caller, Ticket, mask, metadata,
     tools::{self, Problem, SQL_MAX, Tool},
 };
 use crate::{
@@ -45,16 +45,17 @@ pub(super) fn select_database(
 
 pub(super) fn register<'a>(
     s: &State,
-    client: Uuid,
+    client: Caller,
     p: &Profile,
     name: &str,
     sql: &'a str,
 ) -> Result<(Arc<Ticket>, ReadSql<'a>), Problem> {
-    let read = check_read(p.is_sqlite(), &p.database, name, sql)?;
-    Ok((s.admit_mcp(client, p, name)?, read))
+    let read = check_read(client, p.is_sqlite(), &p.database, name, sql)?;
+    Ok((s.admit(client, p, name)?, read))
 }
 
 pub(super) fn check_read<'s>(
+    client: Caller,
     sqlite: bool,
     database: &str,
     name: &str,
@@ -69,7 +70,9 @@ pub(super) fn check_read<'s>(
     if sql.len() > SQL_MAX + prefix {
         return Err(Problem::Arguments);
     }
-    let check = if sqlite {
+    let check = if client.local() {
+        crate::policy::desktop_read(sql, sqlite)
+    } else if sqlite {
         crate::policy::sqlite_read(sql, tools::is_detailed_schema(name))
     } else if name == "get_routine_definition" {
         // 只有内部生成的 SHOW CREATE 可以使用对象查看器的固定语法。
@@ -155,7 +158,7 @@ pub(super) fn execute(
     }
     t.check_read()?;
     let mut result = result?;
-    if !t.query() {
+    if !t.query() && !t.client.local() {
         mask(&mut result);
     }
     Ok(result)
@@ -164,7 +167,7 @@ pub(super) fn execute(
 pub(super) fn start_query(
     state: &Arc<State>,
     ticket: &Arc<Ticket>,
-    origin: AuditOrigin,
+    origin: Caller,
     run: impl FnOnce(&State, &Ticket) -> bool + Send + 'static,
 ) -> Result<Value, Problem> {
     let state = state.clone();
@@ -223,29 +226,38 @@ pub(super) fn call<'a>(
     s: &Arc<State>,
     spec: &Tool,
     a: &'a Value,
-    origin: AuditOrigin,
+    origin: Caller,
     audit_profile: &mut &'a str,
 ) -> Result<Value, Problem> {
     spec.check(a)?;
-    let client = origin.client();
+    let client = origin;
     let name = spec.name;
     if name == "list_connections" {
         return Ok(metadata::Page::new(a).connections(s.mcp_connections(), a));
     }
     let id = a["connection"].as_str().unwrap();
-    let mut profile = s.shared_profile(id).map_err(|_| Problem::NotShared)?;
+    let mut profile = s
+        .operation_profile(client, id)
+        .map_err(|_| Problem::NotShared)?;
     // 只记录已匹配的收藏 ID，不把未验证的客户端参数持久化。
     *audit_profile = id;
-    if name == "execute_sql" && !profile.mcp_writable() {
-        return Err(Problem::WriteDenied);
+    if client.local() {
+        if name == "execute_sql" && profile.readonly {
+            return Err(Problem::WriteDenied);
+        }
+    } else {
+        if name == "execute_sql" && !profile.mcp_writable() {
+            return Err(Problem::WriteDenied);
+        }
+        authorize(profile.mcp.scope(), name, a)?;
     }
-    authorize(profile.mcp.scope(), name, a)?;
     if name == "get_query_history" {
         return Ok(json!({"queries":s.activity.list(Some((client,id)))}));
     }
     if matches!(name, "get_query" | "cancel_query") {
         let token = Uuid::parse_str(a["task"].as_str().unwrap()).map_err(|_| Problem::Arguments)?;
-        let page = metadata::Page::with_default(a, tools::QUERY_PAGE);
+        let mut page = metadata::Page::with_default(a, tools::QUERY_PAGE);
+        page.wait = client.local();
         return s
             .activity
             .access(client, id, token, name == "cancel_query", page);
@@ -296,20 +308,20 @@ pub(super) fn call<'a>(
             .ok_or(Problem::WriteRejected)?;
             WriteRequest::Single(plan, params)
         };
-        return s.write_mcp(client, &profile, a, request);
+        return s.write_sql(client, &profile, a, request);
     }
     if name == "export_results" {
         let sql = a["sql"].as_str().unwrap();
-        if !profile.mcp.operations.export_results {
+        if !client.local() && !profile.mcp.operations.export_results {
             return Err(Problem::OperationDenied);
         }
-        let read = check_read(profile.is_sqlite(), &profile.database, name, sql)?;
-        return s.export_mcp(client, &profile, a, &read, params);
+        let read = check_read(client, profile.is_sqlite(), &profile.database, name, sql)?;
+        return s.export_results(client, &profile, a, &read, params);
     }
     if matches!(name, "process_list" | "kill_query")
         || (name == "server_info" && !profile.is_sqlite())
     {
-        return s.admin_mcp(client, &profile, name, a);
+        return s.server_operation(client, &profile, name, a);
     }
     if let Some(items) = a["statements"].as_array() {
         return super::batch::read(s, origin, profile, name, items, a);
@@ -401,7 +413,7 @@ mod tests {
     #[test]
     fn launch_failure_releases_capacity_and_allows_shutdown() -> anyhow::Result<()> {
         let queue = crate::mcp::Activity::default();
-        let client = Uuid::new_v4();
+        let client = Caller::Stdio(Uuid::new_v4());
         for _ in 0..33 {
             let ticket = queue.register(client, "demo", "start_query")?;
             let launch = Err(std::io::Error::other("fixture"));

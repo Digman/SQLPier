@@ -112,7 +112,8 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   var options = [String]()
   var lines = SQLTextIndex()
   var queryLayout: EditorLayout?
-  let folding = SQLFolding()
+  // NSTextView 的便利初始化会重入子类初始化，等文本系统建好再创建折叠状态。
+  private(set) lazy var folding = SQLFolding()
   lazy var assistant = EditorAssist(self)
   private var painted = [NSRange]()
   private var pendingPaint = false

@@ -352,6 +352,20 @@
       precondition(!panel.ready && controls.isFirst && lastAuditRequest["before"] == nil)
       take("auditPage")(.success(["rows": [rows[2]], "degraded": true] as Object))
       precondition(panel.ready && !controls.warning.isHidden && controls.warning.toolTip == L("audit.degradedHelp"))
+      precondition(window.makeFirstResponder(list.search))
+      guard let editor = list.search.currentEditor() as? NSTextView else { exit(192) }
+      editor.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+        replacementRange: NSRange(location: 0, length: 0))
+      list.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: list.search))
+      precondition(editor.hasMarkedText() && pending.isEmpty && panel.ready)
+      editor.insertText("", replacementRange: editor.markedRange())
+      precondition(!editor.hasMarkedText() && pending.isEmpty && window.firstResponder === editor)
+      editor.insertText("拼", replacementRange: editor.selectedRange())
+      list.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: list.search))
+      precondition(!editor.hasMarkedText() && lastAuditRequest.str("search") == "拼")
+      take("auditPage")(.success(first))
+      window.makeFirstResponder(nil)
+      list.search.stringValue = ""
       controls.period.selectItem(at: QueryHistoryFilter.Period.week.rawValue)
       controls.period.sendAction(controls.period.action, to: controls.period.target)
       precondition(lastAuditRequest.strictInt("since") != nil)

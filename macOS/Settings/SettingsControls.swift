@@ -39,9 +39,10 @@ final class SettingGroup: NSView {
     path.lineWidth = 0.7
     path.stroke()
   }
+  @discardableResult
   func row(_ key: String, _ control: NSControl, width: CGFloat = 218, height: CGFloat = 46,
     detail: String? = nil
-  ) {
+  ) -> NSTextField? {
     if cursor > 0 {
       let line = NSBox()
       line.boxType = .separator
@@ -61,6 +62,7 @@ final class SettingGroup: NSView {
     control.frame = frames.value
     control.autoresizingMask = sample ? [.width] : [.minXMargin]
     add(name, control)
+    var description: NSTextField?
     if let detail {
       name.frame.origin.y = cursor + 9
       let hint = NSTextField(wrappingLabelWithString: detail)
@@ -70,9 +72,11 @@ final class SettingGroup: NSView {
       hint.autoresizingMask = [.width]
       control.showTip(detail)
       add(hint)
+      description = hint
     }
     cursor += height
     frame.size.height = cursor
+    return description
   }
 }
 

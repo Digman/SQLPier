@@ -160,6 +160,14 @@ final class Settings: NSWindowController, NSWindowDelegate {
   var ready = false
   private var preview: PreviewGrid?
   private var choices = [ThemeChoice]()
+  private lazy var command = CLIShortcut(
+    home: previewFolder.map { URL(fileURLWithPath: $0, isDirectory: true) }
+      ?? FileManager.default.homeDirectoryForCurrentUser,
+    helper: RPC.engine)
+  private lazy var commandButton = NSButton(
+    title: L("cli.install"), target: self, action: #selector(manageCommand))
+  private weak var commandDetail: NSTextField?
+  private var commandState: CLIShortcut.State = .available
   private(set) var previewScroll: NSScrollView?
   private var previewTop: CGFloat = 0
   private(set) var fontControls = [TextRole: FontControl]()
@@ -425,6 +433,37 @@ final class Settings: NSWindowController, NSWindowDelegate {
     }
   }
 
+  private func showCommand(_ state: CLIShortcut.State) {
+    commandState = state
+    let title: String, detail: String
+    switch state {
+    case .available: (title, detail) = (L("cli.install"), L("cli.available"))
+    case .installed: (title, detail) = (L("cli.reveal"), L("cli.installed"))
+    case .occupied: (title, detail) = (L("cli.reveal"), L("cli.occupied"))
+    case .unavailable: (title, detail) = (L("cli.retry"), L("cli.unavailable"))
+    }
+    commandButton.title = title
+    commandButton.setAccessibilityLabel(title)
+    commandButton.showTip(detail)
+    commandDetail?.stringValue = detail
+  }
+
+  @objc private func manageCommand() {
+    switch commandState {
+    case .available, .unavailable:
+      showCommand(command.install())
+    case .installed, .occupied:
+      showCommand(command.state)
+      if previewFolder == nil, commandState == .installed || commandState == .occupied {
+        NSWorkspace.shared.activateFileViewerSelecting([command.link])
+      }
+    }
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    if page == 0, commandDetail != nil { showCommand(command.state) }
+  }
+
   private func preferences() {
     switch page {
     case 0:
@@ -437,8 +476,15 @@ final class Settings: NSWindowController, NSWindowDelegate {
         choices.append(preview)
         body.add(preview)
       }
-      section("settings.startup", top: 164)
-      let bottom = group(top: 191) { panel in
+      section("cli.title", top: 164)
+      let commandsEnd = group(top: 191) { panel in
+        commandButton.identifier = .init("cliInstall")
+        commandDetail = panel.row("cli.path", commandButton, width: 160, height: 74,
+          detail: L("cli.available"))
+        showCommand(command.state)
+      }
+      section("settings.startup", top: commandsEnd + 20)
+      let bottom = group(top: commandsEnd + 47) { panel in
         let packs = Language.packs
         let selected = Preferences.storage.string(forKey: "language") ?? Language.chosen
         panel.row(

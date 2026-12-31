@@ -376,7 +376,7 @@ impl Profiles {
         for p in retired {
             self.volatile.remove(&p.id);
             if let Some((state, closing)) = &mut active {
-                state.forget_mcp(&p.id, closing);
+                state.forget_profile(&p.id, closing);
                 state.activity.revoke(&p.id);
                 self.invalidate_catalog(state, &p.id);
             }

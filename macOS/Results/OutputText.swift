@@ -94,7 +94,8 @@ final class OutputText: NSTextView {
   var messageRows = [QueryMessages.Row]()
   var historyRows = [HistoryLog.Row]()
   var historyIndent: CGFloat = 0
-  var highlightedRows = IndexSet()
+  // 与 Editor 一样，避免在 NSTextView 的两次初始化中重复分配状态。
+  lazy var highlightedRows = IndexSet()
 
   // 历史、表格文本和消息复用此视图，不能让上一条消息的样式进入普通文本。
   override var string: String {

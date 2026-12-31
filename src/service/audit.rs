@@ -1,5 +1,5 @@
 //! 仅本地管理通道可读。审计事务与业务事务分离，记录失败绝不改变业务回执或重试操作。
-use super::diagnostic;
+use super::{Caller, diagnostic};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use uuid::Uuid;
 
 const FILE: &str = "audit.sqlite3";
 pub(crate) const APPLICATION_ID: i64 = 0x53504155;
@@ -18,25 +17,14 @@ const RETENTION: i64 = 30 * 86_400;
 const CAPACITY: i64 = 100_000;
 const PAGE: usize = 50;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Origin {
-    Stdio(Uuid),
-    Http(Uuid),
-}
-
-impl Origin {
-    pub(crate) fn client(self) -> Uuid {
-        match self {
-            Self::Stdio(id) | Self::Http(id) => id,
-        }
-    }
-
+impl Caller {
     fn fields(self) -> (&'static str, Option<String>) {
         let source = match self {
             Self::Stdio(_) => "stdio",
             Self::Http(_) => "http",
+            Self::Cli(_) | Self::CliTask(_) => "cli",
         };
-        (source, Some(self.client().to_string()[..8].to_owned()))
+        (source, Some(self.id().to_string()[..8].to_owned()))
     }
 }
 
@@ -46,7 +34,7 @@ pub(crate) struct Event<'a> {
     pub action: &'static str,
     pub ok: bool,
     pub unknown: bool,
-    pub origin: Option<Origin>,
+    pub origin: Option<Caller>,
     pub elapsed: Option<Duration>,
     pub affected: Option<u64>,
 }
@@ -230,7 +218,7 @@ impl Journal {
                 Some((kind @ ("workspace" | "quick"), _)) => kind,
                 _ => event.profile,
             };
-            let (source, client) = event.origin.map_or(("local", None), Origin::fields);
+            let (source, client) = event.origin.map_or(("local", None), Caller::fields);
             insert.execute(params![
                 time,
                 connection,

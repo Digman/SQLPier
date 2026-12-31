@@ -54,10 +54,9 @@ struct FieldSelection {
     request = tab.requestNumber
     page = tab.page
     set = tab.set
-    job = tab.job
     if tab.previewActive, let target = tab.previewTarget {
       let table = tab.preview.table
-      guard resolved == nil, table.tableColumns.indices.contains(column),
+      guard table.tableColumns.indices.contains(column),
         let i = Int(table.tableColumns[column].identifier.rawValue),
         tab.preview.rows.indices.contains(row), tab.preview.rows[row].indices.contains(i)
       else { return nil }
@@ -66,11 +65,22 @@ struct FieldSelection {
       columnCount = table.numberOfColumns
       let offset = tab.mode == "classic.table_data" ? tab.tableBar.request?.offset ?? 0 : 0
       subtitle = target + "  ›  " + L("field.source", ["row": String(offset + row + 1)])
-      value = FieldValue(tab.preview.rows[row][i])
+      let raw = tab.preview.rows[row][i]
+      let ref = raw as? DeferredCell
+      let source = tab.mode == "classic.table_data" ? tab.tableSnapshot?.source : nil
+      job = source?.job ?? ""
+      reference = ref
+      if let ref {
+        guard let source, source.tableCache != nil, ref.column == i, ref.sourcePage != nil else { return nil }
+        stream = resolved == nil ? FieldStream(source: source, ref: ref) : nil
+        value = resolved.map(FieldValue.init) ?? .null
+      } else {
+        guard resolved == nil else { return nil }
+        stream = nil
+        value = FieldValue(raw)
+      }
       let types = tab.preview.fieldTypes
-      type = types.indices.contains(i) ? types[i] : value.binary ? L("field.binary") : ""
-      reference = nil
-      stream = nil
+      type = types.indices.contains(i) ? types[i] : (value.binary || ref?.kind == .binary ? L("field.binary") : "")
       // A preview neither owns a live editable row nor borrows the SQL result's keys.
       edit = nil
       legacy = false
@@ -80,6 +90,7 @@ struct FieldSelection {
       tab.display[row].count == tab.cols.count
     else { return nil }
     previewTarget = nil
+    job = tab.job
     columnCount = tab.cols.count
     var values = tab.display[row]
     let ref = values[column] as? DeferredCell
@@ -112,7 +123,8 @@ struct FieldSelection {
         SQL.sameName(tab.previewTarget, previewTarget),
         let current = FieldSelection(tab: tab, row: row, column: column)
       else { return false }
-      return SQL.sameName(current.name, name) && current.value == value
+      guard SQL.sameName(current.name, name), current.reference == reference, current.job == job else { return false }
+      return reference != nil || current.value == value
     }
     guard !tab.previewActive, tab.generation == generation, tab.job == job, tab.set == set,
       tab.page == page,

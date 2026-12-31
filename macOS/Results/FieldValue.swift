@@ -341,17 +341,18 @@ struct RowMatch {
     return remaining >= 0
   }
 
-  private func predicates(_ range: Range<Int>, indexed: Bool, lookupOnly: Bool = false) -> String {
-    func group(_ part: Range<Int>) -> String {
-      terms[part].map { term in
-        if !lite, let sql = term.numericPredicate(indexed: indexed, lookupOnly: lookupOnly) { return sql }
-        return term.value.predicate(term.name, lite: lite, indexed: indexed)
-      }.joined(separator: " AND ")
-    }
-    guard lite, range.count > Self.group else { return group(range) }
-    return stride(from: range.lowerBound, to: range.upperBound, by: Self.group).map {
-      "(" + group($0..<min($0 + Self.group, range.upperBound)) + ")"
+  static func conjunction(_ parts: [String], lite: Bool) -> String {
+    guard lite, parts.count > group else { return parts.joined(separator: " AND ") }
+    return stride(from: 0, to: parts.count, by: group).map {
+      "(" + parts[$0...].prefix(group).joined(separator: " AND ") + ")"
     }.joined(separator: " AND ")
+  }
+
+  private func predicates(_ range: Range<Int>, indexed: Bool, lookupOnly: Bool = false) -> String {
+    Self.conjunction(terms[range].map { term in
+      if !lite, let sql = term.numericPredicate(indexed: indexed, lookupOnly: lookupOnly) { return sql }
+      return term.value.predicate(term.name, lite: lite, indexed: indexed)
+    }, lite: lite)
   }
 
   var key: String { predicates(0..<keyCount, indexed: true) }
@@ -426,7 +427,8 @@ struct FieldEdit {
 
 enum FieldCodec {
   static let hexPage = 16 * 1024
-  static let fileLimit = 4 << 20
+  static let pageThreshold = 4 << 20
+  static let fileLimit = RowBudget.bytes
   static let rowLimit = 4 << 20
   private static let digits = Array("0123456789ABCDEF".utf8)
 

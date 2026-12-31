@@ -7,6 +7,8 @@ pub(super) struct Entry {
     profile: Profile,
     password: String,
     pub(super) source: Option<Arc<CatalogSource>>,
+    // Never derive the visible audit identifier from a workspace handle or lease.
+    pub(super) terminal: Option<Caller>,
 }
 
 impl Profiles {
@@ -58,10 +60,11 @@ impl State {
         ensure!(!self.quit.load(Ordering::Acquire), "服务正在关闭");
         let mut store = self.profiles.lock().unwrap();
         let saved = field(r, "id")?;
+        let terminal = r["op"] == "cli.2.open";
         let mut profile = store
             .items
             .iter()
-            .find(|p| p.id == saved && saved != "demo")
+            .find(|p| p.id == saved && (terminal || saved != "demo"))
             .context("连接不存在")?
             .clone();
         ensure!(
@@ -74,8 +77,19 @@ impl State {
             "Too many open workspaces"
         );
         let password = keypass(&profile, &store)?;
-        let id = format!("workspace:{}", Uuid::new_v4());
-        let data = json!({"workspace":id,"profile":profile,"schemaRead":1});
+        // The demo has no file path. Keep its identity while giving it the
+        // same EOF cleanup as a saved connection, even if the first reply is lost.
+        let prefix = if saved == "demo" {
+            Profile::DEMO_WORKSPACE
+        } else {
+            "workspace:"
+        };
+        let id = format!("{prefix}{}", Uuid::new_v4());
+        let data = if terminal {
+            json!({"workspace":id,"id":saved,"revision":profile.revision,"viewRevision":profile.view_revision})
+        } else {
+            json!({"workspace":id,"profile":profile,"schemaRead":1,"tableFields":1})
+        };
         let source = Arc::new(CatalogSource {
             id: profile.id.clone(),
             current: AtomicBool::new(true),
@@ -89,6 +103,7 @@ impl State {
                 profile,
                 password,
                 source: Some(source),
+                terminal: terminal.then(|| Caller::Cli(Uuid::new_v4())),
             },
         );
         Ok((
@@ -235,7 +250,8 @@ impl State {
                 );
             }
         }
-        let mut result = json!({"profile": profile, "serverVersion":version,"schemaRead":1});
+        let mut result =
+            json!({"profile": profile, "serverVersion":version,"schemaRead":1,"tableFields":1});
         if prepare && let Some(ticket) = self.catalogs.prepare(probe, link) {
             result["catalogTicket"] = json!(ticket);
         }
@@ -245,6 +261,7 @@ impl State {
                 profile,
                 password: pass,
                 source: None,
+                terminal: None,
             },
         );
         Ok((

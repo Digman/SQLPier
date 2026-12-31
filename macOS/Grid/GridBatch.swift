@@ -31,7 +31,7 @@ extension GridEditing {
         ready, !pending, source.matches(tab), table.selectedRowIndexes == selected else { return }
       input = .init(mode: .text, text: value)
     }
-    resolve(selected.map { rows[$0] }, source: source) { editor, values in
+    resolve(selected.map { rows[$0] }, source: source, updating: [field]) { editor, values in
       var mutation = try RowMutation(action: .update, target: source.shape.target, lite: source.shape.lite,
         fields: source.fields, keys: source.keys, row: values.first, inlineLimit: source.inlineLimit,
         additionalRows: Array(values.dropFirst()))
@@ -70,9 +70,11 @@ extension GridEditing {
       guard target.allSatisfy(rows.indices.contains) else { throw PierError(L("gridPaste.shape")) }
       let writer = RowStatements(target: source.shape.target, names: titles, keys: source.keys,
         lite: source.shape.lite, types: source.fields.map { cellText($0[1]) })
-      let plan = try writer.rectangle(block, positions: span, records: target.map { rows[$0] },
-        fields: source.fields, inlineLimit: source.inlineLimit)
-      review(plan, source: source, selection: selected, field: from)
+      resolve(target.map { rows[$0] }, source: source, updating: IndexSet(span)) { editor, records in
+        let plan = try writer.rectangle(block, positions: span, records: records,
+          fields: source.fields, inlineLimit: source.inlineLimit)
+        editor.review(plan, source: source, selection: selected, field: from)
+      }
     } catch let issue as RowMutation.Issue {
       note(L(issue.key), problem: true)
     } catch { note(error.localizedDescription, problem: true) }

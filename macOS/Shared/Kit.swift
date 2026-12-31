@@ -582,10 +582,9 @@ enum RPC {
     try invoke(request, cancellation: nil)
   }
 
-  /// Only immutable reads can cancel their own waiting channel or helper.
-  /// A query, DDL or daemon never enters this path.
+  /// 只允许结果读取及其独立的只读字段补取取消等待，不触碰编辑器或写入通道。
   static func readResult(_ request: Object, progress: Progress?) throws -> Any {
-    guard ["cell", "page", "resultPage"].contains(request.str("op")) else {
+    guard ["cell", "page", "resultPage", "desktop.1.tableField"].contains(request.str("op")) else {
       throw PierError(L("ui.invalid_result"))
     }
     if progress?.isCancelled == true { throw CancellationError() }
@@ -644,7 +643,9 @@ enum RPC {
   static func frame(_ request: Object) throws -> Data {
     var wire = request
     let op = request.str("op")
-    if execution(op) { wire["op"] = "desktop.1." + op }
+    if op == "start", request["uploadJob"] != nil {
+      wire["op"] = "desktop.1.fieldWrite"
+    } else if execution(op) { wire["op"] = "desktop.1." + op }
     let data = try JSONSerialization.data(
       withJSONObject: wire, options: [.withoutEscapingSlashes])
     guard data.count < 12 << 20 else { throw PierError(L("ui.request_too_large")) }

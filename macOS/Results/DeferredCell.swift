@@ -12,20 +12,43 @@ struct DeferredCell: Decodable, Equatable, CustomStringConvertible {
   // An aggregated grid page can include cells from several physical pages.
   // Only our local reader may bind an origin. Never accept it from a wire value.
   var sourcePage: Int?
-  private enum CodingKeys: String, CodingKey { case row, column, bytes, kind }
+  // 仅用于展示，不能作为原值参与复制、筛选条件或 SQL 生成。
+  var preview: String?
+  // 只由本机根据已校验的表页和行键创建，不从 RPC 元数据反序列化 SQL。
+  var lookup: TableFieldLookup?
+  private enum CodingKeys: String, CodingKey { case row, column, bytes, kind, preview }
 
   var description: String {
     let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    return (kind == .binary ? "BLOB" : "TEXT") + " · " + size
+    let label = (kind == .binary ? "BLOB" : "TEXT") + " · " + size
+    guard let preview, !preview.isEmpty else { return label }
+    return label + " · " + preview + "…"
   }
 
   var inlineBytes: Int { kind == .text ? bytes : 7 + (bytes + 2) / 3 * 4 }
+}
+
+/// 只有包含分块字段的表页才持有读取任务。最后一个快照、查看器或导出结束后
+/// 只释放这个已完成的任务，不关闭借用的查询会话，也不重发 SQL。
+final class TableCellCache: Equatable {
+  let job: String
+  private let send: CatalogReader.Sender
+
+  init(job: String, send: @escaping CatalogReader.Sender) {
+    self.job = job
+    self.send = send
+  }
+
+  static func == (lhs: TableCellCache, rhs: TableCellCache) -> Bool { lhs === rhs }
+
+  deinit { send(["op": "release", "job": job]) { _ in } }
 }
 
 struct ResultPage: Equatable {
   let job: String
   let set: Int
   let page: Int
+  var tableCache: TableCellCache?
 
   /// Resolve only the selected cells, counting decoded text or Base64 against
   /// the caller's aggregate budget before making any helper requests.
@@ -37,7 +60,8 @@ struct ResultPage: Equatable {
     for (r, row) in rows.enumerated() {
       for (c, value) in row.enumerated() where columns?.contains(c) ?? true {
         if let ref = value as? DeferredCell {
-          guard c == ref.column else { throw PierError(L("ui.invalid_result")) }
+          guard c == ref.column, !job.isEmpty, tableCache == nil || ref.sourcePage != nil
+          else { throw PierError(L("ui.invalid_result")) }
           remaining -= ref.inlineBytes + 24
           pending.append((r, ref))
         } else {
@@ -55,8 +79,8 @@ struct ResultPage: Equatable {
   }
 }
 
-/// Read only immutable bytes of an already executed result. No database
-/// credentials, SQL text, paths or mutable grid indices cross this boundary.
+/// 查询结果只读缓存。按需表字段首次取值时携带原键查询，服务核对摘要后固定缓存。
+/// 两种读取都使用发布时的物理坐标，不使用排序或筛选后的行号。
 struct FieldStream {
   let source: ResultPage
   let ref: DeferredCell
@@ -77,12 +101,20 @@ struct FieldStream {
       if progress?.isCancelled == true { throw CancellationError() }
       let length = min(Self.chunkSize, range.upperBound - offset)
       let data = try autoreleasepool { () throws -> Data in
+        var request: Object = [
+          "op": "cell", "job": source.job, "set": source.set, "page": ref.sourcePage ?? source.page,
+          "row": ref.row, "column": ref.column, "offset": offset, "length": length,
+        ]
+        if let lookup = ref.lookup, offset == range.lowerBound {
+          guard source.tableCache != nil, ref.sourcePage != nil else { throw PierError(L("row.stale")) }
+          request["op"] = "desktop.1.tableField"
+          request["sql"] = lookup.sql
+          request["prefix"] = lookup.prefix
+          request["bytes"] = ref.bytes
+          request["binary"] = ref.kind == .binary
+        }
         guard
-          let reply = try load([
-            "op": "cell", "job": source.job, "set": source.set,
-            "page": ref.sourcePage ?? source.page,
-            "row": ref.row, "column": ref.column, "offset": offset, "length": length,
-          ]) as? Object,
+          let reply = try load(request) as? Object,
           let start = reply["offset"] as? NSNumber, CFGetTypeID(start) != CFBooleanGetTypeID(),
           let size = reply["bytes"] as? NSNumber, CFGetTypeID(size) != CFBooleanGetTypeID(),
           start == NSNumber(value: offset), size == NSNumber(value: ref.bytes),
@@ -108,6 +140,9 @@ struct FieldStream {
     switch ref.kind {
     case .text:
       guard let text = String(exactBytes: raw), !raw.contains(0) else {
+        if let lookup = ref.lookup {
+          return BinaryCell(description: "base64:" + raw.base64EncodedString(), textStorage: lookup.lite)
+        }
         throw PierError(L("field.utf8"))
       }
       return text
@@ -141,6 +176,10 @@ struct FieldStream {
       throw PierError(L("field.utf8"))
     }
     return text
+  }
+
+  func streamOriginal(progress: Progress, consume: (Data) throws -> Void) throws {
+    try read(0..<ref.bytes, progress: progress, fetch: nil, consume: consume)
   }
 
   func save(to output: AtomicOutput, progress: Progress, fetch: Fetch? = nil) throws {

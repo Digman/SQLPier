@@ -30,6 +30,90 @@ final class TableBrowserTests: XCTestCase {
     }
   }
 
+  func testDatabaseProjectionKeepsSmallFieldsAndLoadsOnlyOneOriginalKey() throws {
+    let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""], ["n`ote", "longtext", "YES", "", NSNull(), ""],
+      ["b", "longblob", "YES", "", NSNull(), ""], ["x", "varchar(50)", "YES", "", NSNull(), ""]]
+    let shape = TableShape(database: "shop", table: "a`b", lite: false, view: false)
+    var req = TablePreviewRequest(shape: shape, revision: 1, refresh: 1, offset: 100, limit: 100)
+    let old = req.sql
+    let projection = try XCTUnwrap(TableFieldProjection(shape: shape, fields: fields, alias: nil, unique: []))
+    req.projection = projection
+    XCTAssertEqual(req.fullSQL, old)
+    XCTAssertTrue(req.sql.contains("OCTET_LENGTH(CONVERT(`n``ote` USING utf8mb4))"))
+    XCTAssertTrue(req.sql.contains("THEN NULL ELSE `b`"))
+    let prefix = String(repeating: "61", count: 128)
+    let raw: Cells = [["12", NSNull(), NSNull(), "small", "t5000000:" + prefix, "b8000000:" + prefix],
+      ["13", "", NSNull(), "", NSNull(), NSNull()]]
+    let names = ["id", "__pier_value_1", "__pier_value_2", "x", "__pier_1", "__pier_2"]
+    let values = try projection.decode(raw, headers: names, page: 2)
+    XCTAssertEqual(values[0].count, 4)
+    XCTAssertEqual(values[1][1] as? String, "")
+    XCTAssertTrue(values[1][2] is NSNull)
+    let ref = try XCTUnwrap(values[0][1] as? DeferredCell)
+    XCTAssertEqual(ref.preview, String(repeating: "a", count: 128))
+    XCTAssertEqual(ref.sourcePage, 2)
+    XCTAssertTrue(ref.lookup?.sql.hasPrefix("SELECT `n``ote` FROM `shop`.`a``b` WHERE `id` = 12") == true)
+    XCTAssertTrue(ref.lookup?.sql.hasSuffix(" LIMIT 2") == true)
+    let other = try XCTUnwrap((values[0][2] as? DeferredCell)?.lookup)
+    XCTAssertEqual(other.predicate, ref.lookup?.predicate)
+    XCTAssertEqual(other.sql, ref.lookup?.sql.replacingOccurrences(of: "SELECT `n``ote`", with: "SELECT `b`"))
+    XCTAssertThrowsError(try projection.decode(raw, headers: names.reversed(), page: 2))
+    XCTAssertNil(TableFieldProjection(shape: shape, fields: Array(fields.dropFirst()), alias: nil, unique: []))
+    XCTAssertNil(TableFieldProjection(shape: request(view: true).shape, fields: fields, alias: 0, unique: []))
+  }
+
+  func testWideMySQLTableProjectsOrdinaryTextAndBlobAtPageThreshold() throws {
+    var fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""],
+      ["note", "TEXT", "YES", "", NSNull(), ""], ["file", "blob", "YES", "", NSNull(), ""]]
+    for i in 3..<40 { fields.append(["v\(i)", "int", "NO", "", NSNull(), ""]) }
+    let shape = TableShape(database: "shop", table: "logs", lite: false, view: false)
+    let projection = try XCTUnwrap(TableFieldProjection(shape: shape, fields: fields, alias: nil, unique: []))
+    let threshold = (2 << 20) / 42
+    XCTAssertTrue(projection.list.contains("OCTET_LENGTH(CONVERT(`note` USING utf8mb4)) >= \(threshold)"))
+    XCTAssertTrue(projection.list.contains("OCTET_LENGTH(`file`) >= \(threshold)"))
+    let prefix = String(repeating: "61", count: 128)
+    let headers = ["id", "__pier_value_1", "__pier_value_2"] + (3..<40).map { "v\($0)" } + ["__pier_1", "__pier_2"]
+    var raw: [Any] = ["41", NSNull(), NSNull()]
+    raw.append(contentsOf: Array(repeating: "0", count: 37))
+    raw.append(contentsOf: ["t60000:" + prefix, "b65535:" + prefix])
+    let row = try projection.decode([raw], headers: headers, page: 0)[0]
+    XCTAssertEqual(row.count, 40)
+    XCTAssertEqual((row[1] as? DeferredCell)?.kind, .text)
+    XCTAssertEqual((row[2] as? DeferredCell)?.kind, .binary)
+  }
+
+  func testSQLiteProjectionFitsTheStatementBudgetOrUsesTheFullPage() throws {
+    var req = request()
+    let keys: Cells = (0..<64).map { ["k\($0)", "TEXT", "1", "PRI", NSNull(), ""] }
+    let values: Cells = (0..<600).map { ["内容\($0)", "TEXT", "0", "", NSNull(), ""] }
+    req.projection = TableFieldProjection(shape: req.shape, fields: keys + values, alias: nil, unique: [])
+    XCTAssertNil(req.projection)
+    XCTAssertEqual(req.sql, req.fullSQL)
+    let fields = Array(keys.prefix(2)) + values.prefix(2)
+    let small = try XCTUnwrap(TableFieldProjection(shape: req.shape, fields: fields, alias: nil, unique: []))
+    let bytes = small.list.utf8.count
+    XCTAssertNotNil(TableFieldProjection(shape: req.shape, fields: fields, alias: nil, unique: [], budget: bytes))
+    XCTAssertNil(TableFieldProjection(shape: req.shape, fields: fields, alias: nil, unique: [], budget: bytes - 1))
+  }
+
+  func testSQLiteProjectionChecksTextEncodingWithoutDisablingBlobs() throws {
+    let fields: Cells = [["id", "INTEGER", "1", "PRI", NSNull(), ""],
+      ["note", "TEXT", "0", "", NSNull(), ""]]
+    let projection = try XCTUnwrap(TableFieldProjection(shape: request().shape, fields: fields, alias: 0, unique: []))
+    XCTAssertTrue(projection.list.contains("typeof(`note`) = 'blob' OR (typeof(`note`) = 'text' AND OCTET_LENGTH('x') = 1)"))
+    let names = ["id", "__pier_value_1", "__pier_1"]
+    let cached = DeferredCell(row: 0, column: 1, bytes: 200000, kind: .text)
+    let decoded = try projection.decode([["1", cached, NSNull()]], headers: names, page: 2)
+    XCTAssertEqual(decoded[0][1] as? DeferredCell, cached)
+    let dynamicKey = try XCTUnwrap(TableFieldProjection(shape: request().shape, fields: fields, alias: nil, unique: []))
+    XCTAssertTrue(dynamicKey.list.contains("typeof(`id`) != 'text' OR OCTET_LENGTH('x') = 1"))
+    let longKey = DeferredCell(row: 0, column: 0, bytes: 144000, kind: .text)
+    let blob = DeferredCell(row: 0, column: 1, bytes: 150000, kind: .binary)
+    let row = try dynamicKey.decode([[longKey, blob, NSNull()]], headers: names, page: 0)[0]
+    XCTAssertEqual(row[0] as? DeferredCell, longKey)
+    XCTAssertEqual(row[1] as? DeferredCell, blob)
+  }
+
   func testCacheIsBoundToExactObjectAndConfiguration() {
     let initial = request(table: "Café")
     XCTAssertEqual(initial, request(table: "Café"))

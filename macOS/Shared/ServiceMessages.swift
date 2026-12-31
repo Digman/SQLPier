@@ -112,6 +112,7 @@ let serviceKeys: [String: String] = [
   "生产库仅只读": "server.production",
   "禁止调用限定名称函数": "server.qualified",
   "结果超出缓存上限，请缩小查询范围": "server.cache",
+  "Table field changed": "field.changed",
   "无法创建临时结果缓存": "query.cacheCreate",
   "无法读取临时结果缓存": "query.cacheRead",
   "无法写入临时结果缓存": "query.cacheWrite",

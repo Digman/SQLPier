@@ -52,6 +52,37 @@ final class WorkbenchGridTests: XCTestCase {
     }
   }
 
+  func testProjectedSortUsesTheLongValueNotTheNullPlaceholder() throws {
+    let db = try fixture()
+    defer { sqlite3_close(db) }
+    _ = try run(db, "UPDATE items SET region = 'zz' || printf('%0150000d',id) WHERE id=1")
+    var query = request(0, ascending: false)
+    query.navigation = TableNavigation.make(query, fields: fields, from: nil)
+    query.projection = try XCTUnwrap(TableFieldProjection(shape: query.shape, fields: fields, alias: 0, unique: []))
+    let rows = try run(db, query.sql)
+    XCTAssertEqual(FieldValue(rows[0][0]).raw, "1")
+    XCTAssertTrue(rows[0][1] is NSNull)
+    XCTAssertEqual(cellText(rows[1][1]), "abc")
+  }
+
+  func testSQLiteProjectionWithWideCompositeKey() throws {
+    let db = try fixture()
+    defer { sqlite3_close(db) }
+    let keys = (0..<500).map { "k\($0)" }
+    let columns = keys.map { $0 + " TEXT NOT NULL" }.joined(separator: ",")
+    _ = try run(db, "CREATE TABLE wide(\(columns),body TEXT,PRIMARY KEY(\(keys.joined(separator: ","))))")
+    let values = Array(repeating: "'k'", count: keys.count).joined(separator: ",")
+    _ = try run(db, "INSERT INTO wide VALUES(\(values),printf('%0150000d',42))")
+    let fields: Cells = keys.map { [$0, "TEXT", "1", "PRI", NSNull(), ""] }
+      + [["body", "TEXT", "0", "", NSNull(), ""]]
+    let shape = TableShape(database: "main", table: "wide", lite: true, view: false)
+    var query = TablePreviewRequest(shape: shape, revision: 1, refresh: 0, offset: 0, limit: 100)
+    query.projection = try XCTUnwrap(TableFieldProjection(shape: shape, fields: fields, alias: nil, unique: []))
+    let row = try XCTUnwrap(run(db, query.sql).first)
+    XCTAssertTrue(row[keys.count] is NSNull)
+    XCTAssertTrue(cellText(row[keys.count + 1]).hasPrefix("t150000:"))
+  }
+
   func testFieldMetadataUsesExplicitDatabaseAndRawSQLiteFlags() {
     let name = "a`b"
     for db in ["", "other`db"] {

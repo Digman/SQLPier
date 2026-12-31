@@ -27,11 +27,11 @@ struct ComparisonInput {
   init(_ pane: QueryPane) {
     let context = [pane.profile.str("name"), pane.dbName].filter { !$0.isEmpty }
       .joined(separator: " / ")
-    source = pane.resultPage
     version = pane.gridVersion
     lite = pane.profile.lite
     destination = pane.profile.str("id") == "demo" ? nil : GridSource(pane)
     if pane.mode == "classic.table_data", let table = pane.tableSnapshot {
+      source = table.source
       snapshot = table.snapshotID
       name = context + " / " + table.request.shape.table + " · " + table.range
       columns = table.columns
@@ -40,6 +40,7 @@ struct ComparisonInput {
       primary = fields.count == table.columns.count
         ? RowKey.primary(fields) : []
     } else {
+      source = pane.resultPage
       snapshot = nil
       let page = L("compare.page", [
         "page": String(pane.page + 1), "rows": String(pane.display.count), "total": String(pane.rows.count),

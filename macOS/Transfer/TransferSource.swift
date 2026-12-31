@@ -134,6 +134,8 @@ final class TransferSource {
   private let options: DelimitedImport.Options?
   private var script: ScriptStream?
   private var csv: DelimitedStream?
+  private var structured: StructuredStream?
+  private var structuredOffset: UInt64 = 0
   private var position = 0
 
   init(script file: TransferFile, encoding: FileEncoding, lite: Bool) {
@@ -144,7 +146,9 @@ final class TransferSource {
     input = nil
     options = nil
   }
-  init(file: TransferFile, target: ImportTarget, input: DelimitedImport, stream: DelimitedImport.Options?) {
+  init(file: TransferFile, target: ImportTarget, input: DelimitedImport, stream: DelimitedImport.Options?,
+    structured: StructuredStream? = nil) {
+    self.structured = structured
     self.file = file
     self.target = target
     self.input = input
@@ -157,6 +161,7 @@ final class TransferSource {
     script?.close()
     csv?.lines.close()
     csv = nil
+    structured = nil
     script = nil
     input = nil
   }
@@ -168,7 +173,13 @@ final class TransferSource {
     }
     let group: DelimitedImport
     let offset: Int64
-    if let options {
+    if let structured {
+      guard input.names.elementsEqual(structured.names, by: SQL.sameName) else { throw PierError(L("file.stale")) }
+      let rows = try structured.next(file, offset: &structuredOffset, progress: progress)
+      guard !rows.isEmpty else { return nil }
+      group = try input.replacingRows(rows)
+      offset = Int64(Double(position + rows.count) / Double(structured.count) * Double(file.size))
+    } else if let options {
       if csv == nil { csv = try DelimitedStream(file, options: options, progress: progress) }
       guard let csv, let next = try csv.next() else { return nil }
       try csv.lines.checkFile()

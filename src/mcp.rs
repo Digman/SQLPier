@@ -1,5 +1,5 @@
 use crate::db::Job;
-use crate::service::{AuditEvent, AuditOrigin, State, request};
+use crate::service::{AuditEvent, Caller, State, request};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
@@ -14,6 +14,7 @@ use std::{
 use uuid::Uuid;
 
 mod batch;
+pub(crate) mod command;
 mod compat;
 mod context;
 mod dispatch;
@@ -27,7 +28,7 @@ use tools::TOOLS;
 pub(crate) use tools::{Problem, WRITE_BATCH, valid_name};
 
 pub(crate) const REQUEST_BYTES: u64 = 8 << 20;
-const QUERY_ROWS: usize = 50_000;
+pub(crate) const QUERY_ROWS: usize = 50_000;
 
 fn sensitive(name: &str) -> bool {
     let lower = name.to_lowercase().replace(['_', '-', ' '], "");
@@ -101,9 +102,67 @@ fn tool_result(data: Value, failed: bool) -> Value {
     result
 }
 
+// 各入口只负责协议封装。参数、授权、回执和审计走同一次分发。
+fn invoke(s: &Arc<State>, spec: &tools::Tool, a: &Value, origin: Caller) -> Value {
+    let started = Instant::now();
+    let mut profile = if origin.local() { "cli" } else { "mcp" };
+    let res = dispatch::call(s, spec, a, origin, &mut profile);
+    let mut data = res.unwrap_or_else(|problem| {
+        let mut error = problem.details();
+        if problem == Problem::OutcomeUnknown && a.get("statements").is_some() {
+            error["transaction"] = json!("unknown");
+            error["phase"] = json!("execution");
+        }
+        error
+    });
+    let failed = data.get("code").is_some();
+    let action = if spec.name == "execute_sql" && a.get("statements").is_some() {
+        if failed && data.get("transaction").is_none() {
+            data["transaction"] = json!("not_started");
+            data["phase"] = json!("validation");
+            data["executedStatements"] = json!(0);
+        }
+        if data["transaction"] == "unknown" {
+            data["retryable"] = json!(false);
+        }
+        match data["transaction"].as_str() {
+            Some("committed") => "transaction_committed",
+            Some("rolled_back") => "transaction_rolled_back",
+            Some("unknown") => "transaction_unknown",
+            _ if !failed => "preview_transaction",
+            _ => "transaction_rejected",
+        }
+    } else if spec.name == "execute_sql" && data["preview"] == true {
+        "preview_execute_sql"
+    } else {
+        action_name(spec.name, a)
+    };
+    let affected = match action {
+        "execute_sql" if !failed => data["affectedRows"].as_u64(),
+        "transaction_committed" | "transaction_rolled_back" => data["committedRows"].as_u64(),
+        _ => None,
+    };
+    s.log(AuditEvent {
+        profile,
+        action,
+        ok: !failed,
+        unknown: matches!(
+            data["code"].as_str(),
+            Some("write_outcome_unknown" | "operation_outcome_unknown")
+        ),
+        origin: Some(origin),
+        elapsed: Some(started.elapsed()),
+        affected,
+    });
+    if !failed && a["compact"] == true {
+        compact(&mut data);
+    }
+    data
+}
+
 /// The bridge identity is assigned by the transport. Only registered
 /// tools may run. Client-supplied IDs cannot address the local management RPC.
-fn respond(s: &Arc<State>, r: &Value, origin: AuditOrigin) -> Value {
+fn respond(s: &Arc<State>, r: &Value, origin: Caller) -> Value {
     let id = &r["id"];
     if r["jsonrpc"] != "2.0" || !r["method"].is_string() {
         return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid request"}});
@@ -111,7 +170,7 @@ fn respond(s: &Arc<State>, r: &Value, origin: AuditOrigin) -> Value {
     if r.get("id").is_none() {
         return Value::Null;
     }
-    let http = matches!(origin, AuditOrigin::Http(_));
+    let http = matches!(origin, Caller::Http(_));
     let result = match r["method"].as_str().unwrap() {
         "initialize" => {
             let version = compat::negotiate(r["params"]["protocolVersion"].as_str());
@@ -139,61 +198,8 @@ fn respond(s: &Arc<State>, r: &Value, origin: AuditOrigin) -> Value {
             if tools::side_effect(spec.name) && !valid_id(id) {
                 return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"A request ID is required."}});
             }
-            let started = Instant::now();
-            let mut profile = "mcp";
-            let res = dispatch::call(s, spec, a, origin, &mut profile);
-            let mut data = res.unwrap_or_else(|problem| {
-                let mut error = problem.details();
-                if problem == Problem::OutcomeUnknown && a.get("statements").is_some() {
-                    error["transaction"] = json!("unknown");
-                    error["phase"] = json!("execution");
-                }
-                error
-            });
+            let data = invoke(s, spec, a, origin);
             let failed = data.get("code").is_some();
-            let action = if spec.name == "execute_sql" && a.get("statements").is_some() {
-                if failed && data.get("transaction").is_none() {
-                    data["transaction"] = json!("not_started");
-                    data["phase"] = json!("validation");
-                    data["executedStatements"] = json!(0);
-                }
-                if data["transaction"] == "unknown" {
-                    data["retryable"] = json!(false);
-                }
-                match data["transaction"].as_str() {
-                    Some("committed") => "transaction_committed",
-                    Some("rolled_back") => "transaction_rolled_back",
-                    Some("unknown") => "transaction_unknown",
-                    _ if !failed => "preview_transaction",
-                    _ => "transaction_rejected",
-                }
-            } else if spec.name == "execute_sql" && data["preview"] == true {
-                "preview_execute_sql"
-            } else {
-                action_name(spec.name, a)
-            };
-            let affected = match action {
-                "execute_sql" if !failed => data["affectedRows"].as_u64(),
-                "transaction_committed" | "transaction_rolled_back" => {
-                    data["committedRows"].as_u64()
-                }
-                _ => None,
-            };
-            s.log(AuditEvent {
-                profile,
-                action,
-                ok: !failed,
-                unknown: matches!(
-                    data["code"].as_str(),
-                    Some("write_outcome_unknown" | "operation_outcome_unknown")
-                ),
-                origin: Some(origin),
-                elapsed: Some(started.elapsed()),
-                affected,
-            });
-            if !failed && a["compact"] == true {
-                compact(&mut data);
-            }
             tool_result(data, failed)
         }
         _ => {
@@ -209,9 +215,7 @@ fn respond(s: &Arc<State>, r: &Value, origin: AuditOrigin) -> Value {
 /// and an interrupted write must never turn into an invitation to retry.
 pub(crate) fn http_response(s: &Arc<State>, r: &Value, client: Uuid) -> Value {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    match catch_unwind(AssertUnwindSafe(|| {
-        respond(s, r, AuditOrigin::Http(client))
-    })) {
+    match catch_unwind(AssertUnwindSafe(|| respond(s, r, Caller::Http(client)))) {
         Ok(reply) => compat::checked_receipt(r, reply),
         Err(_) => compat::lost_reply(r),
     }
@@ -247,11 +251,13 @@ pub fn stdio() -> Result<()> {
     Ok(())
 }
 
-/// Task IDs are scoped to a stdio bridge or HTTP session and a shared profile.
+/// Every task requires the original saved profile. MCP tasks belong to one
+/// bridge or HTTP session. CLI reads belong to one channel unless retained
+/// for later commands in the same user's private service.
 /// Only metadata reaches the desktop audit view, never SQL, tokens or rows.
 pub(crate) struct Ticket {
     id: Uuid,
-    client: Uuid,
+    pub(crate) client: Caller,
     pub(crate) job: Arc<Job>,
     action: String,
     created: Instant,
@@ -342,7 +348,8 @@ impl Ticket {
         let _ = self.returned.set(result["count"].as_u64().unwrap_or(0));
     }
 
-    fn page(&self, page: metadata::Page) -> Result<Value, Problem> {
+    fn page(&self, mut page: metadata::Page) -> Result<Value, Problem> {
+        page.redact = !self.client.local();
         let page_start = Instant::now();
         let mut data = self.job.store.lock().unwrap();
         if self.job.cancel.load(Ordering::Acquire) {
@@ -365,7 +372,12 @@ impl Ticket {
             return Err(Problem::Arguments);
         }
         let (offset, limit) = page.range();
-        let rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
+        let mut rows = data.mcp_page(offset, limit).map_err(|_| Problem::Failed)?;
+        // Compact pages omit the internal ms field. Keep the original query
+        // duration on every CLI page, independent of when the page was read.
+        if self.client.local() {
+            rows["elapsedMs"] = json!(data.elapsed);
+        }
         let cached = data.total;
         let clipped = data.clipped;
         drop(data);
@@ -423,10 +435,9 @@ impl Ticket {
         tools::is_detailed_schema(&self.action)
     }
 
-    /// 客户端与任务按桥接进程隔离。仅以下只读工具可独占借出一条连接。
-    pub(crate) fn borrow_client(&self) -> Option<Uuid> {
-        (!self.client.is_nil() && (self.fixed_read() || self.requires_reset()))
-            .then_some(self.client)
+    /// 本机命令和已标识的桥接客户端共用只读分类，物理连接按来源隔离。
+    pub(crate) fn can_borrow(&self) -> bool {
+        !self.client.id().is_nil() && (self.fixed_read() || self.requires_reset())
     }
 
     pub(crate) fn requires_reset(&self) -> bool {
@@ -463,7 +474,7 @@ impl Activity {
     fn idle(t: &Arc<Ticket>) -> bool {
         Arc::strong_count(t) == 1 && t.job.store.lock().unwrap().finished
     }
-    pub(crate) fn register(&self, client: Uuid, id: &str, action: &str) -> Result<Arc<Ticket>> {
+    pub(crate) fn register(&self, client: Caller, id: &str, action: &str) -> Result<Arc<Ticket>> {
         let mut queue = self.0.lock().unwrap();
         ensure!(!queue.stopping, "Service stopping");
         let items = &mut queue.items;
@@ -507,7 +518,7 @@ impl Activity {
     }
     fn access(
         &self,
-        client: Uuid,
+        client: Caller,
         id: &str,
         token: Uuid,
         stop: bool,
@@ -522,7 +533,7 @@ impl Activity {
             .find(|t| {
                 t.id == token
                     && !t.revoked.load(Ordering::Acquire)
-                    && t.client == client
+                    && client.owns(t.client)
                     && t.job.profile == id
                     && t.query()
             })
@@ -535,21 +546,26 @@ impl Activity {
             }
             return Ok(json!({"stopRequested":true}));
         }
+        if page.wait {
+            ticket.job.wait_page(Duration::from_millis(200), 1);
+        }
         ticket.page(page)
     }
-    pub fn list(&self, owner: Option<(Uuid, &str)>) -> Value {
+    pub fn list(&self, owner: Option<(Caller, &str)>) -> Value {
         let queue = self.0.lock().unwrap();
         let rows = queue
             .items
             .iter()
             .filter(|t| !t.revoked.load(Ordering::Acquire))
-            .filter(|t| owner.is_none_or(|(client, id)| client == t.client && t.job.profile == id))
+            .filter(|t| {
+                owner.is_none_or(|(client, id)| client.owns(t.client) && t.job.profile == id)
+            })
             .map(|t| {
                 let data = t.job.store.lock().unwrap();
                 let mut item = json!({
                     "action": t.action,
                     "connection": t.job.profile,
-                    "client": &t.client.to_string()[..8],
+                    "client": &t.client.id().to_string()[..8],
                     "age": t.created.elapsed().as_secs(),
                     "done": data.finished,
                     "count": t.returned.get().copied().unwrap_or(data.total as u64),
@@ -623,6 +639,18 @@ impl Activity {
     }
 
     pub fn revoke(&self, id: &str) {
+        self.revoke_matching(|t| t.job.profile == id);
+    }
+
+    pub(crate) fn revoke_mcp(&self, id: &str) {
+        self.revoke_matching(|t| !t.client.local() && t.job.profile == id);
+    }
+
+    pub(crate) fn close_cli(&self, channel: Uuid) {
+        self.revoke_matching(|t| t.client == Caller::Cli(channel));
+    }
+
+    fn revoke_matching(&self, matches: impl Fn(&Ticket) -> bool) {
         let targets: Vec<_> = self
             .0
             .lock()
@@ -630,7 +658,7 @@ impl Activity {
             .items
             .iter()
             .filter(|t| {
-                if t.job.profile != id || t.revoked.swap(true, Ordering::AcqRel) {
+                if !matches(t) || t.revoked.swap(true, Ordering::AcqRel) {
                     return false;
                 }
                 !t.job.cancel.swap(true, Ordering::AcqRel) && !t.job.store.lock().unwrap().finished
@@ -666,7 +694,7 @@ impl Activity {
 #[test]
 fn desktop_activity_keeps_uncertain_receipts_out_of_client_history() -> Result<()> {
     let activity = Activity::default();
-    let client = Uuid::new_v4();
+    let client = Caller::Stdio(Uuid::new_v4());
     for (action, problem, unknown) in [
         ("execute_sql", Problem::OutcomeUnknown, true),
         ("kill_query", Problem::OperationUnknown, true),
@@ -692,7 +720,7 @@ fn desktop_activity_keeps_uncertain_receipts_out_of_client_history() -> Result<(
 #[test]
 fn desktop_activity_distinguishes_elapsed_time_from_age() -> Result<()> {
     let activity = Activity::default();
-    let client = Uuid::new_v4();
+    let client = Caller::Stdio(Uuid::new_v4());
     let ticket = activity.register(client, "demo", "run_query")?;
     ticket.job.store.lock().unwrap().started -= Duration::from_millis(125);
     let running = &activity.list(None)[0];

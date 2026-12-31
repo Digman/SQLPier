@@ -3,21 +3,17 @@ import Foundation
 /// Keep the original number tokens and column order in an array of flat records.
 /// The export format already contains explicit column positions, including duplicates.
 enum JSONImport {
-  private struct Export: Decodable {
-    let columns: [String]
-    let rows: [[String?]]
-  }
-
   static func read(_ data: Data) throws -> StructuredRows {
     let invalid = PierError(L("file.flatRecord"))
-    guard let json = FieldCodec.json(data, pretty: false) else { throw invalid }
     var table = StructuredRows()
-    if json.hasPrefix("{") {
-      guard let result = try? JSONDecoder().decode(Export.self, from: data) else { throw invalid }
-      try table.exportedColumns(result.columns)
-      for row in result.rows { try table.exportedRow(row) }
+    if data.first(where: { $0 > 32 }) == 123 {
+      // 和流式导入共用位置格式解析，不能让字典解码静默合并重复的 rows 或 columns。
+      var rows = [[String?]]()
+      try JSONRecords(data).readExport(columns: { try table.exportedColumns($0) }, row: { rows.append($0) })
+      for row in rows { try table.exportedRow(row) }
       return table
     }
+    guard let json = FieldCodec.json(data, pretty: false) else { throw invalid }
 
     // FieldCodec has checked JSON syntax and removed whitespace outside strings.
     // Walk the original keys instead of going through a dictionary, which loses duplicates.

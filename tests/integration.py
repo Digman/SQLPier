@@ -240,6 +240,25 @@ def deferred_cells():
                  "SELECT zeroblob(131072)")
     scope = dict(id="demo", session="deferred")
     rejected("start", **scope, sql="SELECT 1", deferCells=True, transient=True)
+    table = dict(id="demo", transient=True, confirmed=False, tableCells=True)
+    rejected("start", sql="SELECT 1", **table)
+    for invalid in (dict(confirmed=True), dict(lease="another"), dict(deferCells=True),
+                    dict(editorRun=True), dict(transient=False, session="not-borrowed")):
+        rejected("desktop.1.start", sql="SELECT 1", **{**table, **invalid})
+    rejected("desktop.1.start", sql="DELETE FROM orders", **table)
+    rejected("desktop.1.start", sql="PRAGMA database_list", **table)
+    read = rpc("desktop.1.start", sql="SELECT replace(printf('%0800000d',0),'0','中文x'), "
+               "CAST(printf('%05300000d',0) AS BLOB), NULL, ''", **table)
+    assert read["lease"] == ""
+    preview = page(read["job"], typed=True)
+    assert not preview["error"] and preview["rows"] == [["", "", None, ""]]
+    text, blob = preview["deferredCells"]
+    assert text["kind"] == "text" and text["preview"] == "中文x" * 18 and text["bytes"] == 5600000
+    assert blob == dict(row=0, column=1, kind="binary", bytes=5300000)
+    cell = dict(job=read["job"], set=0, page=0, row=0, column=1, offset=5299997, length=8)
+    assert base64.b64decode(rpc("cell", **cell)["data"]) == b"000"
+    rpc("release", job=read["job"])
+    rejected("cell", **cell)
     reply = rpc("start", **scope, sql=statement, confirmed=True, deferCells=True)
     scope["lease"] = reply["lease"]
     job = reply["job"]
@@ -700,7 +719,7 @@ def local_docker():
 
 
 @contextlib.contextmanager
-def isolated_server(name, image, *, object_fixtures=False, copy_fixtures=False):
+def isolated_server(name, image, *, object_fixtures=False, copy_fixtures=False, process_fixtures=False):
     if not __debug__:
         raise ValueError("Engine checks require assertions")
     docker = local_docker()
@@ -726,6 +745,7 @@ def isolated_server(name, image, *, object_fixtures=False, copy_fixtures=False):
                          "-p", "127.0.0.1::3306", "-e", "MYSQL_ROOT_PASSWORD", "-e", "MYSQL_DATABASE=sqlpier_ci",
                          "-e", "MYSQL_USER=pier", "-e", "MYSQL_PASSWORD", image_id,
                          *(["--skip-log-bin"] if object_fixtures else []),
+                         *(["--performance-schema=ON"] if process_fixtures else []),
                          secrets_env=dict(MYSQL_ROOT_PASSWORD=root_secret, MYSQL_PASSWORD=secret))
             assert cid == cidfile.read_text().strip()
             verify(cid)
@@ -750,6 +770,14 @@ def isolated_server(name, image, *, object_fixtures=False, copy_fixtures=False):
             assert ident[4].startswith(version) and ("mariadb" in ident[4].lower()) == image.startswith("mariadb:")
             print(name, cid[:12], image_id, "127.0.0.1", port, "->", ident, flush=True)
             verify(cid)
+            if process_fixtures:
+                client = "mariadb" if image.startswith("mariadb:") else "mysql"
+                docker("exec", "-e", "MYSQL_PWD", cid, client, "-uroot", "-e",
+                       "GRANT SELECT ON performance_schema.threads TO 'pier'@'%';"
+                       "GRANT SELECT ON performance_schema.events_statements_current TO 'pier'@'%';"
+                       "UPDATE performance_schema.setup_consumers SET ENABLED='YES' "
+                       "WHERE NAME IN ('global_instrumentation','thread_instrumentation','events_statements_current');",
+                       secrets_env=dict(MYSQL_PWD=root_secret))
             if copy_fixtures:
                 # Only inside the identity-checked tmpfs fixture. The desktop
                 # continues to use the generated non-root test account.

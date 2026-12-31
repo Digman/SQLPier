@@ -165,18 +165,7 @@ extension ResultFilter.Snapshot {
           let index = indices[offset]
           let chunk = try validatedRows(page, page: index)
           let deferred = page["deferredCells"] != nil
-          var rows = chunk.rows
-          if deferred {
-            for r in rows.indices {
-              for c in rows[r].indices {
-                if var ref = rows[r][c] as? DeferredCell {
-                  ref.sourcePage = index
-                  rows[r][c] = ref
-                }
-              }
-            }
-          }
-          try consume(index, rows, deferred)
+          try consume(index, deferred ? chunk.rows(fromPage: index) : chunk.rows, deferred)
           offset += 1
         }
       }

@@ -122,6 +122,7 @@ struct MCPActivityRow {
       switch source {
       case "http": return "HTTP"
       case "stdio": return "stdio"
+      case "cli": return "CLI"
       case "local": return L("audit.local")
       default: return "—"
       }
@@ -270,10 +271,10 @@ final class MCPActivityList: NSObject, NSTableViewDataSource, NSTableViewDelegat
     guard self.names != names else { return }
     self.names = names
     paging?.setNames(names)
-    if paging != nil && !term.isEmpty { filterChanged() } else { reload() }
+    if let paging, !term.isEmpty { paging.reset() } else { reload() }
   }
 
-  private var term: String { search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var term = ""
   private var selectedStatus: Row.Status? {
     let index = filter.indexOfSelectedItem - 1
     return statuses.indices.contains(index) ? statuses[index] : nil
@@ -314,8 +315,13 @@ final class MCPActivityList: NSObject, NSTableViewDataSource, NSTableViewDelegat
     reload()
   }
 
-  func controlTextDidChange(_ notification: Notification) { filterChanged() }
+  func controlTextDidChange(_ notification: Notification) {
+    guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+      !SQL.sameName(term, search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+    filterChanged()
+  }
   @objc func filterChanged() {
+    term = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     if let paging { paging.reset() } else { reload() }
   }
 

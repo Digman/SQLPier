@@ -344,9 +344,11 @@
         if !Self.layoutReview && ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil {
           // Start modal checks after applicationDidFinishLaunching has unwound.
           RunLoop.main.perform {
-            self.checkWorkflows(folder)
-            self.checkEditingSurface(folder)
-            self.checkCellPreviews(folder)
+            // 同步检查共享一次事件循环，分组归还隐藏窗口和位图。
+            autoreleasepool { self.checkWorkflows(folder) }
+            autoreleasepool { self.checkSchemaTools(folder) }
+            autoreleasepool { self.checkEditingSurface(folder) }
+            autoreleasepool { self.checkCellPreviews(folder) }
             self.capture(w, folder, attempt: 1)
           }
           return
@@ -490,6 +492,44 @@
       print("QA: About panel, five links, local notices and copyright OK")
     }
 
+    private func checkCLIInstallation(_ folder: String) {
+      func find(_ view: NSView) -> NSButton? {
+        if view.identifier?.rawValue == "cliInstall" { return view as? NSButton }
+        return view.subviews.lazy.compactMap(find).first
+      }
+      guard let button = find(settings.root), let window = settings.window, previewFolder == folder,
+        let clip = button.enclosingScrollView?.contentView
+      else { exit(239) }
+      func checkLayout() {
+        settings.root.layoutSubtreeIfNeeded()
+        let frame = button.convert(button.bounds, to: clip)
+        guard !button.isHiddenOrHasHiddenAncestor, button.window === window, clip.bounds.contains(frame),
+          button.frame.width >= button.intrinsicContentSize.width, button.isEnabled
+        else {
+          print("QA: command button \(frame), intrinsic \(button.intrinsicContentSize), clip \(clip.bounds)")
+          exit(239)
+        }
+      }
+      let command = CLIShortcut(home: URL(fileURLWithPath: folder), helper: RPC.engine)
+      precondition(command.state == .available && button.title == L("cli.install"))
+      checkLayout()
+      let appearance = window.appearance, size = settings.root.bounds.size
+      window.setContentSize(NSSize(width: 840, height: 504))
+      window.appearance = NSAppearance(named: .darkAqua)
+      checkLayout()
+      button.performClick(nil)
+      precondition(command.state == .installed && button.title == L("cli.reveal"))
+      precondition(button.accessibilityLabel() == button.title)
+      checkLayout()
+      snapshot(settings.root, "settings-cli-installed", folder)
+      try! FileManager.default.removeItem(at: command.link)
+      settings.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+      precondition(command.state == .available && button.title == L("cli.install"))
+      window.appearance = appearance
+      window.setContentSize(size)
+      print("QA: command installation in isolated home, visible at minimum size, target and state refresh OK")
+    }
+
     func checkWorkbench(_ w: MainWindow, _ t: QueryPane, _ folder: String) {
       guard let ws = w.active, ws.profile.str("id") == "demo", w.profiles.count == 1 else {
         exit(7)
@@ -508,6 +548,31 @@
       precondition(displayError("缺少 id") == L("server.missing", ["k": "id"]))
       precondition(displayError("连接失败: 1045") == L("ui.connection_failed") + ": 1045")
       precondition(displayError("Session changed. Open a new query tab.") == L("server.session"))
+      let sample = autoreleasepool { checkWorkbenchForms(w, ws, t, folder) }
+      autoreleasepool { checkWorkbenchDialogs(w, ws, folder) }
+      autoreleasepool { checkWorkbenchResults(w, ws, t, sample, folder) }
+      autoreleasepool { checkWorkbenchSettings(folder) }
+      guard let server = ws.server, let db = ws.selectedDB else { exit(9) }
+      if !ws.directObjectGroups {
+        ws.tree.expandItem(server)
+        ws.tree.expandItem(db)
+      }
+      guard
+        let group = db.children.first(where: {
+          $0.children.contains(where: { $0.title == "orders" })
+        }),
+        let orders = group.children.first(where: { $0.title == "orders" })
+      else { exit(9) }
+      ws.tree.expandItem(group)
+      let index = ws.tree.row(forItem: orders)
+      precondition(index >= 0)
+      ws.tree.selectRowIndexes([index], byExtendingSelection: false)
+      precondition(ws.shape?.table == "orders")
+      t.showSection("classic.table_data")
+      self.checkDetails(w, t, folder, 0)
+    }
+
+    private func checkWorkbenchForms(_ w: MainWindow, _ ws: Workspace, _ t: QueryPane, _ folder: String) -> String {
       let types = [
         "BIGINT", "VARCHAR(64)", "VARCHAR(64)", "DECIMAL(10,2)", "DATETIME", "TEXT", "VARCHAR(32)",
         "VARCHAR(128)", "INT",
@@ -703,6 +768,10 @@
       integer.type.stringValue = "VARCHAR(64)"
       integer.refresh()
       precondition(!integer.apply.isEnabled)
+      return sample
+    }
+
+    private func checkWorkbenchDialogs(_ w: MainWindow, _ ws: Workspace, _ folder: String) {
       let first = QueryPane(ws, L("ui.query") + "1", sql: "")
       let second = QueryPane(ws, L("ui.query") + "2", sql: "")
       first.history = ["SELECT * FROM orders"]
@@ -768,6 +837,11 @@
       precondition(list.shown.count == 1)
       list.panel.orderOut(nil)
       checkFavorites(folder)
+    }
+
+    private func checkWorkbenchResults(
+      _ w: MainWindow, _ ws: Workspace, _ t: QueryPane, _ sample: String, _ folder: String
+    ) {
       precondition(t.rows.count == 100 && t.grid.numberOfColumns == 6 && ws.tree.numberOfRows > 5)
       t.grid.selectRowIndexes([0], byExtendingSelection: false)
       t.tableView(t.grid, didClick: t.grid.tableColumns[0])
@@ -892,10 +966,14 @@
       precondition(w.active === ws && w.tab === t)
       checkNavigation(w, ws, t, other)
       print("QA: split right-click focus, draft close cancellation OK")
+    }
+
+    private func checkWorkbenchSettings(_ folder: String) {
       settings.present(0)
       for i in 0..<3 {
         settings.display(i)
         snapshot(settings.root, "settings-\(i)", folder)
+        if i == 0 { checkCLIInstallation(folder) }
       }
       func zonePicker(_ view: NSView) -> NSPopUpButton? {
         if view.identifier?.rawValue == "timestampZone" { return view as? NSPopUpButton }
@@ -1002,25 +1080,8 @@
         "QA: searched", keys.ids.count,
         "commands, Mac defaults, compatibility keys, clear, reset and conflicts OK")
       settings.display(3)
-      guard let server = ws.server, let db = ws.selectedDB else { exit(9) }
-      if !ws.directObjectGroups {
-        ws.tree.expandItem(server)
-        ws.tree.expandItem(db)
-      }
-      guard
-        let group = db.children.first(where: {
-          $0.children.contains(where: { $0.title == "orders" })
-        }),
-        let orders = group.children.first(where: { $0.title == "orders" })
-      else { exit(9) }
-      ws.tree.expandItem(group)
-      let index = ws.tree.row(forItem: orders)
-      precondition(index >= 0)
-      ws.tree.selectRowIndexes([index], byExtendingSelection: false)
-      precondition(ws.shape?.table == "orders")
-      t.showSection("classic.table_data")
-      self.checkDetails(w, t, folder, 0)
     }
+
     func checkFavorites(_ folder: String) {
       let profiles: [Object] = ["Development", "Analytics", "Archive"].enumerated().map { i, name in
         [

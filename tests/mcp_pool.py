@@ -13,12 +13,14 @@ from uuid import uuid4
 
 from integration import BIN, frame
 from mcp_access import current_target, set_scope
-from transport import result, send as packet
+from transport import Peer, result, send as packet
 if TYPE_CHECKING:
     from .catalog import COL, EOF, fixture, released, rows
+    from .cli import exit_terminal, terminal
     from .mcp_tools import bridge, operations
 else:
     from catalog import COL, EOF, fixture, released, rows
+    from cli import exit_terminal, terminal
     from mcp_tools import bridge, operations
 
 
@@ -449,6 +451,17 @@ def environment_reads():
         peer.metadata = respond
         pid = saved["id"]
         set_scope(rpc, pid, "read")
+        for tool in ("run_query", "start_query"):
+            rejected = call(client, saved, tool, error="read_rejected", statements=[
+                dict(sql="SELECT @@innodb_page_size, @@collation_database"),
+                dict(sql="/* 文 */ SELECT @@GLOBAL.secure_file_priv, ?", params=["not_for_output"]),
+            ])
+            assert rejected["failedAt"] == 2 and rejected["reason"] == "variable"
+            assert rejected["position"] == len("/* 文 */ SELECT ") + 1
+            assert "@@secure_file_priv" in rejected["message"] and "restricted" in rejected["hint"]
+            assert "not_for_output" not in str(rejected) and "SELECT" not in str(rejected)
+        unknown = call(client, saved, "run_query", sql="SELECT @@private_fixture", error="read_rejected")
+        assert "private_fixture" not in str(unknown) and "unsupported" in unknown["hint"]
         for sql in ["SELECT @user", "SELECT @@global.secure_file_priv", "SELECT @@hostname, other()",
                     "SELECT @@port FOR UPDATE", "SELECT @@hostname; DELETE FROM orders"]:
             for tool in ("run_query", "start_query", "explain_query"):
@@ -823,6 +836,156 @@ def initial_database():
         assert [entry["rows"] for entry in data["results"]] == [[["42"]]] * 2
         assert probes == [combined] and len(reads.streams) == 4
         print("MCP 首次选库：单查、批查、元数据错库拦截，可选身份受限及正常探测次数通过")
+
+
+def cli_read(env, saved, action="query", *options, data="", error=False):
+    if action == "query" and not options:
+        options = ("--timing", "-e", "SELECT 42")
+    reply = subprocess.run([BIN, action, "-c", saved["id"], *options], env=env,
+                           input=data, text=True, capture_output=True, timeout=10)
+    if error:
+        assert reply.returncode == 1 and not reply.stdout
+        return json.loads(reply.stderr)
+    assert reply.returncode == 0 and not reply.stderr, reply.stderr[:200]
+    return json.loads(reply.stdout)
+
+
+def cli_reads():
+    with fixture(BIN) as (peer, rpc, saved, env, _), bridge(BIN, env) as remote:
+        peer.metadata = reads = Reads()
+        pid = saved["id"]
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+        first = reads.streams[-1]
+        batch = '{"statements":[{"sql":"SELECT 42"},{"sql":"SELECT 42"}]}'
+        page = cli_read(env, saved, "query", "--timing", "--request", data=batch)
+        assert page["timing"]["connection"] == "reset" and reads.streams == [first] * 3
+        cli_read(env, saved, "tables")
+        assert reads.streams[-1] is first and len(peer.resets) == 2
+        assert cli_read(env, saved)["timing"]["connection"] == "reused"
+        cli_read(env, saved, "explain", "-e", "SELECT 1")
+        assert cli_read(env, saved)["timing"]["connection"] == "reset" and peer.logins == 1
+
+        set_scope(rpc, pid, "read")
+        call(remote, saved, "list_tables")
+        other = reads.streams[-1]
+        assert other is not first
+        set_scope(rpc, pid, "off")
+        released(other)
+        cli_read(env, saved, "query", "-d", "other_fixture", "-e", "SELECT 42")
+        other = reads.streams[-1]
+        assert other in peer.other_database and other is not first
+        assert cli_read(env, saved)["timing"]["connection"] == "reset"
+        assert reads.streams[-1] is first and not peer.spares
+        rpc("unlock", id=pid, password="replacement")
+        released(first)
+        released(other)
+        rpc("unlock", id=pid, password="")
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+        rpc("schemaTrim")
+        released(reads.streams[-1])
+
+        for mode in ("disconnect", "reset_error", "database", "server", "transaction"):
+            peer.reset_mode = mode
+            before = len(reads.streams)
+            assert cli_read(env, saved)["rows"] == [["42"]]
+            released(reads.streams[-1])
+            assert len(reads.streams) == before + 1
+        peer.reset_mode = ""
+        reads.mode = "disconnect"
+        before = len(reads.streams)
+        assert cli_read(env, saved, error=True)["code"] == "read_failed"
+        assert len(reads.streams) == before + 1
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+    print("CLI private pool: batch, metadata, explain, MCP grants, database, credentials, trim and no replay OK")
+
+
+def cli_lifetime():
+    with fixture(BIN) as (peer, _, saved, env, _):
+        peer.metadata = reads = Reads()
+        pings = []
+        def pong(stream):
+            assert stream is first
+            pings.append(time.monotonic() - start)
+            packet(stream, 1, Peer.OK)
+
+        peer.ping = pong
+        start = time.monotonic()
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+        first = reads.streams[-1]
+        released(first, 310)
+        elapsed = time.monotonic() - start
+        assert 299 <= elapsed < 310 and peer.logins == 1, (elapsed, pings)
+        assert len(pings) == 4 and all(abs(t - i * 60) < 6 for i, t in enumerate(pings, 1)), pings
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh" and peer.logins == 2
+        print(f"CLI idle pings at {[round(t, 2) for t in pings]} s, closed at {elapsed:.2f} s")
+
+
+def cli_invalid_ping(ack):
+    with fixture(BIN) as (peer, _, saved, env, _):
+        peer.metadata = reads = Reads()
+        pings = []
+
+        def ping(stream):
+            pings.append(stream)
+            packet(stream, 1, ack)
+
+        peer.ping = ping
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+        first = reads.streams[-1]
+        released(first, 66)
+        assert pings == [first] and peer.logins == 1 and reads.streams == [first]
+        assert cli_read(env, saved)["timing"]["connection"] == "fresh"
+        assert peer.logins == 2 and len(reads.streams) == 2
+
+
+def cli_heartbeats():
+    with fixture(BIN) as (peer, rpc, saved, env, _), ThreadPoolExecutor(1) as pool:
+        reads = Reads()
+        waiting, resume, shell_ping = threading.Event(), threading.Event(), threading.Event()
+
+        def metadata(stream, sql, readonly):
+            if sql == b"SELECT DATABASE(), @@SESSION.autocommit, CURRENT_USER()":
+                result(stream, [b"fixture", b"1", peer.account])
+                return True
+            return reads(stream, sql, readonly)
+
+        def ping(stream):
+            if stream is other:
+                stream.shutdown(socket.SHUT_RDWR)
+                return
+            if stream is shell:
+                shell_ping.set()
+            else:
+                assert stream is first
+                waiting.set()
+                assert resume.wait(5)
+            packet(stream, 1, Peer.OK)
+
+        peer.metadata, peer.ping = metadata, ping
+        with terminal("-c", saved["id"], env=env) as (master, child, prompt):
+            prompt(marker=b"RO > ")
+            prompt(b"SELECT 42;\n", marker=b"RO > ")
+            shell = reads.streams[-1]
+            cli_read(env, saved, "tables", "-d", "other_fixture")
+            other = reads.streams[-1]
+            cli_read(env, saved)
+            first = reads.streams[-1]
+            assert len({first, other, shell}) == 3 and peer.logins == 3
+            assert waiting.wait(66)
+            try:
+                pending = pool.submit(cli_read, env, saved)
+                wait_for_checkout(rpc)
+            finally:
+                resume.set()
+            assert pending.result(timeout=5)["timing"]["connection"] == "reset"
+            assert reads.streams[-1] is first and shell_ping.wait(2)
+            released(other)
+            prompt(b"SELECT 42;\n", marker=b"RO > ")
+            assert reads.streams[-1] is shell and peer.logins == 3
+            exit_terminal(master, child)
+            released(shell)
+            assert first.fileno() != -1
+        print("CLI heartbeats: shell independent, checkout during ping, failed ping without login OK")
 
 
 def standalone_reads():
@@ -1806,7 +1969,11 @@ if __name__ == "__main__":
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--timeout", action="store_true")
     parser.add_argument("--idle", action="store_true")
+    parser.add_argument("--cli-lifetime", action="store_true", help="check the five-minute CLI connection lifetime")
     options = parser.parse_args()
+    if options.cli_lifetime:
+        cli_lifetime()
+        raise SystemExit(0)
     if options.compare_reads:
         compare_reads(options.compare_reads)
         raise SystemExit(0)
@@ -1820,6 +1987,7 @@ if __name__ == "__main__":
         path_boundaries()
         isolation()
         initial_database()
+        cli_reads()
         standalone_reads()
         reset_failures()
         reset_boundaries()
@@ -1837,3 +2005,10 @@ if __name__ == "__main__":
         in_flight(options.timeout)
         if options.idle:
             idle_expiry()
+            # Autocommit off, active transaction and a malformed non-OK packet.
+            with ThreadPoolExecutor(3) as pool:
+                failures = [pool.submit(cli_invalid_ping, ack) for ack in
+                            (b"\0\0\0\0\0\0\0", b"\0\0\0\x03\0\0\0", b"\x01")]
+                cli_heartbeats()
+                for job in failures:
+                    job.result()

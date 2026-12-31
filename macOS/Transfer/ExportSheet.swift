@@ -3,7 +3,7 @@ import AppKit
 extension QueryPane {
   var canExportPreview: Bool {
     previewActive && mode == "classic.table_data" && tableSnapshot != nil
-      && !previewLoading && !gridEditing.pending && !preview.rows.containsDeferred
+      && !previewLoading && !gridEditing.pending
   }
 
   func exportPreview(as selected: ResultFormat?) {
@@ -77,7 +77,7 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
   init(_ tab: QueryPane, selected initialFormat: ResultFormat = .csv, previewPage: TablePreview? = nil) {
     lite = tab.profile.lite
     if let page = previewPage {
-      source = ResultPage(job: "", set: 0, page: page.request.offset / page.request.limit)
+      source = page.source
       names = page.columns
       typed = page.typed
       truncated = false

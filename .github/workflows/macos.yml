@@ -25,7 +25,7 @@ jobs:
   build:
     name: Test and package for Apple silicon
     if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted && !github.event.forced)
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     outputs:
       commit: ${{ steps.checkout.outputs.commit }}
@@ -35,8 +35,7 @@ jobs:
       notes_hash: ${{ steps.notes.outputs.sha256 }}
       feed_url: ${{ steps.package.outputs.feed_url }}
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      SQLPIER_SDK: "26.5"
+      DEVELOPER_DIR: &xcode /Applications/Xcode_27.3.app/Contents/Developer
       CARGO_BUILD_JOBS: "3"
       PYTHONDONTWRITEBYTECODE: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -45,6 +44,20 @@ jobs:
         id: checkout
         with:
           persist-credentials: false
+      - name: Select the pinned build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          source scripts/sdk.sh
+          select_macos_sdk
+          # 校验更新日志时就会用到 cargo metadata。
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+          swift --version
       - name: Validate release notes for the exact tag
         id: notes
         if: github.event_name == 'push'
@@ -55,18 +68,9 @@ jobs:
           test -s "$notes"
           hash=$(shasum -a 256 "$notes")
           printf 'sha256=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
-      - name: Check tools
+      - name: Check test tools
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          xcodebuild -version
-          sdk=$(xcrun --sdk macosx --show-sdk-version)
-          if [[ "$sdk" != "$SQLPIER_SDK" ]]; then
-            echo "::error::Expected macOS SDK $SQLPIER_SDK, found $sdk."
-            exit 1
-          fi
-          swift --version
-          rustc --version
           python3 --version
           if ! command -v shellcheck >/dev/null; then
             brew install shellcheck
@@ -152,9 +156,11 @@ jobs:
     name: Sign the verified distribution on a clean runner
     needs: build
     if: github.event_name == 'push' && needs.build.outputs.updates == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 15
     environment: sparkle-signing
+    env:
+      DEVELOPER_DIR: *xcode
     outputs:
       feed_hash: ${{ steps.sign.outputs.feed_hash }}
     steps:
@@ -174,6 +180,8 @@ jobs:
           IMAGE_HASH: ${{ needs.build.outputs.image_hash }}
         run: |
           set -euo pipefail
+          source scripts/sdk.sh
+          select_macos_sdk
           image="release/SQLPier-${GITHUB_REF_NAME#v}-macOS-arm64.dmg"
           printf '%s  %s\n' "$IMAGE_HASH" "$image" | shasum -a 256 -c -
           if [[ "$PREVIOUS" != 0 ]]; then

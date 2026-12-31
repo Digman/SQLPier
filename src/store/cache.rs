@@ -34,15 +34,13 @@ impl Cache {
         }
     }
 
-    // 保持 Rust 1.89 兼容，try_update 在该版本尚不可用。
-    #[allow(deprecated)]
     pub(super) fn append(&mut self, at: u64, data: Cow<'_, [u8]>) -> Result<()> {
         let len = data.len();
         if self.disk.is_none()
             && len <= LOCAL - self.memory
             && self
                 .used
-                .fetch_update(Relaxed, Relaxed, |n| (n + len <= GLOBAL).then_some(n + len))
+                .try_update(Relaxed, Relaxed, |n| (n + len <= GLOBAL).then_some(n + len))
                 .is_ok()
         {
             self.memory += len;
@@ -56,6 +54,27 @@ impl Cache {
                 .unwrap()
                 .write_all_at(&data, at - self.memory as u64)
                 .context("无法写入临时结果缓存")?;
+        }
+        Ok(())
+    }
+
+    /// 跨缓存复制的单元格必须连续存在同一介质，允许任意偏移跨越复制块的边界。
+    pub(super) fn copy_value(
+        &mut self,
+        at: u64,
+        source: &Self,
+        start: u64,
+        len: usize,
+    ) -> Result<()> {
+        if len <= LOCAL {
+            return self.append(at, source.read(start, len)?);
+        }
+        if self.disk.is_none() {
+            self.disk = Some(tempfile::tempfile().context("无法创建临时结果缓存")?);
+        }
+        for offset in (0..len).step_by(262_144) {
+            let chunk = source.read(start + offset as u64, (len - offset).min(262_144))?;
+            self.append(at + offset as u64, chunk)?;
         }
         Ok(())
     }
@@ -144,6 +163,20 @@ mod tests {
         assert_eq!(COUNT.load(Relaxed), 5);
         drop(c);
         assert_eq!(COUNT.load(Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_fields_support_unaligned_ranges_across_blocks() -> Result<()> {
+        let mut source = Cache::default();
+        let mut target = Cache::default();
+        let bytes = vec![7; LOCAL + 101];
+        source.append(0, Cow::Borrowed(&bytes))?;
+        target.append(0, Cow::Borrowed(b"page"))?;
+        target.copy_value(4, &source, 0, bytes.len())?;
+        assert_eq!(target.read(4 + 262_143, 8)?.as_ref(), &[7; 8]);
+        assert_eq!(target.read(4 + LOCAL as u64 - 1, 4)?.as_ref(), &[7; 4]);
+        assert_eq!(target.read(0, 4)?.as_ref(), b"page");
         Ok(())
     }
 

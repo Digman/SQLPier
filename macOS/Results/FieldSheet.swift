@@ -21,6 +21,14 @@ final class FieldPanel: ToolPanel {
     return true
   }
   override func cancelOperation(_ sender: Any?) { viewer?.cancel() }
+
+  override func close() {
+    super.close()
+    // 面板不复用。确认关闭后再解绑，避免 TextKit 继续保留原文和行布局。
+    guard let text = viewer?.text, let layout = text.layoutManager, let storage = text.textStorage else { return }
+    text.textContainer?.textView = nil
+    storage.removeLayoutManager(layout)
+  }
 }
 
 final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
@@ -38,6 +46,12 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
   private(set) var loading = false
   private var transfer: Progress?
   private var saving = false
+  private var streamReady = false
+  private var canReplaceFile: Bool {
+    guard let tab = source, tab.mode == "classic.table_data" else { return false }
+    let i = stage == nil ? tab.preview.table.sourceIndex(selection.column) : selection.column
+    return tab.gridEditing.canReplaceFile(selection.row, i)
+  }
   private let spinner = NSProgressIndicator()
   private var shownImage: NSImage?
   private var changing = false
@@ -54,7 +68,8 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
   private let summary = label("", 11, .medium), placeholder = label("", 14, .medium)
   private let mark = label("", 11, .semibold)
   let search = NSSearchField()
-  let text = NSTextView(), image = NSImageView()
+  // 与 JSON 着色共用 TextKit 1，避免长文本预览在 TextKit 2 中累积行片段。
+  let text = NSTextView(usingTextLayoutManager: false), image = NSImageView()
   lazy var editor = scrollPane(text, horizontal: false)
   lazy var picture = scrollPane(image)
   lazy var modes = NSSegmentedControl(
@@ -198,12 +213,15 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     up.box(down.frame.minX - DialogActions.iconGap - 27, 14, 27, 27)
     search.box(up.frame.minX - DialogActions.iconGap - 168, 14, 168, 27)
     centerLabel(mark, x: search.frame.minX - DialogActions.gap - 102, width: 102, on: search)
+    // TextKit 1 调整换行宽度时会把首行定位到视口边缘，吞掉文首留白。
+    let atTop = editor.contentView.bounds.minY == 0
     editor.box(0, 78, w, h - 134)
     picture.frame = editor.frame
     placeholder.box(20, editor.frame.midY - 14, w - 40, 30)
     spinner.box(w / 2 - 9, editor.frame.midY + 23, 18, 18)
     text.frame.size.width = editor.contentView.bounds.width
     text.minSize = NSSize(width: 0, height: editor.contentView.bounds.height)
+    if atTop && editor.contentView.bounds.minY != 0 { text.scroll(.zero) }
     layoutFooter(w)
     resizeImage()
   }
@@ -235,7 +253,7 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     centerLabel(status, x: statusX, width: min(prevBlock.frame.minX, minus.frame.minX) - gap - statusX, on: next)
 
     let row = DialogActions(width: w, centerY: 26)
-    let left = row.leading(streamed ? [(save, 118)] : [(open, 72), (save, 88)])
+    let left = row.leading(streamed && open.isHidden ? [(save, 118)] : [(open, 72), (save, 88)])
     let right: CGFloat
     if streamed {
       right = row.trailing([(copy, 104), (close, 114)])
@@ -277,7 +295,9 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     zoom = 0
     let pending = selection.stream != nil
     jumpToPage.isHidden = !pending
-    open.isHidden = pending
+    streamReady = false
+    open.isHidden = pending && !canReplaceFile
+    open.toolTip = pending && !open.isHidden ? L("field.replaceFile") : L("field.insert")
     options.isHidden = pending
     copy.title = L(pending ? "large.blockCopy" : "ui.copy")
     search.placeholderString = L(pending ? "large.find" : "field.search")
@@ -753,13 +773,24 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
   }
 
   @objc func openFile() {
-    guard selection.edit != nil, !unicodePreview, !loading, panel.attachedSheet == nil, canDiscard() else { return }
+    guard selection.edit != nil || (streamReady && canReplaceFile), !unicodePreview, !loading,
+      panel.attachedSheet == nil, canDiscard() else { return }
     let dialog = NSOpenPanel()
     dialog.canChooseDirectories = false
     dialog.canChooseFiles = true
     dialog.allowsMultipleSelection = false
     dialog.beginSheetModal(for: panel) { [weak self] response in
       guard response == .OK, let self, let url = dialog.url else { return }
+      if self.canReplaceFile {
+        do {
+          let file = try TransferFile(url)
+          if self.selection.stream != nil || file.size > FieldCodec.pageThreshold {
+            try self.stageReplacement(file)
+            return
+          }
+        } catch { self.refresh(error.localizedDescription); return }
+      }
+      guard self.selection.edit != nil else { self.refresh(L("field.noTarget")); return }
       let binary = self.selection.edit?.type == .binary || self.selection.value.binary
       self.loading = true
       self.refresh()
@@ -771,6 +802,16 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
         }
       }
     }
+  }
+
+  func stageReplacement(_ file: TransferFile) throws {
+    guard !loading, canReplaceFile, let tab = source, tab.fieldSheet === self,
+      tab.requestNumber == selection.request, tab.generation == selection.generation,
+      tab.workspace?.current === tab, tab.workspace?.owner?.active === tab.workspace,
+      stage != nil || (streamReady && selection.matches(tab)) else { throw PierError(L("field.noTarget")) }
+    let i = stage == nil ? tab.preview.table.sourceIndex(selection.column) : selection.column
+    try tab.gridEditing.stageFile(file, row: selection.row, column: i)
+    panel.finishTool(.OK)
   }
 
   @objc func saveFile() {
@@ -863,7 +904,7 @@ extension FieldSheet {
   /// Small fields rejoin the normal editor once loaded. Above its file limit
   /// only one preview block is retained, and Save always streams the original.
   private func loadBlock(_ stream: FieldStream) {
-    let full = stream.ref.bytes <= FieldCodec.fileLimit
+    let full = stream.ref.bytes <= FieldCodec.pageThreshold
     let page = hexPage
     let hex = format == .hex
     let token = Progress(totalUnitCount: Int64(stream.ref.bytes))
@@ -895,6 +936,7 @@ extension FieldSheet {
             self.selection = selected
             self.reset()
           } else if let content = output as? String {
+            self.streamReady = true
             self.render(content, editable: false, problem: nil)
           }
         } catch {
@@ -908,7 +950,7 @@ extension FieldSheet {
     let bytes = stream.ref.bytes
     let stride = format == .hex ? FieldCodec.hexPage : FieldStream.textPage
     let pages = (bytes + stride - 1) / stride
-    let paged = bytes > FieldCodec.fileLimit
+    let paged = bytes > FieldCodec.pageThreshold
     for child in [prevBlock, nextBlock, pageNumber] { child.isHidden = !paged }
     for child in [minus, fit, plus] { child.isHidden = true }
     previous.isEnabled = !loading && selection.column > 0
@@ -922,6 +964,7 @@ extension FieldSheet {
     let lower = hexPage * stride
     pageNumber.toolTip = "\(lower.formatted()) – \((min(lower + stride, bytes) - 1).formatted())"
     modes.isEnabled = !loading && paged
+    open.isEnabled = streamReady && !loading && canReplaceFile
     close.isEnabled = true
     close.title = L(saving ? "large.stop" : "ui.close")
     close.refreshLocalHint(Chord("w", .command))

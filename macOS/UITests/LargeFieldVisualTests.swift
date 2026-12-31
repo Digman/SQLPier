@@ -24,6 +24,8 @@
       guard let tab = ws.current, tab !== original else { exit(212) }
       tab.runSQL(statement, origin: .editor)
       let board = NSPasteboard.withUniqueName()
+      weak var preview: FieldSheet?
+      weak var storage: NSTextStorage?
       let out = FileManager.default.temporaryDirectory.appendingPathComponent(
         UUID().uuidString + ".bin")
       func check(_ phase: Int, _ n: Int = 0) {
@@ -69,8 +71,12 @@
             precondition(
               viewer.text.string.hasPrefix("000001") && viewer.text.string.utf8.count == 32768)
             precondition(!viewer.text.isEditable && viewer.apply.isHidden && viewer.save.isEnabled)
+            preview = viewer
+            storage = viewer.text.textStorage
+            precondition(storage != nil)
             viewer.panel.appearance = NSAppearance(named: .aqua)
             self.checkFieldActions(viewer)
+            precondition(viewer.editor.contentView.bounds.minY == 0)
             self.snapshot(viewer.root, "large-field", folder)
             viewer.jumpToPage.stringValue = "2"
             viewer.jump()
@@ -107,7 +113,8 @@
             precondition(viewer.loading)
             viewer.cancel()
           case 8:
-            guard w.window?.attachedSheet == nil && tab.fieldSheet == nil else { return retry() }
+            guard w.window?.attachedSheet == nil, tab.fieldSheet == nil, preview == nil, storage == nil
+            else { return retry() }
             precondition(tab.display[1][3] is DeferredCell)
             ws.closeCurrent()
             precondition(ws.current === original)

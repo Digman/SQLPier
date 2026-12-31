@@ -34,18 +34,11 @@ SHA-256 用于核对文件完整性。同一应用重新打包后，映像的校
 
 ## macOS SDK 选择
 
-安装 DMG 中的应用无需 Xcode 或 SDK。源码构建由 [SDK 脚本](../scripts/sdk.sh) 为 Swift 和 Rust 选择同一套 macOS SDK，最低运行系统保持 macOS 13。
+安装 DMG 中的应用无需 Xcode 或 SDK，最低运行系统仍为 macOS 13。源码构建、`--local`、界面测试和静默检查共用 [SDK 脚本](../scripts/sdk.sh)，只接受 Xcode 27.3（27C47）自带的 macOS SDK 27.3。可用 `DEVELOPER_DIR` 指向这套 Xcode 的 `Contents/Developer`。无需设置 `SQLPIER_SDK`；若已设置，必须为 `27.3`。版本不符时停止，不从 Command Line Tools 借用其他 SDK。
 
-| 场景 | SDK 选择 |
-| --- | --- |
-| 普通构建、界面测试、日常检查 | 当前 Xcode 的默认 SDK |
-| `--local`，包括 `--local --updates` | 优先 26.5，未安装时提示并使用默认 SDK |
-| 显式设置 `SQLPIER_SDK` | 优先级最高。按完整版本号依次检查当前 Xcode 和 Command Line Tools，找不到或版本不符时停止 |
-| GitHub 构建任务 | 指定 Xcode 26.6，并在编译前核对其默认 SDK 为 26.5 |
+GitHub 的构建和 Sparkle 签名任务使用 `xcode-27`，显式选择 Xcode 27.3。构建任务在检查更新日志前按 [rust-toolchain.toml](../rust-toolchain.toml) 安装 Rust 1.101.0、rustfmt 和 Clippy，不依赖镜像默认的 Cargo 版本。
 
-例如，在安装了 SDK 26.5 的 Mac 上可以运行 `SQLPIER_SDK=26.5 bash scripts/build.sh dist/SDK26.app`。选择另一套完整 Xcode 时，可为该命令设置 `DEVELOPER_DIR`。两个变量都只需传给当前命令。切换 SDK 不会改变本机签名要求。
-
-使用非默认 SDK 时，脚本指定 SwiftPM 的 `native` 构建方式，避免 Swift Build 使用 Xcode 默认 SDK 编译源码。部分 SwiftPM 版本会提示该方式已弃用。发行验证优先使用自带目标 SDK 的完整 Xcode。
+Rust Release 使用 `trim-paths = "object"` 和 `strip = "debuginfo"`。`scripts/check_batch.sh` 检查独立 CLI，验包时再检查 Swift 主程序和 Rust 后台程序，拒绝嵌入本机用户目录、项目目录、构建缓存和 CI 工作路径的文件。调试符号包和 Cargo 的 `*.trim-paths.json` 路径还原文件可能包含真实路径，不随应用分发。
 
 ## 本机自用签名
 

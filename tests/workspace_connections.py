@@ -1,5 +1,6 @@
 """Saved workspaces keep their original target, access and lifetime across edits."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import base64
 import json
 import os
 from pathlib import Path
@@ -135,6 +136,153 @@ def databases(home, rpc):
     rpc("remove", id=pid, revision=2)
 
 
+def field_page(rpc, job):
+    until = time.monotonic() + 5
+    while True:
+        page = rpc("page", job=job, typed=True, waitMs=200, observed=0)
+        if page["done"]:
+            assert not page["error"], page["error"]
+            return page
+        assert time.monotonic() < until
+
+
+def text_fields(home, rpc):
+    original = "订单A" * 21_000
+    value = "香港🌊\0Z"
+    binary = b"\xff\0x"
+    for encoding in ("UTF-8", "UTF-16le", "UTF-16be"):
+        path = home / (encoding + ".sqlite")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(f"PRAGMA encoding='{encoding}'")
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT, payload BLOB)")
+            db.execute("INSERT INTO t VALUES (1, ?, NULL)", (original,))
+            db.commit()
+            saved = rpc("save", profile=dict(name=encoding, sqlite=str(path), environment="Local"))
+            with bind(home, saved) as handle:
+                scope = dict(id=handle, session="text", revision=0, database="main")
+                large = ("(typeof(note) = 'blob' OR (typeof(note) = 'text' AND OCTET_LENGTH('x') = 1)) "
+                         "AND OCTET_LENGTH(note) >= 131072")
+                sql = (f"SELECT id,CASE WHEN {large} THEN NULL ELSE note END AS __pier_value_1,"
+                       f"CASE WHEN {large} THEN 't' || OCTET_LENGTH(note) || ':' || HEX(SUBSTR(CAST(note AS BLOB),1,128)) "
+                       "ELSE NULL END AS __pier_1 FROM main.t LIMIT 101")
+                page_job = rpc("desktop.1.start", **scope, transient=True, tableCells=True, confirmed=False,
+                               sql=sql, tableFields="SELECT id,note FROM main.t LIMIT 101")["job"]
+                page = field_page(rpc, page_job)
+                prefix = original.encode()[:128]
+                cell = dict(job=page_job, set=0, page=0, row=0, column=1, offset=0, length=128)
+                if encoding == "UTF-8":
+                    assert page["rows"][0][2] == f"t{len(original.encode())}:" + prefix.hex().upper()
+                    data = rpc("desktop.1.tableField", **cell, bytes=len(original.encode()), binary=False,
+                               prefix=base64.b64encode(prefix).decode(), sql="SELECT note FROM main.t WHERE id=1 LIMIT 2")
+                else:
+                    assert page["rows"][0][2] is None and page["deferredCells"][0]["kind"] == "text"
+                    data = rpc("cell", **cell)
+                assert base64.b64decode(data["data"]) == prefix
+                rpc("release", job=page_job)
+                statement = ("UPDATE main.t SET note = ?, payload = ? WHERE id = 1 AND typeof(note) = 'text' "
+                             "AND CAST(note AS BLOB) = CAST(? AS BLOB)")
+                lease = ""
+                for old, expected in [(original + "!", 0), (original, 1)]:
+                    pre = rpc("desktop.1.start", **scope, lease=lease, sql="SELECT 1", confirmed=False,
+                              requestID=str(uuid.uuid4()))
+                    field_page(rpc, pre["job"])
+                    lease = pre["lease"]
+                    ticket = str(uuid.uuid4())
+                    params = [value.encode(), binary, old.encode()]
+                    frame = dict(id=handle, session="text", job=pre["job"], lease=lease, requestID=ticket, offset=0,
+                                 data=base64.b64encode(b"".join(params)).decode(), sizes=list(map(len, params)))
+                    rpc("desktop.1.fieldUpload", **frame, textParameters=[True], reject=True)
+                    rpc("desktop.1.fieldUpload", **frame, textParameters=[True, False, True])
+                    accepted = rpc("desktop.1.fieldWrite", **scope, lease=lease, requestID=ticket,
+                                   confirmed=True, uploadJob=pre["job"], sql=statement)
+                    assert field_page(rpc, accepted["job"])["affected"] == expected
+                    assert db.execute("SELECT note,payload FROM t").fetchone() == (
+                        (value, binary) if expected else (original, None))
+                    for job in (pre["job"], accepted["job"]):
+                        rpc("release", job=job)
+                rpc("close", id=handle, session="text", lease=lease)
+    print("SQLite UTF-8/16LE/16BE: table reads, text and BLOB bindings, conflicts and readback OK")
+
+
+def table_fields(home, rpc):
+    path = home / "large.sqlite"
+    original = b"abc\0" * 300_000
+    replacement = b"\xff\0\x01" * 1_500_000
+    db = sqlite3.connect(path)
+    try:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, payload BLOB, note TEXT)")
+        db.execute("INSERT INTO t VALUES(1,?, 'original')", (original,))
+        db.commit()
+        saved = rpc("save", profile=dict(name="Field fixture", sqlite=str(path), environment="Local"))
+        with bind(home, saved) as handle:
+            scope = dict(id=handle, session="grid", revision=0, database="main", confirmed=False)
+
+            size = "OCTET_LENGTH(`payload`)"
+            large = f"typeof(`payload`) IN ('blob','text') AND {size} >= 131072"
+            sql = (f"SELECT `id`,CASE WHEN {large} THEN NULL ELSE `payload` END AS `payload`,"
+                   f"CASE WHEN {large} THEN 'b' || {size} || ':' || HEX(SUBSTR(CAST(`payload` AS BLOB),1,128)) "
+                   "ELSE NULL END AS `__pier_1` FROM `main`.`t` ORDER BY `id` ASC LIMIT 101 OFFSET 0")
+            job = rpc("desktop.1.start", **scope, transient=True, tableCells=True, sql=sql,
+                      tableFields="SELECT * FROM `main`.`t` LIMIT 101")["job"]
+            page = field_page(rpc, job)
+            assert len(json.dumps(page)) < 1200 and page["rows"][0][1] is None
+            assert page["rows"][0][2] == f"b{len(original)}:" + original[:128].hex().upper()
+            lookup = "SELECT `payload` FROM `main`.`t` WHERE `id` = 1 COLLATE BINARY AND typeof(`id`) = 'integer' LIMIT 2"
+            args = dict(job=job, set=0, page=0, column=1, row=0, offset=len(original)-3, length=3,
+                        bytes=len(original), prefix=base64.b64encode(original[:128]).decode(), binary=True, sql=lookup)
+            for invalid in (dict(sql="DELETE FROM t"), dict(column=0), dict(bytes=len(original)+1),
+                            dict(prefix=base64.b64encode(bytes(128)).decode()), dict(sql=lookup.replace(" = 1 ", " = 2 "))):
+                rpc("desktop.1.tableField", reject=True, **{**args, **invalid})
+            db.execute("UPDATE t SET payload=?", (original[:-1]+b"Z",))
+            db.commit()
+            assert base64.b64decode(rpc("desktop.1.tableField", **args)["data"]) == b"bcZ"
+            db.execute("UPDATE t SET payload=?", (original,))
+            db.commit()
+            assert base64.b64decode(rpc("desktop.1.tableField", **args)["data"]) == b"bcZ"
+            rpc("release", job=job)
+            rpc("desktop.1.tableField", reject=True, **args)
+            session = rpc("desktop.1.start", **scope, sql="SELECT 1", requestID=str(uuid.uuid4()))
+            field_page(rpc, session["job"])
+            lease = session["lease"]
+            rpc("release", job=session["job"])
+            statement = ("UPDATE `main`.`t` SET `payload` = ?, `note` = 'done' WHERE `id` = 1 AND "
+                         "(SELECT COUNT(*) FROM `main`.`t` WHERE `id` = 1) = 1 AND typeof(`payload`) = 'blob' "
+                         "AND CAST(`payload` AS BLOB) = ?;")
+            for old, expected in ((original[:-1]+b"Z", 0), (original, 1)):
+                pre = rpc("desktop.1.start", **scope, lease=lease, sql="SELECT 1", requestID=str(uuid.uuid4()))["job"]
+                field_page(rpc, pre)
+                ticket = str(uuid.uuid4())
+                upload = dict(id=handle, session="grid", job=pre, lease=lease, requestID=ticket)
+                write = dict(**{**scope, "confirmed":True}, lease=lease, uploadJob=pre, requestID=ticket, sql=statement)
+                data = replacement + old
+                for offset in range(0, len(data), 262144):
+                    chunk = data[offset:offset+262144]
+                    frame = dict(upload, offset=offset, data=base64.b64encode(chunk).decode())
+                    if offset == 0:
+                        frame["sizes"] = [len(replacement), len(old)]
+                        rpc("desktop.1.fieldUpload", reject=True, **dict(frame, lease="wrong"))
+                    result = rpc("desktop.1.fieldUpload", **frame)
+                    assert result["next"] == offset + len(chunk)
+                    if offset == 0:
+                        rpc("desktop.1.fieldUpload", reject=True, **frame)
+                        rpc("desktop.1.fieldWrite", reject=True, **write)
+                rpc("desktop.1.fieldWrite", reject=True, **dict(write, confirmed=False))
+                rpc("desktop.1.fieldWrite", reject=True, **dict(write, requestID=str(uuid.uuid4())))
+                accepted = rpc("desktop.1.fieldWrite", **write)
+                status = field_page(rpc, accepted["job"])
+                assert status["affected"] == expected
+                assert rpc("receipt", id=handle, session="grid", lease=lease, requestID=ticket)["job"] == accepted["job"]
+                rpc("desktop.1.fieldWrite", reject=True, **write)
+                rpc("release", job=pre)
+                rpc("release", job=accepted["job"])
+                assert db.execute("SELECT payload,note FROM t").fetchone() == (
+                    (replacement, "done") if expected else (original, "original"))
+            rpc("close", id=handle, session="grid", lease=lease)
+        print("SQLite fields: lazy read, drift, cache, partial upload, conflict, single use and exact readback OK")
+    finally:
+        db.close()
+
+
 def catalog(home, peer, rpc, profile):
     peer.pause()
     scope = dict(id=profile["id"], revision=0, viewRevision=0)
@@ -168,6 +316,8 @@ def check(binary):
         home = Path(env["SQLPIER_HOME"])
         assert rpc("ping")["workspaceBindings"]
         databases(home, rpc)
+        table_fields(home, rpc)
+        text_fields(home, rpc)
         catalog(home, peer, rpc, saved)
         for name in ("connections.json", "connection-state.json"):
             assert b"workspace:" not in (home / name).read_bytes()

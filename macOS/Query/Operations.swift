@@ -95,7 +95,6 @@ extension QueryPane {
       menu.popUp(positioning: nil, at: NSPoint(x: visible.minX + 8, y: visible.minY + 4), in: grid)
       return
     }
-    let chosen = resolved ?? selectedRows
     let idx = clicked ?? max(grid.cellColumns.first ?? grid.selectedColumn, 0)
     guard cols.indices.contains(idx) else { return }
     let lite = profile.lite
@@ -103,13 +102,15 @@ extension QueryPane {
       notice(L("field.legacy"))
       return
     }
+    if i == 6 { copyUpdates(); return }
+    let chosen = resolved ?? selectedRows
     if resolved == nil && ![1, 4].contains(i) && !(i == 0 && chosen.count == 1)
       && chosen.containsDeferred
     {
       var indexes = IndexSet(cols.indices)
       if i == 7 { indexes = IndexSet(integer: idx) }
       if i == 5 { indexes = insertColumns }
-      withValues(chosen, columns: indexes, board: [5, 6, 7].contains(i) ? .general : nil) {
+      withValues(chosen, columns: indexes, board: [5, 7].contains(i) ? .general : nil) {
         pane, values in
         pane.editRows(i, at: idx, resolved: values)
       }
@@ -157,12 +158,12 @@ extension QueryPane {
             inlineLimit: inlineLimit))
       } catch { notice(error.localizedDescription) }
       return
-    case 3, 6:
+    case 3:
       guard !pk.isEmpty, !chosen.isEmpty, !chosen.containsDeferred else {
         notice(L("row.needKey"))
         return
       }
-      guard i == 6 || RowBudget.changes.contains(chosen.count) else {
+      guard RowBudget.changes.contains(chosen.count) else {
         notice(L("ui.select_1_100_rows_with_a"))
         return
       }
@@ -170,15 +171,30 @@ extension QueryPane {
         types: fields.map { cellText($0[1]) })
       let records = chosen.map { $0.map(FieldValue.init) }
       do {
-        if i == 6 {
-          clipboard(try plan.copyUpdates(records, columns: updateColumns))
-        } else {
-          reviewChange(try plan.delete(records), context: context, expected: records.count)
-        }
+        reviewChange(try plan.delete(records), context: context, expected: records.count)
       } catch let issue as RowMutation.Issue {
         notice(L(issue.key))
       } catch { notice(error.localizedDescription) }
     default: break
+    }
+  }
+
+  /// UPDATE 草稿只依赖行键和已选的赋值列。未读取的其他字段不参与原值条件。
+  func copyUpdates(to board: NSPasteboard = .general) {
+    guard canUseGrid, typedPage, baseTableMetadata, !pk.isEmpty else { return }
+    let columns = updateColumns
+    let needed = columns.union(IndexSet(pk))
+    withValues(selectedRows, columns: needed, board: board) { pane, rows in
+      guard pane.baseTableMetadata, pane.updateColumns == columns,
+        needed == columns.union(IndexSet(pane.pk)) else { return }
+      let plan = RowStatements(target: pane.target, names: pane.cols, keys: pane.pk, lite: pane.profile.lite,
+        types: pane.fields.map { cellText($0[1]) })
+      let records = rows.map { row in
+        row.indices.map { needed.contains($0) ? FieldValue(row[$0]) : nil }
+      }
+      do { Self.publishText(try plan.copyUpdates(records, columns: columns), to: board) }
+      catch let issue as RowMutation.Issue { notice(L(issue.key)) }
+      catch { notice(error.localizedDescription) }
     }
   }
 

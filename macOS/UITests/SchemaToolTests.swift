@@ -81,10 +81,10 @@
         }
       }
 
-      checkCloseRequests(owner, ws, tab, folder)
-      checkCommandMatrix(owner, ws: ws, tab: tab)
-      checkAIReviews(ws, tab, folder)
-      verifyViewChoices(owner, ws: ws, tab: tab)
+      autoreleasepool { checkCloseRequests(owner, ws, tab, folder) }
+      autoreleasepool { checkCommandMatrix(owner, ws: ws, tab: tab) }
+      autoreleasepool { checkAIReviews(ws, tab, folder) }
+      autoreleasepool { verifyViewChoices(owner, ws: ws, tab: tab) }
       ObjectDraftPage(ws, kind: .view, table: nil).present()
       guard let draft = ws.activeTool, draft.workKind == .object,
         let body = draft.toolContent?.subviews.compactMap({
@@ -304,7 +304,7 @@
       let fkChange = try! TableChange.alter(orderShape, sql: fk.sql())
       precondition(fkChange.sql.contains("FOREIGN KEY (" + SQL.ident("region") + ")"))
       snapshot(fk.root, "foreign-key", folder)
-      verifyMySQLTools(owner, folder: folder)
+      autoreleasepool { verifyMySQLTools(owner, folder: folder) }
       verifySampleCatalog(owner)
       ws.schemaSender = nil
       ws.catalogSender = nil
