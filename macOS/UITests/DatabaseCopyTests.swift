@@ -59,7 +59,8 @@
       source.openDatabaseCopy(database: "sqlpier_ci", table: "batch_rows")
       let page = owner.toolsOpen.last?.controller as! DatabaseCopy
       wait("base table catalog") { page.catalog == nil }
-      precondition(page.problem.isEmpty && page.names.contains("batch_rows") && !page.names.contains("sample_view"))
+      guard let tables = page.names else { preconditionFailure("Missing base table catalog") }
+      precondition(page.problem.isEmpty && tables.contains("batch_rows") && !tables.contains("sample_view"))
       precondition(page.active?.selectedCount == 1 && page.target?.executionID == target.profile.executionID)
       page.mode.selectItem(at: 2)
       page.conflict.selectItem(at: 1)
@@ -121,6 +122,9 @@
       var action = "merge"
       var callback: ((Result<Any, Error>) -> Void)?
       let names = ["customers", "orders", "order_lines", "returns"]
+      var support = ["customers", "tickets"]
+      var holdPage = false, failPage = false
+      var latePage: (() -> Void)?
       func response(_ state: String) -> Object {
         let completed = state == "finished"
         let items: [Object] = ["orders", "order_lines"].map { name in
@@ -139,12 +143,16 @@
         switch op {
         case "catalogOpen":
           precondition(request.flag("refresh"))
-          reply(.success(["catalog": token]))
+          reply(.success(["catalog": request.str("database")]))
         case "catalogPage":
-          let base: Object = ["names": names, "start": 0, "total": names.count]
+          if failPage { reply(.failure(PierError("offline"))); return }
+          let list = request.str("catalog") == "support" ? support : names
+          let base: Object = ["names": list, "start": 0, "total": list.count]
           let empty: Object = ["names": [String](), "start": 0, "total": 0]
-          reply(.success(["groups": [base, empty, empty], "version": 2, "count": names.count,
-            "finished": true, "cached": false, "namesReady": true, "verified": true] as Object))
+          let page: Object = ["groups": [base, empty, empty], "version": 2, "count": list.count,
+            "finished": true, "cached": false, "namesReady": true, "verified": true]
+          if holdPage { latePage = { reply(.success(page)) } }
+          else { reply(.success(page)) }
         case "catalogRelease", "copyRelease": reply(.success(true))
         case "copyPlan":
           let spec = request["spec"] as! Object
@@ -184,10 +192,16 @@
       tool.allDatabases.performClick(nil)
       precondition(tool.mappings.allSatisfy(\.included))
       tool.noDatabases.performClick(nil)
-      tool.dbTable.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
-      precondition(tool.active?.source == "support")
-      tool.dbTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-      precondition(tool.active?.source == "sales")
+      func selectDatabase(_ index: Int) {
+        tool.dbTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+      }
+      selectDatabase(1)
+      precondition(tool.active?.source == "support" && tool.names == support)
+      selectDatabase(0)
+      precondition(tool.active?.source == "sales" && tool.names == names)
+      precondition(calls.filter { $0 == "catalogOpen" }.count == 2)
+      tool.retry.performClick(nil)
+      precondition(calls.filter { $0 == "catalogOpen" }.count == 3)
       func enter(_ tool: DatabaseCopy, _ input: NSTextField, _ value: String) {
         input.stringValue = value
         tool.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: input))
@@ -211,6 +225,41 @@
       precondition(policy.sendAction(policy.action, to: policy.target))
       precondition(tool.active?.policy("orders") == .update)
       precondition(tool.active?.policy("order_lines") == nil)
+      let sales = tool.active!
+      holdPage = true
+      tool.retry.performClick(nil)
+      guard let latePage, tool.catalog != nil else { preconditionFailure() }
+      holdPage = false
+      selectDatabase(1)
+      latePage()
+      precondition(tool.names == support && tool.visible == support && tool.active?.selectedCount == 0)
+      failPage = true
+      selectDatabase(0)
+      precondition(tool.active === sales && tool.names == nil && tool.visible.isEmpty && tool.retry.isEnabled)
+      precondition(tool.tableHint.stringValue == L("catalog.incomplete") && tool.detail.stringValue == "offline")
+      precondition(sales.selectedCount == 2 && sales.policy("orders") == .update)
+      failPage = false
+      selectDatabase(1)
+      precondition(tool.names == support && tool.problem.isEmpty)
+      selectDatabase(0)
+      precondition(tool.active === sales && tool.names == names && tool.problem.isEmpty)
+      precondition(sales.contains("orders") && sales.contains("order_lines") && sales.policy("orders") == .update)
+      precondition(calls.filter { $0 == "catalogOpen" }.count == 6)
+      precondition(calls.filter { $0 == "catalogRelease" }.count == 6)
+      selectDatabase(1)
+      support = []
+      tool.retry.performClick(nil)
+      selectDatabase(0)
+      selectDatabase(1)
+      precondition(tool.names == [] && tool.problem.isEmpty && tool.active?.total == 0)
+      precondition(tool.tableHint.stringValue == L("copy.tableCount", ["n": "0", "total": "0", "shown": "0"]))
+      precondition(calls.filter { $0 == "catalogOpen" }.count == 7)
+      support = ["customers", "tickets"]
+      tool.retry.performClick(nil)
+      precondition(tool.names == support && tool.active?.total == support.count)
+      selectDatabase(0)
+      precondition(tool.active === sales && tool.names == names && sales.selectedCount == 2)
+      precondition(calls.filter { $0 == "catalogRelease" }.count == 8)
       func capture(_ tool: DatabaseCopy, _ suffix: String, _ size: NSSize, _ appearance: NSAppearance.Name) {
         tool.panel.appearance = NSAppearance(named: appearance)
         tool.panel.setContentSize(size)

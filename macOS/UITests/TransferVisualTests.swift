@@ -2,6 +2,83 @@
   import AppKit
 
   extension App {
+    /// 只向模拟会话提交；按实际按钮检查断线、回读和最终错误对应的语句。
+    func checkTransferReceipts(_ ws: Workspace) throws {
+      guard let home = ProcessInfo.processInfo.environment["SQLPIER_HOME"],
+        home.hasPrefix("/tmp/sqlpier-visual."), let anchor = ws.selectedPage else { preconditionFailure() }
+      let fields: Cells = [["id", "int", "NO", "PRI", NSNull(), ""]]
+      let shape = TableShape(database: ws.database, table: "records", lite: false, view: false)
+      for script in [true, false] {
+        let url = URL(fileURLWithPath: home).appendingPathComponent(UUID().uuidString)
+        let data = Data((script ? "USE Support; SELECT 1;" : "id\n1").utf8)
+        try data.write(to: url, options: .withoutOverwriting)
+        let file = try TransferFile(url)
+        defer {
+          try! file.open().close()
+          try! FileManager.default.removeItem(at: url)
+        }
+        let source: TransferSource
+        if script {
+          source = TransferSource(script: file, encoding: .utf8, lite: false)
+        } else {
+          let columns = try DelimitedImport.schema(fields, lite: false).columns
+          let target = ImportTarget(shape: shape, columns: columns, mapping: [0], policy: .insert)
+          let input = try DelimitedImport(data: data, options: .init())
+          source = TransferSource(file: file, target: target, input: input, stream: nil)
+        }
+        let page = TransferPage(ws, source: source)
+        var sent = [String](), reads = 0, closed = 0
+        let pending = script ? "SELECT 1;" : "COMMIT"
+        let ui = page.showForTest { request, reply in
+          switch request.str("op") {
+          case "start":
+            precondition(request.str("session") != anchor.tab.session)
+            precondition(request.str("database") == (script && !sent.isEmpty ? "support" : "sales"))
+            sent.append(request.str("sql"))
+            reply(.success(["job": String(sent.count), "lease": "private"]))
+          case "page":
+            precondition(request.str("job") == String(sent.count))
+            if sent.last == pending {
+              reads += 1
+              if reads == 1 { reply(.failure(PierError("offline"))) }
+              else { reply(.success(["done": true, "error": "fixture-error"] as Object)) }
+              return
+            }
+            let metadata = sent.last == shape.editFieldsSQL
+            reply(.success(["done": true, "sets": 1, "affected": 0, "error": NSNull(),
+              "sessionDatabase": "support", "pages": metadata ? 1 : 0, "rows": metadata ? fields : [],
+              "transactionActive": !metadata, "autoCommit": false, "manualCommit": true] as Object))
+          case "release": reply(.success(true))
+          case "close": closed += 1; reply(.success(true))
+          default: preconditionFailure(request.str("op"))
+          }
+        }
+        waitForControl { !ui.start.isHidden && ui.start.isEnabled }
+        func checkTarget(_ database: String) {
+          let parts = ui.target.stringValue.components(separatedBy: "   /   ")
+          precondition(parts.count == 3 && parts[0] == "Studio" && parts[1] == database && !parts[2].isEmpty)
+          precondition(ui.target.toolTip == ui.target.stringValue && ws.database == "sales")
+        }
+        checkTarget(script ? "sales" : shape.target)
+        let preview = ui.sql.string
+        precondition(script ? preview == "USE Support;" : preview.hasPrefix("INSERT"))
+        ui.start.performClick(nil)
+        waitForControl { ui.start.title == L("dataRun.check") && !ui.start.isHidden }
+        precondition(sent == (script ? [preview, pending] : [shape.editFieldsSQL, preview, pending]))
+        checkTarget(script ? "support" : shape.target)
+        precondition(ui.sql.string == pending && ui.detail.stringValue == L("dataRun.unknown"))
+        let before = sent
+        ui.start.performClick(nil)
+        let issue = L("ui.verify_outcome") + "\nfixture-error"
+        let prefix = script ? L("dataRun.scriptClosed") + "\n\n" : ""
+        precondition(ui.detail.stringValue == issue && ui.sql.string == prefix + issue + "\n\n" + pending)
+        precondition(sent == before && reads == 2 && closed == 1 && ui.start.isHidden)
+        ui.cancel.performClick(nil)
+        precondition(ws.selectedPage === anchor)
+      }
+      print("QA: transfer target, pending statement, original receipt and failure preview OK")
+    }
+
     /// The companion fixture reads the file from a different connection after the app exits.
     func checkTransferJobs(_ profile: Object, fixture: URL, done: @escaping () -> Void) {
       let env = ProcessInfo.processInfo.environment

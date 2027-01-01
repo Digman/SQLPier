@@ -2,7 +2,7 @@
   import AppKit
 
   extension App {
-    private func menuKey(_ w: MainWindow, _ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+    func menuKey(_ w: MainWindow, _ key: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
       let event = NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: flags,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.window!.windowNumber,
@@ -85,6 +85,14 @@
         submitted.append(request.str("sql"))
         reply(.failure(PierError(L("error.policy"), policy: true, serverReply: true)))
       }
+      a.editor.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+        replacementRange: NSRange(location: 0, length: 0))
+      precondition(a.editor.hasMarkedText() && !a.canRunEditor)
+      _ = menuKey(w, "r", 15, .command)
+      a.run(all: true)
+      precondition(submitted.isEmpty && w.window?.firstResponder === a.editor)
+      a.editor.insertText("", replacementRange: a.editor.markedRange())
+      precondition(!a.editor.hasMarkedText())
       let adjacent = "/* note */SELECT 2;"
       a.editor.string = adjacent
       a.editor.setSelectedRange(.init(location: "/* note */".utf16.count, length: 0))

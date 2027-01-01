@@ -930,7 +930,7 @@
       }
     }
 
-    private func checkWorkspaceLayout(_ w: MainWindow, _ folder: String) {
+    func checkWorkspaceLayout(_ w: MainWindow, _ folder: String) {
       guard let ws = w.active, let pane = w.tab, let window = w.window else { exit(180) }
       precondition(!w.workbench.isHidden && w.startPage == nil && w.embedded == nil)
       precondition(window.toolbar === w.nativeBar && window.titleVisibility == .hidden)
@@ -963,6 +963,10 @@
         orders.loaded && !orders.children.isEmpty
       } then: {
         self.checkStructureMenuTargets(ws, table: orders)
+        if Self.reviewGroup == "table" {
+          self.checkTableLayout(w, ws, pane, group, folder)
+          return
+        }
         w.nativeBar.displayMode = .iconOnly
         w.updateToolbar()
         precondition(pane.grid.usesAlternatingRowBackgroundColors == Preferences.striped)
@@ -1170,6 +1174,11 @@
                   precondition(pane.tableBar.filtering.search.stringValue.isEmpty)
                   precondition(pane.tableBar.range.isHidden && pane.tableBar.total.title == 4.formatted())
                   precondition(pane.grid.selectedRow == 3 && pane.job == job)
+                  if Self.reviewGroup == "table" {
+                    self.checkMissingPreflight(pane)
+                    self.finishGroup()
+                    return
+                  }
                   self.checkDemoEdit(pane) {
                     pane.showResult(pane.set)
                     precondition(pane.canUseGrid && pane.job == job && pane.grid.selectedRow == 3)

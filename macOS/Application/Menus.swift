@@ -257,7 +257,11 @@ extension App {
     add(edit, "menu.copyNormalized", "c", [.command, .shift, .option]) { $0.tab?.copyNormalized() }
     edit.divide()
     bind(edit, "ui.find", "f") {
-      self.current?.tab?.findInOutputOrEditor(next: false)
+      if let comparison = self.current?.active?.activeTool?.controller as? ResultComparison {
+        comparison.focusSearch()
+      } else {
+        self.current?.tab?.findInOutputOrEditor(next: false)
+      }
     }
     add(edit, "menu.next", "g") { $0.tab?.findInOutputOrEditor(next: true) }
     add(edit, "menu.replace", "f", [.command, .option]) {

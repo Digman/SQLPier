@@ -247,6 +247,16 @@ final class ScriptTests: XCTestCase {
     }
   }
 
+  func testFormatPreservesParameterNamesEvenWhenOnlyTheNameIsSelected() throws {
+    let parameters = ":Key, :KEY, :order, :limit, :from, @Key, $Key, ':where' /* :by */"
+    let script = SQLScript("select " + parameters + " from t;", lite: true)
+    for scope in [SQLScript.Scope.all, .current] {
+      let range = try XCTUnwrap(script.range(zero, scope: scope))
+      XCTAssertEqual(script.formatted(range), "SELECT " + parameters + "\nFROM t;")
+    }
+    XCTAssertEqual(script.formatted(script.text.range(of: "Key")), "Key")
+  }
+
   func testFormatAndNormalizeProtectSQL() throws {
     XCTAssertEqual(format("select 'from there' from t", lite: false), "SELECT 'from there'\nFROM t")
     let sql = "select   'α   from  🌊', `from`, @select, x.where from  t --  hi\n where id = 2;"

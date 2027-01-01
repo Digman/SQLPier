@@ -3,7 +3,7 @@
 
   extension App {
     /// Synthetic profile, explicit mock transport for every query and write.
-    /// No files are opened and no DDL is forwarded to the service.
+    /// 传输测试仅读取私有目录里的合成文件，SQL 不发往服务。
     func checkSchemaTools(_ folder: String) {
       guard backgroundTests else { return }
       let owner = MainWindow()
@@ -254,6 +254,45 @@
       page.root.layoutSubtreeIfNeeded()
       precondition(builder.closeState == .clean)
       snapshot(page.root, "query-builder", folder)
+      let condition = page.composer.conditions[0]
+      condition.2.stringValue = "Seattle"
+      precondition((try? page.statement()) == nil && builder.needsDraftReview)
+      condition.0.selectItem(at: 1)
+      precondition((try? page.statement())?.contains("Seattle") == true)
+      condition.2.stringValue = ""
+      condition.0.selectItem(at: 0)
+      page.sections.selectedSegment = 1
+      page.switchPage()
+      let savedSender = ws.schemaSender
+      var joinReply: ((Result<Any, Error>) -> Void)?
+      ws.schemaSender = { _, reply in joinReply = reply }
+      let box = page.candidate.control
+      box.stringValue = "first"
+      box.sendAction(box.action, to: box.target)
+      precondition(joinReply != nil)
+      box.stringValue = "second"
+      page.candidate.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: box))
+      joinReply?(.failure(PierError("stale")))
+      precondition(box.stringValue == "second")
+      box.sendAction(box.action, to: box.target)
+      joinReply?(.failure(PierError("offline")))
+      precondition(box.stringValue == "second")
+      joinReply = nil
+      box.sendAction(box.action, to: box.target)
+      precondition(joinReply != nil)
+      joinReply?(.success(["rows": [["id"]]] as Object))
+      page.appendLink()
+      precondition(page.composer.links.count == 1)
+      condition.0.selectItem(at: page.composer.fields.count)
+      condition.2.stringValue = "42"
+      respondToAlert(false)
+      page.removeLink()
+      precondition(page.composer.links.count == 1 && condition.2.stringValue == "42")
+      respondToAlert(true)
+      page.removeLink()
+      precondition(page.composer.links.isEmpty && page.composer.conditions.count == 1)
+      precondition((try? page.statement()) != nil)
+      ws.schemaSender = savedSender
       page.sections.selectedSegment = 2
       page.switchPage()
       page.appendGroup()
@@ -374,8 +413,19 @@
         preconditionFailure()
       }
       precondition(designer.options.server != nil)
+      designer.layout()
+      checkTableHeader(designer.heading, designer.tableName, designer.noteLabel, designer.tableNote)
       checkFieldInput(designer)
       designer.tableName.stringValue = "ledger"
+      if Self.reviewGroup == "schema" {
+        let previous = designer.body.appearance
+        designer.body.appearance = NSAppearance(named: .aqua)
+        designer.body.effectiveAppearance.performAsCurrentDrawingAppearance {
+          checkTableHeader(designer.heading, designer.tableName, designer.noteLabel, designer.tableNote)
+          snapshot(designer.body, "create-table-header", folder)
+        }
+        designer.body.appearance = previous
+      }
       designer.fields[1] = ColumnDraft(
         name: "amount", type: "DECIMAL(12,2)", required: true, value: "0.00")
       designer.reload(1)
@@ -413,6 +463,7 @@
       checkDDLMenu(ws, folder)
       checkMySQLInfo(ws, original, folder)
       checkFieldDraft(ws, folder)
+      try! checkTransferReceipts(ws)
       ws.stopBrowser()
       ws.schemaSender = nil
       ws.directorySender = nil

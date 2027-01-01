@@ -43,7 +43,7 @@
 
 ## Try it in one minute
 
-No database server required: open the app, choose **Try the Sample Database**, then press **⌘R** in the SQL editor to run the query below. The built-in sample contains **1,250 orders**, and each demo tab uses its own in-memory database.
+Choose **Try the Sample Database** to see the latest 100 orders. Click the SQL editor, press **⌘A**, paste the query below to replace the original, then press **⌘R** to rank four regions by revenue. Each demo tab has its own **1,250 orders** in memory. No server is required, and closing the tab discards your changes.
 
 ```sql
 SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
@@ -67,17 +67,6 @@ Build on Apple silicon with Xcode 27.3 (27C47, macOS SDK 27.3), Rust 1.101.0 and
 ```sh
 bash scripts/build.sh dist/SQLPier.app
 open dist/SQLPier.app
-```
-
-## Try the sample database
-
-Choose **Try the Sample Database** to explore 1,250 orders without a server. Paste this query and press **⌘R** to rank four regions by revenue. Each demo tab has its own in-memory database. Closing the tab discards its changes.
-
-```sql
-SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
-FROM orders
-GROUP BY region
-ORDER BY revenue DESC;
 ```
 
 ## Work with your own data
@@ -118,7 +107,7 @@ Open **Settings → MCP Service → Connection access**. Turn on **Allow access*
 
 Without MCP, the **Query** menu lets you preview redacted context or import a draft from the clipboard. Drafts open in a new tab and wait for you to run them.
 
-Once a connection is authorized and unlocked, MCP connects on demand through the running service. No database window or editor tab is required. Run `sqlpier serve` to keep a standalone service available independently of the desktop app.
+Once a connection is authorized and unlocked, MCP can use the desktop-managed service or a standalone `sqlpier serve` process. No database window or editor tab is required. The temporary service started by CLI commands does not provide MCP. Open the desktop app to take over a compatible temporary service. Check the mode with `sqlpier status`.
 
 With MCP, start by listing authorized connections and available databases. Search for a table, inspect columns and indexes, then sample only the columns you need. Use `count_rows` for an exact row count or bind filters with `params` in `run_query`. Use `run_query(statements)` for multiple result sets or `execute_sql(statements)` to preview and commit a same-database transaction. See [MCP tools and arguments](docs/PROTOCOL.md#mcp-clients) and [data and privacy](SECURITY.md).
 

@@ -66,7 +66,7 @@ python3 tests/schema_metadata.py --bench --idle
 bash scripts/sdk.sh --check-layout
 ```
 
-每次运行在 `target/` 下生成独立的测试应用和截图目录，无需重跑数据库回归。使用同一构建分别在 macOS 27 及以上和较早的受支持系统核对连接标签、选库框和工具栏的实际点击区域，覆盖多连接、断开重连、窗口缩放及两种工具栏显示模式。前者使用原生标题栏附件，后者使用独立连接栏。
+该快捷入口会新建测试包和截图目录。**已构建当前源码的 UI 测试包时，直接用下方 `visual.sh` 的布局分支，不再执行此构建入口**，无需重跑数据库回归。使用同一构建分别在 macOS 27 及以上和较早的受支持系统核对连接标签、选库框和工具栏的实际点击区域，覆盖多连接、断开重连、窗口缩放及两种工具栏显示模式。前者使用原生标题栏附件，后者使用独立连接栏。
 
 同一份源码、资源、工具链、SDK 和编译选项可复用一个专用测试包。按涉及的操作分别运行 `visual.sh`，每次使用独立的输出目录。每个分支都运行简体中文和英文。`SQLPIER_GRID_REVIEW=1` 优先于 `SQLPIER_LAYOUT_REVIEW=1`，同时设置只运行网格分支。
 
@@ -75,6 +75,14 @@ bash scripts/sdk.sh --check-layout
 | 默认 | 菜单快照、编辑器、结果筛选、工作区导航和独立表页 |
 | `SQLPIER_LAYOUT_REVIEW=1` | 连接搜索、缓存翻页、表筛选与排序、控件布局和请求次数 |
 | `SQLPIER_GRID_REVIEW=1` | 临时 SQLite 的行编辑、草稿保护、保存及回执恢复 |
+| `SQLPIER_UI_GROUP=table` | 示例库表数据、字段查看、筛选、排序和翻页，跳过连接表单和恢复流程 |
+| `SQLPIER_UI_GROUP=paging` | 缓存翻页、后台标签关闭、停止和回执恢复 |
+| `SQLPIER_UI_GROUP=editor` | 编辑器、选句、历史和分析 |
+| `SQLPIER_UI_GROUP=compare` | 分屏、结果比较、查找、补读取消与失败、同步草稿目标复核 |
+| `SQLPIER_UI_GROUP=schema` | 结构、建改表草稿、查询构建器，以及脚本与导入回执的模拟交互 |
+| `SQLPIER_UI_GROUP=mcp` | 设置、连接授权和任务列表 |
+
+局部回归可以先运行 `SQLPIER_ASSERT_ONLY=1 SQLPIER_UI_GROUP=table bash scripts/visual.sh target/UITests.app`。断言模式保留控件、布局和对话框检查，但不编码或保存 PNG。每个定向组须返回中英文两条 `QA group OK`。定向模式不要与网格或实连夹具混用。跨库复制单独使用下方的 `--copy-only`。需要检查外观时去掉 `SQLPIER_ASSERT_ONLY`，仅查看变化区域；定向组不能替代完整视觉验收或全量菜单快照。
 
 先核对退出码和相关用例输出，再在本机比对受影响的语言、外观和窗口尺寸。带应用与截图参数的 `check_ui.py` 还会检查包内资源和窗口尺寸。菜单快照核对命令名称和路径，实际分发由对应的交互用例验证。
 

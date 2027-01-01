@@ -29,7 +29,11 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
   var mappings = [CopyMapping]()
   var shown = [CopyMapping]()
   var active: CopyMapping?
-  var names = [String](), visible = [String]()
+  // nil 表示没有完整目录；空数组表示已确认该库没有基表。
+  private(set) var names: [String]?
+  var visible = [String]()
+  // 仅复用本窗口最近一份完整目录；手动刷新与复制预览仍读服务端。
+  private var previousDirectory: (mapping: CopyMapping, names: [String])?
   var reader: CatalogReader?
   var catalog: CopyCatalog?
   private var resumeCatalog = false
@@ -220,13 +224,18 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
     filterDatabases(preferred: selected)
   }
 
-  func loadTables() {
+  func loadTables(switchingFrom previous: CopyMapping? = nil) {
+    let cached = previousDirectory.flatMap { $0.mapping === active ? $0.names : nil }
+    if let previous, let names {
+      previousDirectory = (previous, names)
+    } else if cached != nil {
+      previousDirectory = nil
+    }
     catalog?.close()
     catalog = nil
     problem = ""
-    names = []
-    filterTables()
-    guard let mapping = active else { update(); return }
+    names = cached
+    guard cached == nil, let mapping = active else { filterTables(); return }
     let next = CopyCatalog(source: profile, database: mapping.source, send: send)
     catalog = next
     next.completion = { [weak self, weak next] result in
@@ -235,14 +244,13 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
       switch result {
       case .success(let list):
         names = list
-        mapping.total = list.count
+        if mapping.reconcile(list) { problem = L("copy.changed") }
       case .failure(let error):
         problem = error.localizedDescription
       }
-      filterTables()
-      refreshChecks()
+      filterTables(refreshDatabases: true)
     }
-    update()
+    filterTables()
     next.start()
   }
 

@@ -11,7 +11,18 @@ final class TransferJob {
   private let session = UUID().uuidString
   private var lease = ""
   private var job = ""
-  private var currentDB: String
+  private(set) var currentDB: String
+
+  /// 就绪时显示下一步；回执不明或失败时显示实际发出的步骤，而非下一批的内容。
+  var reviewSQL: String? {
+    guard let batch else { return nil }
+    if phase == .ready { return awaitingCommit ? "COMMIT" : batch.sql }
+    switch step {
+    case .metadata: return source.target?.shape.editFieldsSQL
+    case .data: return batch.sql
+    case .commit: return "COMMIT"
+    }
+  }
   private let injected: StartDelivery.Sender?
   private var send: StartDelivery.Sender { injected ?? RPC.send }
   private var delivery: StartDelivery?

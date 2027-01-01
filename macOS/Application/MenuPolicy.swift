@@ -6,7 +6,7 @@ extension QueryPane {
   var canRunEditor: Bool {
     !running && !sampleWriting && sampleReads.isEmpty && !closedSession && !sessionLost && !missingReceipt && !pendingStart
       && rowCheck == nil && !gridEditing.hasEdits && gridEditing.borrowed == nil
-      && editor.textStorage?.length != 0
+      && !editor.hasMarkedText() && editor.textStorage?.length != 0
   }
   var canStop: Bool {
     if filterRead != nil { return true }
@@ -161,12 +161,13 @@ extension MainWindow {
     if write && !writable { return false }
     if let tool = ws.activeTool {
       if id == "ui.save_sql_2" { return tool.canSaveWorkPage }
+      if id == "ui.find" { return tool.controller is ResultComparison }
       if id == "ui.stop" {
         return (tool.controller as? TransferPage)?.canStop == true
           || (tool.controller as? ManagementPage)?.canStop == true
       }
       if id.hasPrefix("export.") || [
-        "ui.export_results", "ui.inspect_field", "ui.edit_rows", "ui.find",
+        "ui.export_results", "ui.inspect_field", "ui.edit_rows",
         "menu.next", "menu.toggleResults", "ui.history", "classic.info", "ui.query_history",
         "ui.compare_both_results", "classic.grid", "classic.text", "query.readStatus",
       ].contains(id) { return false }

@@ -41,6 +41,8 @@ final class SchemaNamePicker: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     select?(name)
   }
 
+  func allowResubmission() { committed = nil }
+
   func reset(_ name: String) {
     changing = true
     control.stringValue = name

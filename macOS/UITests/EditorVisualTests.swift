@@ -243,6 +243,20 @@
               precondition(field.cell!.cellSize.width <= field.frame.width)
             }
             self.snapshot(ui.root, "library-history", folder)
+            let before = tab.timeline
+            let date = Date().addingTimeInterval(1)
+            for sql in ["SELECT 11", "SELECT 22"] {
+              tab.timeline.begin(sql, job: sql, profile: tab.profile, database: "main", date: date)
+            }
+            ui.refresh()
+            precondition(ui.items[0].title == ui.items[1].title)
+            ui.list.selectRowIndexes([1], byExtendingSelection: false)
+            let selectedID = ui.selected!.record!.id
+            ui.search.stringValue = "SELECT"
+            ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.search))
+            ui.refresh()
+            precondition(ui.selected?.record?.id == selectedID)
+            tab.timeline = before
             ui.section.selectedSegment = 0
             ui.changeSection()
             ui.refresh(prefer: favorites[0].title)
@@ -294,6 +308,7 @@
             print(
               "QA: library, favorites, search, insert, history, new tab and SQL file round trip without execution OK"
             )
+            if Self.reviewGroup == "editor" { self.finishGroup(); return }
             self.checkWorkbench(w, original, folder)
             return
           }

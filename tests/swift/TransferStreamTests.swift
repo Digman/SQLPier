@@ -320,6 +320,7 @@ final class TransferStreamTests: XCTestCase {
       job.prepare()
       wait(for: [end], timeout: 5)
       job.onChange = nil
+      XCTAssertEqual(job.currentDB, confirmed ? "sales" : "old")
       XCTAssertEqual(databases, confirmed ? ["old", "sales"] : ["old"])
       XCTAssertEqual(job.failure, confirmed ? nil : L("server.databaseUnknown"))
       XCTAssertTrue(job.sessionClosed)
@@ -495,11 +496,13 @@ final class TransferStreamTests: XCTestCase {
         complete()
       } else {
         XCTAssertEqual(job.phase, .missing)
+        XCTAssertEqual(job.reviewSQL, statements.last)
         job.check()
         XCTAssertEqual(statements.count, lost)
         if lost < 3 {
           XCTAssertTrue(job.paused)
           XCTAssertEqual(job.awaitingCommit, lost == 2)
+          XCTAssertEqual(job.reviewSQL, lost == 2 ? "COMMIT" : job.batch?.sql)
           XCTAssertEqual(job.completed, 0)
           if stop { job.stop() } else { job.start() }
         }

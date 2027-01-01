@@ -300,7 +300,7 @@ extension SQLScript {
   private static let whitespace = try! NSRegularExpression(pattern: #"[ \t\r\n]+"#)
   private static let keywords = try! NSRegularExpression(
     pattern:
-      #"(?i)(?<![\w$.@])(?:select|from|where|join|left|right|inner|outer|on|and|or|not|as|like|in|is|null|distinct|case|when|then|else|end|by|group|order|limit|having|desc|asc|values|update|insert|into|delete|create|alter|drop|table|show|index|explain|with|recursive|primary|key|default|union|all|set|trigger|procedure|return|declare|call|exists|between|using|cross|natural|over|partition)(?![\w$])"#
+      #"(?i)(?<![\w$.@:])(?:select|from|where|join|left|right|inner|outer|on|and|or|not|as|like|in|is|null|distinct|case|when|then|else|end|by|group|order|limit|having|desc|asc|values|update|insert|into|delete|create|alter|drop|table|show|index|explain|with|recursive|primary|key|default|union|all|set|trigger|procedure|return|declare|call|exists|between|using|cross|natural|over|partition)(?![\w$])"#
   )
   private static let breaks: Set<String> = [
     "FROM", "WHERE", "LIMIT", "HAVING", "GROUP", "ORDER", "UNION", "VALUES", "SET",

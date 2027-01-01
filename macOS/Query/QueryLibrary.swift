@@ -363,13 +363,14 @@ final class QueryLibrary: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   func filter(prefer: String? = nil) {
     let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     let now = Date()
+    let previousID = selected?.record?.id
     let ids = Set(tab?.timeline.entries.map(\.id) ?? [])
     items = all.filter { filters.accepts($0, now: now, tab: ids) && $0.contains(query) }
     list.reloadData()
     if items.isEmpty {
       list.deselectAll(nil)
     } else {
-      let index = items.firstIndex { $0.title == prefer } ?? 0
+      let index = items.firstIndex { history ? $0.record?.id == previousID : $0.title == prefer } ?? 0
       list.selectRowIndexes([index], byExtendingSelection: false)
       list.scrollRowToVisible(index)
     }

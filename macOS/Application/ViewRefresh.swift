@@ -81,6 +81,7 @@ extension App {
     let run = chord == Shortcuts.contextual && keys.matches(Shortcuts.run, chord)
     guard refresh || run else { return false }
     guard let window = event.window ?? NSApp.keyWindow else { return false }
+    if (window.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return false }
     if let front = current, window === front.window {
       if let view = window.firstResponder as? NSView { front.selectFocus(view) }
       if run && front.editorHasFocus && !terminating && NSApp.modalWindow == nil {

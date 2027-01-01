@@ -44,11 +44,8 @@ final class TransferPage: NSObject {
     file.stringValue = source.file.url.lastPathComponent
     file.toolTip = file.stringValue
     file.lineBreakMode = .byTruncatingMiddle
-    let size = ByteCountFormatter.string(fromByteCount: source.file.size, countStyle: .file)
-    target.stringValue = [profile.str("name"), source.target?.shape.target ?? database, size]
-      .filter { !$0.isEmpty }.joined(separator: "   /   ")
     target.lineBreakMode = .byTruncatingMiddle
-    target.toolTip = target.stringValue
+    updateTarget()
     target.textColor = Design.muted
     encoding.isHidden = !job.isScript
     encoding.target = self
@@ -79,6 +76,16 @@ final class TransferPage: NSObject {
     root.onResize = { [weak self] in self?.layout() }
     layout()
   }
+
+  #if SQLPIER_UI_TESTS
+    func showForTest(send: @escaping StartDelivery.Sender) -> (
+      target: NSTextField, sql: NSTextView, start: NSButton, cancel: NSButton, detail: NSTextField
+    ) {
+      job = TransferJob(job.source, profile: profile, database: database, send: send)
+      show()
+      return (target, sql, start, cancel, detail)
+    }
+  #endif
 
   func show() {
     guard let ws = workspace, let window = ws.owner, let tab = ws.current, window.active === ws else { return }
@@ -149,7 +156,18 @@ final class TransferPage: NSObject {
     panel.finishTool()
   }
 
+  private var displayedDatabase: String?
+  private func updateTarget() {
+    guard !SQL.sameName(displayedDatabase, job.currentDB) else { return }
+    displayedDatabase = job.currentDB
+    let size = ByteCountFormatter.string(fromByteCount: job.source.file.size, countStyle: .file)
+    target.stringValue = [profile.str("name"), job.source.target?.shape.target ?? job.currentDB, size]
+      .filter { !$0.isEmpty }.joined(separator: "   /   ")
+    target.toolTip = target.stringValue
+  }
+
   private func update() {
+    updateTarget()
     let ready = job.phase == .ready
     let unknown = job.phase == .missing
     let done = job.phase == .finished
@@ -158,8 +176,7 @@ final class TransferPage: NSObject {
     if previous != panel.transferring || job.cancelled { workspace?.updateRun() }
     // Keep the review stable. Rendering every subsequent batch wastes CPU and
     // can displace a user's selection while they inspect the first statement.
-    if let batch = job.batch, ready || unknown || done {
-      let statement = job.awaitingCommit ? "COMMIT" : batch.sql
+    if let batch = job.batch, ready || unknown || done, let statement = job.reviewSQL {
       preview = String(statement.prefix(65536))
       if preview.utf8.count != statement.utf8.count { preview += "\n…" }
       sql.string = preview

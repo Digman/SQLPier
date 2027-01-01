@@ -243,10 +243,10 @@ extension DatabaseCopy {
       if let active { dbHint.stringValue = active.source + "   ·   " + dbHint.stringValue }
       dbHint.toolTip = dbHint.stringValue
       if catalog != nil { tableHint.stringValue = L("copy.loading") }
-      else if let active {
+      else if let active, let names {
         tableHint.stringValue = L("copy.tableCount", ["n": String(active.selectedCount ?? 0),
           "total": String(names.count), "shown": String(visible.count)])
-      } else { tableHint.stringValue = L("copy.noSelection") }
+      } else { tableHint.stringValue = L(active == nil ? "copy.noSelection" : "catalog.incomplete") }
       summary.stringValue = target == nil ? L("copy.openTarget") : L("copy.choose")
       detail.stringValue = L("copy.hint")
     }

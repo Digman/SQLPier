@@ -29,7 +29,7 @@ struct TableDesignLayout {
     let showNote = options && !note.isHidden
     name.box(nameX, height - 43, showNote ? floor(space * 0.39) : space - 12, 28)
     if showNote {
-      noteLabel.box(name.frame.maxX + 16, height - 37, ceil(noteLabel.intrinsicContentSize.width) + 4, 16)
+      noteLabel.box(name.frame.maxX + 16, heading.frame.minY, ceil(noteLabel.intrinsicContentSize.width) + 4, labelHeight)
       let x = noteLabel.frame.maxX + 4
       note.box(x, height - 43, target.frame.minX - x - 12, 28)
     }

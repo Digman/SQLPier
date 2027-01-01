@@ -150,6 +150,11 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     let w = bounds.width
     divider.box(0, bounds.height - 1, w, 1)
     let edge = ToolbarGeometry.button, y = (bounds.height - edge) / 2
+    if uncertain {
+      let h = ceil(status.intrinsicContentSize.height)
+      status.box(8, floor((bounds.height - h) / 2), w - 12, h)
+      return
+    }
     for (i, b) in [editCell, addRow, duplicate, delete].enumerated() {
       b.iconBox(5 + CGFloat(i) * 30, y)
     }
@@ -240,7 +245,9 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     delete.isEnabled = idle && hasKeys && RowBudget.changes.contains(selection.count)
     revert.isEnabled = draft != nil && !saving
     save.isEnabled = ready && hasEdits && source != nil
-    sql.isHidden = !hasEdits
+    // 回执不明时给提示留出整行，唯一可用的操作是右侧的回读。
+    for button in [editCell, addRow, duplicate, delete, revert, save] { button.isHidden = uncertain }
+    sql.isHidden = uncertain || !hasEdits
     sql.isEnabled = !saving
     if browsing, let notice = tab.stopNotice {
       status.stringValue = notice

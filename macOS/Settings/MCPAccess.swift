@@ -446,7 +446,12 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     filterChanged()
   }
 
-  func controlTextDidChange(_ obj: Notification) { filterChanged() }
+  private var appliedSearch = ""
+  func controlTextDidChange(_ obj: Notification) {
+    guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+      !SQL.sameName(appliedSearch, search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+    filterChanged()
+  }
   @objc func filterChanged() {
     guard !busy else { return }
     list.deselectAll(nil)
@@ -464,6 +469,7 @@ final class MCPAccess: NSObject, NSTableViewDelegate, NSTableViewDataSource, NSS
     environment.toolTip = L("access.environmentFilter") + "\n" + title
     environment.setAccessibilityValue(title)
     let term = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    appliedSearch = term
     visible = records.filter { p in
       guard environments.isEmpty || environments.contains(p.str("environment")) else { return false }
       let on = p.flag("mcp")

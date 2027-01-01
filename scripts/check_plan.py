@@ -8,7 +8,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITS = dict(A=3, B=10, C=8, D=99, E=25, F=6, G=7, H=12, Q=10, R=18)
+LIMITS = dict(A=3, B=10, C=8, D=99, E=26, F=6, G=7, H=12, Q=10, R=18)
 BASELINE = {f"{group}{i:02}" for group, n in LIMITS.items() for i in range(1, n + 1)}
 STATES = {"待办", "进行中", "待验收", "部分", "阻断", "通过"}
 RECORD = re.compile(r"^### ([A-Z]\d\d)[ \t]*(?:\n|\Z)(.*?)(?=^#{1,3} |\Z)", re.M | re.S)
@@ -57,9 +57,10 @@ def check(text, evidence):
 
 
 def self_test(plan, records):
-    for key in ("B03", "Q10", "D95", "D99", "E25", "H08", "H12"):
-        missing = plan.replace(f"| {key} |", "| REMOVED |", 1)
-        assert f"Missing {key}" in check(missing, "")[1]
+    for key in ("B03", "Q10", "D95", "D99", "E25", "E26", "H08", "H12"):
+        missing = re.sub(rf"^\| {key} \|.*$", "", plan, flags=re.M)
+        without_record = RECORD.sub(lambda m: "" if m[1] == key else m[0], records)
+        assert f"Missing {key}" in check(missing, without_record)[1]
     assert "Missing Z97" in check(plan, records + "\n### Z97\n")[1]
     assert "Missing Z96" in check(plan + "\n| Z95 | Test | Z96 | 待办 | src/main.rs | - |", records)[1]
     extra = "\n| Z99 | Test | - | 通过 | src/main.rs | - |"

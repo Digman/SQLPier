@@ -247,7 +247,8 @@ final class Structure: NSObject, NSTextFieldDelegate {
     return grid
   }
   var inlineSQLValid = false
-  let tableNote = field("", L("options.commentHint")), noteLabel = label(L("options.comment"), 12, .medium)
+  let tableNote = field("", L("options.commentHint"))
+  let noteLabel = label(L("options.comment"), InterfaceType.panelTitle, .semibold)
   var originalComment: String?
   lazy var locateError = Button(icon: "scope", tip: L("design.locate")) { [weak self] in
     guard let self, self.draftCheck == nil, let batch = self.inlineColumns else { return }

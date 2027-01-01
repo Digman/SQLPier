@@ -1,6 +1,6 @@
 # SQLPier 命令行
 
-> 本文适用于 SQLPier 0.12.1。0.11.0 发布包只提供文末的旧命令。客户端和本机服务的版本、构建号及协议须匹配。应用内可执行文件为 `SQLPier.app/Contents/Helpers/sqlpier`，示例假设它已在 PATH 中。`--help`、`-h`、`--version` 和 `-V` 可离线使用。`sqlpier --version` 显示 `CLI protocol 2`，这里的数字是本机协议版本，与应用的发布版本和 JSON 结果中的 `version` 分开。
+> 本文适用于 SQLPier 0.12.2。0.11.0 发布包只提供文末的旧命令。客户端和本机服务的版本、构建号及协议须匹配。应用内可执行文件为 `SQLPier.app/Contents/Helpers/sqlpier`，示例假设它已在 PATH 中。`--help`、`-h`、`--version` 和 `-V` 可离线使用。`sqlpier --version` 显示 `CLI protocol 2`，这里的数字是本机协议版本，与应用的发布版本和 JSON 结果中的 `version` 分开。
 
 终端和桌面使用相同的本机用户身份、收藏、解锁状态、只读属性及数据库账号权限。无需启用 MCP 共享。关闭或调整 MCP 授权只影响 MCP 客户端。在 Shell 中调用 SQLPier 的自动化程序也具有本机权限，请只向可信程序开放。连接、查询和事务由各自的会话持有，不会接管桌面标签页。
 

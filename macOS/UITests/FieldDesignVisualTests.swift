@@ -146,8 +146,16 @@
       ws.schemaSender = { frame, done in
         switch frame.str("op") {
         case "query":
-          if frame.str("sql") == shape.query(0) { done(.success(metadata)); return }
-          precondition(frame.str("sql") == shape.query(4))
+          switch frame.str("sql") {
+          case shape.query(0): done(.success(metadata)); return
+          case shape.query(1):
+            done(.success(["columns": ["Key_name", "Column_name"], "rows": [["PRIMARY", "id"]]] as Object))
+            return
+          case shape.query(2):
+            done(.success(["columns": ["name", "column", "parent", "reference"], "rows": Cells()] as Object))
+            return
+          default: precondition(frame.str("sql") == shape.query(4))
+          }
           if delay { pending = done; return }
           done(.success(["rows": [[shape.table, latest]]]))
         case "start":
@@ -198,6 +206,7 @@
       options.refresh()
       section(0)
       precondition(sheet.originalComment == "A" && sheet.tableNote.stringValue == "New table" && sheet.hasInlineChanges)
+      checkTableHeader(sheet.heading, sheet.title, sheet.noteLabel, sheet.tableNote)
       let held = sheet.revision
       sheet.refreshView()
       precondition(!sheet.canRefreshView && sheet.revision == held && sheet.hasInlineChanges && starts.isEmpty)
@@ -222,7 +231,13 @@
       sheet.text.layoutManager?.ensureLayout(for: sheet.text.textContainer!)
       sheet.text.viewWillDraw()
       precondition(sheet.text.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: 0, effectiveRange: nil) != nil)
-      snapshot(sheet.root, "structure-joined-draft", folder)
+      let previousAppearance = sheet.root.appearance
+      if Self.reviewGroup == "schema" { sheet.root.appearance = NSAppearance(named: .aqua) }
+      sheet.root.effectiveAppearance.performAsCurrentDrawingAppearance {
+        checkTableHeader(sheet.heading, sheet.title, sheet.noteLabel, sheet.tableNote)
+        snapshot(sheet.root, "structure-joined-draft", folder)
+      }
+      sheet.root.appearance = previousAppearance
       delay = true
       sheet.saveColumnEdits()
       sheet.saveColumnEdits()
@@ -244,6 +259,30 @@
       pending?(.success(["rows": [[shape.table, latest]]]))
       precondition(sheet.copySQL.isEnabled && sheet.acceptsInlineInput)
       sheet.dismiss()
+      delay = false
+      guard let anchor = ws.selectedPage, let window = ws.window else { preconditionFailure() }
+      for page in 0...2 {
+        precondition(window.makeFirstResponder(anchor.tab.editor))
+        ws.presentStructure(shape, page, adding: page != 0)
+        guard let form = ws.inspector, form.ready else { preconditionFailure() }
+        if page == 0 { form.definition("title", "varchar(80) DEFAULT NULL") }
+        guard let input = form.columnDesigner?.comment ?? form.indexDesigner?.name ?? form.foreignEditor?.name,
+          window.makeFirstResponder(input), let editor = input.currentEditor() as? NSTextView else {
+          preconditionFailure("Missing structure editor \(page)")
+        }
+        editor.selectAll(nil)
+        editor.insertText("unsaved_\(page)", replacementRange: editor.selectedRange())
+        let draft = form.panel.closeState
+        precondition(draft != .clean && draft != .busy)
+        respondToAlert(false)
+        ws.closeCurrent()
+        precondition(ws.activeTool === form.panel && form.panel.closeState == draft)
+        precondition(input.stringValue == "unsaved_\(page)" && input.window === window)
+        respondToAlert(true)
+        ws.closeCurrent()
+        precondition(ws.selectedPage === anchor && ws.inspector == nil && !form.panel.presented)
+        precondition(window.firstResponder === anchor.tab.editor && starts == [preview, preview])
+      }
       print("QA: field reorder, shared table/column comment preview, stale DDL, late edit, rejection and explicit save OK")
     }
   }

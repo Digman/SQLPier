@@ -18,6 +18,19 @@
     func sampleCatalog() -> MySQLCatalog {
       try! MySQLCatalog(rows: sampleCatalogRows())
     }
+    func checkTableHeader(_ heading: NSTextField, _ name: NSTextField, _ noteLabel: NSTextField, _ note: NSTextField) {
+      let expected = NSFont.systemFont(ofSize: InterfaceType.panelTitle, weight: .semibold)
+      for title in [heading, noteLabel] {
+        precondition(!title.isHidden && title.font == expected, title.stringValue)
+        precondition(title.frame.height >= title.intrinsicContentSize.height)
+        precondition(title.frame.width >= title.intrinsicContentSize.width)
+      }
+      let baseline = heading.frame.maxY - heading.firstBaselineOffsetFromTop
+      precondition(abs(baseline - (noteLabel.frame.maxY - noteLabel.firstBaselineOffsetFromTop)) <= 0.5)
+      precondition(heading.frame.maxX < name.frame.minX && name.frame.maxX < noteLabel.frame.minX)
+      precondition(noteLabel.frame.maxX < note.frame.minX && name.frame.midY == note.frame.midY)
+    }
+
     func checkTableOptions(_ form: TableDesigner, _ folder: String) {
       form.installOptions(sampleCatalog())
       form.select(1)
@@ -107,8 +120,7 @@
       form.select(1)
       precondition(form.apply.isEnabled && form.fields[1].encoding.collation == "utf8mb4_bin")
       precondition(form.tableNote.stringValue == "Product catalog" && form.fields[1].comment == "Product name")
-      precondition(form.tableNote.frame.midY == form.tableName.frame.midY)
-      precondition(form.heading.frame.width >= form.heading.intrinsicContentSize.width + 4)
+      checkTableHeader(form.heading, form.tableName, form.noteLabel, form.tableNote)
       let commentColumn = form.grid.column(withIdentifier: .init("structure.comment"))
       precondition(form.grid.rect(ofColumn: commentColumn).maxX <= form.rows.contentSize.width + 1)
       let preview = form.preview.string
@@ -127,6 +139,7 @@
       let normal = form.panel.contentView!.bounds.size
       form.panel.setContentSize(form.panel.contentMinSize)
       form.layout()
+      checkTableHeader(form.heading, form.tableName, form.noteLabel, form.tableNote)
       precondition(form.grid.rect(ofColumn: commentColumn).maxX <= form.rows.contentSize.width + 1)
       precondition(form.down.frame.maxX < form.advanced.frame.minX && form.tableNote.frame.maxX < form.target.frame.minX)
       form.panel.setContentSize(normal)

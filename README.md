@@ -43,7 +43,7 @@
 
 ## 一分钟试用
 
-无需准备数据库服务器：打开应用，选择「试用示例数据库」，然后在 SQL 编辑器中按 **⌘R** 运行下面的查询。内置示例包含 **1,250 条订单**，每个示例标签使用独立的内存数据库。
+在欢迎页选择「试用示例数据库」，应用会自动显示最近 100 条订单。点击 SQL 编辑器，按 **⌘A**，粘贴下面的 SQL 替换原查询，再按 **⌘R**，即可看到按销售额排序的四个地区。每个示例标签都有独立的 **1,250 条订单**，无需数据库服务器，关闭标签后更改即丢弃。
 
 ```sql
 SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
@@ -67,17 +67,6 @@ ORDER BY revenue DESC;
 ```sh
 bash scripts/build.sh dist/SQLPier.app
 open dist/SQLPier.app
-```
-
-## 试用示例数据库
-
-在欢迎页选择「试用示例数据库」，即可用内存中的 1,250 条订单练习查询。把下面的 SQL 粘贴到编辑器，按 **⌘R**，可以看到按销售额排列的四个地区。每个示例标签都有独立的数据，关闭后自动释放。
-
-```sql
-SELECT region, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue
-FROM orders
-GROUP BY region
-ORDER BY revenue DESC;
 ```
 
 ## 使用自己的数据库
@@ -118,7 +107,7 @@ sqlpier -c demo -e 'SELECT region, COUNT(*) AS orders FROM orders GROUP BY regio
 
 不使用 MCP 时，可以在「查询」菜单预览脱敏上下文或从剪贴板导入 SQL 草稿。导入后会新建标签页，运行由你决定。
 
-为连接授权后，只要 SQLPier 后台在运行且凭据可用，MCP 就能直接查询，无需先打开数据库或编辑器标签页。也可单独运行 `sqlpier serve` 保持后台可用。
+为连接授权并解锁后，MCP 可通过桌面管理的后台或手动启动的 `sqlpier serve` 查询，无需打开数据库或编辑器标签页。CLI 按需启动的临时后台不提供 MCP；打开桌面应用即可接管兼容的临时后台。用 `sqlpier status` 查看[后台模式](docs/CLI.md#后台的启动和退出)。
 
 使用 MCP 时，先让客户端列出已授权的连接和可见数据库，再按关键字查表、核对字段和索引，最后只采样需要的列。做统计时，可用 `count_rows` 获取精确行数，或用 `run_query` 的 `params` 绑定筛选值。多个独立结果集可用 `run_query(statements)` 一次取回；同库多条增删改可用 `execute_sql(statements)` 整批确认并提交事务。详见 [MCP 工具与参数](docs/PROTOCOL.md#mcp-clients) 和[数据与隐私](SECURITY.md)。
 

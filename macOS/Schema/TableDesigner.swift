@@ -59,7 +59,7 @@ final class TableDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   let options = TableOptionControls(), reader = OptionReader()
   lazy var tabs = TableSections.control(options: !lite)
   var tableNote: NSTextField { options.comment }
-  let noteLabel = label(L("options.comment"), 12, .medium)
+  let noteLabel = label(L("options.comment"), InterfaceType.panelTitle, .semibold)
   var editing: ColumnDraft?
   var invalidField: UUID?
   var invalidProperty = Property.name

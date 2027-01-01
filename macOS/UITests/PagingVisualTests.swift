@@ -50,6 +50,16 @@
       let index = designer.editingIndex!
       index.name.stringValue = "idx_unsaved"
       ws.display(kept)
+      let toolPage = ws.workPages[2]
+      let closeItem = ws.pageMenu(toolPage).items.first { $0.identifier?.rawValue == "ui.close_tab" } as! CommandItem
+      respondToAlert(false)
+      closeItem.invoke()
+      precondition(ws.selectedPage === kept && designer.editingIndex === index && index.name.stringValue == "idx_unsaved")
+      ws.display(toolPage)
+      respondToAlert(false)
+      ws.closeCurrent()
+      precondition(ws.selectedPage === toolPage && designer.editingIndex === index && index.name.stringValue == "idx_unsaved")
+      ws.display(kept)
       let toolClose = closer(ws, 2)
       respondToAlert(false)
       toolClose.performClick(nil)
@@ -60,7 +70,8 @@
       anchorClose.performClick(nil)
       precondition(ws.selectedPage === kept && ws.pageCount == 3 && designer.editingIndex === index)
       respondToAlert(true)
-      toolClose.performClick(nil)
+      closeItem.invoke()
+      closeItem.invoke()
       precondition(ws.selectedPage === kept && ws.tabs.count == 2 && ws.pageCount == 2)
       precondition(!designer.panel.presented && ws.recentPages.isEmpty)
       ws.stopBrowser()
@@ -115,11 +126,7 @@
       checkTabClose(ws.owner!, mouse: mouse)
       print("QA controls: 100 selection notifications µs", caretTime, "20 tab switches µs", switchTime)
       func wait(line: UInt = #line, _ condition: () -> Bool) {
-        let end = Date(timeIntervalSinceNow: 5)
-        while !condition() && Date() < end {
-          RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
-        }
-        precondition(condition(), "等待分页或任务状态超时", line: line)
+        waitForControl(line: line, condition)
       }
       tab.run()
       wait { !tab.running && !tab.pageLoading }

@@ -9,6 +9,15 @@ extension QueryPane {
     }
     return canUseGrid && typedPage
   }
+
+  var comparisonDestination: GridSource? { profile.str("id") == "demo" ? nil : GridSource(self) }
+
+  var comparisonPrimary: [Int] {
+    if mode == "classic.table_data", let table = tableSnapshot {
+      return table.fields.count == table.columns.count ? RowKey.primary(table.fields) : []
+    }
+    return baseTableMetadata ? RowKey.primary(fields) : []
+  }
 }
 
 /// Reading a snapshot never promotes an arbitrary SELECT to a writable table.
@@ -29,16 +38,14 @@ struct ComparisonInput {
       .joined(separator: " / ")
     version = pane.gridVersion
     lite = pane.profile.lite
-    destination = pane.profile.str("id") == "demo" ? nil : GridSource(pane)
+    destination = pane.comparisonDestination
+    primary = pane.comparisonPrimary
     if pane.mode == "classic.table_data", let table = pane.tableSnapshot {
       source = table.source
       snapshot = table.snapshotID
       name = context + " / " + table.request.shape.table + " · " + table.range
       columns = table.columns
       rows = table.rows
-      let fields = table.fields
-      primary = fields.count == table.columns.count
-        ? RowKey.primary(fields) : []
     } else {
       source = pane.resultPage
       snapshot = nil
@@ -48,16 +55,7 @@ struct ComparisonInput {
       name = context + " / " + pane.caption + " · " + page
       columns = pane.cols
       rows = pane.display
-      primary = pane.baseTableMetadata ? RowKey.primary(pane.fields) : []
     }
-  }
-
-  func matches(_ pane: QueryPane) -> Bool {
-    if let snapshot {
-      return pane.mode == "classic.table_data" && pane.tableSnapshot?.snapshotID == snapshot
-        && pane.previewActive && !pane.previewLoading
-    }
-    return pane.canUseGrid && source == pane.resultPage && version == pane.gridVersion
   }
 }
 
@@ -65,7 +63,9 @@ final class ComparisonTarget {
   weak var pane: QueryPane?
   let source: GridSource?
   let lite: Bool
-  let snapshot: UUID?
+  private let snapshot: UUID?
+  private let page: ResultPage?
+  private let version: Int
   var workspace: Workspace? { pane?.workspace }
 
   init(_ pane: QueryPane, input: ComparisonInput) {
@@ -73,13 +73,19 @@ final class ComparisonTarget {
     source = input.destination
     lite = input.lite
     snapshot = input.snapshot
+    page = input.snapshot == nil ? input.source : nil
+    version = input.version
   }
 
-  func valid(in owner: MainWindow?) -> Bool {
-    guard let owner, let pane, let ws = workspace, owner.workspaces.contains(where: { $0 === ws }),
-      ws.current === pane, !pane.running, !pane.pendingStart, !pane.pageLoading, !pane.previewLoading,
-      !pane.gridEditing.pending, !pane.gridEditing.hasEdits, source?.matches(pane) == true else { return false }
-    return snapshot == nil || pane.tableSnapshot?.snapshotID == snapshot
+  // 只读来源没有可写的 GridSource，也必须验证原来的结果页或表快照。
+  func matches(_ current: QueryPane) -> Bool {
+    guard pane === current, !current.closedSession, !current.running, !current.pendingStart,
+      !current.pageLoading, !current.previewLoading, !current.gridEditing.pending else { return false }
+    if let snapshot {
+      return current.previewActive && current.mode == "classic.table_data"
+        && current.tableSnapshot?.snapshotID == snapshot
+    }
+    return current.canUseGrid && current.resultPage == page && current.gridVersion == version
   }
 }
 

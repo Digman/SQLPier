@@ -2,6 +2,15 @@
   import AppKit
 
   extension App {
+    /// 在 RunLoop 回调中等待，不能阻塞需要接收结果的主队列。
+    func waitForControl(line: UInt = #line, _ condition: () -> Bool) {
+      let end = Date(timeIntervalSinceNow: 5)
+      while !condition() && Date() < end {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
+      }
+      precondition(condition(), "等待控件状态超时", line: line)
+    }
+
     func respondToAlert(_ accept: Bool) {
       RunLoop.main.perform(inModes: [.modalPanel]) {
         guard NSApp.modalWindow != nil else { exit(44) }
@@ -338,9 +347,65 @@
       }
     }
 
+    static var reviewGroup: String? { ProcessInfo.processInfo.environment["SQLPIER_UI_GROUP"] }
+
+    func finishGroup() {
+      guard let group = Self.reviewGroup else { preconditionFailure() }
+      print("QA group OK: \(group) \(Language.current.locale)")
+      NSApp.terminate(nil)
+    }
+
+    private func checkGroup(_ group: String, _ w: MainWindow, _ folder: String) {
+      switch group {
+      case "schema": checkSchemaTools(folder); finishGroup()
+      case "mcp":
+        settings.present(3)
+        waitForLayout("MCP") { self.settings.ready } then: {
+          self.checkMCPAccess(folder) { self.finishGroup() }
+        }
+      case "editor", "paging", "table", "compare":
+        waitForLayout("sample") { w.startPage?.ready == true } then: {
+          w.openSample()
+          self.waitForLayout("sample result") {
+            w.tab?.canUseGrid == true && w.active?.catalogBusy == false
+          } then: {
+            guard let ws = w.active, let tab = w.tab else { exit(180) }
+            switch group {
+            case "editor":
+              self.checkSessionGuards(w, ws, tab)
+              self.checkEditor(w, tab, folder)
+            case "paging":
+              // 悬停和缓存读取会派回主队列，先退出 waitForLayout 的主队列回调。
+              RunLoop.main.perform {
+                self.checkPaging(ws, folder)
+                self.finishGroup()
+              }
+            case "table": self.checkWorkspaceLayout(w, folder)
+            default:
+              w.open(ws.profile)
+              self.waitForLayout("second sample") {
+                w.active !== ws && w.tab?.canUseGrid == true && w.active?.catalogBusy == false
+              } then: {
+                guard let other = w.active else { exit(180) }
+                w.showPair(other, ws)
+                self.compareResultPages(w, folder) { self.finishGroup() }
+              }
+            }
+          }
+        }
+      default: preconditionFailure("Unknown UI test group")
+      }
+    }
+
     func capture(_ w: MainWindow, _ folder: String, attempt: Int) {
       if attempt == 0 {
         setbuf(stdout, nil)
+        if let group = Self.reviewGroup {
+          guard backgroundTests, ProcessInfo.processInfo.environment["SQLPIER_HOME"]?.hasPrefix("/tmp/sqlpier-visual.") == true,
+            Self.gridFixture == nil, ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil else { exit(174) }
+          RunLoop.main.perform { self.checkGroup(group, w, folder) }
+          return
+        }
         if !Self.layoutReview && ProcessInfo.processInfo.environment["SQLPIER_LAB_ID"] == nil {
           // Start modal checks after applicationDidFinishLaunching has unwound.
           RunLoop.main.perform {
@@ -444,6 +509,7 @@
       view.layoutSubtreeIfNeeded()
       view.displayIfNeeded()
       checkDialogActions(view, name)
+      if ProcessInfo.processInfo.environment["SQLPIER_ASSERT_ONLY"] == "1" { return }
       guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(5) }
       view.cacheDisplay(in: view.bounds, to: bitmap)
       let url = URL(fileURLWithPath: folder).appendingPathComponent(

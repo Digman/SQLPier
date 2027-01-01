@@ -204,15 +204,18 @@ extension DatabaseCopy: NSTableViewDelegate, NSTableViewDataSource {
 
   func activate(_ mapping: CopyMapping?) {
     guard active !== mapping else { update(); return }
+    let previous = active
     active = mapping
     database.stringValue = mapping?.target ?? ""
-    loadTables()
+    loadTables(switchingFrom: previous)
   }
 
-  func filterTables() {
+  func filterTables(refreshDatabases: Bool = false) {
     let query = tableSearch.stringValue
+    let names = self.names ?? []
     tables.deselectAll(nil)
     visible = query.isEmpty ? names : names.filter { $0.localizedCaseInsensitiveContains(query) }
+    if refreshDatabases { refreshChecks(); return }
     tables.reloadData()
     update()
   }

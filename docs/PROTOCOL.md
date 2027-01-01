@@ -20,7 +20,7 @@
 
 ### 本机命令通道
 
-私有套接字握手时发送当前客户端的构建号，例如 `{"op":"cli.2.channel","build":36}`，响应的 `data` 包含 `cli:2` 和服务身份（`pid`、`instance`、`mode`、`desktopOwner`、`version`、`build`、`lifecycleProtocol`）。构建号不匹配时只返回身份，不接收业务帧。客户端不传调用者身份、授权、租约或任意管理 RPC。确认身份由服务逐通道产生。交互工作区和单次命令在审计中均记作 `cli`。交互会话的审计短标识由服务在创建工作区时独立生成，不能用作工作区或会话句柄。业务帧示例如下。
+私有套接字握手时发送当前客户端的构建号，例如 `{"op":"cli.2.channel","build":37}`，响应的 `data` 包含 `cli:2` 和服务身份（`pid`、`instance`、`mode`、`desktopOwner`、`version`、`build`、`lifecycleProtocol`）。构建号不匹配时只返回身份，不接收业务帧。客户端不传调用者身份、授权、租约或任意管理 RPC。确认身份由服务逐通道产生。交互工作区和单次命令在审计中均记作 `cli`。交互会话的审计短标识由服务在创建工作区时独立生成，不能用作工作区或会话句柄。业务帧示例如下。
 
 ```json
 {"seq":1,"request":{"action":"list_tables","args":{"connection":"demo","database":"main","limit":10}}}

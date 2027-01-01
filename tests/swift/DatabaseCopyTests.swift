@@ -12,7 +12,7 @@ final class DatabaseCopyTests: XCTestCase {
     mapping.selectAll(true)
     XCTAssertTrue(mapping.included)
     XCTAssertNil(mapping.selectedCount)
-    mapping.total = 3
+    XCTAssertFalse(mapping.reconcile([split, combined, "third"]))
     mapping.set(split, false)
     XCTAssertFalse(mapping.contains(split))
     XCTAssertTrue(mapping.contains(combined))
@@ -36,6 +36,26 @@ final class DatabaseCopyTests: XCTestCase {
     mapping.selectAll(false)
     XCTAssertFalse(mapping.included)
     XCTAssertThrowsError(try mapping.request(merge: true))
+  }
+
+  func testRefreshReconcilesSelectionsOnlyAgainstTheFullDirectory() throws {
+    let mapping = CopyMapping("orders")
+    let names = (0...500).map { "t\($0)" } + ["e\u{301}", "é"]
+    mapping.selectAll(true)
+    XCTAssertFalse(mapping.reconcile(names))
+    mapping.set("e\u{301}", false)
+    mapping.setPolicy(.update, for: "e\u{301}")
+    mapping.setPolicy(.stop, for: "é")
+    XCTAssertFalse(mapping.reconcile(["t500", "é"]))
+    XCTAssertEqual(mapping.selectedCount, 2)
+    XCTAssertNil(mapping.policy("e\u{301}"))
+    XCTAssertEqual(try mapping.request(merge: true)["except"] as? [String], [])
+    XCTAssertEqual(try mapping.request(merge: true)["conflicts"] as? [String: String], ["é": "stop"])
+    mapping.set("t500", false)
+    mapping.invert()
+    XCTAssertTrue(mapping.reconcile(["renamed", "é"]))
+    XCTAssertFalse(mapping.included)
+    XCTAssertEqual(mapping.selectedCount, 0)
   }
 
   func testMultipleDatabasesUseWorkspaceBindings() throws {

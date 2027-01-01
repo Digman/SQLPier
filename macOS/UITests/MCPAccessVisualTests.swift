@@ -698,6 +698,17 @@
       }
       func loaded() {
         precondition(pane.visible.count == 4 && !pane.grant.isEnabled)
+        pane.toggle(0)
+        precondition(window.makeFirstResponder(pane.search))
+        guard let field = pane.search.currentEditor() as? NSTextView else { exit(192) }
+        field.setMarkedText("pin", selectedRange: .init(location: 3, length: 0),
+          replacementRange: .init(location: NSNotFound, length: 0))
+        precondition(field.hasMarkedText() && pane.selected.count == 1 && pane.visible.count == 4)
+        field.insertText("", replacementRange: field.markedRange())
+        precondition(pane.selected.count == 1 && window.firstResponder === field)
+        field.insertText("拼", replacementRange: .init(location: 0, length: 0))
+        precondition(pane.selected.isEmpty && pane.visible.isEmpty)
+        window.makeFirstResponder(pane.list)
         pane.search.stringValue = "example.test"
         pane.filterChanged()
         pane.toggleAll()

@@ -1,38 +1,44 @@
 import AppKit
 
 extension MainWindow {
-  func compare() {
+  func compare(fetch: FieldStream.Fetch? = nil) {
     guard let window, window.attachedSheet == nil else { return }
-    if let resultsComparison { resultsComparison.panel.displayTool(); return }
     let panes = content.arrangedSubviews.compactMap { ($0 as? Workspace)?.current }
     guard peer != nil, panes.count == 2, panes.allSatisfy(\.canCompareData) else {
       notice(L("ui.split_the_window_and_load_query"))
       return
     }
+    let previous = resultsComparison
+    if let previous, previous.matches(panes) {
+      previous.panel.displayTool()
+      return
+    }
     let inputs = panes.map(ComparisonInput.init)
+    let targets = zip(panes, inputs).map { ComparisonTarget($0, input: $1) }
 
     func capture(_ progress: Progress?) throws -> [ResultSlice] {
       var remaining = 32 << 20
       return try inputs.map { input in
         let values = try input.source.resolve(
           input.rows, remaining: &remaining,
-          overflow: L("large.compareLimit"), progress: progress)
+          overflow: L("large.compareLimit"), progress: progress, fetch: fetch)
         return try ResultSlice(
           name: input.name, columns: input.columns, rows: values,
           primary: input.primary)
       }
     }
     let present: (Result<[ResultSlice], Error>) -> Void = { [weak self, weak window] result in
-      guard let self, self.resultsComparison == nil, let window, window.attachedSheet == nil, window.isVisible,
+      guard let self, self.resultsComparison === previous, let window, window.attachedSheet == nil, window.isVisible,
         panes == self.content.arrangedSubviews.compactMap({ ($0 as? Workspace)?.current }),
-        zip(panes, inputs).allSatisfy({ pane, input in
-          pane.canCompareData && input.matches(pane)
-        })
+        zip(panes, targets).allSatisfy({ pane, target in pane.canCompareData && target.matches(pane) })
       else { return }
       do {
         let values = try result.get()
+        // 新快照成功后再替换旧页，取消或补读失败不破坏已有比较。
+        previous?.close()
+        guard self.resultsComparison == nil else { return }
         let sheet = ResultComparison(values[0], values[1])
-        sheet.targets = zip(panes, inputs).map { ComparisonTarget($0, input: $1) }
+        sheet.targets = targets
         if values[0].primary == values[1].primary, !values[0].primary.isEmpty {
           sheet.selectKey(values[0].primary)
         }
@@ -55,8 +61,8 @@ final class ResultComparePanel: ToolPanel {
   weak var owner: ResultComparison?
   override func cancelOperation(_ sender: Any?) { owner?.close() }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    if Chord(event) == Chord("f", .command), let owner {
-      makeFirstResponder(owner.search)
+    if Shortcuts.shared.matches("ui.find", Chord(event)), let owner {
+      owner.focusSearch()
       return true
     }
     if Chord(event) == Chord("w", .command) {
@@ -146,7 +152,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     copy.toolTip = L("diff.copyHint")
     done.useLocalKey("\r")
     done.refreshLocalHint(Chord("w", .command))
-    search.localHint(Chord("f", .command), title: search.placeholderString)
+    Shortcuts.shared.hints.watch(search, title: L("compare.search"), ids: ["ui.find"])
     configure(
       rows,
       [
@@ -256,7 +262,18 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     }
     apply()
   }
-  func controlTextDidChange(_ obj: Notification) { apply() }
+  func focusSearch() {
+    guard let window = search.window, (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+      window.makeFirstResponder(search) else { return }
+    search.currentEditor()?.selectAll(nil)
+  }
+
+  private var appliedSearch = ""
+  func controlTextDidChange(_ obj: Notification) {
+    guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+      !SQL.sameName(appliedSearch, search.stringValue) else { return }
+    apply()
+  }
   private func caption(_ pair: Pair) -> String {
     let row = pair.left.map { delta.a.rows[$0] } ?? pair.right.map { delta.b.rows[$0] } ?? []
     let index = key.isEmpty ? Array(row.indices.prefix(4)) : key
@@ -270,6 +287,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
   @objc func apply() {
     let index = filter.indexOfSelectedItem
     let term = search.stringValue
+    appliedSearch = term
     visible = pairs.filter { p in
       guard index == 1 || (index == 0 ? p.status != .same : p.status.rawValue == index - 2)
       else { return false }
@@ -331,10 +349,33 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     sync.toolTip = L(!canWrite ? "sync.keys" : deleting ? "sync.right" : "sync.choose")
   }
 
+  // 字段定义可能在结果之后到达；行没变也要重新识别主键和可写目标。
+  func matches(_ panes: [QueryPane]) -> Bool {
+    guard panes.count == 2, targets.count == 2,
+      delta.a.primary == panes[0].comparisonPrimary, delta.b.primary == panes[1].comparisonPrimary
+    else { return false }
+    return zip(targets, panes).allSatisfy { target, pane in
+      guard target.matches(pane) else { return false }
+      return target.source?.matches(pane) ?? (pane.comparisonDestination == nil)
+    }
+  }
+
+  private var sourcesCurrent: Bool {
+    guard let owner = panel.host, owner.resultsComparison === self, owner.peer != nil,
+      targets.count == 2, let destination = targets[1].pane,
+      targets[1].source?.matches(destination) == true else { return false }
+    let sides = owner.content.arrangedSubviews.compactMap { $0 as? Workspace }
+    return targets.allSatisfy { target in
+      guard let ws = target.workspace, sides.contains(where: { $0 === ws }),
+        ws.activeTool == nil || ws.activeTool === panel, let pane = ws.current else { return false }
+      return target.matches(pane)
+    }
+  }
+
   @objc private func previewSync() {
     guard let destination, sync.isEnabled else { return }
     let target = targets[1]
-    guard let ws = target.workspace, target.valid(in: panel.host) else {
+    guard let ws = target.workspace, sourcesCurrent else {
       notice(L("structure.changed"))
       return
     }
@@ -342,7 +383,7 @@ final class ResultComparison: NSObject, NSTableViewDataSource, NSTableViewDelega
     do {
       let plan = try destination.plan(delta, key: key, selected: selection,
         deleting: selection.first?.status == .right)
-      plan.review(in: ws, target: delta.b.name) { target.valid(in: panel.host) }
+      plan.review(in: ws, target: delta.b.name) { sourcesCurrent && targets[1] === target }
     } catch { notice(L("sync.title"), error.localizedDescription) }
   }
 

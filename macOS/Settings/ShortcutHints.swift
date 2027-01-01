@@ -13,7 +13,7 @@ final class ShortcutHints {
       self.local = local
     }
   }
-  private let buttons = NSMapTable<NSButton, Binding>.weakToStrongObjects()
+  private let controls = NSMapTable<NSControl, Binding>.weakToStrongObjects()
   private let tools = NSHashTable<ToolItem>.weakObjects()
   private let editors = NSHashTable<EditorShortcutBar>.weakObjects()
 
@@ -28,27 +28,29 @@ final class ShortcutHints {
     return width <= 240 && !title.contains("\n") ? inline : title + "\n" + keys
   }
 
-  func watch(_ button: NSButton, title: String, ids: [String], local: [Chord] = []) {
-    if let current = buttons.object(forKey: button), current.title == title,
+  func watch(_ control: NSControl, title: String, ids: [String], local: [Chord] = []) {
+    if let current = controls.object(forKey: control), current.title == title,
       current.ids == ids, current.local == local { return }
     if ids.isEmpty {
-      buttons.removeObject(forKey: button)
-      button.showTip(Self.text(title, local.map(\.label)))
+      controls.removeObject(forKey: control)
+      control.showTip(Self.text(title, local.map(\.label)))
     } else {
       let binding = Binding(title, ids, local)
-      buttons.setObject(binding, forKey: button)
-      update(button, binding)
+      controls.setObject(binding, forKey: control)
+      update(control, binding)
     }
   }
 
-  private func update(_ button: NSButton, _ binding: Binding) {
-    let key = Chord(button.keyEquivalent, button.keyEquivalentModifierMask)
-    button.showTip(Shortcuts.shared.help(
-      binding.ids, title: binding.title, local: [key] + binding.local))
+  private func update(_ control: NSControl, _ binding: Binding) {
+    var local = binding.local
+    if let button = control as? NSButton {
+      local.insert(Chord(button.keyEquivalent, button.keyEquivalentModifierMask), at: 0)
+    }
+    control.showTip(Shortcuts.shared.help(binding.ids, title: binding.title, local: local))
   }
 
   func unwatch(_ button: NSButton) {
-    buttons.removeObject(forKey: button)
+    controls.removeObject(forKey: button)
     button.refreshLocalHint()
   }
 
@@ -86,9 +88,9 @@ final class ShortcutHints {
   func refresh() {
     let items = Shortcuts.shared.tips
     for bar in editors.allObjects { bar.update(items) }
-    for case let button as NSButton in buttons.keyEnumerator() {
-      guard let binding = buttons.object(forKey: button) else { continue }
-      update(button, binding)
+    for case let control as NSControl in controls.keyEnumerator() {
+      guard let binding = controls.object(forKey: control) else { continue }
+      update(control, binding)
     }
     for item in tools.allObjects { update(item) }
   }

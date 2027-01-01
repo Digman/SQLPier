@@ -187,8 +187,11 @@ extension Workspace {
       }
     }
     menu.divide()
-    action("ui.close_tab", "xmark", !(page.panel?.submitting ?? page.tab.running)) {
-      ws, _ in ws.closeCurrent()
+    // 关闭目标页不需要选中它；选中会结束原页的编辑并改变关闭语义。
+    menu.entry("ui.close_tab", "xmark", !(page.panel?.submitting ?? page.tab.running)) {
+      [weak self, weak page] in
+      guard let self, let page else { return }
+      self.closePage(page)
     }
     let others = closeCandidates(except: page, toRight: false)
     if !others.isEmpty {

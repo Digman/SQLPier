@@ -12,7 +12,18 @@ final class CopyMapping {
   private(set) var all = false
   private var changes = [Data: String]()
   private var overrides = [Data: (String, CopyConflict)]()
-  var total: Int?
+  private(set) var total: Int?
+
+  /// 只用同一版本的完整目录校正选择；搜索结果和未加载的分页不能删除用户选择。
+  func reconcile(_ names: [String]) -> Bool {
+    total = names.count
+    guard !changes.isEmpty || !overrides.isEmpty else { return false }
+    let live = Set(names.map { Data($0.utf8) })
+    let previous = changes.count
+    changes = changes.filter { live.contains($0.key) }
+    overrides = overrides.filter { live.contains($0.key) }
+    return !all && previous != changes.count
+  }
 
   init(_ source: String) {
     self.source = source

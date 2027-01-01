@@ -255,7 +255,10 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
     filterColumns()
   }
 
-  func controlTextDidChange(_ n: Notification) { filterColumns() }
+  func controlTextDidChange(_ n: Notification) {
+    guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+    filterColumns()
+  }
   func setShown(_ state: NSControl.StateValue) {
     for b in columns where !b.isHidden { b.state = state }
     updateCount()
@@ -327,7 +330,14 @@ final class QueryComposer: NSObject, NSSearchFieldDelegate {
       input.setAccessibilityLabel(L("ui.value"))
     }
   }
+  var incompleteCondition: NSPopUpButton? {
+    conditions.first { column, _, input in
+      column.indexOfSelectedItem <= 0 && !input.stringValue.isEmpty
+    }?.0
+  }
+
   func sql(groups: [QueryPlan.Projection] = [], extra: [QueryPlan.Order] = []) throws -> String {
+    guard incompleteCondition == nil else { throw PierError(L("tableFilter.needColumn")) }
     guard let n = Int(limit.stringValue) else { throw PierError(L("design.limitError")) }
     var plan = QueryPlan(shape: shape, columns: baseFields, links: links)
     plan.selected = columns.indices.filter { columns[$0].state == .on }

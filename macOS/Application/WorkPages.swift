@@ -366,8 +366,11 @@ extension Workspace {
     let selection = selectedPage
     let request: CloseRequest
     if let panel = page.panel {
-      // 后台关闭针对整页。把 Esc 交给子编辑器会直接丢弃仍在编辑的字段或索引。
-      if selection === page { panel.cancelOperation(nil); return }
+      // 关闭标签与取消字段、索引或外键子表单不同，不能把关闭当成 Esc。
+      let designer = panel.controller as? TableDesigner
+      let nested = designer?.editingIndex != nil || designer?.editingRelation != nil
+        || (panel.controller as? Structure)?.closeEditor != nil
+      if selection === page && !nested { panel.cancelOperation(nil); return }
       request = CloseRequest(owner, [self], only: [], tools: [panel])
     } else {
       if page.tab.running { notice(L("ui.stop_the_query_first")); return }
@@ -380,7 +383,8 @@ extension Workspace {
     if let panel = page.panel {
       if !panel.showingReceipt && !panel.needsDraftReview { remember(page) }
       request.releaseTools()
-      refreshPageStrip()
+      if selection === page, let anchor = self.page(for: page.tab) { display(anchor) }
+      else { refreshPageStrip() }
       return
     }
     remember(page)

@@ -2,6 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app=${1:?Build a test bundle first with bash scripts/build.sh target/UITests.app --ui-tests}
+case ${SQLPIER_UI_GROUP:-} in
+    '') unset SQLPIER_UI_GROUP ;;
+    schema|mcp|paging|table|editor|compare)
+        if [[ ${SQLPIER_GRID_REVIEW:-0} == 1 || -n ${SQLPIER_LAB_ID:-} ]]; then
+            printf '%s\n' 'Run a focused group separately from grid or lab fixtures.' >&2
+            exit 2
+        fi
+        export SQLPIER_LAYOUT_REVIEW=1 ;;
+    *) printf '%s\n' 'Unknown SQLPIER_UI_GROUP: choose schema, mcp, paging, table, editor or compare.' >&2; exit 2 ;;
+esac
 python3 scripts/check_package.py "$app" --ui-tests
 out=${2:-target/visual-$(date +%s)}
 mkdir -p "$out"
@@ -59,8 +69,22 @@ for lang in zh-Hans en; do
     fi
     if [[ ${SQLPIER_LAYOUT_REVIEW:-0} == 1 ]]; then
         SQLPIER_LANGUAGE=$lang SQLPIER_RENDER="$out" SQLPIER_PREVIEW_BACKGROUND=1 \
-            python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1]],check=True,timeout=90)' \
-            "$app/Contents/MacOS/SQLPier"
+            python3 - "$app/Contents/MacOS/SQLPier" <<'PY'
+import os, subprocess, sys
+
+group = os.getenv('SQLPIER_UI_GROUP')
+result = subprocess.run([sys.argv[1]], timeout=90, text=True,
+                        stdout=subprocess.PIPE if group else None)
+if result.returncode:
+    if group:
+        print('\n'.join(result.stdout.splitlines()[-8:]), file=sys.stderr)
+    result.check_returncode()
+if group:
+    marker = f"QA group OK: {group} {os.environ['SQLPIER_LANGUAGE']}"
+    if marker not in result.stdout.splitlines():
+        sys.exit('Missing completion marker: ' + marker)
+    print(marker)
+PY
         "$helper" ping | python3 -c 'import json,sys; assert json.load(sys.stdin)["pid"]==int(sys.argv[1])' "$service_pid"
         continue
     fi

@@ -509,7 +509,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   }
 
   func run(all: Bool = false, explain: Bool = false) {
-    guard !running else { return }
+    guard !running, !editor.hasMarkedText() else { return }
     do {
       let script = SQLScript(editor.string, lite: profile.lite)
       let range = editor.selectedRange()

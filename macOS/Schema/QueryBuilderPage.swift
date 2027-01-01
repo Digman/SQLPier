@@ -13,7 +13,7 @@ final class QueryBuilderPage: NSObject {
   private let sql = Editor()
   private lazy var sqlBox = scrollPane(sql, horizontal: false)
   private let joins = Panel(Design.canvas), grouping = Panel(Design.canvas)
-  private let candidate: SchemaNamePicker
+  let candidate: SchemaNamePicker
   private let joinKind = popup(QueryPlan.Join.allCases.map(\.rawValue))
   private let left = popup([]), right = popup([])
   private let equals = label("=", InterfaceType.body, .semibold)
@@ -92,7 +92,14 @@ final class QueryBuilderPage: NSObject {
     left.setAccessibilityLabel(L("builder.leftKey"))
     right.setAccessibilityLabel(L("builder.rightKey"))
     candidate.select = { [weak self] name in self?.selectCandidate(name) }
-    candidate.changed = { [weak self] in self?.validateJoin() }
+    candidate.changed = { [weak self] in
+      guard let self else { return }
+      if !SQL.sameName(candidateName, candidate.control.stringValue) {
+        pending += 1
+        spinner.stopAnimation(nil)
+      }
+      validateJoin()
+    }
     joins.add(candidate.control, joinKind, spinner, addJoin, removeJoin, left, equals, right, joinHint, trail)
     rows.borderType = .bezelBorder
     grouping.add(groupHint, addGroup, addCount, rows, sortLabel, extraSort, extraDirection)
@@ -119,9 +126,7 @@ final class QueryBuilderPage: NSObject {
     page.draftSQL = { [weak self] in (try? self?.statement()) ?? "" }
     page.unfinishedDraft = { [weak self] in
       guard let self else { return false }
-      return (try? self.statement()) == nil || self.composer.conditions.contains { column, _, input in
-        column.indexOfSelectedItem <= 0 && !input.stringValue.isEmpty
-      }
+      return (try? self.statement()) == nil
     }
     page.focus(composer.search)
   }
@@ -198,7 +203,7 @@ final class QueryBuilderPage: NSObject {
     else { return }
     pending += 1
     let ticket = pending
-    candidateName = ""
+    candidateName = name
     available = []
     right.removeAllItems()
     validateJoin()
@@ -206,19 +211,19 @@ final class QueryBuilderPage: NSObject {
     ws.readSchema(ws.columnSQL(name), from: destination) { [weak self] result in
       guard let self, self.pending == ticket else { return }
       self.spinner.stopAnimation(nil)
+      guard SQL.sameName(name, self.candidate.control.stringValue) else { return }
       do {
         guard let reply = try result.get() as? Object, !reply.flag("truncated"), reply.str("error").isEmpty
         else { throw PierError(L("structure.fail")) }
         let columns = reply.rows.compactMap { $0.first as? String }
         guard !columns.isEmpty else { throw PierError(L("structure.fail")) }
-        self.candidateName = name
         self.available = columns
         self.right.addItems(withTitles: columns)
         self.right.selectItem(at: 0)
         self.validateJoin()
         self.setStatus(L("builder.joinGuide"))
       } catch {
-        self.candidate.reset("")
+        self.candidate.allowResubmission()
         self.setStatus(error.localizedDescription, error: true)
       }
     }
@@ -240,16 +245,17 @@ final class QueryBuilderPage: NSObject {
     updateFields()
   }
 
-  private func removeLink() {
+  func removeLink() {
     guard let link = composer.links.last else { return }
     let start = composer.fields.count - link.columns.count
-    let conditions = composer.conditions.contains { $0.0.indexOfSelectedItem > start }
+    let conditions = composer.conditions.indices.filter { composer.conditions[$0].0.indexOfSelectedItem > start }
     let selected = composer.columns.dropFirst(start).contains { $0.state == .on }
     let grouped = aggregates.contains { $0.field.indexOfSelectedItem > start }
-    if conditions || selected || grouped || composer.order.indexOfSelectedItem > start
+    if !conditions.isEmpty || selected || grouped || composer.order.indexOfSelectedItem > start
       || extraSort.indexOfSelectedItem > start {
       guard alert(L("builder.removeDependent"), confirm: L("field.remove")) else { return }
     }
+    for index in conditions.reversed() { composer.removeCondition(index) }
     composer.replaceLinks(Array(composer.links.dropLast()))
     for row in aggregates where row.field.indexOfSelectedItem > start { row.removeFromSuperview() }
     aggregates.removeAll { $0.field.indexOfSelectedItem > start }
@@ -334,7 +340,17 @@ final class QueryBuilderPage: NSObject {
 
   private func generate(_ use: (String) -> Void) {
     do { use(try statement()) }
-    catch { setStatus(error.localizedDescription, error: true) }
+    catch {
+      if let column = composer.incompleteCondition {
+        if sections.selectedSegment != 0 {
+          sections.selectedSegment = 0
+          switchPage()
+        }
+        column.scrollToVisible(column.bounds)
+        panel?.focus(column)
+      }
+      setStatus(error.localizedDescription, error: true)
+    }
   }
 
   @objc private func openSQL() {

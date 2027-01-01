@@ -4,23 +4,30 @@
   extension App {
     /// stopModal 后旧窗口可能仍是 modalWindow；只响应每个窗口实例一次。
     func checkCloseDrift(whileConfirming change: @escaping () -> Void, close: () -> Void) {
+      checkConfirmationDrift(warning: L("close.changed"), accept: .alertFirstButtonReturn,
+        whileConfirming: change, perform: close)
+    }
+
+    func checkConfirmationDrift(warning: String, accept: NSApplication.ModalResponse,
+      whileConfirming change: @escaping () -> Void, perform: () -> Void) {
       var confirmation: NSWindow?
       var warned = false
       let responder = Timer(timeInterval: 0.02, repeats: true) { timer in
         guard let panel = NSApp.modalWindow, panel !== confirmation else { return }
         if confirmation == nil {
-          precondition(panel.title != L("close.changed"))
+          precondition(panel.title != warning)
           confirmation = panel
           change()
+          NSApp.stopModal(withCode: accept)
         } else {
-          precondition(panel.title == L("close.changed"), "Unexpected close alert: \(panel.title)")
+          precondition(panel.title == warning, "Unexpected alert: \(panel.title)")
           warned = true
           timer.invalidate()
+          NSApp.stopModal(withCode: .alertFirstButtonReturn)
         }
-        NSApp.stopModal(withCode: .alertFirstButtonReturn)
       }
       RunLoop.main.add(responder, forMode: .modalPanel)
-      close()
+      perform()
       responder.invalidate()
       precondition(confirmation != nil && warned)
     }

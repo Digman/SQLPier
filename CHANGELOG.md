@@ -1,5 +1,47 @@
 # 更新日志 / Changelog
 
+## 0.12.2 - 2027-01-01
+
+### zh-Hans
+
+#### 查询与编辑
+
+- 输入法组字期间，执行快捷键不会误发 SQL。搜索表字段或 MCP 授权连接时，未完成的输入不会改变筛选结果或勾选状态。
+- 格式化 SQL 时保留 SQLite 命名参数的大小写。搜索或刷新查询历史时，即使多条记录标题相同，也能保留原来的选择。
+- 查询构建器会定位到缺少字段的筛选条件。加载 JOIN 表失败后可直接重试，移除 JOIN 时保留无关条件。
+
+#### 结果比较与工作页
+
+- 在比较页按 ⌘F 即可查找。交换左右结果、重新排序或取得主键信息后，再次比较会使用最新结果。取消读取大字段或读取失败时，原比较页仍然保留。
+- 生成同步 SQL 草稿前会重新核对两侧结果和目标会话，避免把草稿发到已切换的工作页。
+- 关闭后台标签时保持当前页不变。取消关闭表设计页会保留正在编辑的字段、索引和外键。建表和改表页的表名与注释标题现已对齐。
+
+#### 数据复制与导入
+
+- 跨库复制时，切回上一个库可复用已加载的表清单。刷新失败会提示目录不完整，并保留已选表和逐表策略。
+- 脚本切换数据库后显示会话确认的库名。脚本或导入结果不明时，显示实际发送的语句，方便回读核对。
+- 在窄窗口中，表数据保存结果不明时会为提示和回读按钮留出空间。
+
+### en
+
+#### Queries and editing
+
+- Execution shortcuts no longer send SQL while you compose text with an input method. In column and MCP connection searches, unconfirmed input leaves filters and checked items unchanged.
+- SQL formatting preserves the case of SQLite named parameters. Searching or refreshing query history keeps the selected entry even when several entries share a title.
+- The query builder focuses the filter that needs a column. You can retry loading a JOIN table directly, and removing a JOIN keeps unrelated conditions.
+
+#### Result comparison and tabs
+
+- Press ⌘F to search a comparison. Comparing again reflects swapped sides, changes in sort order and newly available primary keys. The previous comparison stays open if loading a large value fails or you cancel it.
+- Before creating a synchronization SQL draft, SQLPier checks both results and the destination session again to avoid sending the draft to the wrong tab.
+- Closing a background tab keeps the current tab active. If you cancel closing the table designer, your field, index and foreign key edits stay intact. Table name and comment labels now align when creating or editing tables.
+
+#### Data copy and import
+
+- When copying across databases, switching back to the previous database can reuse its table list. If a refresh fails, SQLPier flags the incomplete list and preserves table selections and per-table settings.
+- After a script switches databases, the window shows the database confirmed by the session. If a script or import outcome is uncertain, you can review the exact statement sent.
+- Narrow table views now leave space for the status message and the button to check an uncertain save result.
+
 ## 0.12.1 - 2026-12-31
 
 ### zh-Hans

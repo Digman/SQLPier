@@ -20,7 +20,48 @@
       }
     }
 
-    /// The built-in demo is a different in-memory database on every lease.
+    func checkReceiptLayout(_ pane: QueryPane) {
+      let editing = pane.gridEditing
+      let originalWidth = pane.bottom.frame.width
+      for width: CGFloat in [440, 460, 512, 720, originalWidth] {
+        pane.bottom.setFrameSize(.init(width: width, height: pane.bottom.frame.height))
+        pane.layoutRegions()
+        editing.layoutSubtreeIfNeeded()
+        precondition(editing.sql.isHidden && editing.delete.isHidden && editing.save.isHidden)
+        precondition(editing.status.frame.width >= width - 216 && !pane.checkStatus.isHidden)
+        precondition(editing.frame.maxX < pane.checkStatus.frame.minX)
+        precondition(editing.status.toolTip == L("query.receiptMissing"))
+      }
+    }
+
+    func checkMissingPreflight(_ pane: QueryPane) {
+      let editing = pane.gridEditing
+      let previous = pane.sendSubmission
+      defer { pane.sendSubmission = previous }
+      var calls = [String]()
+      pane.sendSubmission = { request, reply in
+        precondition(!request.flag("confirmed"))
+        calls.append(request.str("op"))
+        if calls.count < 3 { reply(.failure(PierError("offline"))) }
+        else if request.str("op") == "receipt" {
+          reply(.success(["job": UUID().uuidString, "lease": request.str("lease")]))
+        } else {
+          reply(.success(["done": true, "sets": 1, "error": NSNull()] as Object))
+        }
+      }
+      editing.begin(1, 1)
+      guard let input = editing.editor?.currentEditor() as? NSTextView else { exit(240) }
+      input.selectAll(nil)
+      input.insertText("Preview", replacementRange: input.selectedRange())
+      editing.commit()
+      precondition(editing.uncertain && editing.hasEdits)
+      checkReceiptLayout(pane)
+      pane.checkExecutionStatus()
+      precondition(calls == ["start", "receipt", "receipt", "page"] && !editing.uncertain)
+      precondition(editing.hasEdits && !editing.save.isHidden && editing.save.isEnabled)
+      editing.discard()
+    }
+
     func checkDemoEdit(_ tab: QueryPane, done: @escaping () -> Void) {
       precondition(Self.layoutReview && tab.profile.str("id") == "demo")
       precondition(tab.tableSnapshot?.request.shape.table == "customers")
@@ -409,6 +450,7 @@
           case 4:
             guard editing.uncertain else { return retry() }
             precondition(writes == 3 && pane.missingReceipt && !editing.save.isEnabled)
+            self.checkReceiptLayout(pane)
             let request = CloseRequest(w, [ws])
             precondition(request.review?.message.contains(L("close.receiptMissing")) == true)
             self.respondToAlert(false)
