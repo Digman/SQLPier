@@ -26,7 +26,7 @@
 | B08 | 分页与多结果，NULL、空串、二进制、容量上限，过期缓存释放 | B01 | 通过 | src/store.rs | [验收记录](VERIFICATION.md#b08) |
 | B09 | 读写权限、表格修改确认、取消、超时、断线不重试和不确定状态提示 | B01 | 通过 | tests/transport.py | [验收记录](VERIFICATION.md#b09) |
 | B10 | 连接时兼容缺失或异常的服务器标识，核对取消目标和目录缓存，后台异常及并发上限后可恢复 | B01,B09 | 通过 | src/service.rs | [验收记录](VERIFICATION.md#b10) |
-| C01 | CLI 快捷方式、离线帮助、启停、无参交互、桌面同权、连接管理、结构、查询任务、事务、写入、导出、进程操作与回执，独立服务与应用服务分开管理 | B01 | 通过 | tests/cli.py | [验收记录](VERIFICATION.md#c01) |
+| C01 | CLI 快捷方式、离线帮助、启停、无参交互、桌面同权、连接管理、结构、查询任务、事务、写入、导出、进程操作、跨库复制向导和 JSON 单次确认与回执，独立服务与应用服务分开管理 | B01 | 通过 | tests/cli.py | [验收记录](VERIFICATION.md#c01) |
 | C02 | stdio 初始化、工具列表、查询、撤销与多个客户端，消息不串流 | C01 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c02) |
 | C03 | stdio 升级兼容、工具刷新、后台重连、旧命令退出及写入回执丢失 | C01 | 通过 | tests/mcp_compat.py | [验收记录](VERIFICATION.md#c03) |
 | C04 | MCP 默认拒绝、授权范围与撤销、专用只读会话、限制和审计脱敏 | B09 | 通过 | tests/integration.py | [验收记录](VERIFICATION.md#c04) |
@@ -42,7 +42,7 @@
 | D06 | 结果集切换、消息、批量刷新、分页、筛选、排序、滚动状态与表预览 | B08,D01 | 通过 | macOS/Results/ResultTabs.swift | [验收记录](VERIFICATION.md#d06) |
 | D07 | 连接排序、独立窗口、左右分屏对照两台服务器、结构与数据差异 | D02,D06 | 通过 | macOS/Application/MainWindow.swift | [验收记录](VERIFICATION.md#d07) |
 | D09 | 工作台布局、工具栏及选库、三级标签、对象树、紧凑结果网格、五段状态栏和 macOS 适配 | D01 | 通过 | macOS/Application/Toolbar.swift | [验收记录](VERIFICATION.md#d09) |
-| D08 | MCP 连接授权、状态、客户端、任务、审计、权限说明和撤销 | C02,D01 | 通过 | macOS/Settings/Settings.swift | [验收记录](VERIFICATION.md#d08) |
+| D08 | MCP 连接授权、状态、客户端、任务、审计来源与刷新保留筛选、权限说明和撤销 | C02,D01 | 通过 | macOS/Settings/Settings.swift | [验收记录](VERIFICATION.md#d08) |
 | D10 | 核对主菜单、上下文菜单、快捷键与实际分发，按路径列出验证范围 | D09 | 通过 | docs/MENUS.md | [验收记录](VERIFICATION.md#d10) |
 | D11 | macOS 独立设置窗、语言与主题、编辑器、网格、MCP 授权和审计分区 | D08 | 通过 | macOS/Settings/Settings.swift | [验收记录](VERIFICATION.md#d11) |
 | D12 | 设置页录制快捷键、检测冲突、恢复默认值、应用菜单立即同步 | D01 | 通过 | macOS/Settings/Shortcuts.swift | [验收记录](VERIFICATION.md#d12) |
@@ -59,7 +59,7 @@
 | D23 | 紧凑的通用提示、取消默认、滚动长消息、区分草稿和事务提示 | D01 | 通过 | macOS/Shared/FormDialog.swift | [验收记录](VERIFICATION.md#d23) |
 | D24 | 设置窗统一侧栏、主题和语言、编辑器与真实表格预览，MCP 和快捷键同窗切换 | D11 | 通过 | macOS/Settings/Settings.swift | [验收记录](VERIFICATION.md#d24) |
 | D25 | 快捷键命令表、筛选与录制，执行 ⌘R、全文 ⇧⌘R、刷新 ⌥⌘R，保留旧别名与冲突检测 | D12 | 通过 | macOS/Settings/Shortcuts.swift | [验收记录](VERIFICATION.md#d25) |
-| D26 | 常用快捷键、菜单上下文与焦点切换 | D01 | 通过 | macOS/Settings/Shortcuts.swift | [验收记录](VERIFICATION.md#d26) |
+| D26 | 常用快捷键、菜单上下文与焦点切换，结构对比的查找与刷新跟随当前页面 | D01 | 通过 | macOS/Settings/Shortcuts.swift | [验收记录](VERIFICATION.md#d26) |
 | D27 | 大库名称流、首次精确查找、授权缓存、分页对象树与后台核对，切库和刷新隔离 | D01 | 通过 | src/catalog.rs | [验收记录](VERIFICATION.md#d27) |
 | D28 | 数据库范围留空、单库与分号多库，表单、对象树、下拉与恢复一致，指定库不枚举全库 | D01 | 通过 | macOS/Connections/ConnectionEditor.swift | [验收记录](VERIFICATION.md#d28) |
 | D29 | 对象树分组双击及回车展开收起，具体表和视图打开数据，字段与索引定位，空白无操作 | D01 | 通过 | macOS/Application/Workspace.swift | [验收记录](VERIFICATION.md#d29) |
@@ -70,7 +70,7 @@
 | D34 | 解释仅限单条只读查询，分隔符历史和光标边界，格式化保留标识符大小写 | D04 | 通过 | macOS/Query/SQLScript.swift | [验收记录](VERIFICATION.md#d34) |
 | D35 | 自选 SQL、结果、对象树字体与字号，实时预览、重开保留和缺字库回退 | D01,D04,D06 | 通过 | macOS/Shared/Typography.swift | [验收记录](VERIFICATION.md#d35) |
 | D36 | 左侧按库名和当前库表、视图搜索，范围切换、结果定位和保留加载边界 | D03 | 通过 | macOS/Catalog/Catalog.swift | [验收记录](VERIFICATION.md#d36) |
-| D37 | 关闭时区分普通浏览、草稿和事务风险，优化通用提示和关闭面板 | D01 | 通过 | macOS/Application/SessionClose.swift | [验收记录](VERIFICATION.md#d37) |
+| D37 | 关闭时区分普通浏览、草稿和事务风险，SQL 文件还原保存内容后清除修改标记 | D01 | 通过 | macOS/Application/SessionClose.swift | [验收记录](VERIFICATION.md#d37) |
 | D38 | 确认期间目标稳定、执行回执只读找回、旧服务和状态未知保护 | D01,B09 | 通过 | src/service.rs | [验收记录](VERIFICATION.md#d38) |
 | D39 | 表数据和信息页签与预览右键、查找、复制和准确定位 | D01 | 通过 | macOS/Results/PreviewActions.swift | [验收记录](VERIFICATION.md#d39) |
 | D40 | 结果右键分组，复制单元格、矩形、完整一行或多行、全部缓存结果 | D01 | 通过 | macOS/Grid/GridCopy.swift | [验收记录](VERIFICATION.md#d40) |
@@ -135,7 +135,7 @@
 | E05 | 矩形选区、复制、粘贴及批量编辑，生成 INSERT、UPDATE、IN 列表 | E02 | 通过 | macOS/Grid/GridTransfer.swift | [验收记录](VERIFICATION.md#e05) |
 | E06 | CSV 与 SQL 导入预览，CSV、JSON、SQL、Markdown 导出，范围与截断明示 | D06 | 通过 | macOS/Transfer/ImportSheet.swift | [验收记录](VERIFICATION.md#e06) |
 | E07 | 可视化选择字段、条件与排序，跨列搜索文字并处理通配符 | D01 | 通过 | macOS/Schema/Designers.swift | [验收记录](VERIFICATION.md#e07) |
-| E08 | 对比两个打开的连接或同库两表的字段及定义，显示左右差异，拒绝过期结果 | D13 | 通过 | macOS/Schema/Comparison.swift | [验收记录](VERIFICATION.md#e08) |
+| E08 | 对比两个打开的连接或同库两表的字段及定义，显示左右差异，相同端点共享本次读取，输入法组字和过期候选不改变结果 | D13 | 通过 | macOS/Schema/Comparison.swift | [验收记录](VERIFICATION.md#e08) |
 | E09 | 可增删多字段的建表设计器、主键、自动编号、默认值与冲突检查 | D13 | 通过 | macOS/Schema/Designers.swift | [验收记录](VERIFICATION.md#e09) |
 | E10 | 浏览当前库表关系，切换焦点表、标注主键、区分入向和出向外键，跳转结构 | D13 | 通过 | macOS/Schema/Relationships.swift | [验收记录](VERIFICATION.md#e10) |
 | E11 | 各索引入口共用列选择、排序、类型、前缀长度、校验与预览，宽表可操作 | D13 | 通过 | macOS/Schema/IndexDesigner.swift | [验收记录](VERIFICATION.md#e11) |
@@ -143,7 +143,7 @@
 | E13 | 紧凑字段面板、原值与 NULL、文本图片 Hex JSON、文件和编码操作、长值检索 | D01 | 通过 | macOS/Results/FieldSheet.swift | [验收记录](VERIFICATION.md#e13) |
 | E14 | 字段编辑与主键定位，空串区分、只读、草稿、取消与过时数据保护 | E13 | 通过 | macOS/Results/FieldSelection.swift | [验收记录](VERIFICATION.md#e14) |
 | E15 | 结构比较表格按字段和属性对齐、变化过滤、两侧定义、互换与宽表 | E08 | 通过 | macOS/Schema/Comparison.swift | [验收记录](VERIFICATION.md#e15) |
-| E16 | 库表、对象和管理工具的草稿、执行与回读 | D01 | 通过 | docs/MENUS.md | [验收记录](VERIFICATION.md#e16) |
+| E16 | 库表、对象和管理工具的草稿、执行与回读，保留刷新失败或停止提示 | D01 | 通过 | docs/MENUS.md | [验收记录](VERIFICATION.md#e16) |
 | E17 | 建表、修改表共用表选项，联动引擎、字符集、排序规则，包含注释、行格式、自增及高级属性 | D13,E09 | 通过 | macOS/Schema/TableDesigner.swift | [验收记录](VERIFICATION.md#e17) |
 | E18 | 实时读取目标服务器编码，建表字段、增加列、修改列支持继承与覆盖并保留其余定义 | D13 | 通过 | macOS/Schema/OptionControls.swift | [验收记录](VERIFICATION.md#e18) |
 | E19 | 选中单元格或多行，对同一列设置 NULL、空串、空字节或 MySQL 默认值 | E02,E05 | 通过 | macOS/Grid/RowMutation.swift | [验收记录](VERIFICATION.md#e19) |
@@ -195,7 +195,7 @@
 | R18 | 隔离构建、应用签名与资源白名单、DMG 和校验和、版本标签发布路径及隐私检查 | G07 | 通过 | docs/PACKAGING.md | [验收记录](VERIFICATION.md#r18) |
 | D95 | 双按 Shift 搜索命令和当前窗口的工作页，支持中英文、快捷键、别名、最近使用和禁用提示 | R02,R06 | 通过 | macOS/Application/CommandPalette.swift | [验收记录](VERIFICATION.md#d95) |
 | E25 | 复制所选 Markdown 表格和查询报告，校验来源与剪贴板版本，敏感附加字段默认关闭 | R14,E06 | 通过 | macOS/Query/MarkdownReport.swift | [验收记录](VERIFICATION.md#e25) |
-| E26 | 同服与跨服多库选表复制，结构与数据模式、同名表和主键策略、预览、停止及回执 | D84,R03 | 通过 | macOS/Transfer/DatabaseCopy.swift | [验收记录](VERIFICATION.md#e26) |
+| E26 | 同服与跨服多库选表复制，结构与数据模式、同名表和主键策略、桌面和 CLI 预检清理、停止及写入回执 | D84,R03 | 通过 | macOS/Transfer/DatabaseCopy.swift | [验收记录](VERIFICATION.md#e26) |
 | D96 | 单条分析语句匹配兼容尾分号，显示可证实的缺失原因、会话增量和一致的勾选状态 | D42,D43 | 通过 | src/profiler.rs | [验收记录](VERIFICATION.md#d96) |
 | D97 | 分析与建改表只读 SQL 按可见范围高亮，长文本降级；类型选择与行内编辑实时更新预览 | R11,D43 | 通过 | macOS/Query/SQLPreview.swift | [验收记录](VERIFICATION.md#d97) |
 | D98 | 工作标签延迟显示系统进度，停止只针对原任务，区分等待、先完成和未确认状态 | D04,R07 | 通过 | macOS/Query/QueryActivity.swift | [验收记录](VERIFICATION.md#d98) |

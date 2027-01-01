@@ -290,12 +290,21 @@
               w.openSQL(file)
               guard let opened = workspace.current, opened.document?.url == file else { exit(158) }
               precondition(opened.editor.string == "SELECT '香港'" && opened.job.isEmpty)
+              let end = opened.editor.string.utf16.count
+              opened.editor.insertText(" ", replacementRange: NSRange(location: end, length: 0))
+              precondition(opened.changed && SessionCloseReview(tabs: [opened], subset: true, connection: nil) != nil)
+              opened.editor.insertText("", replacementRange: NSRange(location: end, length: 1))
+              precondition(!opened.changed && SessionCloseReview(tabs: [opened], subset: true, connection: nil) == nil)
               opened.editor.insertText(
                 ";",
                 replacementRange: NSRange(location: opened.editor.string.utf16.count, length: 0))
               w.saveSQL(opened)
               let updated = try SQLDocument.open(file)
               precondition(updated.sql == "SELECT '香港';" && !opened.changed && opened.job.isEmpty)
+              opened.editor.insertText("港", replacementRange: NSRange(location: 8, length: 1))
+              precondition(opened.changed)
+              opened.editor.insertText("香", replacementRange: NSRange(location: 8, length: 1))
+              precondition(!opened.changed)
               workspace.closeCurrent()
             } catch {
               print("Library file test failed")

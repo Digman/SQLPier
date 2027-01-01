@@ -248,28 +248,59 @@ fn choose(lines: &mut Lines, prompt: &str, values: &[&str], default: usize) -> R
 }
 
 fn interactive(lines: &mut Lines, all: &[Value]) -> Result<Input> {
-    eprintln!("Available connections:");
-    for (i, p) in all.iter().enumerate() {
+    let mut sources = Vec::new();
+    let mut targets = Vec::new();
+    eprintln!("Saved connections (ID, name, environment):");
+    for p in all {
+        let id = p["id"].as_str().unwrap_or_default();
+        if !valid_saved_id(id) || personal::sqlite(p) {
+            continue;
+        }
+        sources.push(id);
+        let readonly = p["readonly"] == true;
+        if !readonly {
+            targets.push(id);
+        }
         eprintln!(
-            "  {}. {} ({}) [{}]",
-            i + 1,
+            "  {id}  {} [{}]{}",
             output::visible(p["name"].as_str().unwrap_or(""), false),
-            p["id"],
-            output::visible(p["environment"].as_str().unwrap_or_default(), false)
+            output::visible(p["environment"].as_str().unwrap_or_default(), false),
+            if readonly { " (source only)" } else { "" }
         );
     }
-    let source_connection = ask(lines, "Source connection ID: ")?;
-    let target_connection = ask(lines, "Target connection ID: ")?;
+    ensure!(
+        sources.len() >= 2 && !targets.is_empty(),
+        "Copy requires two saved MySQL or MariaDB connections, including a writable target"
+    );
+    let source_connection = loop {
+        let id = ask(lines, "Source connection ID: ")?;
+        if sources.contains(&id.as_str()) && targets.iter().any(|target| *target != id) {
+            break id;
+        }
+        eprintln!("Choose a listed source with a different writable target.");
+    };
+    let target_connection = loop {
+        let id = ask(lines, "Target connection ID: ")?;
+        if id != source_connection && targets.contains(&id.as_str()) {
+            break id;
+        }
+        eprintln!("Choose a different, writable connection ID.");
+    };
     let mode = choose(
         lines,
         "Mode (full/schema/data)",
         &["full", "schema", "data"],
         0,
     )?;
+    let policies: &[&str] = if mode == "data" {
+        &["keep", "skip"]
+    } else {
+        &["keep", "skip", "rebuild"]
+    };
     let existing = choose(
         lines,
-        "Existing tables (keep/skip/rebuild)",
-        &["keep", "skip", "rebuild"],
+        &format!("Existing tables ({})", policies.join("/")),
+        policies,
         0,
     )?;
     let conflict = choose(
@@ -278,7 +309,8 @@ fn interactive(lines: &mut Lines, all: &[Value]) -> Result<Input> {
         &["skip", "update", "stop"],
         0,
     )?;
-    let create = ask(lines, "Create missing databases? [y/N]: ")?.eq_ignore_ascii_case("y");
+    let create = mode != "data"
+        && ask(lines, "Create missing databases? [y/N]: ")?.eq_ignore_ascii_case("y");
     let mut mappings = Vec::new();
     loop {
         let from = ask(lines, "Source database (empty to finish): ")?;

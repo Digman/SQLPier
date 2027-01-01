@@ -271,7 +271,7 @@ final class MCPActivityList: NSObject, NSTableViewDataSource, NSTableViewDelegat
     guard self.names != names else { return }
     self.names = names
     paging?.setNames(names)
-    if let paging, !term.isEmpty { paging.reset() } else { reload() }
+    reload()
   }
 
   private var term = ""
@@ -423,6 +423,7 @@ final class MCPActivityPane: NSObject, NSSplitViewDelegate {
   private var timer: Timer?
   private var pending = 0
   private var auditPending = false, auditChanged = false
+  private var preparingRefresh = false
   private var idle: Bool { pending == 0 && !auditPending }
 
   init(in content: Panel, paged: Bool, send: @escaping Sender, ready: @escaping (Bool) -> Void) {
@@ -465,6 +466,18 @@ final class MCPActivityPane: NSObject, NSSplitViewDelegate {
   func invalidate() {
     timer?.invalidate()
     timer = nil
+    split.removeFromSuperview()
+    automatic.removeFromSuperview()
+  }
+
+  // Fold timer ticks and filter edits into the manual refresh while waiting
+  // for the service and the connection names used to search the first page.
+  func prepareRefresh() { preparingRefresh = true }
+
+  func setAvailable(_ available: Bool) {
+    split.isHidden = !available
+    automatic.isHidden = !available
+    preparingRefresh = !available
   }
 
   func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat,
@@ -484,7 +497,7 @@ final class MCPActivityPane: NSObject, NSSplitViewDelegate {
 
   // 输入变化时只保留最后一次筛选，不让旧查询覆盖新页，也不并发堆积读取请求。
   private func loadAudit(automatic: Bool) {
-    guard timer != nil else { return }
+    guard timer != nil, !preparingRefresh else { return }
     if auditPending {
       auditChanged = true
       return
@@ -505,11 +518,12 @@ final class MCPActivityPane: NSObject, NSSplitViewDelegate {
   }
 
   func refresh(automatic: Bool = false) {
-    guard timer != nil, idle, !automatic || !paused else { return }
+    guard timer != nil, idle, !preparingRefresh, !automatic || !paused else { return }
     ready(false)
     let requests = automatic ? ["activity"] : ["list", "activity"]
     pending = requests.count
-    if !automatic || audit.paging?.isFirst != false { loadAudit(automatic: automatic) }
+    preparingRefresh = !automatic && audit.paging != nil
+    if !preparingRefresh && audit.paging?.isFirst != false { loadAudit(automatic: automatic) }
     for op in requests {
       send(["op": op]) { [weak self] result in
         guard let self, timer != nil else { return }
@@ -519,10 +533,13 @@ final class MCPActivityPane: NSObject, NSSplitViewDelegate {
         }
         if automatic && paused { return }
         if op == "list" {
-          let profiles = (try? result.get()) as? [Object] ?? []
-          let names = MCPActivityRow.connectionNames(profiles)
-          tasks.setNames(names)
-          audit.setNames(names)
+          if let profiles = try? result.get() as? [Object] {
+            let names = MCPActivityRow.connectionNames(profiles)
+            tasks.setNames(names)
+            audit.setNames(names)
+          }
+          preparingRefresh = false
+          audit.paging?.reset()
         } else {
           tasks.receive(result)
         }

@@ -786,7 +786,7 @@ final class Settings: NSWindowController, NSWindowDelegate {
       pending.autoresizingMask = [.width, .minYMargin]
       content.add(pending)
     }
-    let applyStatus: (Object?) -> Void = { [weak self, weak version, weak restart, weak content, weak pending] state in
+    let applyStatus: (Object?) -> Void = { [weak self, weak version, weak restart, weak content, weak pending, weak refresh] state in
       guard let self, self.epoch == token, let content else { return }
       restart?.isEnabled = false
       restart?.showTip(L("profiles.relaunch"))
@@ -800,7 +800,10 @@ final class Settings: NSWindowController, NSWindowDelegate {
         version?.textColor = Design.muted
         self.clients?.status(nil, issue: message, offline: offline)
         if self.subpage == 0 { self.access.unavailable(message) }
+        self.activity?.setAvailable(false)
+        pending?.isHidden = false
         pending?.stringValue = message
+        refresh?.isEnabled = true
         self.ready = true
         return
       }
@@ -831,11 +834,20 @@ final class Settings: NSWindowController, NSWindowDelegate {
           self.access.load()
         }
       case 2:
-        pending?.removeFromSuperview()
-        let pane = MCPActivityPane(in: content, paged: r.strictFlag("auditPage") == true, send: self.activitySender) { [weak self] ready in
+        pending?.isHidden = true
+        let paged = r.strictFlag("auditPage") == true
+        if let pane = self.activity, (pane.audit.paging != nil) == paged {
+          pane.setAvailable(true)
+          pane.refresh()
+          return
+        }
+        let automatic = self.activity?.automatic.state ?? .on
+        let pane = MCPActivityPane(in: content, paged: paged, send: self.activitySender) { [weak self, weak refresh] ready in
           guard let self, self.epoch == token else { return }
           self.ready = ready
+          refresh?.isEnabled = ready
         }
+        pane.automatic.state = automatic
         self.activity = pane
         pane.refresh()
         self.window?.recalculateKeyViewLoop()
@@ -845,7 +857,17 @@ final class Settings: NSWindowController, NSWindowDelegate {
     if subpage == 1 {
       clients = MCPClientPane(in: content, preview: report(L("settings.access")), access: access, applyStatus: applyStatus)
     }
-    access.sender(["op": "status"]) { response in applyStatus((try? response.get()) as? Object) }
+    let refreshStatus = { [weak self, weak refresh] in
+      guard let self, self.epoch == token else { return }
+      if self.subpage == 2 {
+        self.activity?.prepareRefresh()
+        self.ready = false
+        refresh?.isEnabled = false
+      }
+      self.access.sender(["op": "status"]) { response in applyStatus((try? response.get()) as? Object) }
+    }
+    if subpage == 2 { refresh.block = refreshStatus }
+    refreshStatus()
   }
   @objc func onSubpage(_ sender: NSSegmentedControl) {
     guard !access.busy else {

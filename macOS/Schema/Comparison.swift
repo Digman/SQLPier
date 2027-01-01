@@ -24,13 +24,13 @@ final class ComparePanel: ToolPanel {
   override func cancelOperation(_ sender: Any?) { comparison?.close() }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     guard let sheet = comparison else { return super.performKeyEquivalent(with: event) }
-    switch Chord(event) {
-    case Chord("w", .command): sheet.close()
-    case Chord("f", .command): makeFirstResponder(sheet.search)
-    case Chord("r", .command): sheet.load()
-    default: return super.performKeyEquivalent(with: event)
+    let chord = Chord(event)
+    if chord == Chord("w", .command) { sheet.close(); return true }
+    if Shortcuts.shared.matches("ui.find", chord), sheet.canFind {
+      sheet.focusSearch()
+      return true
     }
-    return true
+    return super.performKeyEquivalent(with: event)
   }
 }
 
@@ -46,6 +46,8 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
   var onTyping: (() -> Void)?
   private var tables = [Node](), views = [Node]()
   private var selecting = false
+  private var suggestionID = 0
+  private var composing: Bool { (table.currentEditor() as? NSTextView)?.hasMarkedText() == true }
   var scope: Workspace { sources[workspace.indexOfSelectedItem] }
   var count: Int { tables.count + views.count }
   var nodes: [Node] { tables.isEmpty ? views : tables }
@@ -87,6 +89,7 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     table.setAccessibilityLabel(title + " · " + L("diff.name"))
   }
   func refreshList() {
+    suggestionID += 1
     let previous = table.stringValue
     let nested = selecting
     selecting = true
@@ -120,19 +123,23 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     onChange?()
   }
   @objc func pickTable() {
-    if !selecting { onChange?() }
+    guard !selecting, !composing else { return }
+    suggestionID += 1
+    onChange?()
   }
   func controlTextDidChange(_ obj: Notification) {
     guard !selecting else { return }
+    suggestionID += 1
+    guard !composing else { return }
     onTyping?()
     guard let directory = scope.directory else { return }
-    let query = table.stringValue
+    let query = table.stringValue, ticket = suggestionID
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak directory] in
-      guard let self, let directory, self.scope.directory === directory,
+      guard let self, let directory, self.suggestionID == ticket, !self.composing, self.scope.directory === directory,
         SQL.sameName(self.table.stringValue, query)
       else { return }
       directory.service.suggestions(query) { [weak self, weak directory] tables, views in
-        guard let self, let directory, self.scope.directory === directory,
+        guard let self, let directory, self.suggestionID == ticket, !self.composing, self.scope.directory === directory,
           SQL.sameName(self.table.stringValue, query)
         else { return }
         self.selecting = true
@@ -144,9 +151,10 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     }
   }
   func comboBoxSelectionDidChange(_ obj: Notification) {
-    guard !selecting,
+    guard !selecting, !composing,
       let value = comboBox(table, objectValueForItemAt: table.indexOfSelectedItem) as? String
     else { return }
+    suggestionID += 1
     table.stringValue = value
     onChange?()
   }
@@ -163,7 +171,7 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     return NSNotFound
   }
   func comboBox(_ comboBox: NSComboBox, completedString string: String) -> String? {
-    guard !string.isEmpty else { return nil }
+    guard !composing, !string.isEmpty else { return nil }
     let prefix = string.lowercased()
     return tables.first { $0.searchTitle.hasPrefix(prefix) }?.title
       ?? views.first { $0.searchTitle.hasPrefix(prefix) }?.title
@@ -301,7 +309,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     filter.action = #selector(filterRows)
     filter.setAccessibilityLabel(L("diff.status"))
     search.placeholderString = L("diff.search")
-    search.localHint(Chord("f", .command), title: search.placeholderString)
+    Shortcuts.shared.hints.watch(search, title: L("diff.search"), ids: ["ui.find"])
     search.delegate = self
     search.setAccessibilityLabel(L("diff.search"))
     search.sendsSearchStringImmediately = true
@@ -320,7 +328,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     for button in [copyLeft, copyRight, sync, copy, done] { button.bezelStyle = .rounded }
     done.useLocalKey("\u{1b}")
     done.refreshLocalHint(Chord("w", .command))
-    refresh.localHint(Chord("r", .command))
+    Shortcuts.shared.hints.watch(refresh, title: L("diff.auto"), ids: [Shortcuts.refreshView])
     copy.toolTip = L("diff.copyHint")
     configure(
       list,
@@ -370,6 +378,14 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
   private var expanded = false
   lazy var back = NSButton(title: L("diff.back"), target: self, action: #selector(closeDetails))
   private var showingText: Bool { isDDL || expanded }
+  var canFind: Bool {
+    !showingText && !search.isHiddenOrHasHiddenAncestor
+      && (search.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
+  }
+  func focusSearch() {
+    guard canFind, panel.focus(search) else { return }
+    search.currentEditor()?.selectAll(nil)
+  }
   func layout() {
     let w = root.bounds.width
     let h = root.bounds.height
@@ -382,15 +398,20 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     strip.box(0, h - 112, w, 44)
     let segmentWidth = min(418, max(326, pages.intrinsicContentSize.width + 8))
     pages.box(13, 7, segmentWidth, 30)
-    count.box(segmentWidth + 18, 13, w - segmentWidth - 423, 18)
     filter.box(w - 376, 7, 130, 30)
+    let countX = pages.frame.maxX + 6
+    count.box(countX, 13, filter.frame.minX - 8 - countX, 18)
+    updateCount()
     search.box(w - 237, 9, 181, 26)
     refresh.iconBox(w - DialogActions.inset - ToolbarGeometry.button, 8)
     copyRight.box(refresh.frame.minX - DialogActions.gap - 140, 6, 140, 32)
     copyLeft.box(copyRight.frame.minX - DialogActions.gap - 140, 6, 140, 32)
     let requested = CGFloat(min(12, max(5, details.count)) * 24 + 26)
     let split = max(116, min(requested, content - (visible.count > 4 ? 178 : 123)))
+    let row = list.selectedRow
+    let keepVisible = row >= 0 && list.visibleRect.intersects(list.rect(ofRow: row))
     listBox.box(0, 47 + split + 30, w, content - split - 30)
+    if keepVisible { list.scrollRowToVisible(row) }
     empty.box(34, listBox.frame.midY - 15, w - 68, 22)
     summary.box(0, 47 + split, w, 30)
     detailTitle.box(16, 6, w * 0.48, 18)
@@ -452,7 +473,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     attributes.reloadData()
     detailTitle.stringValue = L("diff.details")
     hint.stringValue = ""
-    count.stringValue = ""
+    updateCount()
     status.textColor = Design.muted
     status.stringValue = ""
     status.toolTip = nil
@@ -548,6 +569,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     let section = section
     for (side, source) in endpoints.enumerated() {
       guard token == revision else { return }
+      if side == 1 && sameSource { break }
       guard let sql = section.query(source.shape) else {
         snapshots[side] = try? SchemaSnapshot(entries: [])
         present()
@@ -603,7 +625,12 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
       }
     }
   }
+  private var sameSource: Bool {
+    guard let owner, endpoints.count == 2 else { return false }
+    return endpoints[0].current(owner, right)
+  }
   private func present() {
+    if sameSource { snapshots[1] = snapshots[0] }
     guard let a = snapshots[0], let b = snapshots[1] else { return }
     guard valid() else {
       fail(L("structure.changed"))
@@ -624,7 +651,17 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
       filterRows()
     }
   }
-  func controlTextDidChange(_ obj: Notification) { filterRows() }
+  func controlTextDidChange(_ obj: Notification) {
+    if (search.currentEditor() as? NSTextView)?.hasMarkedText() != true { filterRows() }
+  }
+  private func updateCount() {
+    let full = loaded && !isDDL ? L("diff.count", ["shown": String(visible.count), "total": String(all.count)]) : ""
+    count.toolTip = full.isEmpty ? nil : full
+    count.stringValue = full
+    if !full.isEmpty && count.intrinsicContentSize.width > count.frame.width {
+      count.stringValue = "\(visible.count)/\(all.count)"
+    }
+  }
   @objc func filterRows() {
     guard loaded && !isDDL else { return }
     let selected = visible.indices.contains(list.selectedRow) ? visible[list.selectedRow].name : nil
@@ -644,8 +681,7 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     let info = kinds.compactMap { kind in
       counts[kind].map { L("diff.part", ["name": kind.title, "count": String($0)]) }
     }.joined(separator: "      ")
-    count.stringValue = L(
-      "diff.count", ["shown": String(visible.count), "total": String(all.count)])
+    updateCount()
     status.stringValue = all.isEmpty ? L("diff.empty") : noChanges ? L("diff.identical") : info
     status.toolTip = status.stringValue
     status.textColor = noChanges && !all.isEmpty ? Design.positive : Design.muted

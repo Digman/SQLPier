@@ -76,11 +76,11 @@ bash scripts/sdk.sh --check-layout
 | `SQLPIER_LAYOUT_REVIEW=1` | 连接搜索、缓存翻页、表筛选与排序、控件布局和请求次数 |
 | `SQLPIER_GRID_REVIEW=1` | 临时 SQLite 的行编辑、草稿保护、保存及回执恢复 |
 | `SQLPIER_UI_GROUP=table` | 示例库表数据、字段查看、筛选、排序和翻页，跳过连接表单和恢复流程 |
-| `SQLPIER_UI_GROUP=paging` | 缓存翻页、后台标签关闭、停止和回执恢复 |
-| `SQLPIER_UI_GROUP=editor` | 编辑器、选句、历史和分析 |
-| `SQLPIER_UI_GROUP=compare` | 分屏、结果比较、查找、补读取消与失败、同步草稿目标复核 |
+| `SQLPIER_UI_GROUP=paging` | 缓存翻页、窄窗下清除筛选、后台标签关闭、停止和回执恢复 |
+| `SQLPIER_UI_GROUP=editor` | 编辑器、文件修改标记、选句、历史和分析 |
+| `SQLPIER_UI_GROUP=compare` | 分屏、结果和结构对比、查找与刷新、补读取消与失败、同步草稿目标复核、管理页刷新恢复 |
 | `SQLPIER_UI_GROUP=schema` | 结构、建改表草稿、查询构建器，以及脚本与导入回执的模拟交互 |
-| `SQLPIER_UI_GROUP=mcp` | 设置、连接授权和任务列表 |
+| `SQLPIER_UI_GROUP=mcp` | 设置、连接授权、任务列表、审计分页与离线恢复 |
 
 局部回归可以先运行 `SQLPIER_ASSERT_ONLY=1 SQLPIER_UI_GROUP=table bash scripts/visual.sh target/UITests.app`。断言模式保留控件、布局和对话框检查，但不编码或保存 PNG。每个定向组须返回中英文两条 `QA group OK`。定向模式不要与网格或实连夹具混用。跨库复制单独使用下方的 `--copy-only`。需要检查外观时去掉 `SQLPIER_ASSERT_ONLY`，仅查看变化区域；定向组不能替代完整视觉验收或全量菜单快照。
 

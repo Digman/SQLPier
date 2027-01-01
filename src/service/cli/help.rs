@@ -528,7 +528,8 @@ pub(super) fn page(topic: &str) -> Result<String> {
         "copy" => {
             r#"Use saved IDs from sqlpier ls. Without --request the wizard prompts on stderr.
   Put mode (full/schema/data), existing (keep/skip/rebuild), conflict
-  (skip/update/stop) and create (boolean) in the plan. For each mapping,
+  (skip/update/stop) and create (boolean) in the plan. Data-only mode
+  requires create=false and existing=keep or skip. For each mapping,
   use a nonempty tables list or except. Omitting both selects ALL base tables.
   Use a matching service with CLI copy support. Review the wizard preview,
   then enter COPY CODE or REBUILD N CODE using the new eight-digit hex code.

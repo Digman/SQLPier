@@ -5,10 +5,13 @@ import Foundation
 final class DatabaseCopyJob {
   enum Phase: String {
     case idle, planning, ready, running, cancelled, failed, finished, unknown, missing
+    case cleaning, cleanupPending
   }
   private let send: CatalogReader.Sender
   private var token = ""
   private var detailID = 0
+  private var stopPending = false
+  private var previewError = ""
   private(set) var requestID = ""
   private(set) var phase = Phase.idle
   private(set) var cancelling = false
@@ -16,7 +19,8 @@ final class DatabaseCopyJob {
   private(set) var items = [Object]()
   private(set) var error = ""
   var onChange: (() -> Void)?
-  var busy: Bool { phase == .planning || phase == .running }
+  var busy: Bool { phase == .planning || phase == .running || phase == .cleaning }
+  var needsReview: Bool { phase == .missing || phase == .unknown || phase == .cleanupPending }
   var canStart: Bool { phase == .ready && status.flag("actionable") && requestID.isEmpty && !cancelling }
 
   init(send: @escaping CatalogReader.Sender = RPC.catalog) { self.send = send }
@@ -70,7 +74,8 @@ final class DatabaseCopyJob {
     send(frame) { [self] response in
       do {
         guard let page = try response.get() as? Object, let next = Phase(rawValue: page.str("phase")),
-          next != .idle, next != .missing, page.strictInt("offset") == offset,
+          next != .idle, next != .missing, next != .cleaning, next != .cleanupPending,
+          page.strictInt("offset") == offset,
           let total = page.strictInt("total"), total >= offset,
           let chunk = page["items"] as? [Object], chunk.count == min(200, total - offset),
           chunk.allSatisfy(Self.validItem),
@@ -144,8 +149,15 @@ final class DatabaseCopyJob {
   }
 
   private func sendStop() {
-    send(["op": "copyCancel", "job": token]) { [weak self] result in
-      guard let self, case .failure(let failure) = result else { return }
+    stopPending = true
+    send(["op": "copyCancel", "job": token]) { [self] result in
+      stopPending = false
+      if phase == .cleaning {
+        guard Self.acknowledged(result) else { cleanupUnconfirmed(); return }
+        checkStopped(until: .now() + 5)
+        return
+      }
+      guard case .failure(let failure) = result else { return }
       // The write reply can go missing first. Allow another stop if its
       // receipt later shows a running job, preserving the lost-reply message.
       cancelling = false
@@ -155,10 +167,60 @@ final class DatabaseCopyJob {
     }
   }
 
+  private static func acknowledged(_ result: Result<Any, Error>) -> Bool {
+    guard let value = try? result.get() else { return false }
+    return ["ok": value].strictFlag("ok") == true
+  }
+
+  // Only a preflight can be cancelled this way. Once submitted, recovery
+  // must use the original write receipt, even if the start reply was lost.
+  func retryCleanup() {
+    guard phase == .cleanupPending, requestID.isEmpty else { return }
+    beginCleanup()
+  }
+
+  private func beginCleanup() {
+    phase = .cleaning
+    let alreadyStopping = cancelling
+    cancelling = true
+    error = ""
+    onChange?()
+    guard !stopPending else { return }
+    if alreadyStopping { checkStopped(until: .now() + 5) } else { sendStop() }
+  }
+
+  private func checkStopped(until deadline: DispatchTime) {
+    guard DispatchTime.now() < deadline else { cleanupUnconfirmed(); return }
+    send(["op": "copyStatus", "job": token, "offset": 0]) { [self] response in
+      guard let page = try? response.get() as? Object else { cleanupUnconfirmed(); return }
+      switch page.str("phase") {
+      case "planning":
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [self] in checkStopped(until: deadline) }
+      case "cancelled", "failed", "ready":
+        send(["op": "copyRelease", "job": token]) { [self] result in
+          guard Self.acknowledged(result) else { cleanupUnconfirmed(); return }
+          token = ""
+          cancelling = false
+          phase = .failed
+          error = previewError
+          onChange?()
+        }
+      default: cleanupUnconfirmed()
+      }
+    }
+  }
+
+  private func cleanupUnconfirmed() {
+    cancelling = false
+    phase = .cleanupPending
+    error = L("copy.cleanupPending") + " " + token
+    onChange?()
+  }
+
   func close() {
     onChange = nil
     detailID += 1
-    guard !busy, !token.isEmpty, phase != .missing else { return }
+    guard !busy, !token.isEmpty, phase != .missing, phase != .cleanupPending else { return }
     send(["op": "copyRelease", "job": token]) { _ in }
     token = ""
   }
@@ -172,9 +234,14 @@ final class DatabaseCopyJob {
 
   private func failed(_ failure: Error, rejected: Bool = false) {
     pending = []
-    phase = requestID.isEmpty || rejected ? .failed : .missing
     let key = (failure as? PierError)?.message ?? ""
     error = key.hasPrefix("copy.") ? Self.issue(key) : failure.localizedDescription
+    if requestID.isEmpty && !token.isEmpty {
+      previewError = error
+      beginCleanup()
+      return
+    }
+    phase = requestID.isEmpty || rejected ? .failed : .missing
     onChange?()
   }
 }

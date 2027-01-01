@@ -821,14 +821,15 @@ def copy_delivery(root):
                        "duplicate-to", "duplicate-table", "wizard-queued", "wizard-stale", "wizard-copy-queued")
     for case in ("finished", "lost", "failed", "unknown", "missing", "stop", "planning", "confirm",
                  "slow-cancel", "busy-release", "cancel-lost", "wrong-target", "old-source", "old-target", "future",
-                 "empty", "refused", "stdout", "wizard", *invalid_confirm, "wizard-copy",
+                 "empty", "refused", "stdout", "wizard", *invalid_confirm, "wizard-copy", "wizard-data",
                  "limit-exact", "limit-over", "limit-busy", "limit-lost"):
         with tempfile.TemporaryDirectory(dir=root) as temp, socket.socket(socket.AF_UNIX) as listener, ExitStack() as stack:
             listener.bind(str(Path(temp) / "pier.sock"))
             listener.listen()
             listener.settimeout(5)
             wizard = case.startswith("wizard")
-            rebuild = not case.startswith("wizard-copy")
+            data_only = case == "wizard-data"
+            rebuild = not case.startswith("wizard-copy") and not data_only
             large = case.startswith("limit-")
             to = "archive_v2" if case == "wizard-stale" else "archive"
             if large:
@@ -892,7 +893,9 @@ def copy_delivery(root):
                     assert not err, err
                 return {}
 
-            if wizard:
+            if data_only:
+                send(b"no-such-id\nsrc\nsrc\nro\ndst\ndata\nrebuild\nkeep\nskip\nshop\narchive\norders\nn\n")
+            elif wizard:
                 send(b"src\ndst\nschema\n" + (b"rebuild" if rebuild else b"keep") +
                      b"\nskip\nn\nshop\n" + to.encode() + b"\norders\nn\n")
                 if case.endswith("-queued"):
@@ -905,7 +908,11 @@ def copy_delivery(root):
             else:
                 send(json.dumps(plan, indent=2).encode() + b"\n")
             exchange("ping", hello)
-            exchange("list", [source, target])
+            profiles = [source, target]
+            if data_only:
+                profiles += [dict(id="demo", name="DemoDB"), dict(id="file", name="SQLiteDB", sqlite="file.db"),
+                             dict(id="ro", name="ReadOnlyDB", readonly=True)]
+            exchange("list", profiles)
             for profile in (source, target):
                 reply = dict(profile, workspace=f"workspace:{profile['id']}")
                 legacy = case == ("old-source" if profile is source else "old-target")
@@ -925,7 +932,8 @@ def copy_delivery(root):
             spec = exchange("copyPlan", dict(job=job))["spec"]
             assert spec["source"] == dict(id="workspace:src", revision=5)
             assert spec["target"] == dict(id="workspace:dst", revision=8)
-            assert spec["mode"] == "schema" and spec["existing"] == ("rebuild" if rebuild else "keep")
+            assert spec["mode"] == ("data" if data_only else "schema")
+            assert spec["existing"] == ("rebuild" if rebuild else "keep") and not spec["create"]
             if large:
                 assert "tables" not in spec["mappings"][0]
             else:
@@ -976,7 +984,7 @@ def copy_delivery(root):
                 rows = [{"from": "shop", "action": "rebuild", **item} for item in expected]
             else:
                 row = dict(mapping, to=to, table="orders", action="skip" if case == "empty" else
-                           "rebuild" if rebuild else "create")
+                           "rebuild" if rebuild else "merge" if data_only else "create")
                 rows = [dict(row, table=f"t{i}", action="skip") for i in range(200 if case == "finished" else 0)]
                 rows.append(row)
             size = len(rows)
@@ -1019,12 +1027,19 @@ def copy_delivery(root):
                     assert chunk, case
                     prompt.extend(chunk)
                 assert b"Source connection ID:" in prompt
+                if data_only:
+                    assert prompt.count(b"Source connection ID:") == 2
+                    assert prompt.count(b"Target connection ID:") == 3
+                    assert b"DemoDB" not in prompt and b"SQLiteDB" not in prompt
+                    assert b"ReadOnlyDB" in prompt and b"source only" in prompt
+                    assert b"rebuild" not in prompt and b"Create missing databases" not in prompt
+                    assert b'"src"' not in prompt and b'"dst"' not in prompt
                 if rebuild:
                     assert b'Rebuild on "dst":' in prompt and f'"{to}"."orders"'.encode() in prompt
                 match = re.search(rb"Type ((?:REBUILD 1|COPY) ([a-f0-9]{8})) to execute", prompt)
                 assert match and match[2] == ready["confirmation"][:8].encode()
                 assert match[1].startswith(b"REBUILD 1 " if rebuild else b"COPY ")
-                if case in ("wizard", "wizard-copy"):
+                if case in ("wizard", "wizard-copy", "wizard-data"):
                     previous_answer = match[1] + b"\n"
                     send(previous_answer)
             else:

@@ -153,11 +153,34 @@ final class DatabaseCopyTests: XCTestCase {
     XCTAssertEqual(ops, ["copyPlan", "copyStatus", "copyStart", "copyReceipt", "copyRelease"])
   }
 
+  func testLostPreviewStatusStopsBeforeRelease() {
+    let job = preview()
+    replies.removeFirst()(.failure(PierError("offline")))
+    guard ops.last == "copyCancel" else { return XCTFail("Lost the live preview") }
+    XCTAssertTrue(job.busy)
+    job.stop()
+    replies.removeFirst()(.success(true))
+    XCTAssertEqual(ops.last, "copyStatus")
+    replies.removeFirst()(.success(page("cancelled", total: 0)))
+    XCTAssertEqual(ops.last, "copyRelease")
+    replies.removeFirst()(.success(true))
+    XCTAssertEqual(job.phase, .failed)
+    XCTAssertTrue(job.error.contains("offline"))
+    XCTAssertFalse(job.busy)
+    job.close()
+    XCTAssertEqual(ops, ["copyPlan", "copyStatus", "copyCancel", "copyStatus", "copyRelease"])
+    XCTAssertTrue(requests.dropFirst().allSatisfy { $0.str("job") == token })
+  }
+
   func testUncertainWriteOrInvalidPreviewNeverEnablesStart() {
     let bad = preview()
     var incomplete = page("ready", action: "rebuild")
     incomplete["destructive"] = false
     replies.removeFirst()(.success(incomplete))
+    XCTAssertEqual(ops.last, "copyCancel")
+    replies.removeFirst()(.success(true))
+    replies.removeFirst()(.success(page("cancelled")))
+    replies.removeFirst()(.success(true))
     XCTAssertEqual(bad.phase, .failed)
     XCTAssertFalse(bad.canStart)
     let job = preview()
@@ -170,6 +193,36 @@ final class DatabaseCopyTests: XCTestCase {
     job.checkReceipt()
     XCTAssertEqual(ops.filter { $0 == "copyStart" }.count, 1)
     XCTAssertFalse(ops.contains("copyReceipt"))
+  }
+
+  func testUnconfirmedPreviewCleanupKeepsOriginalJob() {
+    let job = preview()
+    job.stop()
+    replies.removeFirst()(.failure(PierError("status lost")))
+    XCTAssertEqual(ops, ["copyPlan", "copyStatus", "copyCancel"])
+    replies.removeFirst()(.failure(PierError("cancel lost")))
+    XCTAssertEqual(job.phase, .cleanupPending)
+    XCTAssertTrue(job.error.contains(token))
+    for response: Result<Any, Error> in [.failure(PierError("copy.busy")), .failure(PierError("release lost")), .success(false)] {
+      job.retryCleanup()
+      job.retryCleanup()
+      replies.removeFirst()(.success(true))
+      replies.removeFirst()(.success(page("cancelled")))
+      XCTAssertEqual(ops.last, "copyRelease")
+      replies.removeFirst()(response)
+      XCTAssertEqual(job.phase, .cleanupPending)
+      XCTAssertTrue(job.error.contains(token))
+      job.start(rebuild: false)
+      XCTAssertFalse(job.canStart)
+    }
+    job.retryCleanup()
+    replies.removeFirst()(.success(true))
+    replies.removeFirst()(.success(page("cancelled")))
+    replies.removeFirst()(.success(true))
+    XCTAssertEqual(job.phase, .failed)
+    XCTAssertFalse(ops.contains("copyStart"))
+    XCTAssertEqual(ops.filter { $0 == "copyPlan" }.count, 1)
+    XCTAssertTrue(requests.dropFirst().allSatisfy { $0.str("job") == token })
   }
 
   func testCancelBeforeAdmissionAndLateDetails() {

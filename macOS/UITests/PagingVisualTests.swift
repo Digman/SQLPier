@@ -271,6 +271,19 @@
       tab.applyFilter()
       wait { !tab.pageLoading }
       precondition(tab.visiblePages > 1 && tab.filteredResult != nil)
+      let wide = tab.bottom.frame.size
+      tab.bottom.setFrameSize(.init(width: 360, height: wide.height))
+      tab.layoutRegions()
+      precondition(tab.filter.isHidden && !tab.summary.isHidden && !tab.summary.stringValue.isEmpty)
+      let clear = tab.pageMenu()?.items.first { $0.identifier?.rawValue == "grid.clearAll" } as? CommandItem
+      precondition(clear?.available?() == true)
+      clear?.invoke()
+      wait { !tab.pageLoading }
+      precondition(!tab.hasGridFilter && tab.job == source && tab.history.count == 1)
+      tab.bottom.setFrameSize(wide)
+      tab.filter.stringValue = "1"
+      tab.applyFilter()
+      wait { !tab.pageLoading }
       let first = tab.pager.stringValue
       tab.jump(1)
       precondition(tab.page == 0 && tab.pager.stringValue == first && !tab.canUseGrid)

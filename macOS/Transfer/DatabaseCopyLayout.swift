@@ -9,7 +9,7 @@ extension DatabaseCopy {
     panel.closeForm = { [weak self] in
       guard let job = self?.job else { return .clean }
       if job.busy { return .busy }
-      return job.phase == .unknown || job.phase == .missing ? .review : .clean
+      return job.needsReview ? .review : .clean
     }
     header.edges = .minYEdge
     footer.edges = .maxYEdge
@@ -179,10 +179,11 @@ extension DatabaseCopy {
       origin.stringValue = caption(profile)
       origin.toolTip = origin.stringValue
     }
-    back.isHidden = job == nil || busy || job?.phase == .missing || job?.phase == .unknown
+    back.isHidden = job == nil || busy || job?.needsReview == true
     cancel.title = L(busy ? "ui.stop" : "ui.close")
     cancel.isEnabled = !busy || job?.cancelling != true
-    primary.isHidden = job != nil && job?.phase != .ready && job?.phase != .missing
+    let cleanup = job?.phase == .cleanupPending
+    primary.isHidden = job != nil && job?.phase != .ready && job?.phase != .missing && !cleanup
     let destructive = job?.phase == .ready && job?.status.flag("destructive") == true
     primary.hasDestructiveAction = destructive
     primary.symbol = destructive ? "exclamationmark.triangle" : ""
@@ -190,8 +191,9 @@ extension DatabaseCopy {
     progress.isHidden = !busy
     var problemText = problem
     if let job {
-      primary.title = L(job.phase == .missing ? "copy.checkReceipt" : destructive ? "copy.rebuildNow" : "copy.start")
-      primary.isEnabled = job.phase == .missing || (job.canStart && problem.isEmpty)
+      primary.title = L(cleanup ? "copy.retryCleanup" : job.phase == .missing ? "copy.checkReceipt" :
+        destructive ? "copy.rebuildNow" : "copy.start")
+      primary.isEnabled = cleanup || job.phase == .missing || (job.canStart && problem.isEmpty)
       let status = job.status, total = status.num("total"), done = status.num("complete")
       let stage = status.str("stage")
       let phase = job.cancelling && busy ? L("copy.stopping") : copyText("phase." + job.phase.rawValue)

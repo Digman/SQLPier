@@ -16,6 +16,11 @@
       for start: CGFloat in [376, 377, 437, 438] {
         resize(start + occupied)
         precondition(controls.search.isHidden == (start < 377))
+        if bar.request?.filter.isEmpty == false {
+          precondition(controls.button.selected && controls.button.isEnabled)
+          precondition(!controls.matches.isHidden && controls.matches.isEnabled)
+          precondition(bar.bounds.contains(controls.matches.frame) && controls.matches.frame.maxX <= controls.button.frame.minX)
+        }
         guard !controls.search.isHidden else { continue }
         precondition(controls.search.frame.maxX <= controls.button.frame.minX)
         for view: NSView in [bar.target, bar.total, controls.matches] where !view.isHidden {

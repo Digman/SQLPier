@@ -372,8 +372,21 @@
       var planning: ((Result<Any, Error>) -> Void)?
       var delayed: ((Result<Any, Error>) -> Void)?
       var details = [Int]()
+      var retryingPreview = true
+      var cleanup = [String]()
       target.catalogSender = { request, reply in
-        switch request.str("op") {
+        let op = request.str("op")
+        if retryingPreview && op.hasPrefix("copy") {
+          cleanup.append(op)
+          if op != "copyPlan" {
+            precondition(request.str("job") == token)
+            if cleanup.count <= 3 { reply(.failure(PierError("offline"))) }
+            else if op == "copyStatus" { reply(.success(["phase": "cancelled"])) }
+            else { reply(.success(true)) }
+            return
+          }
+        }
+        switch op {
         case "copyPlan":
           let spec = request["spec"] as! Object
           let mappings = spec["mappings"] as! [Object]
@@ -412,6 +425,16 @@
       target.openDatabaseCopy(database: "sales")
       let page = owner.toolsOpen.last?.controller as! DatabaseCopy
       enter(page, page.database, "sales_archive")
+      page.primary.performClick(nil)
+      planning?(.success(["job": token]))
+      precondition(page.job?.phase == .cleanupPending && page.back.isHidden && !page.primary.isHidden)
+      precondition(page.primary.title == L("copy.retryCleanup") && page.primary.isEnabled)
+      precondition(!page.emptyMessage.isHidden && page.emptyMessage.stringValue.contains(token))
+      page.primary.performClick(nil)
+      precondition(cleanup == ["copyPlan", "copyStatus", "copyCancel", "copyCancel", "copyStatus", "copyRelease"])
+      precondition(page.job?.phase == .failed && !page.back.isHidden && page.primary.isHidden)
+      retryingPreview = false
+      page.back.performClick(nil)
       page.primary.performClick(nil)
       precondition(page.job?.phase == .planning && page.resultBox.isHidden && page.sqlBox.isHidden)
       planning?(.success(["job": token]))

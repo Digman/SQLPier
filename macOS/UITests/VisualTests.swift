@@ -388,7 +388,7 @@
               } then: {
                 guard let other = w.active else { exit(180) }
                 w.showPair(other, ws)
-                self.compareResultPages(w, folder) { self.finishGroup() }
+                self.compareResultPages(w, folder) { self.checkComparison(w, folder) }
               }
             }
           }

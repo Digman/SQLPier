@@ -161,7 +161,9 @@ extension MainWindow {
     if write && !writable { return false }
     if let tool = ws.activeTool {
       if id == "ui.save_sql_2" { return tool.canSaveWorkPage }
-      if id == "ui.find" { return tool.controller is ResultComparison }
+      if id == "ui.find" {
+        return tool.controller is ResultComparison || (tool.controller as? ComparisonSheet)?.canFind == true
+      }
       if id == "ui.stop" {
         return (tool.controller as? TransferPage)?.canStop == true
           || (tool.controller as? ManagementPage)?.canStop == true

@@ -381,6 +381,41 @@
       precondition((lastAuditRequest["matchingActions"] as? [String])?.contains("transaction_rolled_back") == true)
       take("auditPage")(.success(["rows": [Object](), "degraded": false] as Object))
       precondition(panel.ready && controls.warning.isHidden && list.message.stringValue == L("field.noMatch"))
+      paged.automatic.state = .off
+      list.search.stringValue = "CLI"
+      list.filterChanged()
+      take("auditPage")(.success(first))
+      controls.next.performClick(nil)
+      take("auditPage")(.success(["rows": [Object](), "degraded": false] as Object))
+      paged.automatic.state = .on
+      button("ui.refresh").performClick(nil)
+      let statusReply = take("status")
+      paged.refresh(automatic: true)
+      list.search.stringValue = "CL"
+      list.filterChanged()
+      precondition(pending.isEmpty && !button("ui.refresh").isEnabled)
+      paged.automatic.state = .off
+      statusReply(.failure(PierError("offline")))
+      precondition(panel.ready && paged.split.isHidden && paged.automatic.isHidden)
+      button("ui.refresh").performClick(nil)
+      take("status")(.success(current))
+      precondition(!paged.split.isHidden && !paged.automatic.isHidden && list.search.stringValue == "CL")
+      list.search.stringValue = "CLI"
+      list.filterChanged()
+      take("activity")(.success([Object]()))
+      take("list")(.success(profiles))
+      precondition(panel.activity === paged && paged.automatic.state == .off && controls.isFirst)
+      precondition(lastAuditRequest.str("connection") == "shop" && lastAuditRequest.str("search") == "CLI")
+      precondition(lastAuditRequest.str("status") == "rolled_back" && lastAuditRequest.strictInt("since") != nil)
+      precondition(lastAuditRequest["before"] == nil)
+      var cli = rows[3]
+      cli["source"] = "cli"
+      take("auditPage")(.success(["rows": [cli], "degraded": false] as Object))
+      list.table.selectRowIndexes([0], byExtendingSelection: false)
+      precondition(list.selectionText()?.contains("\tCLI\t") == true && pending.isEmpty)
+      list.table.deselectAll(nil)
+      paged.refresh(automatic: true)
+      precondition(pending.isEmpty && panel.ready)
       list.search.stringValue = "Inventory"
       list.filterChanged()
       precondition(lastAuditRequest["matchingIds"] as? [String] == ["shop"])
@@ -391,7 +426,7 @@
       precondition(lastAuditRequest.strictFlag("matchLocal") == true)
       take("auditPage")(.success(["rows": [Object](), "degraded": false] as Object))
       precondition(panel.ready && pending.isEmpty)
-      print("QA: audit cursors, page sorting, filters, pending replies, storage changes and recovery OK")
+      print("QA: audit cursors, manual refresh, CLI, filters, pending replies, storage changes and recovery OK")
       window.setContentSize(normal)
       choose(2)
       take("status")(.success(online))

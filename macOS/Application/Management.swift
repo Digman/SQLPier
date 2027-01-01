@@ -107,6 +107,7 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
   private var order: Int?, ascending = true
   private var generation = 0, displayRevision = 0
   private var complete = false
+  private var refreshIssue: String?
   var canStop: Bool { reader != nil }
 
   init(_ ws: Workspace) {
@@ -208,11 +209,12 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
   }
 
   func stop() {
+    guard let active = reader else { return }
     generation += 1
-    let active = reader
     reader = nil
-    active?.cancel()
+    active.cancel()
     loading(false)
+    refreshIssue = L("manage.stopped")
     summarize()
   }
   func close() {
@@ -228,8 +230,10 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
     let task = ws.readerForCatalog(sql: sql, database: ws.database)
     reader = task
     complete = false
+    refreshIssue = nil
     loading(true)
     status.stringValue = L("diff.read")
+    status.toolTip = status.stringValue
     status.textColor = Design.muted
     var data = Cells(), size = 0
     task.start { [weak self, weak task] batch, finished, error in
@@ -246,9 +250,8 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
       if large { task.cancel() }
       guard !large, error == nil, !task.headers.isEmpty, data.allSatisfy({ $0.count == task.headers.count })
       else {
-        self.status.stringValue = error?.localizedDescription ?? L(large ? "manage.limit" : "ui.invalid_result")
-        self.status.toolTip = self.status.stringValue
-        self.status.textColor = .systemRed
+        self.refreshIssue = error?.localizedDescription ?? L(large ? "manage.limit" : "ui.invalid_result")
+        self.summarize()
         return
       }
       if self.headings != task.headers { self.order = nil }
@@ -275,7 +278,10 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
     }
     table.reloadData()
   }
-  func controlTextDidChange(_ notification: Notification) { filter() }
+  func controlTextDidChange(_ notification: Notification) {
+    guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+    filter()
+  }
   private func filter() {
     displayRevision += 1
     table.deselectAll(nil)
@@ -288,8 +294,15 @@ final class ManagementPage: NSObject, NSTableViewDelegate, NSTableViewDataSource
     if !canStop { summarize() }
   }
   private func summarize() {
-    status.textColor = Design.muted
-    status.stringValue = L("diff.count", ["shown": String(visible.count), "total": String(records.count)])
+    var counts = ["shown": String(visible.count), "total": String(records.count)]
+    if let refreshIssue {
+      counts["issue"] = refreshIssue
+      status.textColor = .systemRed
+      status.stringValue = headings.isEmpty ? refreshIssue : L("manage.previous", counts)
+    } else {
+      status.textColor = Design.muted
+      status.stringValue = L("diff.count", counts)
+    }
     status.toolTip = status.stringValue
   }
 

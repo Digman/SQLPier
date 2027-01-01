@@ -54,13 +54,20 @@ extension MainWindow {
       !workbench.isHidden, let focus = window.firstResponder as? NSView,
       !focus.isHiddenOrHasHiddenAncestor, (focus as? NSTextView)?.isFieldEditor != true else { return nil }
     if let panel = ws.activeTool {
-      guard let page = panel.controller as? Structure, page.canRefreshView,
-        let content = ws.selectedPage?.content, focus === content || focus.isDescendant(of: content) else { return nil }
-      return { [weak page] in page?.refreshView() }
+      guard let content = ws.selectedPage?.content, focus === content || focus.isDescendant(of: content) else { return nil }
+      return panel.viewRefreshTarget
     }
     guard tab.canRefreshView, focus === tab.bottom || focus.isDescendant(of: tab.bottom) else { return nil }
     let source = tab.mode
     return { [weak tab] in tab?.refreshView(source) }
+  }
+}
+
+extension ToolPanel {
+  var viewRefreshTarget: (() -> Void)? {
+    if let page = controller as? ComparisonSheet { return { [weak page] in page?.load() } }
+    guard let page = controller as? Structure, page.canRefreshView else { return nil }
+    return { [weak page] in page?.refreshView() }
   }
 }
 
@@ -69,9 +76,8 @@ extension App {
     guard !terminating, NSApp.modalWindow == nil else { return nil }
     if let current { return current.viewRefreshTarget }
     guard let panel = NSApp.keyWindow as? ToolPanel, panel.surface == nil,
-      let page = panel.controller as? Structure, page.canRefreshView,
       (panel.firstResponder as? NSTextView)?.isFieldEditor != true else { return nil }
-    return { [weak page] in page?.refreshView() }
+    return panel.viewRefreshTarget
   }
 
   /// 只在主工作区和独立结构窗口接管按键。不能让被阻止的刷新回落到 AppKit 的执行菜单。
@@ -88,7 +94,8 @@ extension App {
         if !event.isARepeat { keys.invoke(Shortcuts.run) }
         return true
       }
-    } else if !(window === NSApp.keyWindow && (window as? ToolPanel)?.controller is Structure) {
+    } else if !(window === NSApp.keyWindow && ((window as? ToolPanel)?.controller is Structure
+      || (window as? ToolPanel)?.controller is ComparisonSheet)) {
       return false
     }
     if refresh && !event.isARepeat { viewRefreshTarget?() }

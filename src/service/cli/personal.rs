@@ -29,7 +29,7 @@ pub(super) fn favorite_names() -> Result<Vec<Value>> {
     )?)?)
 }
 
-fn sqlite(p: &Value) -> bool {
+pub(super) fn sqlite(p: &Value) -> bool {
     p["id"] == "demo" || p["sqlite"].as_str().is_some_and(|file| !file.is_empty())
 }
 

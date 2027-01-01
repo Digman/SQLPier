@@ -97,7 +97,10 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     button.setAccessibilityHelp(button.toolTip)
     button.showActivity(at: activityDeadline)
   }
-  var document: SQLDocument?
+  private var savedLength = 0
+  var document: SQLDocument? {
+    didSet { savedLength = document?.sql.utf16.count ?? 0 }
+  }
   let editor = Editor(), divider = NSSplitView(), top = Panel(Design.canvas),
     bottom = Panel(Design.canvas)
   let grid = CellGrid(), filter = NSSearchField(), summary = ResultSummary(labelWithString: ""),
@@ -438,7 +441,12 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   func textDidChange(_ notification: Notification) {
     if tip.isHidden == showsShortcutBar { layoutLossNotice() }
     editRevision += 1
-    changed = true
+    // Typing normally changes the length. Only compare exact text at a possible save point.
+    if let document, editor.textStorage?.length == savedLength {
+      changed = !editor.string.utf8.elementsEqual(document.sql.utf8)
+    } else {
+      changed = true
+    }
     editor.userEdited()
     if let owner = workspace?.owner, owner.tab === self, acceptsEditorCommands {
       owner.nativeBar.validateVisibleItems()

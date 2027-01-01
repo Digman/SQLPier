@@ -269,6 +269,7 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
     if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() { return }
     guard panel.makeFirstResponder(nil) else { return }
     if let job {
+      if job.phase == .cleanupPending { job.retryCleanup(); return }
       if job.phase == .missing { job.checkReceipt(); return }
       guard job.canStart, let reviewedTarget, bound(reviewedTarget) else {
         problem = L("copy.changed"); update(); return
@@ -308,7 +309,7 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
   }
 
   @objc func edit() {
-    guard let job, !job.busy, job.phase != .missing, job.phase != .unknown else { return }
+    guard let job, !job.busy, !job.needsReview else { return }
     job.close()
     self.job = nil
     reviewedTarget = nil
@@ -323,7 +324,9 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
 
   @objc func close() {
     if let job, job.busy { job.stop(); return }
-    if job?.phase == .missing || job?.phase == .unknown {
+    if let job, job.phase == .cleanupPending {
+      guard alert(L("copy.phase.cleanupPending"), job.error, confirm: L("ui.close")) else { return }
+    } else if job?.phase == .missing || job?.phase == .unknown {
       guard alert(L("copy.unknown"), L("copy.checkTarget"), confirm: L("ui.close")) else { return }
     }
     panel.finishTool()

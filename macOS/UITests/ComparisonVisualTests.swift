@@ -2,6 +2,47 @@
   import AppKit
 
   extension App {
+    private func checkManagementRecovery(_ ws: Workspace) {
+      let previous = ws.catalogSender
+      defer { ws.catalogSender = previous }
+      var starts = 0
+      var delayed: ((Result<Any, Error>) -> Void)?
+      ws.catalogSender = { request, reply in
+        switch request.str("op") {
+        case "start":
+          starts += 1
+          if starts == 3 { delayed = reply }
+          else if starts == 2 { reply(.failure(PierError("refresh offline"))) }
+          else { reply(.success(["job": "report"])) }
+        case "page":
+          reply(.success(["done": true, "pages": 1, "columns": ["item"], "rows": [["one"], ["two"]]] as Object))
+        case "release": reply(.success(true))
+        default: preconditionFailure(request.str("op"))
+        }
+      }
+      ws.manage(.version)
+      let page = ws.activeTool?.controller as! ManagementPage
+      let views = page.root.subviews.flatMap(\.subviews)
+      let search = views.compactMap { $0 as? NSSearchField }.first!
+      let scroll = page.root.subviews.compactMap { $0 as? NSScrollView }.first!
+      let table = scroll.documentView as! NSTableView
+      precondition(table.numberOfRows == 2)
+      page.reload()
+      let status = views.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("refresh offline") }!
+      search.stringValue = "one"
+      page.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+      page.tableView(table, didClick: table.tableColumns[0])
+      precondition(table.numberOfRows == 1 && starts == 2 && status.stringValue.contains("refresh offline"))
+      page.reload()
+      page.stop()
+      delayed?(.failure(PierError("late")))
+      page.tableView(table, didClick: table.tableColumns[0])
+      precondition(starts == 3 && status.stringValue.contains(L("manage.stopped")))
+      page.reload()
+      precondition(starts == 4 && status.stringValue == L("diff.count", ["shown": "1", "total": "2"]))
+      page.close()
+    }
+
     private func checkLegacyComparison() {
       let owner = MainWindow()
       defer { owner.window?.orderOut(nil) }
@@ -49,8 +90,54 @@
       ui.load()
       precondition(!ui.loaded && ui.status.stringValue.contains("1142") && reads.count == 5)
       precondition(releases == reads.count)
+      ui.right.select(0, preferred: "b")
+      ui.load()
+      precondition(ui.loaded && reads.count == 6 && releases == 6)
+      ui.swapSides()
+      precondition(reads.count == 6)
+      ui.load()
+      precondition(reads.count == 7 && releases == 7)
       ui.invalidate()
       owner.comparison = nil
+      var suggestions = [String]()
+      var deliver: ((String) -> Void)?
+      let directory = CatalogBrowser(workspace: ws, refresh: false) { frame, reply in
+        switch frame.str("op") {
+        case "catalogOpen": reply(.success(["catalog": "names"]))
+        case "catalogPage":
+          suggestions.append(frame.str("query"))
+          deliver = { name in
+            let result: Object = ["names": [name], "start": 0, "total": 1]
+            let empty: Object = ["names": [String](), "start": 0, "total": 0]
+            reply(.success(["groups": [result, empty, empty], "version": 1, "count": 1,
+              "finished": true, "cached": false, "namesReady": true, "verified": true] as Object))
+          }
+        case "catalogRelease": reply(.success(true))
+        default: preconditionFailure(frame.str("op"))
+        }
+      }
+      ws.directory = directory
+      directory.service.start()
+      let picker = ComparisonSource("fixture", [ws])
+      picker.select(0)
+      func typeName(_ query: String) {
+        picker.table.stringValue = query
+        picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: picker.table))
+      }
+      ["a", "ab", "a"].forEach(typeName)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        precondition(picker.table.stringValue == "a" && suggestions == ["a"])
+        let stale = deliver!
+        ["ab", "a"].forEach(typeName)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+          precondition(suggestions == ["a", "a"])
+          deliver?("active")
+          stale("abandoned")
+          precondition(picker.comboBox(picker.table, completedString: "a") == "active")
+          deliver = nil
+          directory.close()
+        }
+      }
       print("QA: legacy column fallback, release, side swap, unknown formula and permission error OK")
     }
 
@@ -67,6 +154,7 @@
         if phase == 0 {
           guard w.window?.attachedSheet == nil else { return retry() }
           self.checkLegacyComparison()
+          self.checkManagementRecovery(ws)
           w.compareStructures()
           guard let sheet = w.comparison else { exit(145) }
           sheet.left.select(0, preferred: "orders")
@@ -82,6 +170,7 @@
           ws.tree.selectRowIndexes([ws.tree.row(forItem: orders)], byExtendingSelection: false)
           precondition(ws.shape?.table == "orders")
           print("QA: schema diff, stale read cancellation, search, swap, empty groups, same table, DDL and close OK")
+          if Self.reviewGroup == "compare" { self.finishGroup(); return }
           ws.showStructure()
           self.checkStructure(w, folder, 0, 0)
           return
@@ -94,6 +183,22 @@
           }
           switch phase {
           case 1:
+            precondition(ui.panel.surface != nil && w.permits("ui.find"))
+            precondition(ui.panel.focus(ui.list) && w.viewRefreshTarget != nil)
+            precondition(ui.panel.focus(ui.left.table))
+            let field = ui.left.table.currentEditor() as! NSTextView
+            field.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0),
+              replacementRange: NSRange(location: field.string.utf16.count, length: 0))
+            ui.left.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.left.table))
+            precondition(field.hasMarkedText() && ui.loaded && !w.permits("ui.find"))
+            field.insertText("", replacementRange: field.markedRange())
+            precondition(!field.hasMarkedText() && ui.left.table.stringValue == "orders" && ui.loaded)
+            let prior = self.menuTestWindow
+            self.menuTestWindow = w
+            precondition(self.menuKey(w, "f", 3, .command))
+            self.menuTestWindow = prior
+            precondition(ui.search.currentEditor() != nil && ui.search.currentEditor() === w.window?.firstResponder)
+            precondition(ui.panel.focus(ui.list))
             precondition(ui.all.count == 8 && ui.visible.count == 7 && ui.list.numberOfRows == 7)
             precondition(ui.all.first?.status == .same && ui.all.first?.name == "id")
             precondition(ui.all.last?.status == .added && ui.details.count == 5)
@@ -109,11 +214,21 @@
             ui.search.stringValue = ""
             ui.filterRows()
             precondition(ui.visible.count == 8)
-            ui.panel.setContentSize(NSSize(width: 838, height: 484))
-            ui.panel.appearance = NSAppearance(named: .darkAqua)
+            let original = ui.root.frame.size
+            ui.root.setFrameSize(ui.panel.contentMinSize)
+            ui.root.appearance = NSAppearance(named: .darkAqua)
+            ui.layout()
+            precondition(ui.root.bounds.width == 838 && ui.pages.frame.maxX < ui.filter.frame.minX)
+            precondition(ui.search.frame.minX > ui.filter.frame.maxX && ui.search.frame.maxX < ui.refresh.frame.minX)
+            precondition(ui.count.frame.minX > ui.pages.frame.maxX && ui.count.frame.maxX < ui.filter.frame.minX)
+            precondition(ui.count.stringValue.contains("8") && ui.count.intrinsicContentSize.width <= ui.count.frame.width)
+            let row = ui.list.rect(ofRow: ui.list.selectedRow)
+            precondition(row.minY >= ui.list.visibleRect.minY && row.maxY <= ui.list.visibleRect.maxY)
             self.snapshot(ui.root, "compare-dark", folder)
-            ui.panel.setContentSize(NSSize(width: 1004, height: 640))
-            ui.panel.appearance = NSAppearance(named: .aqua)
+            ui.root.setFrameSize(original)
+            ui.root.appearance = nil
+            ui.layout()
+            precondition(ui.count.stringValue == L("diff.count", ["shown": "8", "total": "8"]))
             ui.swapSides()
             select(.indexes)
           case 2:
@@ -126,6 +241,7 @@
             precondition(ui.all.isEmpty)
             select(.ddl)
           case 5:
+            precondition(!w.permits("ui.find") && ui.search.isHidden)
             precondition(
               ui.originals[0].string.contains("CREATE TABLE orders")
                 && ui.originals[1].string.contains("CREATE TABLE customers"))
@@ -137,7 +253,13 @@
               ui.all.count == 6 && ui.all.allSatisfy { $0.status == .same } && ui.visible.count == 6
             )
             ui.left.table.stringValue = "missing"
-            ui.load()
+            let prior = self.menuTestWindow
+            self.menuTestWindow = w
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+              windowNumber: w.window!.windowNumber, context: nil, characters: "r", charactersIgnoringModifiers: "r",
+              isARepeat: false, keyCode: 15)!
+            precondition(ui.panel.focus(ui.list) && self.routeViewShortcut(event))
+            self.menuTestWindow = prior
             precondition(!ui.loaded && ui.visible.isEmpty && !ui.copy.isEnabled)
             ui.left.select(0, preferred: "customers")
             ui.load()

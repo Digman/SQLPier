@@ -119,6 +119,7 @@ extension App {
         }
       }
       if id == Shortcuts.refreshView { return self?.viewRefreshTarget != nil }
+      if id == "ui.find", let comparison = self?.detachedComparison { return comparison.canFind }
       if id == Shortcuts.run && Shortcuts.shared.matches(id, Shortcuts.contextual),
         self?.current?.editorHasFocus != true { return false }
       if id == "ui.new_window" { return true }
@@ -237,6 +238,12 @@ extension App {
     add(file, "menu.closeAll") { $0.disconnectAll() }
   }
 
+  private var detachedComparison: ComparisonSheet? {
+    guard !terminating, NSApp.modalWindow == nil, let panel = NSApp.keyWindow as? ComparePanel,
+      panel.surface == nil, panel.attachedSheet == nil else { return nil }
+    return panel.comparison
+  }
+
   private func editMenu(_ edit: NSMenu) {
     for (name, key, selector) in [
       (L("ui.undo"), "z", "undo:"), (L("ui.redo"), "Z", "redo:"), (L("ui.cut"), "x", "cut:"),
@@ -257,10 +264,11 @@ extension App {
     add(edit, "menu.copyNormalized", "c", [.command, .shift, .option]) { $0.tab?.copyNormalized() }
     edit.divide()
     bind(edit, "ui.find", "f") {
-      if let comparison = self.current?.active?.activeTool?.controller as? ResultComparison {
-        comparison.focusSearch()
-      } else {
-        self.current?.tab?.findInOutputOrEditor(next: false)
+      if let page = self.detachedComparison { page.focusSearch(); return }
+      switch self.current?.active?.activeTool?.controller {
+      case let page as ResultComparison: page.focusSearch()
+      case let page as ComparisonSheet: page.focusSearch()
+      default: self.current?.tab?.findInOutputOrEditor(next: false)
       }
     }
     add(edit, "menu.next", "g") { $0.tab?.findInOutputOrEditor(next: true) }
