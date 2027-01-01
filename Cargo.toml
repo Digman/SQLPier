@@ -1,6 +1,6 @@
 [package]
 name = "sqlpier"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -10,7 +10,7 @@ trim-paths = "object"
 strip = "debuginfo"
 
 [package.metadata.sqlpier]
-build = 37
+build = 38
 
 [dependencies]
 anyhow = "1"

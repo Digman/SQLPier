@@ -1,5 +1,45 @@
 # 更新日志 / Changelog
 
+## 0.12.3 - 2027-01-01
+
+### zh-Hans
+
+#### 跨库复制
+
+- 在终端运行 sqlpier copy，按向导在两个 MySQL 收藏连接或两个 MariaDB 收藏连接之间复制表结构和数据。可按库选表、设置同名表与主键冲突的处理方式，预览计划后再确认执行。
+- 自动化工具可通过 sqlpier copy --request 提交 JSON 计划，在同一进程中核对并确认。重建表时必须确认完整清单。启动应答丢失时只核对原任务回执，避免重复执行。
+- 桌面端预检中断后，如果无法确认清理结果，页面会保留任务号。点击「重试清理」只处理原预检任务，不会启动复制。
+
+#### 结构对比
+
+- 在结构对比列表中按 ⌘F 查找、⌘R 刷新。比较同一工作区的同一张表时只读取一次，交换两侧可复用已有结果。
+- 输入中文表名时，组字期间不再触发补全，迟到的候选列表也不会覆盖新结果。缩小窗口时，统计数字和当前选中行保持可见。
+
+#### 查询与工作区
+
+- 将 SQL 文件改回上次保存的内容后，修改标记会消失，关闭时不再提示丢弃这些修改。导出面板的「全选」与各列复选框对齐。
+- 手动刷新审计日志会保留有效的筛选条件和自动刷新设置。刷新期间修改筛选条件，首页会按最新条件显示。
+- 管理页刷新失败或停止后会标明正在显示上次的结果。筛选和排序不会清除这条提示。
+
+### en
+
+#### Cross-database copy
+
+- Run sqlpier copy to copy table structures and data between two saved MySQL connections or two saved MariaDB connections. Select tables by database, choose how to handle existing tables and primary key conflicts, then review the plan before confirming.
+- Automation tools can use sqlpier copy --request to submit a JSON plan and confirm it in the same process. Recreating tables requires confirmation of the full list. If the start reply is lost, SQLPier checks the original receipt to avoid starting the copy twice.
+- If a desktop preview is interrupted and cleanup cannot be confirmed, the page keeps the job ID visible. Retry Cleanup only handles the original preview job and never starts a copy.
+
+#### Structure comparison
+
+- Press ⌘F to search the structure comparison list and ⌘R to refresh it. Comparing a table with itself in the same workspace reads it once. Swapping sides reuses the existing results.
+- Table name completion waits until you finish composing Chinese text. Late suggestions no longer replace newer ones. Counts and the selected row stay visible when you narrow the window.
+
+#### Queries and workspace
+
+- Restoring a SQL file to its last saved contents clears the modified indicator and the discard prompt. In the export panel, Select All now aligns with the column checkboxes.
+- Refreshing the audit log manually keeps valid filters and your auto-refresh setting. If you change filters during the refresh, the first page uses the latest filters.
+- When a management page refresh fails or stops, a message identifies the previous results still on screen. Filtering and sorting keep the message visible.
+
 ## 0.12.2 - 2027-01-01
 
 ### zh-Hans

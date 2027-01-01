@@ -1,6 +1,6 @@
 # SQLPier 命令行
 
-> 本文适用于 SQLPier 0.12.2。0.11.0 发布包只提供文末的旧命令。客户端和本机服务的版本、构建号及协议须匹配。应用内可执行文件为 `SQLPier.app/Contents/Helpers/sqlpier`，示例假设它已在 PATH 中。`--help`、`-h`、`--version` 和 `-V` 可离线使用。`sqlpier --version` 显示 `CLI protocol 2`，这里的数字是本机协议版本，与应用的发布版本和 JSON 结果中的 `version` 分开。
+> 本文适用于 SQLPier 0.12.3。0.11.0 发布包只提供文末的旧命令。客户端和本机服务的版本、构建号及协议须匹配。应用内可执行文件为 `SQLPier.app/Contents/Helpers/sqlpier`，示例假设它已在 PATH 中。`--help`、`-h`、`--version` 和 `-V` 可离线使用。`sqlpier --version` 显示 `CLI protocol 2`，这里的数字是本机协议版本，与应用的发布版本和 JSON 结果中的 `version` 分开。
 
 终端和桌面使用相同的本机用户身份、收藏、解锁状态、只读属性及数据库账号权限。无需启用 MCP 共享。关闭或调整 MCP 授权只影响 MCP 客户端。在 Shell 中调用 SQLPier 的自动化程序也具有本机权限，请只向可信程序开放。连接、查询和事务由各自的会话持有，不会接管桌面标签页。
 
@@ -66,7 +66,7 @@ sqlpier ls --format markdown
 | `write -d 库` | 单条增删改、表和索引 DDL 或同库受管事务 | `execute_sql` |
 | `kill 线程号` | 核对后仅终止该条语句 | `kill_query` |
 | `export` | 导出一次只读查询，可选 `--file-format json` 或 `csv`、`--path 文件名` | `export_results` |
-| `copy`、`copy --request` | 预览跨库复制计划，确认后执行（开发版） | 本机跨库复制 |
+| `copy`、`copy --request` | 预览跨库复制计划，确认后执行 | 本机跨库复制 |
 | `shell` | 独立的交互式 SQL 会话，支持事务 | 本机编辑器 |
 
 MySQL 与 MariaDB 支持例程、容量估算和进程操作。SQLite 支持视图和触发器，数据库固定为 `main`。不支持的操作明确报错，不自动更换目标或改写 SQL。目录及查询中支持精简结果的操作可加 `--compact`。
@@ -333,7 +333,7 @@ sqlpier write -c "$ID" -d shop --request
 
 ## 跨库复制
 
-本节适用于含 `sqlpier copy --help` 的开发版。已发布的 0.12.2 没有此命令。源和目标需要两个不同的收藏 ID，均为 MySQL 或均为 MariaDB，目标须可写。连接沿用桌面权限。预检与执行使用[桌面复制协议](PROTOCOL.md#桌面跨库复制)，不会复用正在编辑的事务。
+从 0.12.3 起可用 `sqlpier copy` 执行跨库复制。源和目标需要两个不同的收藏 ID，均为 MySQL 或均为 MariaDB，目标须可写。连接沿用桌面权限。预检与执行使用[桌面复制协议](PROTOCOL.md#桌面跨库复制)，不会复用正在编辑的事务。
 
 ### 人工操作
 
