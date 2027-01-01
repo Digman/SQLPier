@@ -210,7 +210,7 @@ fn page_status(out: &mut impl Write, result: &Value, interactive_list: bool) -> 
     Ok(())
 }
 
-fn structured(out: &mut impl Write, result: &Value, markdown: bool) -> Result<()> {
+pub(super) fn structured(out: &mut impl Write, result: &Value, markdown: bool) -> Result<()> {
     if let Some(items) = result["queries"].as_array() {
         let names = [
             "task",

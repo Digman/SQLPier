@@ -90,7 +90,8 @@ impl State {
         };
         let id = format!("{prefix}{}", Uuid::new_v4());
         let data = if terminal {
-            json!({"workspace":id,"id":saved,"revision":profile.revision,"viewRevision":profile.view_revision})
+            json!({"workspace":id,"id":saved,"revision":profile.revision,
+                "viewRevision":profile.view_revision,"copyProtocol":1})
         } else {
             json!({"workspace":id,"profile":profile,"schemaRead":1,"tableFields":1})
         };

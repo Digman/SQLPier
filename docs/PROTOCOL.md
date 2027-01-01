@@ -71,6 +71,8 @@
 
 `ping.databaseCopy=1` 表示支持以下本地操作。只接受已打开的 MySQL 或 MariaDB 工作区及快速连接。源和目标必须属于同一数据库产品，目标连接可写。使用两条独立连接，源端只读。不会执行客户端提供的 SQL，也不开放为 MCP 工具。
 
+CLI 复制还要求源和目标的 `cli.2.open` 回包均含 `copyProtocol:1`。该能力表示服务在预检与启动时复核当前收藏的技术和显示版本，并从目标绑定取得 CLI 审计来源。版本号、构建号或桌面复制能力不能替代此检查。能力缺失时 CLI 不发送 `copyPlan`，普通终端和桌面 `workspaceOpen` 的使用条件不变。
+
 | 操作 | 请求参数 | 返回与约束 |
 |---|---|---|
 | `copyPlan` | `spec` | 返回 `job` UUID。通过只读连接检查元数据和权限，生成不可变计划。不会创建库表 |
@@ -103,7 +105,7 @@
 - `phase` 依次为 `planning`、`ready`、`running`，终态为 `finished`、`cancelled`、`failed` 或 `unknown`。`stage` 为 `inspect`、`structure`、`rows` 或 `constraints`。`inspecting` 可提供当前源库、目标库及表名。`current` 是当前序号。`complete` 为已完成表数，`total` 为计划表数。`items` 按执行顺序返回 `from`、`to`、`table`、`action`（`create`、`merge`、`skip`、`rebuild`）、`conflict`、`createDatabase`、`constraints` 和 `report`。完整收取预览并核对 `destructive` 和 `actionable` 后方可执行。
 - `report` 的 `databaseCreated`、`dropped`、`created`、`constraints` 记录已确认的结构操作。`inserted`、`updated`、`skipped`、`unchanged`、`bytes` 只累计已确认的批次，`bytes` 是用于批大小控制的估算值。`verified`、`done`、`failed`、`unknown` 区分核验、完成、失败及结果不明。`error` 返回本地化键或 `copy.server:错误号`，不返回记录值和数据库原始错误。回包丢失只查回执，禁止再次发送写入。
 
-跨库复制的本地审计动作是 `database_copy`。影响行数为已确认插入和更新的行数之和。终态为 `unknown` 时 `affectedRows` 为 null，逐表 `report` 保留此前已经确认的批次计数。
+跨库复制的本地审计动作是 `database_copy`。受理时由服务端从目标工作区绑定取得来源，桌面为 `local`，CLI 为 `cli` 并带客户端短标识。影响行数为已确认插入和更新的行数之和。终态为 `unknown` 时 `affectedRows` 为 null，逐表 `report` 保留此前已经确认的批次计数。
 
 ## 桌面逻辑分页
 

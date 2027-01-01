@@ -30,7 +30,7 @@ pub(super) fn interrupts() -> Result<()> {
     Ok(())
 }
 
-fn check_interrupt() -> Result<()> {
+pub(super) fn check_interrupt() -> Result<()> {
     if interrupted() {
         return Err(error("interrupted", "Interrupted"));
     }

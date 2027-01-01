@@ -3,11 +3,11 @@
 use super::*;
 use uuid::Uuid;
 
-fn rpc(request: Value) -> Result<Value> {
+pub(super) fn rpc(request: Value) -> Result<Value> {
     response(super::super::send_request(request, false)?)
 }
 
-fn profiles() -> Result<Vec<Value>> {
+pub(super) fn profiles() -> Result<Vec<Value>> {
     let result = response(super::super::request(json!({"op":"list"}))?)?;
     Ok(serde_json::from_value(result)?)
 }
@@ -49,15 +49,16 @@ fn lookup(args: &Value) -> Result<Value> {
 }
 
 /// Disambiguate identical names without looking up a row number in a newer list.
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize)]
 pub(super) struct Binding {
     pub id: String,
-    revision: u64,
+    pub revision: u64,
+    #[serde(rename = "viewRevision")]
     view: u64,
 }
 
 impl Binding {
-    fn from_profile(p: &Value) -> Result<Self> {
+    pub(super) fn from_profile(p: &Value) -> Result<Self> {
         Ok(Self {
             id: field(p, "id")?.to_owned(),
             revision: p["revision"].as_u64().context("Missing profile revision")?,
@@ -65,6 +66,24 @@ impl Binding {
                 .as_u64()
                 .context("Missing display revision")?,
         })
+    }
+
+    /// The returned socket owns this exact saved revision until it is dropped.
+    pub(super) fn open(&self, for_copy: bool) -> Result<(UnixStream, String)> {
+        let owner = socket()?;
+        let mut request = json!(self);
+        request["op"] = json!("cli.2.open");
+        let reply = response(send(&owner, request, super::super::FRAME)?)?;
+        ensure!(Self::from_profile(&reply)? == *self, "Connection changed");
+        // Older desktop services understand copyPlan, but do not bind a CLI
+        // preview to its display revision or preserve the caller for audit.
+        if for_copy && reply["copyProtocol"] != 1 {
+            return Err(error(
+                "copy_unavailable",
+                "The running service does not support CLI copy. Finish active work and use the matching SQLPier service.",
+            ));
+        }
+        Ok((owner, field(&reply, "workspace")?.to_owned()))
     }
 }
 
@@ -283,11 +302,6 @@ impl Session {
     fn open(args: &Value, previous: Option<&Binding>) -> Result<Self> {
         let p = lookup(args)?;
         let binding = Binding::from_profile(&p)?;
-        let Binding {
-            ref id,
-            revision,
-            view,
-        } = binding;
         if let Some(old) = previous {
             ensure!(
                 old == &binding,
@@ -311,17 +325,7 @@ impl Session {
         } else {
             p["database"].as_str().unwrap_or_default().to_owned()
         };
-        let owner = socket()?;
-        let reply = response(send(
-            &owner,
-            json!({"op":"cli.2.open","id":id,"revision":revision,"viewRevision":view}),
-            super::super::FRAME,
-        )?)?;
-        ensure!(
-            reply["id"] == *id && reply["revision"] == revision && reply["viewRevision"] == view,
-            "Connection changed"
-        );
-        let target = field(&reply, "workspace")?.to_owned();
+        let (owner, target) = binding.open(false)?;
         Ok(Self {
             binding,
             name: p["name"].as_str().unwrap_or_default().to_owned(),

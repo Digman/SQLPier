@@ -227,9 +227,13 @@ final class ExportSheet: NSObject, NSTableViewDataSource, NSTableViewDelegate, N
     format.box(17, 10, w - 34, 31)
     footer.box(0, 0, w, 57)
     sidebar.box(0, 57, 198, h - 145)
-    all.box(15, h - 182, 172, 24)
     columnScroll.box(3, 4, 193, h - 192)
     columns.tableColumns.first?.width = max(120, columnScroll.contentSize.width - 4)
+    // A full-width table still insets its cell views inside the scroll view.
+    let leading = columns.numberOfRows == 0
+      ? columnScroll.frame.minX
+      : columns.convert(columns.frameOfCell(atColumn: 0, row: 0), to: sidebar).minX
+    all.box(leading, h - 182, columnScroll.frame.maxX - leading, 24)
     scopeTitle.box(x, h - 132, 92, 20)
     scope.box(x + 94, h - 136, min(width - 94, 342), 28)
     optionTitle.box(x, h - 170, 92, 20)

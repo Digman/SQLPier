@@ -25,7 +25,7 @@ COMMANDS
                  procedures, functions, definition
   Data           query, explain, sample, count, sizes, server-info
   Tasks          start, get, history, cancel
-  Operations     write, export, processes, kill
+  Operations     write, export, processes, kill, copy
   Service        status, ping, serve, stop, audit, mcp
   Compatibility  list, query ID, rpc
 
@@ -329,6 +329,12 @@ const COMMANDS: &[Command] = &[
         "export -c demo -e 'SELECT 42' --file-format csv --path answer.csv",
     ),
     command(
+        "copy",
+        "[--request] [--format FORMAT]",
+        "Preview a MySQL or MariaDB copy and confirm the exact plan.",
+        "copy",
+    ),
+    command(
         "kill",
         "-c ID PROCESS_ID",
         "Verify and stop a single MySQL or MariaDB statement with KILL QUERY.",
@@ -417,6 +423,10 @@ pub(super) fn page(topic: &str) -> Result<String> {
         usage.trim_end()
     );
     let mut options = Vec::new();
+    if name == "copy" {
+        options.push("--request             Read a plan from stdin and use JSON lines for replies");
+        options.push("--format FORMAT       Wizard: table, json or markdown. Requests: json only");
+    }
     if c.usage.contains("-c ID") {
         options.push("-c, --connection ID   Saved connection ID from sqlpier ls");
     }
@@ -515,6 +525,23 @@ pub(super) fn page(topic: &str) -> Result<String> {
         text.push_str(&format!("\nOPTIONS\n  {}\n", options.join("\n  ")));
     }
     let note = match name {
+        "copy" => {
+            r#"Use saved IDs from sqlpier ls. Without --request the wizard prompts on stderr.
+  Put mode (full/schema/data), existing (keep/skip/rebuild), conflict
+  (skip/update/stop) and create (boolean) in the plan. For each mapping,
+  use a nonempty tables list or except. Omitting both selects ALL base tables.
+  Use a matching service with CLI copy support. Review the wizard preview,
+  then enter COPY CODE or REBUILD N CODE using the new eight-digit hex code.
+  JSON plan and confirmation each allow 8 MiB, excluding the final newline.
+  Use compact UTF-8 JSON. If the full answer cannot fit, no token is issued.
+  For copy_confirmation_too_large, check cleanup and preview fewer tables.
+  Inspect the complete ready reply. Within 60s send its confirmation on
+  the next line in this same process. Include the exact rebuild list when
+  dropping tables. EOF or Ctrl+C before submission makes no changes.
+  Exit 0 on success, 1 on failure or unknown outcome, 130 on cancellation.
+  If unknown after submission, use copyReceipt with the job and requestID.
+  If plan cleanup is pending, check copyStatus with the job. Never replay."#
+        }
         "status" => {
             "CLI mode exits after 300 idle seconds. Only desktop and manual services\n  provide MCP. Output defaults to a table on a terminal and JSON in a pipe."
         }
@@ -557,6 +584,19 @@ pub(super) fn page(topic: &str) -> Result<String> {
         text.push_str(&format!("\nNOTES\n  {note}\n"));
     }
     text.push_str(&format!("\nEXAMPLES\n  sqlpier {}", c.example));
+    if name == "copy" {
+        text.push_str(
+            r#"
+  sqlpier copy --request
+
+  First input (plan)
+  {"sourceConnection":"src","targetConnection":"dst","mode":"schema",
+   "mappings":[{"from":"shop","to":"archive","tables":["orders"]}]}
+
+  Next input after review (substitute the current token and rebuild list)
+  {"confirmation":"<ready.confirmation>","rebuild":[]}"#,
+        );
+    }
     if name == "query" {
         text.push_str(
             "\n  echo '{\"sql\":\"SELECT ?\",\"params\":[42]}' | sqlpier query -c demo --request",

@@ -51,11 +51,14 @@ struct Mapping {
     #[serde(default)]
     conflicts: BTreeMap<String, Conflict>,
 }
+
+/// The CLI validates a selection with saved IDs before opening either
+/// workspace. Only a spec with bound endpoints can reach preview or execute.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Spec {
-    pub source: Endpoint,
-    pub target: Endpoint,
+pub(crate) struct Spec<T = Endpoint> {
+    pub source: T,
+    pub target: T,
     mode: Mode,
     existing: Existing,
     conflict: Conflict,
@@ -76,7 +79,7 @@ fn system(db: &str) -> bool {
     )
 }
 
-impl Spec {
+impl<T> Spec<T> {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.mappings.is_empty(), "copy.empty");
         ensure!(
@@ -102,6 +105,25 @@ impl Spec {
                 names.iter().all(|n| valid(n))
                     && names.iter().collect::<BTreeSet<_>>().len() == names.len(),
                 "copy.invalid"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Spec<String> {
+    /// Reject contradictory CLI input before service discovery. The desktop
+    /// still checks conflicts against the actual selected tables at preview.
+    pub fn validate_input(&self) -> Result<()> {
+        self.validate()?;
+        for m in self.mappings.iter().filter(|m| !m.conflicts.is_empty()) {
+            let names = m.tables.as_ref().unwrap_or(&m.except);
+            let listed: BTreeSet<_> = names.iter().collect();
+            ensure!(
+                m.conflicts
+                    .keys()
+                    .all(|n| valid(n) && listed.contains(n) == m.tables.is_some()),
+                "copy.changed"
             );
         }
         Ok(())
@@ -602,6 +624,35 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_preflights_conflicts_without_changing_desktop_preview() {
+        use serde_json::json;
+        let mut spec = json!({
+            "source":"src", "target":"dst", "mode":"schema", "existing":"keep",
+            "conflict":"skip", "create":false,
+            "mappings":[{"from":"shop", "to":"archive", "except":["omit"],
+                         "conflicts":{"kept":"stop"}}]
+        });
+        Spec::<String>::deserialize(&spec)
+            .unwrap()
+            .validate_input()
+            .unwrap();
+        spec["mappings"][0]["conflicts"] = json!({"omit":"stop"});
+        assert!(
+            Spec::<String>::deserialize(&spec)
+                .unwrap()
+                .validate_input()
+                .is_err()
+        );
+        spec["source"] = json!({"id":"src", "revision":1});
+        spec["target"] = json!({"id":"dst", "revision":2});
+        let desktop = Spec::<Endpoint>::deserialize(&spec).unwrap();
+        desktop.validate().unwrap();
+        let tables = ["omit", "kept"].map(|name| (name.into(), "BASE TABLE".into()));
+        assert!(select_tables(&desktop.mappings[0], tables.into()).is_err());
+    }
+
     #[test]
     fn select_all_is_not_the_loaded_page() {
         let names = (0..502)

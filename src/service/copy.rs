@@ -1,6 +1,6 @@
 //! A capability refers to a single immutable preview. Only a ready preview can
 //! transition to writing. A lost start response is recovered by receipt, never retry.
-use super::{AuditEvent, Profiles, State, field, request_id};
+use super::{AuditEvent, Caller, Profiles, State, field, request_id};
 use crate::db::copy::{self, Action, Endpoint, Login, Plan, Progress, Report, Spec};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -93,8 +93,9 @@ impl Status {
         matches!(self.phase, "planning" | "running")
     }
 
-    fn audit<'a>(&self, id: &'a str, started: Instant) -> AuditEvent<'a> {
+    fn audit<'a>(&self, id: &'a str, started: Instant, origin: Option<Caller>) -> AuditEvent<'a> {
         let mut event = AuditEvent::local(id, "database_copy", self.phase == "finished");
+        event.origin = origin;
         event.unknown = self.phase == "unknown";
         event.elapsed = Some(started.elapsed());
         // Per-table counters cover acknowledged commits only.
@@ -235,7 +236,7 @@ impl Task {
         src: Login,
         dst: Login,
         plan: Option<Arc<Plan>>,
-        audit: Option<(Arc<State>, String)>,
+        audit: Option<(Arc<State>, String, Option<Caller>)>,
     ) {
         let task = self.clone();
         let worker = thread::Builder::new()
@@ -287,8 +288,8 @@ impl Task {
                         s.phase = if writing { "unknown" } else { "failed" };
                     }
                 }
-                if let Some((service, id)) = audit {
-                    let event = s.audit(&id, started);
+                if let Some((service, id, origin)) = audit {
+                    let event = s.audit(&id, started, origin);
                     drop(s);
                     service.log(event);
                 }
@@ -317,6 +318,17 @@ fn login(profiles: &Profiles, endpoint: &Endpoint, write: bool) -> Result<Login>
         p.revision == endpoint.revision && !p.is_sqlite(),
         "copy.changed"
     );
+    // Renaming a favorite or changing its environment leaves existing desktop
+    // tabs open. A CLI confirmation belongs to the display the operator saw.
+    if entry.terminal.is_some() {
+        let saved = entry.source.as_ref().context("copy.changed")?;
+        ensure!(
+            profiles.items.iter().any(|item| item.id == saved.id
+                && item.revision == p.revision
+                && item.view_revision == p.view_revision),
+            "copy.changed"
+        );
+    }
     ensure!(!write || !p.readonly, "copy.readonly");
     Ok((p, pass))
 }
@@ -379,11 +391,9 @@ impl State {
                     r["rebuild"].as_bool().context("copy.invalid")?,
                 )?;
                 let id = &task.spec.target.id;
-                let audit_id = profiles.live[id]
-                    .source
-                    .as_ref()
-                    .map_or(id, |s| &s.id)
-                    .clone();
+                let target = &profiles.live[id];
+                let origin = target.terminal.as_ref().map(|(caller, _)| *caller);
+                let audit_id = target.source.as_ref().map_or(id, |s| &s.id).clone();
                 drop(tasks);
                 drop(profiles);
                 task.launch(
@@ -391,7 +401,7 @@ impl State {
                     src,
                     dst,
                     Some(plan),
-                    Some((self.clone(), audit_id)),
+                    Some((self.clone(), audit_id, origin)),
                 );
                 Ok(json!({"job":job.to_string()}))
             }
@@ -442,21 +452,91 @@ mod tests {
     }
 
     #[test]
+    fn cli_confirmation_rechecks_the_selected_favorite_without_changing_desktop_tabs() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let state = State::new(dir.path().to_owned())?;
+        let mut profile = super::super::new_profile(&json!({
+            "name":"copy fixture", "user":"fixture", "remember":false, "readonly":false
+        }))?;
+        profile.id = "copy-fixture".into();
+        let mut request = json!({"id":profile.id, "revision":profile.revision, "viewRevision":profile.view_revision});
+        {
+            let mut profiles = state.profiles.lock().unwrap();
+            profiles.volatile.insert(profile.id.clone(), String::new());
+            profiles.items.push(profile);
+        }
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let open = |op: &str, request: &mut Value| -> Result<_> {
+            request["op"] = json!(op);
+            let (owner, data) = state.open_workspace(request, &socket)?;
+            if op == "cli.2.open" {
+                assert_eq!(data["copyProtocol"], 1);
+            } else {
+                assert!(data.get("copyProtocol").is_none());
+            }
+            Ok((
+                owner,
+                Endpoint {
+                    id: field(&data, "workspace")?.to_owned(),
+                    revision: request["revision"].as_u64().unwrap(),
+                },
+            ))
+        };
+        let (_cli, cli) = open("cli.2.open", &mut request)?;
+        let (_desktop, desktop) = open("workspaceOpen", &mut request)?;
+        let mut profiles = state.profiles.lock().unwrap();
+        assert!(login(&profiles, &cli, true).is_ok());
+        assert!(profiles.live[&cli.id].terminal.is_some());
+        assert!(profiles.live[&desktop.id].terminal.is_none());
+        profiles.items.last_mut().unwrap().view_revision += 1;
+        assert!(login(&profiles, &cli, true).is_err());
+        assert!(login(&profiles, &cli, false).is_err());
+        assert!(login(&profiles, &desktop, true).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_planning_cancel_remains_readable_after_owners_close() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::new(dir.path().to_owned())?;
+        let task = task();
+        let job = Uuid::new_v4();
+        state.copies.tasks.lock().unwrap().insert(job, task.clone());
+        let request = |op| state.copy_request(op, &json!({"job":job.to_string()}));
+        assert_eq!(request("copyCancel")?, true);
+        state.copies.detach(&task.spec.source.id);
+        state.copies.detach(&task.spec.target.id);
+        assert!(task.check().is_err());
+        assert_eq!(request("copyRelease").unwrap_err().to_string(), "copy.busy");
+        assert_eq!(request("copyStatus")?["phase"], "planning");
+        // The worker acknowledges cancellation after the CLI has exited.
+        task.state.lock().unwrap().phase = "cancelled";
+        assert_eq!(request("copyStatus")?["phase"], "cancelled");
+        assert_eq!(request("copyRelease")?, true);
+        assert!(request("copyStatus").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn unknown_commit_never_reports_a_definite_total() {
         let task = task();
         let mut status = task.state.lock().unwrap();
         let now = Instant::now();
         status.reports = vec![Report::default(), Report::default()];
         status.phase = "unknown";
-        let event = status.audit("destination", now);
+        let caller = Caller::Cli(Uuid::new_v4());
+        let event = status.audit("destination", now, Some(caller));
+        assert!(event.origin == Some(caller));
         assert!(event.unknown && !event.ok && event.affected.is_none());
         status.reports[0].counts.inserted = 5;
         status.reports[1].counts.updated = 2;
         status.reports[1].counts.skipped = 3;
-        assert_eq!(status.audit("destination", now).affected, None);
+        assert_eq!(status.audit("destination", now, None).affected, None);
         for phase in ["cancelled", "failed", "finished"] {
             status.phase = phase;
-            let event = status.audit("destination", now);
+            let event = status.audit("destination", now, None);
+            assert!(event.origin.is_none());
             assert_eq!(event.ok, phase == "finished");
             assert!(!event.unknown);
             assert_eq!(event.affected, Some(7));

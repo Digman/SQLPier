@@ -15,6 +15,7 @@ use std::{
 
 mod channel;
 mod completion;
+mod copy;
 mod help;
 mod output;
 mod personal;
@@ -70,7 +71,7 @@ pub(super) fn handles(args: &[String]) -> bool {
                         | "--compact"
                 )
         }
-        "ls" | "find" | "dbs" | "desc" | "shell" => true,
+        "ls" | "find" | "dbs" | "desc" | "shell" | "copy" => true,
         "-V" | "--version" => false,
         _ => first.starts_with('-') || command::COMMANDS.iter().any(|&(name, _)| name == first),
     }
@@ -238,6 +239,7 @@ fn action(words: &mut std::slice::Iter<'_, String>) -> Result<&'static str> {
         "dbs" => Ok("list_databases"),
         "desc" => Ok("describe_table"),
         "shell" => Ok("shell"),
+        "copy" => Ok("copy"),
         _ => command::COMMANDS
             .iter()
             .find(|&&(cmd, _)| cmd == name)
@@ -299,6 +301,11 @@ fn parse(words: &[String], format: &mut Format) -> Result<Command> {
             continue;
         }
         let next = |words: &mut std::iter::Map<_, _>| words.next().context("Missing option value");
+        if action == "copy" && !matches!(word, "--request" | "--format") {
+            bail!(
+                "Copy accepts only --request and --format. Confirm the resulting plan in this process."
+            );
+        }
         match word {
             "--" => positional_only = true,
             "--format" if !formatted => {
@@ -336,6 +343,7 @@ fn parse(words: &[String], format: &mut Format) -> Result<Command> {
             "--include-ddl" | "--include-path" | "--full" | "--timing" | "--compact" => {
                 set(&mut args, &word[2..].replace('-', "_"), true)?
             }
+            "--request" if action == "copy" => set(&mut args, "copyInput", true)?,
             "--request" | "-e" | "--execute" | "-f" | "--file" => {
                 ensure!(source.is_none(), "Choose only one input source");
                 source = Some((
@@ -364,6 +372,20 @@ fn parse(words: &[String], format: &mut Format) -> Result<Command> {
             "Confirmation requires JSON"
         );
         *format = Format::Json;
+    }
+    if action == "copy" {
+        if args["copyInput"] == true {
+            ensure!(
+                !formatted || *format == Format::Json,
+                "Copy requests require JSON output"
+            );
+            *format = Format::Json;
+        }
+        return Ok(Command {
+            action,
+            args,
+            format: *format,
+        });
     }
     if matches!(
         action,
@@ -501,6 +523,7 @@ pub(super) fn run(words: &[String]) -> Result<()> {
                 "list_connections" | "test" | "show" | "add" | "update" | "remove" | "unlock" => {
                     personal::connections(&cmd)?
                 }
+                "copy" => return copy::run(cmd),
                 _ => channel::run(cmd)?,
             };
             output::write(result, format)

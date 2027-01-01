@@ -9,6 +9,7 @@ use tempfile::NamedTempFile;
 mod document;
 mod transfer;
 mod watch;
+pub(super) use document::valid_id as valid_saved_id;
 pub(super) use transfer::cli;
 pub(super) use watch::Watcher;
 const FILE: &str = "connections.json";

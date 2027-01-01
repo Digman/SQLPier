@@ -41,7 +41,7 @@ sqlpier ls --format markdown
 
 ### 命令速查
 
-下表省略 `sqlpier` 和通用选项。除连接管理和未连接终端外，用 `-c ID` 或 `--connection ID` 选择收藏。涉及库时用 `-d DB` 或 `--database DB` 覆盖默认库。表中最后一列便于已有工具调用方迁移，命令不经过 MCP 客户端。
+下表省略 `sqlpier` 和通用选项。除连接管理、跨库复制和未连接终端外，用 `-c ID` 或 `--connection ID` 选择收藏。涉及库时用 `-d DB` 或 `--database DB` 覆盖默认库。表中最后一列便于已有工具调用方迁移，命令不经过 MCP 客户端。
 
 | 命令 | 用途与主要参数 | 对应业务操作 |
 | --- | --- | --- |
@@ -66,6 +66,7 @@ sqlpier ls --format markdown
 | `write -d 库` | 单条增删改、表和索引 DDL 或同库受管事务 | `execute_sql` |
 | `kill 线程号` | 核对后仅终止该条语句 | `kill_query` |
 | `export` | 导出一次只读查询，可选 `--file-format json` 或 `csv`、`--path 文件名` | `export_results` |
+| `copy`、`copy --request` | 预览跨库复制计划，确认后执行（开发版） | 本机跨库复制 |
 | `shell` | 独立的交互式 SQL 会话，支持事务 | 本机编辑器 |
 
 MySQL 与 MariaDB 支持例程、容量估算和进程操作。SQLite 支持视图和触发器，数据库固定为 `main`。不支持的操作明确报错，不自动更换目标或改写 SQL。目录及查询中支持精简结果的操作可加 `--compact`。
@@ -329,6 +330,46 @@ sqlpier write -c "$ID" -d shop --request
 | `unknown` | 不报告成功、失败或零影响。记录不确定阶段，只读核实，不重试 |
 
 上例可用原目标的 `SELECT id, status FROM orders WHERE id = ?` 和参数 `[101]` 核对当前状态。观察到预期值不能单独证明是哪一次请求写入。
+
+## 跨库复制
+
+本节适用于含 `sqlpier copy --help` 的开发版。已发布的 0.12.2 没有此命令。源和目标需要两个不同的收藏 ID，均为 MySQL 或均为 MariaDB，目标须可写。连接沿用桌面权限。预检与执行使用[桌面复制协议](PROTOCOL.md#桌面跨库复制)，不会复用正在编辑的事务。
+
+### 人工操作
+
+执行 `sqlpier copy`，按提示输入源和目标的收藏 ID、复制模式、同名表策略、主键冲突策略和库映射。表名用逗号分隔。留空选择**全部可见基表**，例如 `!tmp,logs` 表示排除这两张表。可以连续添加库映射。提示写到标准错误，结果可用 `--format table`、`--format json` 或 `--format markdown` 显示。
+
+核对完整计划中的目标库、建库动作和每张表的操作。普通计划按提示输入 `COPY 短码`。涉及删除并重建表时，向导会再次列出目标连接、库和表，逐项核对后输入 `REBUILD N 短码`，其中 N 是重建表数。短码由本次预览生成，区分大小写，60 秒内有效。不能用预先粘贴的固定答案或上次的短码确认。两端工作区都必须支持 CLI 复制协议。即使版本号相同，缺少该能力的后台也会被拒绝，需在结束原有工作后使用配套后台。
+
+读取计划、预检或等待确认时按 Ctrl+C 不会启动复制。若取消预检后 5 秒内未确认停止，或清理返回忙，标准错误保留原 `job`。JSON 错误中 `started:false` 表示尚未提交复制，`outcome:"unknown"` 和 `nextAction:"status"` 表示清理结果待核对。中断仍返回 `interrupted` 和退出码 130，确认行超限保留 `copy_confirmation_too_large`，其他清理未确认的情况返回 `copy_cleanup_pending`，后两者退出码均为 1。向原服务的 `sqlpier rpc` 输入 `{"op":"copyStatus","job":"<原 job>"}` 核对，仍在预检时不要释放。确认已停止后才可用 `copyRelease` 释放。此时没有写入回执。
+
+### JSON 计划与确认
+
+用 `sqlpier copy --request` 启动一个可双向通信的进程。下例只复制指定表的结构，示例 ID 需替换为实际选择的收藏 ID。
+
+```json
+{"sourceConnection":"src","targetConnection":"dst","mode":"schema","mappings":[{"from":"shop","to":"archive","tables":["orders"]}]}
+```
+
+- 首个输入对象以换行结束。选择条件写进 JSON，命令行不接收 `--mode`、`--tables` 等覆盖参数。禁止预授权的 `--yes` 和 `confirm:true`。请求中的名称、枚举和选项组合在读取收藏前校验，无效时返回 `invalid_arguments`。若后台不支持 CLI 复制协议，返回 `copy_unavailable`，不提交计划。
+- `mode` 可选 `full`（默认）、`schema`、`data`。同名表的 `existing` 可选 `keep`（默认）、`skip`、`rebuild`。仅复制数据时禁止重建和建库。允许创建缺失库时设 `create:true`。
+- 主键冲突的 `conflict` 可选 `skip`（默认）、`update`、`stop`。映射内可用 `"conflicts":{"orders":"stop"}` 覆盖某张表。每个映射指定 `from`、`to`。省略 `tables` 时包含全部可见基表，可用 `except` 排除。显式 `tables` 必须是非空数组，拒绝 `null` 和同时使用非空的 `except`。连接 ID、库名及表名不能是空白或含控制字符。重复的冲突策略键、重建目标或目标字段均无效。
+- 标准输出先返回一行完整的 `phase:"ready"` 预览。对照 `source` 和 `target` 的 `id`、`revision`、`viewRevision`，核实 `job`、全部 `items`、`destructive` 与 `rebuild`。没有可执行项时 `actionable:false`，不会发出确认令牌。只想查看计划可关闭标准输入，命令以非零退出且不会执行。
+- 确认后，在 60 秒内向**原进程**写入第二行 JSON。替换下例令牌，并原样带回已核对的 `rebuild` 数组。重建时数组按预览顺序包含每张目标表，例如 `[{"to":"archive","table":"orders"}]`。超时、错误令牌或重建范围不符均不执行。
+
+```json
+{"confirmation":"<本次 ready.confirmation>","rebuild":[]}
+```
+
+计划和确认各限 8 MiB（8,388,608 字节，不计最后的换行）。建议使用紧凑 UTF-8 JSON，额外空格和转义也占字节。输入计划超限时，CLI 在预检前返回 `invalid_arguments`。实际需要重建的表由只读预检确定。如果令牌和完整有序清单组成的紧凑确认行仍超限，CLI 返回 `copy_confirmation_too_large`，不输出预览或令牌，并尝试释放未启动的计划。核对清理状态后，缩小选择范围再预览。CLI 不会截断清单、自动拆批或启动复制。人工向导仍按短码确认。
+
+受理后只发送一次启动请求。标准输出最多再写一行终态，包含原 `job`、`requestID` 与可用的逐表回执。执行中按 Ctrl+C 请求停止，等待原回执。已提交的批次可能保留。成功 `finished` 退出 0，失败退出 1，确认取消退出 130。已知终态交付后释放记录。
+
+若 `phase:"unknown"`、`retryable:false`、`nextAction:"receipt"`，或标准错误报告 `receipt_delivery_failed`，**不要重新发起复制**。保存原标识，向原服务只读查询 `copyReceipt`。可将下列对象替换为实际标识后传给 `sqlpier rpc` 的标准输入，每页最多 200 张表。服务重启、记录过期或回执缺失均不能证明未执行，须另行核对目标库。
+
+```json
+{"op":"copyReceipt","job":"<原 job>","requestID":"<原 requestID>","offset":0}
+```
 
 ## 识别 CLI 审计记录
 

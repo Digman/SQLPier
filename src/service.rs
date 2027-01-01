@@ -1958,7 +1958,11 @@ fn checked_page_size(item: &Value, page: usize) -> Result<usize> {
             && item["pages"].as_u64().is_some_and(|n| n > page as u64),
         INVALID_BATCH_PAGE
     );
-    // 按实际转义后的 JSON 计费，不为每页另存一份编码缓冲。
+    json_size(item)
+}
+
+/// Count compact UTF-8 JSON including escaping, without buffering another copy.
+fn json_size(item: &impl serde::Serialize) -> Result<usize> {
     struct ByteCount(usize);
     impl Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

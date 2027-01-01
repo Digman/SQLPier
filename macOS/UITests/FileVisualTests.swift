@@ -48,7 +48,19 @@
             tab.grid.cellColumns = IndexSet(integersIn: 1...3)
             tab.exportRows()
           case 1:
-            guard let sheet = tab.exportSheet else { return retry() }
+            guard let sheet = tab.exportSheet, sheet.panel.sheetParent != nil else { return retry() }
+            sheet.root.layoutSubtreeIfNeeded()
+            guard let first = sheet.columns.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSButton
+            else { return retry() }
+            func checkbox(_ button: NSButton) -> NSRect {
+              let image = button.cell!.imageRect(forBounds: button.bounds)
+              return button.convert(image, to: sheet.root)
+            }
+            let all = checkbox(sheet.all), column = checkbox(first)
+            guard !all.isEmpty, !column.isEmpty, abs(all.minX - column.minX) <= 1 else {
+              print("QA: export checkbox frames", all, column)
+              exit(219)
+            }
             precondition(
               sheet.included == tab.grid.cellColumns && sheet.scope.indexOfSelectedItem == 1)
             sheet.format.selectedSegment = ResultFormat.allCases.firstIndex(of: .json)!

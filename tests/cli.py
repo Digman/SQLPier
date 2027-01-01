@@ -62,13 +62,18 @@ def preflight(root):
     assert run().stdout == run(data="SELECT 1;").stdout == help_text
     assert run("-h").stdout == run("help").stdout == help_text
     assert "EXAMPLES" in help_text and "sqlpier help" in help_text and "\x1b" not in help_text
-    for path in ("query", "write", "start", "shell", "connections", "connections add",
+    for path in ("query", "write", "start", "shell", "copy", "connections", "connections add",
                  "connections import", "connections export", "connections reload", "ls", "dbs",
                  "serve", "ping", "status", "stop", "mcp", "rpc", "list", "audit"):
         words = path.split()
         page = run("help", *words).stdout
         assert page == run(*words, "-h").stdout == run(*words, "--help").stdout, path
         assert "USAGE" in page and "EXAMPLE" in page and page != help_text, path
+        if path == "copy":
+            assert "copy" in help_text and "--request" in page and "--yes" not in page
+            assert '{"sourceConnection":"src"' in page and '"confirmation"' in page
+            assert "copyReceipt" in page and "REBUILD N CODE" in page and "130" in page
+            assert "8 MiB" in page and "copy_confirmation_too_large" in page
         if path in ("query", "start"):
             example = '{"statements":[{"sql":"SELECT 1"},{"sql":"SELECT 2"}]}'
             assert example in page and f"sqlpier {path} -c demo --request" in page
@@ -118,6 +123,38 @@ def preflight(root):
         assert failure("connections", "add", "--request", data=item) == "invalid_arguments"
     assert failure("connections", "remove", "demo", "--request",
                    data='{"revision":1,"revision":0,"viewRevision":0}') == "invalid_arguments"
+    mapping = {"from": "shop", "to": "archive"}
+    plan = dict(sourceConnection="source", targetConnection="target", mappings=[mapping])
+    assert failure("copy", "--request", data=json.dumps(plan).ljust((8 << 20) + 1)) == "invalid_arguments"
+    for flag in ("--tables", "--mode", "--target-connection", "--map", "--except", "-c",
+                 "--existing", "--conflict", "--source-connection"):
+        assert failure("copy", "--request", flag, "ignored", data=json.dumps(plan)) == "invalid_arguments"
+    for flag in ("--yes", "--confirm", "--create", "--request"):
+        assert failure("copy", "--request", flag, data=json.dumps(plan)) == "invalid_arguments"
+    for patch in (dict(mode="invalid"), dict(confirm=True), dict(mode=None), dict(unknown=True),
+                  dict(mappings=[]), dict(mappings=[["shop", "archive"]]), dict(targetConnection="source"),
+                  *(dict(mappings=[{**mapping, **options}]) for options in
+                    (dict(tables=None), dict(tables=[]), dict(unsupported=[]),
+                     {"tables": ["orders"], "except": ["orders"]}))):
+        assert failure("copy", "--request", data=json.dumps(dict(plan, **patch))) == "invalid_arguments"
+    for body in (json.dumps(["source", "target", "full", "keep", "skip", False, [mapping], False]),
+                 json.dumps(plan).replace('"shop"', '"shop", "tables":null, "tables":["orders"]'),
+                 json.dumps(plan).replace('"shop"', '"shop", "conflicts":{"t":"stop","t":"update"}'),
+                 json.dumps(plan) + " trailing"):
+        assert failure("copy", "--request", data=body) == "invalid_arguments"
+    for bad in ("", "  ", "a\0b", "a\nb"):
+        for key in ("sourceConnection", "targetConnection"):
+            assert failure("copy", "--request", data=json.dumps({**plan, key: bad})) == "invalid_arguments"
+        for patch in ({"from": bad}, {"to": bad}, {"tables": [bad]}, {"except": [bad]},
+                      {"conflicts": {bad: "stop"}}):
+            body = json.dumps(dict(plan, mappings=[{**mapping, **patch}]))
+            assert failure("copy", "--request", data=body) == "invalid_arguments"
+    for change in (dict(mode="data", existing="rebuild"), dict(mode="data", create=True),
+                   dict(mappings=[mapping, mapping]), dict(mappings=[dict(mapping, tables=["t", "t"])]),
+                   dict(mappings=[dict(mapping, conflicts={"t": "bad"})]),
+                   dict(mappings=[dict(mapping, tables=["t"], conflicts={"other": "stop"})]),
+                   dict(mappings=[{**mapping, "except": ["t"], "conflicts": {"t": "update"}}])):
+        assert failure("copy", "--request", data=json.dumps(dict(plan, **change))) == "invalid_arguments"
     assert not list(root.iterdir()), "Invalid options started a service"
 
 
@@ -713,6 +750,7 @@ def version_preflight(root):
                 with subprocess.Popen([BIN, "connections", "add", "--request"], env=env,
                                       stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as child:
                     try:
+                        assert child.stdin and child.stdout and child.stderr
                         child.stdin.write(packet(dict(profile=dict(name="Test", sqlite="test.db"))))
                         child.stdin.close()
                         answer("ping", info)
@@ -744,6 +782,310 @@ def version_preflight(root):
                         if path.is_socket():
                             subprocess.run([BIN, "stop"], env=env, stdout=subprocess.PIPE, check=True, timeout=5)
     print("Service compatibility, idle upgrade, delayed lock release and refusal before mutation passed")
+
+
+def copy_delivery(root):
+    """Drive the real CLI over private lifetime and RPC sockets, without a database."""
+    def compact_answer(token, targets):
+        return json.dumps(dict(confirmation=token, rebuild=targets),
+                          ensure_ascii=False, separators=(",", ":")).encode()
+
+    hello = service_hello()
+    source = dict(id="src", revision=5, viewRevision=2)
+    target = dict(id="dst", revision=8, viewRevision=3)
+    mapping = {"from": "shop", "to": "archive", "tables": ["orders"], "conflicts": {"orders": "stop"}}
+    plan = dict(sourceConnection="src", targetConnection="dst", mode="schema",
+                existing="rebuild", mappings=[mapping])
+    # Keep the pipe open while waiting. An EOF would conceal a blocked second read.
+    for partial in (b"{\n", b'{"sourceConnection":"src",\n', b'{"mappings":[\n{\n'):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as incoming, os.fdopen(writer, "wb") as feed, subprocess.Popen(
+                [BIN, "copy", "--request"], env=ENV, stdin=incoming,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                assert child.stdout and child.stderr
+                feed.write(partial)
+                feed.flush()
+                # Wait for the CLI to consume this fragment, even on a cold launch.
+                deadline = time.monotonic() + 4
+                while select([incoming], [], [], 0)[0]:
+                    assert child.poll() is None and time.monotonic() < deadline
+                    time.sleep(.01)
+                child.send_signal(signal.SIGINT)
+                assert child.wait(timeout=2) == 130 and not child.stdout.read()
+                assert json.loads(child.stderr.read())["code"] == "interrupted"
+            finally:
+                stop_fixture(child)
+    previous_answer = b""
+    invalid_confirm = ("wrong-token", "wrong-rebuild", "array", "duplicate-target",
+                       "duplicate-to", "duplicate-table", "wizard-queued", "wizard-stale", "wizard-copy-queued")
+    for case in ("finished", "lost", "failed", "unknown", "missing", "stop", "planning", "confirm",
+                 "slow-cancel", "busy-release", "cancel-lost", "wrong-target", "old-source", "old-target", "future",
+                 "empty", "refused", "stdout", "wizard", *invalid_confirm, "wizard-copy",
+                 "limit-exact", "limit-over", "limit-busy", "limit-lost"):
+        with tempfile.TemporaryDirectory(dir=root) as temp, socket.socket(socket.AF_UNIX) as listener, ExitStack() as stack:
+            listener.bind(str(Path(temp) / "pier.sock"))
+            listener.listen()
+            listener.settimeout(5)
+            wizard = case.startswith("wizard")
+            rebuild = not case.startswith("wizard-copy")
+            large = case.startswith("limit-")
+            to = "archive_v2" if case == "wizard-stale" else "archive"
+            if large:
+                to = "库" * 64
+            master, slave = None, subprocess.PIPE
+            if wizard:
+                master, slave = pty.openpty()
+                stack.callback(os.close, master)
+                stack.callback(os.close, slave)
+            cmd = [BIN, "copy", *([] if wizard else ["--request"])]
+            child = stack.enter_context(subprocess.Popen(
+                cmd, env=dict(ENV, SQLPIER_HOME=temp), stdin=slave,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+            stack.callback(stop_fixture, child)
+            stdout = child.stdout
+            assert stdout
+            owners = []
+            prompt = bytearray()
+            job = str(uuid4())
+
+            def send(data):
+                if master is not None:
+                    os.write(master, data)
+                else:
+                    assert child.stdin
+                    child.stdin.write(data)
+                    child.stdin.flush()
+
+            def exchange(op, data=None, *, refuse=""):
+                client = stack.enter_context(listener.accept()[0])
+                client.settimeout(5)
+                with client.makefile("rb") as stream:
+                    request = json.loads(stream.readline())
+                assert request["op"] == op, (case, op, request["op"])
+                if op.startswith("copy") and op != "copyPlan":
+                    assert request["job"] == job
+                if op == "cli.2.open":
+                    owners.append(client)
+                if refuse:
+                    client.sendall(packet(dict(ok=False, code="error", error=refuse)))
+                elif data is not None:
+                    client.sendall(packet(dict(ok=True, data=data)))
+                if op != "cli.2.open":
+                    client.close()
+                return request
+
+            def exited(code):
+                assert stdout and child.stderr
+                assert child.wait(timeout=6) == code, (case, child.returncode)
+                assert not select([listener], [], [], 0)[0], case
+                assert all(sock.recv(1) == b"" for sock in owners), case
+                if not stdout.closed:
+                    assert stdout.read() == b"", case
+                err = bytes(prompt) + child.stderr.read()
+                if wizard:
+                    if code:
+                        assert b'"code":"confirmation_invalid"' in err
+                elif code:
+                    return json.loads(err)
+                else:
+                    assert not err, err
+                return {}
+
+            if wizard:
+                send(b"src\ndst\nschema\n" + (b"rebuild" if rebuild else b"keep") +
+                     b"\nskip\nn\nshop\n" + to.encode() + b"\norders\nn\n")
+                if case.endswith("-queued"):
+                    send(b"REBUILD 1\n" if rebuild else b"COPY\n")
+                if case == "wizard-stale":
+                    assert previous_answer
+                    send(previous_answer)
+            elif large:
+                send(packet(dict(plan, mappings=[{"from": "shop", "to": to}])))
+            else:
+                send(json.dumps(plan, indent=2).encode() + b"\n")
+            exchange("ping", hello)
+            exchange("list", [source, target])
+            for profile in (source, target):
+                reply = dict(profile, workspace=f"workspace:{profile['id']}")
+                legacy = case == ("old-source" if profile is source else "old-target")
+                if not legacy:
+                    reply["copyProtocol"] = 2 if case == "future" else 1
+                if profile is target and case == "wrong-target":
+                    reply["viewRevision"] = 4
+                assert exchange("cli.2.open", reply) == dict(profile, op="cli.2.open")
+                if legacy or case == "future":
+                    break
+            if case in ("old-source", "old-target", "future"):
+                assert exited(1)["code"] == "copy_unavailable"
+                continue
+            if case == "wrong-target":
+                exited(1)
+                continue
+            spec = exchange("copyPlan", dict(job=job))["spec"]
+            assert spec["source"] == dict(id="workspace:src", revision=5)
+            assert spec["target"] == dict(id="workspace:dst", revision=8)
+            assert spec["mode"] == "schema" and spec["existing"] == ("rebuild" if rebuild else "keep")
+            if large:
+                assert "tables" not in spec["mappings"][0]
+            else:
+                assert spec["mappings"][0]["tables"] == ["orders"]
+            assert spec["mappings"][0]["to"] == to
+            if not wizard and not large:
+                assert spec["mappings"][0]["conflicts"] == {"orders": "stop"}
+            assert not select(owners, [], [], 0)[0]
+            exchange("copyStatus", dict(phase="planning"))
+            if case == "cancel-lost":
+                exchange("copyStatus")
+                exchange("copyCancel")
+                err = exited(1)
+                assert err["code"] == "copy_cleanup_pending" and err["job"] == job
+                assert err["started"] is False and err["outcome"] == "unknown"
+                assert err["nextAction"] == "status" and err["retryable"] is False
+                continue
+            if case in ("planning", "slow-cancel", "busy-release"):
+                child.send_signal(signal.SIGINT)
+                exchange("copyCancel", True)
+                if case == "slow-cancel":
+                    started = time.monotonic()
+                    while child.poll() is None and time.monotonic() - started < 7:
+                        if select([listener], [], [], .2)[0]:
+                            exchange("copyStatus", dict(phase="planning"))
+                    assert 4.8 <= time.monotonic() - started < 7
+                else:
+                    if case == "busy-release":
+                        exchange("copyStatus", dict(phase="planning"))
+                    exchange("copyStatus", dict(phase="cancelled"))
+                    exchange("copyRelease", True, refuse="copy.busy" if case == "busy-release" else "")
+                err = exited(130)
+                assert err["code"] == "interrupted"
+                if case != "planning":
+                    assert err["job"] == job and err["outcome"] == "unknown"
+                    assert err["started"] is False and err["phase"] == "unknown"
+                    assert err["retryable"] is False and err["nextAction"] == "status"
+                continue
+
+            expected = [{"to": to, "table": "orders"}] if rebuild else []
+            if large:
+                # Realistic identifier lengths. Count UTF-8, escaped quotes, the
+                # UUID and the entire ordered list, excluding the line ending.
+                extra = int(case != "limit-exact")
+                expected = [{"to": to, "table": "表" * 50 + f'"{i:05}'} for i in range(22671)]
+                expected.append({"to": to, "table": "x" * (58 + extra)})
+                assert len(compact_answer(str(uuid4()), expected)) == (8 << 20) + extra
+                rows = [{"from": "shop", "action": "rebuild", **item} for item in expected]
+            else:
+                row = dict(mapping, to=to, table="orders", action="skip" if case == "empty" else
+                           "rebuild" if rebuild else "create")
+                rows = [dict(row, table=f"t{i}", action="skip") for i in range(200 if case == "finished" else 0)]
+                rows.append(row)
+            size = len(rows)
+            pages = [rows[i:i + 200] for i in range(0, size, 200)]
+
+            def page(phase, i):
+                return dict(phase=phase, total=size, offset=i*200, items=pages[i],
+                            destructive=case != "empty" and rebuild, actionable=case != "empty")
+
+            for i in range(len(pages)):
+                assert exchange("copyStatus", page("ready", i))["offset"] == i*200
+            if large and case != "limit-exact":
+                exchange("copyRelease", None if case == "limit-lost" else True,
+                         refuse="copy.busy" if case == "limit-busy" else "")
+                err = exited(1)
+                assert err["code"] == "copy_confirmation_too_large" and "confirmation" not in err
+                if case != "limit-over":
+                    assert err["job"] == job and err["started"] is False and err["phase"] == "unknown"
+                    assert err["outcome"] == "unknown" and err["retryable"] is False
+                    assert err["nextAction"] == "status"
+                continue
+            ready = readable(stdout)
+            assert ready["phase"] == "ready" and ready["preview"] and ready["job"] == job
+            assert ready["source"] == source and ready["target"] == target
+            assert len(ready["items"]) == size and "workspace:" not in json.dumps(ready)
+            if case == "confirm":
+                child.send_signal(signal.SIGINT)
+            elif case == "empty":
+                assert ready["nextAction"] == "none" and "confirmation" not in ready
+            elif large:
+                assert ready["rebuild"] == expected
+                send(compact_answer(ready["confirmation"], ready["rebuild"]) + b"\n")
+            elif wizard:
+                assert child.stderr
+                deadline = time.monotonic() + 4
+                while b"within 60 seconds: " not in prompt:
+                    left = deadline - time.monotonic()
+                    assert left > 0 and select([child.stderr], [], [], left)[0], case
+                    chunk = os.read(child.stderr.fileno(), 8192)
+                    assert chunk, case
+                    prompt.extend(chunk)
+                assert b"Source connection ID:" in prompt
+                if rebuild:
+                    assert b'Rebuild on "dst":' in prompt and f'"{to}"."orders"'.encode() in prompt
+                match = re.search(rb"Type ((?:REBUILD 1|COPY) ([a-f0-9]{8})) to execute", prompt)
+                assert match and match[2] == ready["confirmation"][:8].encode()
+                assert match[1].startswith(b"REBUILD 1 " if rebuild else b"COPY ")
+                if case in ("wizard", "wizard-copy"):
+                    previous_answer = match[1] + b"\n"
+                    send(previous_answer)
+            else:
+                assert ready["rebuild"] == expected
+                if case == "stdout":
+                    stdout.close()
+                token = "stale" if case == "wrong-token" else ready["confirmation"]
+                targets = [] if case == "wrong-rebuild" else ready["rebuild"]
+                if case == "duplicate-target":
+                    targets = targets * 2
+                answer = packet([token, targets] if case == "array" else dict(confirmation=token, rebuild=targets))
+                if case in ("duplicate-to", "duplicate-table"):
+                    key = b'"' + case.removeprefix("duplicate-").encode() + b'":'
+                    answer = answer.replace(key, key + b'"other",' + key)
+                send(answer)
+            if case in ("confirm", "empty", *invalid_confirm):
+                exchange("copyRelease", True)
+                failure = exited(130 if case == "confirm" else 1)
+                if not wizard:
+                    assert failure["code"] == {"confirm": "interrupted", "empty": "copy_empty"}.get(
+                        case, "confirmation_invalid")
+                continue
+            start = exchange("copyStart", None if case == "lost" else dict(job=job),
+                             refuse="copy.changed" if case == "refused" else "")
+            assert start["confirmed"] and start["rebuild"] == rebuild
+            if case == "refused":
+                exchange("copyRelease", True)
+                exited(1)
+                continue
+
+            def receipt(data, offset=0):
+                request = exchange("copyReceipt", data)
+                assert request["requestID"] == start["requestID"] and request["offset"] == offset
+
+            if case in ("finished", "stop"):
+                receipt(page("running", 0))
+            if case == "stop":
+                child.send_signal(signal.SIGINT)
+                exchange("copyCancel", True)
+            phase = {"stop": "cancelled", "unknown": "unknown", "failed": "failed",
+                     "missing": "unknown"}.get(case, "finished")
+            for i in range(len(pages)):
+                receipt(None if case == "missing" else page(phase, i), i*200)
+            if case == "stdout":
+                failure = exited(1)
+                assert failure["code"] == "receipt_delivery_failed" and failure["phase"] == "finished"
+                assert failure["requestID"] == start["requestID"] and failure["retryable"] is False
+                continue
+            done = readable(stdout)
+            assert done["phase"] == phase and done["preview"] is False and done["retryable"] is False
+            assert done["job"] == job and done["requestID"] == start["requestID"]
+            if case != "missing":
+                assert len(done["items"]) == size
+            if phase == "unknown":
+                assert done["nextAction"] == "receipt" and done["outcome"] == "unknown"
+            else:
+                exchange("copyRelease", True)
+            failure = exited({"finished": 0, "cancelled": 130}.get(phase, 1))
+            if phase == "unknown":
+                assert failure["code"] == "operation_outcome_unknown" and failure["retryable"] is False
+    print("CLI copy binding, exact plans, cancellation, pagination and receipt recovery passed", flush=True)
 
 
 def operation_delivery(root):
@@ -1633,6 +1975,7 @@ def main():
                 isolation(pid, label)
                 delivery(root, pid, label)
                 version_preflight(root)
+                copy_delivery(root)
                 operation_delivery(root)
                 page_consistency(root, pid)
                 terminal_receipt(root, pid)

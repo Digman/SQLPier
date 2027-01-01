@@ -123,7 +123,7 @@ impl Layout {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(in crate::service) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id != "demo"
         && id.len() <= 96
