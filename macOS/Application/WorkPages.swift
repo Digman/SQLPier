@@ -108,6 +108,7 @@ extension Workspace {
   func display(_ page: WorkPage) {
     guard workPages.contains(where: { $0 === page }) else { return }
     let tab = page.tab
+    let returning = selectedPage !== page
     owner?.selectFocus(self)
     if let previous = selectedPage, previous !== page {
       if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: previous.content),
@@ -150,7 +151,7 @@ extension Workspace {
       if tab.isTablePage && tab.mode.isEmpty {
         tab.showSection("classic.table_data")
       } else {
-        tab.reconcilePreview()
+        tab.reconcilePreview(returning: returning)
       }
     } else if let inspector = page.panel?.controller as? Structure {
       self.inspector = inspector

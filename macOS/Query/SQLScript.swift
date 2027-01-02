@@ -265,6 +265,13 @@ struct SQLScript {
       && sql.dropFirst(3).first.map { $0.isWhitespace || $0 == "/" || $0 == "`" || $0 == "#" } == true
   }
 
+  /// Only used after the server has confirmed that the transaction ended.
+  var rollsBack: Bool {
+    guard !hasExecutableComment, statements.count == 1 else { return false }
+    let verb = withoutLeadingComments().prefix { $0.isLetter }
+    return verb.uppercased() == "ROLLBACK"
+  }
+
   private func withoutLeadingComments() -> String {
     var start = 0
     for span in spans {

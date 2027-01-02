@@ -3,6 +3,8 @@ import AppKit
 /// One row operation on the pane's lease. The metadata read and the DML each
 /// get one request ID. Recovery only reads a receipt or a page of that job.
 final class GridSave {
+  enum Kind { case insert, update, delete }
+  private let kind: Kind
   private weak var editing: GridEditing?
   private let source: GridSource
   private let sql: String
@@ -26,15 +28,17 @@ final class GridSave {
   private(set) var unknown = false
 
   init(
-    _ editing: GridEditing, source: GridSource, sql: String, expected: Int,
+    _ editing: GridEditing, source: GridSource, kind: Kind, sql: String, expected: Int,
     destination: GridEditing.Destination, parameters: [FieldParameter] = []
   ) {
+    self.kind = kind
     self.parameters = parameters
     self.editing = editing
     self.source = source
     self.sql = sql
     self.expected = expected
-    self.destination = destination
+    self.destination = destination.anchored(
+      in: kind == .delete ? [] : editing.rows, source: source.verification)
     selection = editing.table.selectedRowIndexes
     #if SQLPIER_UI_TESTS
       sender = editing.tab.sendSubmission
@@ -46,6 +50,12 @@ final class GridSave {
   deinit { releaseUpload() }
 
   var canStop: Bool { !writing && !unknown && !cancelled }
+
+  // willSend protects closing the session before the receipt arrives. The
+  // independent catalog read still belongs to the last verified session mode.
+  var updateIsolation: Bool? {
+    writing && kind == .update && !unknown ? priorRisk.mayRollback : nil
+  }
 
   func continueEditing(row: Int, column: Int) {
     guard !unknown, !cancelled, !destination.key.isEmpty,
@@ -266,7 +276,7 @@ final class GridSave {
       self.finish(error: nil)
       editing.acknowledged(
         self.source, destination: self.destination, message: text,
-        affected: affected, expected: self.expected, deleted: self.sql.hasPrefix("DELETE "))
+        affected: affected, expected: self.expected, kind: self.kind)
     }
   }
 

@@ -20,7 +20,7 @@ final class AIContextTests: XCTestCase {
   }
 
   func testOnlyLFEndsCommentsForExport() throws {
-    for separator in ["\r", "\u{2028}", "\u{2029}"] {
+    for separator in ["\r", "\u{85}", "\u{2028}", "\u{2029}"] {
       for (lite, start) in [(true, "--"), (false, "-- "), (false, "#")] {
         let sql = "SELECT 1 \(start)note\(separator)privateNote\r\nFROM things"
         let hidden = (sql as NSString).range(of: "privateNote")
@@ -33,6 +33,7 @@ final class AIContextTests: XCTestCase {
   }
 
   func testMasksCommentsNumbersAndAmbiguousModes() throws {
+    XCTAssertEqual(AIContext.masked("SELECT 12\u{85}extra", lite: false), "SELECT ?")
     let sql = """
       /*+ route_to(secret) */ SELECT `order_id`, 'one''two', "redacted", 0xBB, 111.23,
       0b101, X'ABCD' FROM orders -- manager

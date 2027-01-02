@@ -10,6 +10,9 @@ extension NSTextField {
 extension QueryPane {
   var hasActiveRule: Bool { columnFilter != nil || cacheOrder != nil }
   var hasGridFilter: Bool { !filter.stringValue.isEmpty || hasActiveRule }
+  var displayedOrder: CacheOrder? {
+    sortIndex.map { CacheOrder(column: $0, ascending: ascending) } ?? cacheOrder
+  }
 
   private var orderLabel: String? {
     guard let order = cacheOrder, cols.indices.contains(order.column) else { return nil }
@@ -43,10 +46,10 @@ extension QueryPane {
     token.cancel()
     filterRead = nil
     pageLoading = false
+    gridEditing.returnTo = nil
     if requestedPage != nil {
       requestedPage = nil
-      gridEditing.returnTo = nil
-      workspace?.updateRun()
+      if grid.waitingRows != nil { renderGrid(refreshFilter: true) }
     } else {
       invalidateFilter()
       columnFilter = nil
@@ -54,8 +57,11 @@ extension QueryPane {
       cacheOrder = nil
       filter.stringValue = ""
       page = 0
-      reloadPage()
+      // During update readback, rows already holds the new, unfiltered first page.
+      guard grid.waitingRows != nil else { reloadPage(); return }
+      renderGrid(refreshFilter: true)
     }
+    workspace?.updateRun()
   }
 
   /// 'pages' and 'resultRows' describe the immutable original. Copy All,
@@ -214,7 +220,7 @@ extension QueryPane {
         self.pageLoading = false
         switch result {
         case .success(let rows):
-          let resized = self.pageSize != size
+          let needsLayout = self.pageSize != size || self.grid.waitingRows != nil
           // 页内重排不改变缓存索引。新页发布后恢复索引的顺序。
           if self.cacheOrder != nil { self.sortIndex = nil }
           self.pageSize = size
@@ -222,9 +228,9 @@ extension QueryPane {
           self.rows = rows
           if self.gridEditing.visible && self.gridEditing.error { self.gridEditing.note() }
           // 同一个视图内翻页不会改变控件几何；保持页码、选择器和工具栏的布局稳定。
-          self.reloadGridRows(resetScroll: true)
+          self.reloadGridRows(resetScroll: true, reuseCells: !needsLayout)
           if self.textMode { self.renderText() }
-          if resized { self.layoutRegions() }
+          if needsLayout { self.layoutRegions() }
           if let focus, self.display.indices.contains(focus) {
             self.grid.selectRowIndexes([focus], byExtendingSelection: false)
             self.grid.scrollRowToVisible(focus)
@@ -236,6 +242,7 @@ extension QueryPane {
             self.pageFailure(error)
             return
           }
+          if self.grid.waitingRows != nil { self.renderGrid(refreshFilter: true) }
           let text = L("query.pageFailed", ["reason": error.localizedDescription])
           self.summary.stringValue = text
           self.summary.toolTip = text
@@ -271,7 +278,7 @@ extension QueryPane {
     // pageLoading disables edits, copy and context actions against stale rows.
     cancelSelectionRead()
     gridVersion += 1
-    pager.stringValue = "…"
+    if grid.waitingRows == nil { pager.stringValue = "…" }
     back.isEnabled = false
     next.isEnabled = false
     refreshResultCount()
@@ -363,12 +370,19 @@ extension QueryPane {
   }
 
   /// 刷新整个输出区时，由 refreshOutput 统一更新文本和布局。
-  func reloadGridRows(resetScroll: Bool = false) {
+  func reloadGridRows(resetScroll: Bool = false, reuseCells: Bool = false) {
     cancelSelectionRead()
     gridVersion += 1
+    // A readback starts at page zero. Restore the user's page from the
+    // new cache before painting, keeping page zero for failure or cancel.
+    if grid.waitingRows != nil && gridEditing.destinationPage != page {
+      gridEditing.resultLoaded()
+      if pageLoading { return }
+    }
     if let i = sortIndex, !cols.indices.contains(i) || !ColumnFilter.loaded(i, rows: rows) {
       sortIndex = nil
     }
+    let oldCount = display.count
     let indexed = filteredResult != nil
     display =
       filterIssue == nil && (!hasGridFilter || !needsProjection || indexed)
@@ -380,12 +394,22 @@ extension QueryPane {
     let clear = L(columnFilter != nil ? "grid.clearColumn" : "grid.resetSort")
     clearCondition.toolTip = [clearCondition.title, clear].joined(separator: "\n")
     clearCondition.setAccessibilityLabel(clearCondition.toolTip)
-    grid.headerView?.needsDisplay = true
-    grid.deselectAll(nil)
-    grid.clearBlock()
-    grid.reloadData()
-    if resetScroll && !display.isEmpty { grid.scrollRowToVisible(0) }
+    let refresh = grid.waitingRows == display.count && tableResult && gridEditing.returnTo != nil
+    if !refresh || waitingNavigation?.order != displayedOrder { grid.headerView?.needsDisplay = true }
+    grid.endRowWait()
+    waitingNavigation = nil
+    if refresh {
+      grid.anchor = nil
+    } else {
+      grid.deselectAll(nil)
+      grid.clearBlock()
+    }
+    // Only a validated page of the same result can reuse the mounted rows.
+    // Unlike update readback, paging still clears selection and scrolls up.
+    let paging = reuseCells && oldCount == display.count && !textMode && !gridEditing.pending
+    if refresh || paging { grid.refreshCells(display) } else { grid.reloadData() }
+    if !refresh && resetScroll && !display.isEmpty { grid.scrollRowToVisible(0) }
     gridEditing.resultLoaded()
-    marks.needsDisplay = true
+    if !refresh { marks.needsDisplay = true }
   }
 }

@@ -69,15 +69,13 @@ final class SQLPreview: NSTextView {
     if let painted, NSIntersectionRange(painted, chars) == chars { return }
     let source = storage.mutableString
     if painted == nil { lines.reset(source, lite: dialect.lite, indexLines: !originalDDL) }
-    var start = max(lines.starts[lines.line(at: chars.location)], chars.location - 1024)
-    if originalDDL { start = SQLTextIndex.safeStart(in: source, before: start) }
+    let start = max(lines.starts[lines.line(at: chars.location)], chars.location - 1024)
     let end = min(source.length, NSMaxRange(chars) + 256)
     let area = NSRange(location: start, length: end - start)
     if originalDDL, let previous = painted {
       lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: previous)
     }
     painted = area
-    SQLLex.color(source, in: area, from: lines.mode(in: source, at: start),
-      words: SQLVocabulary.shared(dialect), layout: lm)
+    lines.color(source, in: area, words: SQLVocabulary.shared(dialect), layout: lm)
   }
 }

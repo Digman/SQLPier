@@ -82,23 +82,51 @@ enum SQL {
   }
 }
 extension SQLLex {
+  fileprivate static let keywordLimit = 64
+
   static func color(_ source: NSString, in area: NSRange, from initial: Mode,
-                    words: SQLVocabulary, layout lm: NSLayoutManager) {
-    lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: area)
+                    words: SQLVocabulary, layout lm: NSLayoutManager,
+                    clip: NSRange? = nil, firstWord: Int? = nil) {
+    lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: clip ?? area)
     scan(source, in: area, from: initial, lite: words.dialect.lite) { kind, range in
+      let visible = clip.map { NSIntersectionRange($0, range) } ?? range
+      guard visible.length > 0 else { return }
       let color: NSColor
       switch kind {
       case .string, .identifier: color = Design.positive
       case .comment: color = .secondaryLabelColor
-      case .number: color = Design.number
-      case .name:
-        guard range.length <= 64,
-          words.highlighted.contains(source.substring(with: range).uppercased()) else { return }
-        color = Design.keyword
+      case .name, .number:
+        let start = range.location == area.location ? firstWord ?? range.location : range.location
+        if (48...57).contains(source.character(at: start)) {
+          color = Design.number
+        } else {
+          let word = NSRange(location: start, length: NSMaxRange(range) - start)
+          guard word.length <= keywordLimit,
+            words.highlighted.contains(source.substring(with: word).uppercased()) else { return }
+          color = Design.keyword
+        }
       case .punctuation: return
       }
-      lm.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: range)
+      lm.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: visible)
     }
+  }
+}
+
+extension SQLTextIndex {
+  // The viewport can cut through a word or a comment marker. Read enough
+  // context to classify both ends, but only paint the requested interval.
+  mutating func color(_ source: NSString, in area: NSRange, words: SQLVocabulary, layout: NSLayoutManager) {
+    guard area.length > 0 else { return }
+    let start = Self.safeStart(in: source, before: area.location)
+    let initial = mode(in: source, at: start)
+    let head = initial == .code && SQLLex.isName(source.character(at: start))
+      ? wordStart(in: source, at: start) : start
+    let limit = NSMaxRange(area)
+    let end = SQLLex.isBreak(source.character(at: limit - 1))
+      ? limit : min(source.length, limit + SQLLex.keywordLimit)
+    let scan = NSRange(location: start, length: end - start)
+    SQLLex.color(source, in: scan, from: initial, words: words, layout: layout,
+      clip: scan == area ? nil : area, firstWord: head)
   }
 }
 
@@ -116,8 +144,12 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   private(set) lazy var folding = SQLFolding()
   lazy var assistant = EditorAssist(self)
   private var painted = [NSRange]()
+  private var changedLines: NSRange?
   private var pendingPaint = false
   private var matching = [NSRange]()
+  private var pairTarget: Int?
+  private var previousSelection: NSRange?
+  private var rulerViewport = NSRect.zero
   private var keyboardEdit = false
   private var userInput: UInt16?
   private var markedDuringKeystroke = false
@@ -175,7 +207,11 @@ final class Editor: NSTextView, NSTextStorageDelegate {
 
   private func editorScrolled() {
     if assistant.visible { assistant.dismiss() }
-    invalidateLineRuler()
+    let viewport = visibleRect
+    if viewport.minY != rulerViewport.minY || viewport.size != rulerViewport.size {
+      rulerViewport = viewport
+      invalidateLineRuler()
+    }
     queuePaint()
   }
   override func resignFirstResponder() -> Bool {
@@ -197,21 +233,35 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     range editedRange: NSRange, changeInLength delta: Int
   ) {
     guard editedMask.contains(.editedCharacters) else { return }
-    lines.update(textStorage.mutableString, edited: editedRange, delta: delta)
+    pairTarget = nil
+    previousSelection = nil
+    let dirty = lines.update(textStorage.mutableString, edited: editedRange, delta: delta)
+    if let dirty, changedLines == nil, painted.count == 1,
+      dirty.location >= painted[0].location, NSMaxRange(dirty) <= NSMaxRange(painted[0]) + delta
+    {
+      painted[0].length += delta
+      changedLines = dirty
+    } else {
+      changedLines = nil
+      painted.removeAll(keepingCapacity: true)
+    }
     invalidateLineRuler()
-    painted.removeAll(keepingCapacity: true)
     queuePaint()
   }
 
   func highlight() {
     isAutomaticTextCompletionEnabled = false
     textStorage?.delegate = self
+    clearPairHighlight()
     lines.reset(sqlSource, lite: vocabulary.dialect.lite)
     refreshVisibleLayout()
   }
 
   func refreshVisibleLayout() {
     invalidateLineRuler()
+    previousSelection = nil
+    pendingPaint = false
+    changedLines = nil
     painted.removeAll(keepingCapacity: true)
     renderVisibleSQL()
   }
@@ -222,17 +272,20 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     if lines.length != textStorage?.length || textStorage?.delegate !== self {
       highlight()
     } else {
-      renderVisibleSQL()
+      paintIfNeeded()
     }
   }
 
   private func queuePaint() {
     guard !pendingPaint else { return }
     pendingPaint = true
-    DispatchQueue.main.async { [weak self] in
-      self?.pendingPaint = false
-      self?.renderVisibleSQL()
-    }
+    DispatchQueue.main.async { [weak self] in self?.paintIfNeeded() }
+  }
+
+  func paintIfNeeded() {
+    guard pendingPaint else { return }
+    pendingPaint = false
+    renderVisibleSQL()
   }
 
   /// Use temporary attributes only. A scroll within the buffered window
@@ -242,18 +295,26 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     let source = sqlSource
     guard source.length == lines.length, source.length > 0 else { return }
     let words = vocabulary
+    let dirty = changedLines
+    changedLines = nil
     var visible = NSRange(location: 0, length: min(4096, source.length))
     if source.length > 4096 && enclosingScrollView != nil && !visibleRect.isEmpty {
       let viewport = visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
       let glyphs = lm.glyphRange(forBoundingRect: viewport, in: container)
       let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
       if isHorizontallyResizable, chars.length > 8192 {
-        paintHorizontalLines(glyphs, viewport: viewport, layout: lm, container: container)
+        if dirty != nil { painted.removeAll(keepingCapacity: true) }
+        paintHorizontalLines(glyphs, viewport: viewport, layout: lm)
         return
       }
       if chars.location != NSNotFound, chars.length > 0 { visible = chars }
     }
-    if painted.count == 1, NSIntersectionRange(painted[0], visible) == visible { return }
+    if painted.count == 1, NSIntersectionRange(painted[0], visible) == visible {
+      if let dirty, dirty.length > 0 {
+        lines.color(source, in: dirty, words: words, layout: lm)
+      }
+      return
+    }
     let startLine = max(0, lines.line(at: visible.location) - 12)
     let endLine = lines.line(at: NSMaxRange(visible)) + 13
     let start = max(lines.starts[startLine], visible.location - 8192)
@@ -263,30 +324,22 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     guard end > start else { return }
     let area = NSRange(location: start, length: end - start)
     painted = [area]
-    SQLLex.color(source, in: area, from: lines.mode(in: source, at: start), words: words, layout: lm)
+    lines.color(source, in: area, words: words, layout: lm)
+    // Keep the input modes of the painted lines for the next local edit.
+    let boundary = lines.starts[lines.line(at: end)]
+    if boundary > start { _ = lines.mode(in: source, at: boundary) }
   }
 
   // TextKit 在不换行时返回整段字形。按各行的左右边界着色，避免将离屏长行一并扫描。
-  private func paintHorizontalLines(_ glyphs: NSRange, viewport: NSRect,
-                                    layout lm: NSLayoutManager, container: NSTextContainer) {
+  private func paintHorizontalLines(_ glyphs: NSRange, viewport: NSRect, layout lm: NSLayoutManager) {
     let source = sqlSource, words = vocabulary
     var next = [NSRange]()
     lm.enumerateLineFragments(forGlyphRange: glyphs) { frame, used, _, line, _ in
       guard used.maxX >= viewport.minX, line.length > 0 else { return }
-      let last = NSMaxRange(line) - 1
-      func edge(_ x: CGFloat) -> Int {
-        if x <= used.minX { return line.location }
-        if x >= used.maxX { return last }
-        // 原生命中测试会遍历整条长行。仅为着色估计位置，实测偏差大时仍交给 TextKit。
-        let fraction = (x - used.minX) / used.width
-        let guess = min(last, line.location + Int(fraction * CGFloat(line.length)))
-        let offset = frame.minX + lm.location(forGlyphAt: guess).x
-        if abs(offset - x) <= 16 { return guess }
-        return lm.glyphIndex(for: NSPoint(x: x, y: frame.midY), in: container)
-      }
-      let left = edge(viewport.minX), right = edge(viewport.maxX)
-      let span = NSRange(location: min(left, right), length: abs(right - left) + 1)
-      let visible = NSIntersectionRange(span, line)
+      // Mixed-direction text can expose disjoint logical spans. The two
+      // viewport edges alone cannot bound them. Keep TextKit's full fragment.
+      let visible = lm.horizontalGlyphs(in: line, frame: frame, used: used, viewport: viewport)
+        ?? NSIntersectionRange(line, glyphs)
       guard visible.length > 0 else { return }
       let chars = lm.characterRange(forGlyphRange: visible, actualGlyphRange: nil)
       if self.painted.indices.contains(next.count) {
@@ -297,17 +350,19 @@ final class Editor: NSTextView, NSTextStorageDelegate {
         }
       }
       let row = self.lines.line(at: chars.location)
-      let start = SQLTextIndex.safeStart(in: source, before: max(self.lines.starts[row], chars.location - 1024))
-      let rowEnd = row + 1 < self.lines.starts.count ? self.lines.starts[row + 1] : source.length
+      let start = max(self.lines.starts[row], chars.location - 1024)
+      let last = self.lines.line(at: max(chars.location, NSMaxRange(chars) - 1))
+      let rowEnd = last + 1 < self.lines.starts.count ? self.lines.starts[last + 1] : source.length
       let end = min(rowEnd, NSMaxRange(chars) + 256)
       let area = NSRange(location: start, length: end - start)
-      SQLLex.color(source, in: area, from: self.lines.mode(in: source, at: start), words: words, layout: lm)
+      self.lines.color(source, in: area, words: words, layout: lm)
       next.append(area)
     }
     painted = next
   }
 
   private func clearPairHighlight() {
+    pairTarget = nil
     guard !matching.isEmpty, let lm = layoutManager else { return }
     for range in matching where NSMaxRange(range) <= sqlSource.length {
       lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
@@ -321,14 +376,74 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     if selected.length == 0, let region = folding.regions.first(where: {
       selected.location > $0.location && selected.location < NSMaxRange($0)
     }) { folding.expand(region, in: self) }
+    updateLineHighlights(selected)
     guard let lm = layoutManager else { return }
     let text = sqlSource
-    clearPairHighlight()
     guard !hasMarkedText(), selected.length == 0, text.length == lines.length,
-      let pair = SQLPairs.match(in: text, caret: selected.location, lines: &lines) else { return }
+      let target = SQLPairs.target(in: text, caret: selected.location)
+    else { clearPairHighlight(); return }
+    guard pairTarget != target else { return }
+    let pair = SQLPairs.match(in: text, at: target, lines: &lines) ?? []
+    if pair == matching {
+      pairTarget = target
+      return
+    }
+    clearPairHighlight()
+    pairTarget = target
     matching = pair
     for range in pair {
       lm.addTemporaryAttribute(.backgroundColor, value: Design.selectedRow, forCharacterRange: range)
+    }
+  }
+
+  // TextKit handles text selection. Only the caret fragment and the first
+  // fragment of its logical line own extra decoration, which may be separate.
+  private func updateLineHighlights(_ selection: NSRange) {
+    defer { previousSelection = selection }
+    guard previousSelection != selection, let lm = layoutManager else { return }
+    let viewport = visibleRect
+    guard let old = previousSelection, lines.length == textStorage?.length,
+      old.location <= lines.length, selection.location <= lines.length else {
+      // After an edit the old offsets no longer describe the same lines.
+      // Let TextKit lay out the viewport here. Deferring it can make
+      // didChangeText compute display rectangles for the entire suffix.
+      setNeedsDisplay(viewport)
+      invalidateLineRuler()
+      return
+    }
+    let origin = textContainerOrigin
+    func strip(_ offset: Int) -> NSRect {
+      let frame: NSRect
+      if offset == lines.length, lm.extraLineFragmentTextContainer != nil {
+        frame = lm.extraLineFragmentRect
+      } else {
+        let index = min(offset, lines.length - 1)
+        guard index >= 0, index < lm.firstUnlaidCharacterIndex() else { return viewport }
+        frame = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: index),
+          effectiveRange: nil, withoutAdditionalLayout: true)
+      }
+      guard frame.height > 0 else { return viewport }
+      return NSRect(x: viewport.minX, y: frame.minY + origin.y, width: viewport.width, height: frame.height)
+    }
+    let before = lines.line(at: old.location), after = lines.line(at: selection.location)
+    if before != after && (queryLayout?.numbers ?? Preferences.numbers) {
+      for row in [before, after] {
+        let rect = strip(lines.starts[row])
+        if isHorizontallyResizable, let ruler = enclosingScrollView?.verticalRulerView {
+          let y = ruler.convert(rect, from: self).minY
+          ruler.setNeedsDisplay(NSRect(x: 0, y: y, width: ruler.bounds.width, height: rect.height))
+        } else {
+          setNeedsDisplay(rect, avoidAdditionalLayout: true)
+        }
+      }
+    }
+    if queryLayout?.highlightsLine ?? Preferences.numbers {
+      let from = old.length == 0 ? strip(old.location) : nil
+      let to = selection.length == 0 ? strip(selection.location) : nil
+      if from != to || from == viewport {
+        if let from { setNeedsDisplay(from, avoidAdditionalLayout: true) }
+        if let to { setNeedsDisplay(to, avoidAdditionalLayout: true) }
+      }
     }
   }
 

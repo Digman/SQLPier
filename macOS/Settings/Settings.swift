@@ -87,20 +87,12 @@ enum Preferences {
   }
 }
 
-extension NSTableView {
-  func configureResultGrid() {
-    style = .plain
-    rowSizeStyle = .custom
-    usesAutomaticRowHeights = false
-    intercellSpacing = NSSize(width: 1, height: 1)
-  }
-
-  fileprivate func applyGridPreferences() {
+extension EditableTable {
+  func applyGridPreferences() {
     applyResultFont()
     usesAlternatingRowBackgroundColors = Preferences.striped
-    gridStyleMask =
-      Preferences.vertical
-      ? [.solidHorizontalGridLineMask, .solidVerticalGridLineMask] : [.solidHorizontalGridLineMask]
+    gridStyleMask = .solidHorizontalGridLineMask
+    drawsColumnRules = Preferences.vertical
   }
 }
 
@@ -111,7 +103,6 @@ extension QueryPane {
     fieldSheet?.applyFont()
     preview.table.applyGridPreferences()
     exportSheet?.preview.table.applyResultFont()
-    editor.needsDisplay = true
     grid.applyGridPreferences()
     infoPane?.applyPreferences()
     marks.needsDisplay = true

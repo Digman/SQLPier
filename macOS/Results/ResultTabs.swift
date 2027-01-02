@@ -10,7 +10,7 @@ extension QueryPane {
     tableBar.isHidden = true
     if workspace?.current === self { workspace?.counts.cancelIfStale() }
     if profilerPane?.isHidden == false { profilerPane?.reset() }
-    let signature = "\(mode)/\(resultCount)/\(set)"
+    let signature = "\(mode)/\(max(1, resultCount))/\(set)"
     if signature != tabSignature {
       tabSignature = signature
       let sections = Self.outputSections
@@ -116,7 +116,7 @@ extension QueryPane {
   }
   /// A workspace shares one object tree between all query tabs. Rebind the
   /// visible preview after returning to the tab or changing the tree selection.
-  func reconcilePreview() {
+  func reconcilePreview(returning: Bool = false) {
     guard let ws = workspace, ws.current === self, ws.activeTool == nil,
       ["classic.table_data", "classic.info"].contains(mode)
     else { return }
@@ -138,7 +138,11 @@ extension QueryPane {
         if mode == "classic.table_data", let request = tableBar.request, tableBar.isCurrent(request),
           tableSnapshot?.request == request || previewLoading || stoppedPreview == request
         {
-          tableBar.updateCount()
+          if returning, staleTableRequest != nil, !previewLoading, stoppedPreview == nil {
+            showSection(mode, refresh: true, offset: request.offset)
+          } else {
+            tableBar.updateCount()
+          }
           return
         }
       }
@@ -150,7 +154,7 @@ extension QueryPane {
   @discardableResult
   func showSection(
     _ key: String, refresh: Bool = false, offset: Int? = nil,
-    tableFilter: TableFilter? = nil, tableSort: TableSort? = nil
+    tableFilter: TableFilter? = nil, tableSort: TableSort? = nil, afterUpdate: Bool = false
   ) -> Bool {
     guard workspace?.selectedPage?.paused == nil, workspace?.activeTool == nil,
       (!isTablePage || key == "classic.table_data"), !pendingStart, !running,
@@ -166,7 +170,7 @@ extension QueryPane {
     if key == "classic.table_data", mode == key, let ws = workspace,
       let request = tableBar.request, tableBar.isCurrent(request),
       SQL.sameName(previewTarget, request.shape.target),
-      previewActive || previewLoading
+      previewActive || previewLoading || afterUpdate
     {
       guard !previewLoading else { return false }
       guard refresh || offset != nil || tableFilter != nil || tableSort != nil else { return true }
@@ -174,6 +178,11 @@ extension QueryPane {
       cancelSelectionRead()
       requestNumber += 1
       tableBar.filtering.dismiss()
+      if afterUpdate {
+        preview.table.waitForRows()
+        tableSnapshot = nil
+        preview.rows = []
+      }
       loadTablePreview(
         request.shape, in: ws, refresh: refresh, offset: offset, filter: tableFilter,
         sort: tableSort)
@@ -252,7 +261,7 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   }
   var rows = Cells()
   private(set) var fieldTypes = [String]()
-  private var numericColumns = IndexSet()
+  private(set) var numericColumns = IndexSet()
   var shares = [Double]()
   func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection indexes: IndexSet)
     -> IndexSet
@@ -286,6 +295,7 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     table.setAccessibilityLabel(L("classic.table_data"))
   }
   func releaseRows() {
+    table.endRowWait()
     rows = []
     table.reloadData()
   }
@@ -293,6 +303,7 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   /// Only lay out the visible part of the empty grid. These temporary headers
   /// never form a TablePreview and cannot be used for row or schema actions.
   func prepareTable(_ names: [String]) {
+    guard table.waitingRows == nil else { return }
     let count = max(1, Int(ceil(boxView.bounds.width / 128)) + 1)
     let titles = names.isEmpty ? Array(repeating: "", count: count) : Array(names.prefix(count))
     if table.isEnabled || !table.tableColumns.map(\.title).elementsEqual(titles, by: SQL.sameName) {
@@ -308,10 +319,12 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   // Keep raw values and source positions intact for selection and SQL generation.
   private var displayedTarget: String?
   private var formatCell: (([Any], Int) -> String)?
+  // Only a write readback preserves the scroll target and existing sort marks.
+  @discardableResult
   func set(
     _ data: Object, order: [Int] = [], widths: [CGFloat] = [], types: [String] = [],
     target: String? = nil, format: (([Any], Int) -> String)? = nil
-  ) {
+  ) -> Bool {
     table.output?.cellHover.dismiss()
     if !table.isEnabled, table.output != nil {
       table.isEnabled = true
@@ -331,7 +344,12 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
       }
     let horizontal = preserve ? boxView.contentView.bounds.minX : 0
     displayedTarget = target
+    let oldCount = rows.count
     rows = data.rows
+    let refresh = preserve && table.waitingRows == rows.count
+    let reuse = preserve && target != nil && table.waitingRows == nil
+      && oldCount == rows.count && table.output?.gridEditing.pending == false
+    table.endRowWait()
     if fieldTypes != types {
       fieldTypes = types
       numericColumns = IndexSet(
@@ -342,7 +360,7 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     }
     if !preserve {
       if table.output != nil { table.layoutState.begin() }
-      for c in table.tableColumns { table.removeTableColumn(c) }
+      for c in table.tableColumns.reversed() { table.removeTableColumn(c) }
       table.fieldColumn = 0
       let titles = data.columns
       let indices = order.isEmpty ? Array(titles.indices) : order
@@ -365,7 +383,8 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
       if let tab = table.output, tab.mode == "classic.table_data", let page = tab.tableSnapshot,
         target != nil { table.layoutState.restore(page) }
     }
-    table.reloadData()
+    if refresh || reuse { table.refreshCells(rows, numeric: numericColumns) }
+    else { table.reloadData() }
     if table.output != nil { table.layoutState.updatePin() }
     if !table.tableColumns.isEmpty {
       let clip = boxView.contentView
@@ -373,7 +392,9 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         table.scroll(NSPoint(x: horizontal, y: clip.bounds.minY))
       }
       // AppKit accounts for the pinned header when revealing the first row.
-      if !rows.isEmpty && (!preserve || table.output?.mode == "classic.table_data") { table.scrollRowToVisible(0) }
+      if !refresh && !rows.isEmpty && (!preserve || table.output?.mode == "classic.table_data") {
+        table.scrollRowToVisible(0)
+      }
       if preserve {
         let visible = table.columnIndexes(in: clip.documentVisibleRect)
         if let first = visible.first(where: { !table.tableColumns[$0].isHidden }),
@@ -382,13 +403,14 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
       }
     }
+    return refresh
   }
   func numberOfRows(in tableView: NSTableView) -> Int {
     table.output?.gridEditing.rowCount(in: tableView, data: rows.count) ?? rows.count
   }
   func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
     if column?.identifier.rawValue == "#" { return FieldTable.numberCell(row) }
-    guard let column, let i = Int(column.identifier.rawValue) else { return nil }
+    guard let column, table.displays(column), let i = Int(column.identifier.rawValue) else { return nil }
     if let input = table.output?.gridEditing.cell(tableView, row: row, column: i) { return input }
     guard rows.indices.contains(row),
       rows[row].indices.contains(i)
@@ -417,14 +439,9 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
       share.needsDisplay = true
       return share
     }
-    let id = NSUserInterfaceItemIdentifier("Preview")
-    let cell =
-      table.makeView(withIdentifier: id, owner: self) as? GridField
-      ?? GridField(labelWithString: "")
-    cell.identifier = id
+    let cell = GridField.reuse(in: table, owner: self)
     if table.output != nil && formatCell == nil {
-      cell.show(rows[row][i])
-      if numericColumns.contains(i) { cell.alignment = .right }
+      cell.show(rows[row][i], numeric: numericColumns.contains(i))
       return cell
     }
     cell.font = TextRole.result.font
@@ -440,6 +457,8 @@ final class PreviewGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
 final class RowChecks: NSView {
   weak var tab: QueryPane?
+  private weak var drawnClip: NSClipView?
+  private var drawnBounds = NSRect.zero
   override var isFlipped: Bool { true }
   init(_ tab: QueryPane) {
     self.tab = tab
@@ -454,17 +473,27 @@ final class RowChecks: NSView {
     setAccessibilityHelp(toolTip)
   }
   required init?(coder: NSCoder) { fatalError() }
-  @objc func redraw() { needsDisplay = true }
+  @objc private func redraw(_ note: Notification) {
+    guard let tab, let clip = note.object as? NSClipView,
+      clip === (tab.mode == "classic.table_data" ? tab.preview.boxView : tab.gridBox).contentView
+    else { return }
+    if clip !== drawnClip || clip.bounds.minY != drawnBounds.minY || clip.bounds.size != drawnBounds.size {
+      needsDisplay = true
+    }
+  }
   override func draw(_ rect: NSRect) {
     guard let t = tab else { return }
     let browsing = t.mode == "classic.table_data"
     let table: NSTableView = browsing ? t.preview.table : t.grid
     let clip = (browsing ? t.preview.boxView : t.gridBox).contentView
+    drawnClip = clip
+    drawnBounds = clip.bounds
     let start = browsing ? t.tableBar.request?.offset ?? 0 : 0
     let header = table.headerView?.bounds.height ?? 24
     Design.chrome.setFill()
     rect.intersection(bounds).fill()
-    let count = t.gridEditing.isTable(table) ? t.gridEditing.rows.count : table.numberOfRows
+    let count = (table as? EditableTable)?.waitingRows
+      ?? (t.gridEditing.isTable(table) ? t.gridEditing.rows.count : table.numberOfRows)
     let all = count > 0 && table.selectedRowIndexes == IndexSet(integersIn: 0..<count)
     let mark = NSRect(
       x: floor(bounds.midX) - 5.5, y: round(header / 2 - 6) + 0.5,
@@ -500,12 +529,13 @@ final class RowChecks: NSView {
     if rows.location != NSNotFound {
       for i in rows.location..<NSMaxRange(rows) {
         let row = convert(table.rect(ofRow: i), from: table)
+        guard needsToDraw(NSRect(x: 0, y: row.minY, width: bounds.width, height: row.height)) else { continue }
         let selected = table.isRowSelected(i)
         if selected {
           Design.active.setFill()
           NSRect(x: 0, y: row.minY, width: bounds.width - 1, height: row.height).fill()
         }
-        let inserting = t.gridEditing.visible && i == t.gridEditing.rows.count
+        let inserting = t.gridEditing.visible && i == count
         let text = (inserting ? "＋" : String(start + i + 1)) as NSString
         let style: [NSAttributedString.Key: Any] = [
           .font: NSFont.monospacedDigitSystemFont(
@@ -545,7 +575,6 @@ final class RowChecks: NSView {
       table.selectRowIndexes([index], byExtendingSelection: false)
     }
     t.grid.clearBlock()
-    t.grid.refreshSelection()
     return t.rowMenu(index, 0, rowHeader: true)
   }
   override func mouseDown(with event: NSEvent) {
@@ -572,7 +601,6 @@ final class RowChecks: NSView {
         table.selectRowIndexes(IndexSet(integer: i), byExtendingSelection: true)
       }
     }
-    (table as? CellGrid)?.refreshSelection()
     needsDisplay = true
     window?.makeFirstResponder(table)
   }

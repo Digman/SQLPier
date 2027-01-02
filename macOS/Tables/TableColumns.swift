@@ -94,6 +94,7 @@ final class TableColumns: NSObject {
     }
     table.fieldColumn = table.tableColumns.firstIndex { !$0.isHidden } ?? 0
     setPin(state.pinned)
+    table.needsLayout = true
   }
 
   func reset() {
@@ -114,6 +115,7 @@ final class TableColumns: NSObject {
     guard column.isHidden else { return }
     revealed = column
     column.isHidden = false
+    table?.needsLayout = true
   }
 
   func endFind() {
@@ -121,6 +123,7 @@ final class TableColumns: NSObject {
     self.revealed = nil
     guard let table, let index = table.tableColumns.firstIndex(of: revealed) else { return }
     revealed.isHidden = true
+    table.needsLayout = true
     if table.fieldColumn == index {
       table.fieldColumn = table.tableColumns.firstIndex { !$0.isHidden } ?? 0
     }
@@ -168,13 +171,30 @@ final class TableColumns: NSObject {
 
   func updatePin() { frozen?.refresh() }
 
+  // AppKit can align a match with the left edge, behind the pinned overlay.
+  // Correct only the obscured part, keeping the selected row and vertical offset.
+  func uncover(_ visual: Int) {
+    guard let table, let frozen, !frozen.isHidden, let clip = table.enclosingScrollView?.contentView else { return }
+    let target = table.rect(ofColumn: visual)
+    let overlap = table.convert(frozen.bounds, from: frozen).maxX - target.minX
+    guard !target.isEmpty, overlap > 0 else { return }
+    // The clip can start above row zero to leave room for the header.
+    // visibleRect may already have clipped that negative offset to zero.
+    let origin = clip.bounds.origin
+    table.scroll(NSPoint(x: max(0, origin.x - overlap), y: origin.y))
+  }
+
   func covers(_ locationInWindow: NSPoint) -> Bool {
     guard let frozen, !frozen.isHidden else { return false }
     return frozen.bounds.contains(frozen.convert(locationInWindow, from: nil))
   }
 
   @objc private func layoutChanged() {
-    guard !applying, let table else { return }
+    guard let table else { return }
+    // Moving, hiding or resizing a column can expose other fields without
+    // moving the clip view, even in a preview without saved preferences.
+    table.needsLayout = true
+    guard !applying else { return }
     if let pinned, table.sourceIndex(0) != pinned { setPin(nil) }
     updatePin()
     guard let key else { return }
@@ -199,6 +219,7 @@ final class TableColumns: NSObject {
 private final class PinnedColumn: NSView {
   private weak var table: PreviewTable?
   private let field: Int
+  private var clipBounds = NSRect.zero
   override var isFlipped: Bool { true }
   init(table: PreviewTable, field: Int) {
     self.table = table
@@ -207,7 +228,7 @@ private final class PinnedColumn: NSView {
     if let scroll = table.enclosingScrollView {
       let clip = scroll.contentView
       clip.postsBoundsChangedNotifications = true
-      NotificationCenter.default.addObserver(self, selector: #selector(refresh),
+      NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
         name: NSView.boundsDidChangeNotification, object: clip)
       NotificationCenter.default.addObserver(self, selector: #selector(refresh),
         name: NSView.frameDidChangeNotification, object: clip)
@@ -218,9 +239,19 @@ private final class PinnedColumn: NSView {
   }
   required init?(coder: NSCoder) { fatalError() }
 
+  @objc private func scrolled(_ note: Notification) {
+    guard let clip = note.object as? NSClipView else { return }
+    let bounds = clip.bounds
+    if bounds.minY != clipBounds.minY || bounds.size != clipBounds.size || (bounds.minX > 0.5) != (clipBounds.minX > 0.5) {
+      refresh()
+    }
+  }
+
   @objc func refresh() {
-    guard let table, let scroll = table.enclosingScrollView, let column = table.tableColumns.first,
-      table.sourceIndex(0) == field, scroll.contentView.bounds.minX > 0.5,
+    guard let table, let scroll = table.enclosingScrollView else { isHidden = true; return }
+    clipBounds = scroll.contentView.bounds
+    guard table.waitingRows == nil, let column = table.tableColumns.first,
+      table.sourceIndex(0) == field, clipBounds.minX > 0.5,
       let header = table.headerView, let host = superview, table.output?.gridEditing.pending != true
     else { isHidden = true; return }
     let area = scroll.contentView.frame.union(header.convert(header.visibleRect, to: host))

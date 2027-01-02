@@ -63,6 +63,9 @@ struct RowChange {
   let ascending: Bool
   var columnFilter: ColumnFilter?
   var affected: Int?
+  var afterUpdate = false
+  var cacheOrder: CacheOrder?
+  var columns = [String]()
 
   var outcome: String {
     guard let n = affected else { return L("row.unknown") }
@@ -158,11 +161,9 @@ extension QueryPane {
       notice(L("row.stale"))
       return false
     }
-    let state = RowChange(
-      target: target, expected: expected, filter: filter.stringValue,
-      sort: sortIndex, ascending: ascending, columnFilter: columnFilter)
     guard rowCheck == nil else { return false }
     let editor = rowSheet
+    let state = rowReadback(expected: expected, update: editor?.model.action == .update)
     verifyRow(context, step: 0) { [weak self] error in
       guard let self else { return }
       guard error == nil, context.matches(self),
@@ -225,7 +226,18 @@ extension QueryPane {
     }
   }
 
-  func invalidatePreview() {
+  func rowReadback(expected: Int, update: Bool, affected: Int? = nil) -> RowChange {
+    RowChange(
+      target: target, expected: expected, filter: filter.stringValue,
+      sort: sortIndex, ascending: ascending, columnFilter: columnFilter,
+      affected: affected, afterUpdate: update, cacheOrder: cacheOrder, columns: cols)
+  }
+
+  func invalidatePreview(keepCells: Bool = false) {
+    if keepCells && grid.waitingRows == nil {
+      waitingNavigation = (visiblePages, logicalPages && pages > 0, displayedOrder)
+      grid.waitForRows()
+    }
     let old = job
     job = ""
     refreshedRows = nil
@@ -240,8 +252,13 @@ extension QueryPane {
     next.isEnabled = false
     invalidateFilter()
     rows.removeAll()
-    renderGrid()
-    pager.stringValue = ""
+    if keepCells {
+      gridVersion += 1
+      display.removeAll()
+    } else {
+      renderGrid()
+      pager.stringValue = ""
+    }
     if !old.isEmpty { RPC.send(["op": "release", "job": old]) { _ in } }
   }
 
@@ -254,12 +271,26 @@ extension QueryPane {
     }
     if change.affected == nil {
       guard result["affected"] is NSNumber, result.num("sets") == 1,
-        !closedSession, !lease.isEmpty, change.target == target
+        !result.flag("outcomeUnknown"), !closedSession, !lease.isEmpty, SQL.sameName(change.target, target)
       else {
         rowChangeFailed(change, L("ui.invalid_result"))
         return
       }
-      change.affected = result.num("affected")
+      let affected = result.num("affected")
+      change.affected = affected
+      guard !sessionLost else {
+        rowChangeFailed(change, message)
+        return
+      }
+      let partial = affected != change.expected
+      if affected > 0 {
+        let shape = TableShape(database: dbName, table: tableName, lite: profile.lite, view: false)
+        recordGridWrite(shape, changesCount: partial || !change.afterUpdate)
+      }
+      if partial {
+        change.afterUpdate = false
+        gridEditing.returnTo = nil
+      }
       message = change.outcome + " · " + message
       messages.record(
         job: job, text: message, sql: lastSQL,
@@ -268,7 +299,11 @@ extension QueryPane {
     } else {
       filter.stringValue = change.filter
       columnFilter = change.columnFilter
-      sortIndex = change.sort
+      // A lost start reply releases the mounted views. The recovered job
+      // can still restore ordering if the source columns are unchanged.
+      let sameColumns = change.columns.elementsEqual(cols, by: SQL.sameName)
+      cacheOrder = change.afterUpdate && sameColumns ? change.cacheOrder : nil
+      sortIndex = sameColumns ? change.sort : nil
       ascending = change.ascending
       let outcome = change.outcome + " · " + L("row.reload")
       refreshedRows = (outcome, change.affected != change.expected)
@@ -284,6 +319,7 @@ extension QueryPane {
   func rowChangeFailed(_ change: RowChange, _ detail: String) {
     rowChange = nil
     gridEditing.returnTo = nil
+    if grid.waitingRows != nil { reloadGridRows() }
     let prefix =
       change.affected == nil ? L("row.unknown") : change.outcome + " · " + L("row.noReload")
     message = prefix + " · " + detail

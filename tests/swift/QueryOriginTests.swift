@@ -3,6 +3,17 @@ import XCTest
 @testable import SQLPier
 
 final class QueryOriginTests: XCTestCase {
+  func testOnlyStandaloneRollbackCanDiscardDeferredGridChanges() {
+    for lite in [true, false] {
+      for sql in ["ROLLBACK", " -- note\n Rollback;", "/* COMMIT */ ROLLBACK /* ok */;"] {
+        XCTAssertTrue(SQLScript(sql, lite: lite).rollsBack, sql)
+      }
+      for sql in ["COMMIT", "/* rollback */ COMMIT", "SELECT 'ROLLBACK'", "COMMIT; ROLLBACK;"] {
+        XCTAssertFalse(SQLScript(sql, lite: lite).rollsBack, sql)
+      }
+    }
+  }
+
   func testOnlyAnExplicitWritableCommandUsesTheEditorPath() {
     for readOnly in [false, true] {
       for measure in [false, true] {

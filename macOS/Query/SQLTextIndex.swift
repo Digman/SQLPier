@@ -106,7 +106,7 @@ struct SQLTextIndex {
   private(set) var length = 0
   private var modes: [SQLLex.Mode] = [.code]
   private var unescapedModes: [SQLLex.Mode] = [.code]
-  private var longLine: [(offset: Int, mode: SQLLex.Mode)] = []
+  private var longLine: [(offset: Int, mode: SQLLex.Mode, word: Int)] = []
   private var cachedRow = -1
   private(set) var lite = false
 
@@ -135,10 +135,16 @@ struct SQLTextIndex {
 
   /// NSTextStorage reports the edited range in the *new* text. Include one
   /// neighbour on each side so splitting or joining a CRLF stays unambiguous.
-  mutating func update(_ text: NSString, edited: NSRange, delta: Int) {
+  /// Returns the changed whole lines when the old lexical suffix is reusable.
+  /// A nil range asks the highlighter to rebuild its viewport, never the file.
+  @discardableResult
+  mutating func update(_ text: NSString, edited: NSRange, delta: Int) -> NSRange? {
     guard length + delta == text.length, edited.location <= text.length,
       NSMaxRange(edited) <= text.length, edited.length >= delta
-    else { return reset(text, lite: lite) }
+    else {
+      reset(text, lite: lite)
+      return nil
+    }
     let row = line(at: edited.location)
     let oldEnd = NSMaxRange(edited) - delta
     if cachedRow == row {
@@ -152,14 +158,12 @@ struct SQLTextIndex {
     // not ask NSString for the range of an entire unwrapped SQL dump each time.
     if edited.length <= 256, line(at: oldEnd) == row,
       edited.location == 0 || text.character(at: edited.location - 1) != 13,
-      !(edited.location..<NSMaxRange(edited)).contains(where: { SQLLex.isBreak(text.character(at: $0)) })
+      !(edited.location..<NSMaxRange(edited)).contains(where: { Self.isLineEnd(text.character(at: $0)) })
     {
       if delta != 0 {
         for i in (row + 1)..<starts.count { starts[i] += delta }
       }
-      invalidateModes(after: row)
-      length = text.length
-      return
+      return repair(text, from: row, oldSuffix: row + 1, newSuffix: row + 1)
     }
     let first = line(at: max(0, edited.location - 1))
     let after = line(at: NSMaxRange(edited) - delta) + 2
@@ -174,14 +178,52 @@ struct SQLTextIndex {
       }
     }
     starts.replaceSubrange((first + 1)..<stop, with: found)
-    invalidateModes(after: first)
-    length = text.length
+    return repair(text, from: first, oldSuffix: stop, newSuffix: first + 1 + found.count)
   }
 
-  private mutating func invalidateModes(after row: Int) {
-    if modes.count > row + 1 { modes.removeLast(modes.count - row - 1) }
-    if unescapedModes.count > row + 1 { unescapedModes.removeLast(unescapedModes.count - row - 1) }
+  private mutating func repair(_ text: NSString, from row: Int, oldSuffix: Int, newSuffix: Int) -> NSRange? {
+    length = text.length
+    // The suffix is unchanged but may have moved. Rejoin only at a line
+    // boundary whose input mode matches under the same escape convention.
+    let offsets = starts, sqlite = lite
+    let budget = 4096
+    func reconcile(_ cache: inout [SQLLex.Mode], escapes: Bool) -> Int? {
+      let first = row + 1
+      guard cache.count > first else { return nil }
+      if oldSuffix < cache.count {
+        var state = cache[row]
+        var changed = [SQLLex.Mode]()
+        for next in first..<offsets.count {
+          guard offsets[next] - offsets[row] <= budget else { break }
+          let range = NSRange(location: offsets[next - 1], length: offsets[next] - offsets[next - 1])
+          state = SQLLex.scan(text, in: range, from: state, lite: sqlite, backslashEscapes: escapes)
+          if next >= newSuffix {
+            let old = oldSuffix + (next - newSuffix)
+            guard old < cache.count else { break }
+            if state == cache[old] {
+              if old != first || !changed.isEmpty { cache.replaceSubrange(first..<old, with: changed) }
+              return offsets[next]
+            }
+          }
+          changed.append(state)
+        }
+      }
+      cache.removeSubrange(first...)
+      return nil
+    }
+    let end = reconcile(&modes, escapes: true)
+    if !lite { _ = reconcile(&unescapedModes, escapes: false) }
+    // At EOF there is no suffix to reconcile. A large paste must still
+    // respect the same limit and let the editor color just its viewport.
+    guard let limit = newSuffix == starts.count ? length : end, limit - starts[row] <= budget else { return nil }
+    // Foundation splits lines at NEL, which can be part of a SQL token.
+    // A matching mode alone cannot prove that coloring can stop or start there.
+    if starts[row] > 0 && text.character(at: starts[row] - 1) == 0x85
+      || limit < length && limit > 0 && text.character(at: limit - 1) == 0x85 { return nil }
+    return NSRange(location: starts[row], length: limit - starts[row])
   }
+
+  private static func isLineEnd(_ c: UInt16) -> Bool { c == 0x85 || SQLLex.isBreak(c) }
 
   private static func appendLines(
     _ text: NSString, from start: Int, until end: Int, into offsets: inout [Int]
@@ -189,7 +231,7 @@ struct SQLTextIndex {
     var i = start
     while i < end {
       i = NSMaxRange(text.lineRange(for: NSRange(location: i, length: 0)))
-      if i < text.length || SQLLex.isBreak(text.character(at: i - 1)) { offsets.append(i) }
+      if i < text.length || isLineEnd(text.character(at: i - 1)) { offsets.append(i) }
     }
   }
 
@@ -240,10 +282,23 @@ struct SQLTextIndex {
         guard end < offset else { break }
         mode = SQLLex.scan(text, in: NSRange(location: start, length: end - start), from: mode, lite: lite)
         start = end
-        if (longLine.last?.offset ?? 0) < end { longLine.append((end, mode)) }
+        if (longLine.last?.offset ?? 0) < end {
+          let word = mode == .code && SQLLex.isName(text.character(at: end)) ? wordStart(in: text, at: end) : end
+          longLine.append((end, mode, word))
+        }
       }
     }
     return SQLLex.scan(text, in: NSRange(location: start, length: offset - start), from: mode, lite: lite)
+  }
+
+  // Preserve the first character of a token across long-line checkpoints.
+  // A number may contain non-digits and cannot be classified from its tail.
+  func wordStart(in text: NSString, at offset: Int) -> Int {
+    let anchor = cachedRow == line(at: offset) ? longLine.last(where: { $0.offset <= offset }) : nil
+    let lower = anchor?.offset ?? 0
+    var start = offset
+    while start > lower && SQLLex.isName(text.character(at: start - 1)) { start -= 1 }
+    return start == lower ? anchor?.word ?? 0 : start
   }
 
   /// 从相邻引号、转义、注释边界之前开始，确保扫描起点不会拆开 SQL 词元。

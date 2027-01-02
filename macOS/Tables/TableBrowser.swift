@@ -410,6 +410,7 @@ extension QueryPane {
 
   func finishStoppedPreview(_ error: Error? = nil) {
     previewLoading = false
+    if preview.table.waitingRows != nil { preview.releaseRows() }
     let title = error?.localizedDescription ?? L("query.stoppedPreview")
     gridEditing.returnTo = nil
     if let page = tableSnapshot, page.request == stoppedPreview, !preview.boxView.isHidden {
@@ -446,7 +447,7 @@ extension QueryPane {
     }
     previewLoading = true
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-      guard current() else { return }
+      guard current(), self?.preview.table.waitingRows == nil else { return }
       self?.tableBar.showActivity()
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + (refresh ? 0 : 0.1)) { [weak self, weak ws] in
@@ -549,11 +550,14 @@ extension QueryPane {
       refresh: ws.refreshID, offset: start, limit: tableBar.limit,
       filter: filter ?? previous?.filter ?? .none, sort: sort ?? previous?.sort ?? .none)
     previewTarget = shape.target
-    if !refresh, let cached = tableSnapshot, cached.request == request {
+    if !refresh, staleTableRequest == nil, let cached = tableSnapshot, cached.request == request {
       presentTablePreview(cached)
       return
     }
-    let keepingPage = previewActive && previous != nil
+    // A confirmed update invalidates the old snapshot, but the same page is
+    // still on screen. Keep its range, controls and scroll geometry until delivery.
+    let afterUpdate = preview.table.waitingRows != nil && previous == request
+    let keepingPage = afterUpdate || (previewActive && previous != nil)
     previewPaging = keepingPage && (previous?.limit != request.limit || (offset != nil && previous?.offset != start))
     if !keepingPage {
       tableSnapshot = nil
@@ -574,13 +578,17 @@ extension QueryPane {
         guard let page = try reply.get() as? TablePreview else {
           throw PierError(L("ui.invalid_result"))
         }
-        if refresh && offset == nil && filter == nil && sort == nil && request.filter.isEmpty,
+        let stale = self.staleTableRequest == self.requestNumber
+        if !stale { self.staleTableRequest = nil }
+        if !stale && refresh && offset == nil && filter == nil && sort == nil && request.filter.isEmpty,
           let ws = self.workspace, let node = ws.browserNode
         {
           ws.counts.resetPage(node)
         }
         self.presentTablePreview(page)
-        self.workspace?.counts.observe(page)
+        // A peer may have committed after this read started. Keep its result
+        // available, but don't overwrite a newer measurement with older rows.
+        if !stale { self.workspace?.counts.observe(page, afterUpdate: afterUpdate) }
       } catch {
         if keepingPage, let page = self.tableSnapshot, self.previewActive {
           self.tableBar.show(page.request, page: page)
@@ -589,6 +597,7 @@ extension QueryPane {
             L("browse.refreshFailed", ["error": error.localizedDescription]), problem: true)
           return
         }
+        if self.preview.table.waitingRows != nil { self.preview.releaseRows() }
         self.preview.boxView.isHidden = true
         self.detailBox.isHidden = false
         self.tableBar.show(request, failed: true)
@@ -596,6 +605,7 @@ extension QueryPane {
         self.summary.stringValue = error.localizedDescription
         self.summary.textColor = .systemRed
         self.gridEditing.refreshFailed(error)
+        if afterUpdate { self.workspace?.updateRun() }
       }
     }
     gridEditing.note()
@@ -607,22 +617,24 @@ extension QueryPane {
     if interruptedCopy { cancelSelectionRead() }
     tableSnapshot = page
     tableBar.show(page.request, page: page)
-    preview.table.deselectAll(nil)
+    if preview.table.waitingRows != page.rows.count { preview.table.deselectAll(nil) }
     preview.table.setAccessibilityLabel(L("classic.table_data") + " " + page.request.shape.target)
     let fields = workspace?.browserNode?.children.first { $0.kind == "fields" }?.children ?? []
     let types =
       fields.map(\.title).elementsEqual(page.columns, by: SQL.sameName) ? fields.map(\.detail) : []
-    preview.set(
+    let refreshed = preview.set(
       ["columns": page.columns, "rows": page.rows], types: types,
       target: page.request.shape.target)
-    updateTableHeaders(page.request.sort)
+    if !refreshed {
+      updateTableHeaders(page.request.sort)
+      marks.needsDisplay = true
+    }
     detailBox.isHidden = true
     preview.boxView.isHidden = false
-    gridEditing.didLoad(page)
-    if interruptedCopy { gridEditing.note(L("report.changed")) }
     previewFind.search.stringValue = ""
     previewFind.update()
-    marks.needsDisplay = true
+    gridEditing.didLoad(page)
+    if interruptedCopy { gridEditing.note(L("report.changed")) }
     summary.stringValue = ""
     summary.toolTip = page.request.sql
     summary.textColor = Design.muted

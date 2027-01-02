@@ -17,6 +17,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     let column: Int
     var edit = false
     private(set) var key = [(Int, FieldValue)]()
+    private var original: RowVerification?
 
     init(row: Int, column: Int, edit: Bool = false) {
       self.row = row
@@ -26,8 +27,10 @@ final class GridEditing: NSView, NSTextFieldDelegate {
 
     /// A write may move or remove the source or the destination in a filtered
     /// or sorted page. Only resume typing if the exact destination survived.
-    func anchored(in rows: Cells, keys: [Int]) -> Self {
+    func anchored(in rows: Cells, source: RowVerification) -> Self {
       var target = self
+      target.original = source
+      let keys = source.keys
       if rows.indices.contains(row), !keys.isEmpty,
         keys.allSatisfy({
           rows[row].indices.contains($0) && !(rows[row][$0] is NSNull)
@@ -41,8 +44,13 @@ final class GridEditing: NSView, NSTextFieldDelegate {
       return target
     }
 
-    func resolved(in rows: Cells) -> Self? {
-      guard !rows.isEmpty else { return nil }
+    func resolved(in rows: Cells, source: RowVerification?) -> Self? {
+      // Offsets refer to source fields, not the user's visual column order.
+      // A new schema can put the old key value in an unrelated column.
+      guard !rows.isEmpty, let original, let source, original.keys == source.keys,
+        SQL.sameName(original.shape.target, source.shape.target),
+        original.matches(source.fields, step: 0)
+      else { return nil }
       if !key.isEmpty {
         var match: Int?
         for i in rows.indices
@@ -76,7 +84,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   var saving: Bool { operation != nil }
   var pending: Bool { draft != nil || saving || uncertain }
   var browsing: Bool { tab.mode == "classic.table_data" }
-  var table: NSTableView { browsing ? tab.preview.table : tab.grid }
+  var table: EditableTable { browsing ? tab.preview.table : tab.grid }
   var rows: Cells { browsing ? tab.preview.rows : tab.display }
   var column: Int {
     browsing ? tab.preview.table.sourceIndex(tab.preview.table.fieldColumn) : (tab.grid.cellColumns.first ?? 0)
@@ -87,14 +95,15 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   }
   var visible: Bool {
     (browsing && !tab.preview.boxView.isHidden)
-      || (tab.mode.isEmpty && !tab.textMode && tab.tableResult && !tab.tableName.isEmpty)
+      || (tab.mode.isEmpty && !tab.textMode && (tab.tableResult || tab.grid.waitingRows != nil) && !tab.tableName.isEmpty)
   }
   var active: Bool {
     guard let ws = tab.workspace else { return false }
     return ws.activeTool == nil && ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
   }
   var ready: Bool {
-    active && !tab.sampleWriting && tab.sampleReads.isEmpty && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
+    active && table.waitingRows == nil && !tab.sampleWriting && tab.sampleReads.isEmpty
+      && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
       && !tab.closedSession && !tab.sessionLost && !saving && !uncertain && borrowed == nil
       && tab.filterRead == nil && !tab.missingReceipt && !tab.statusUnknown
   }
@@ -208,18 +217,19 @@ final class GridEditing: NSView, NSTextFieldDelegate {
 
   func update() {
     guard visible else { return }
+    let available = !pending && table.waitingRows == nil
     if browsing {
-      tab.preview.table.allowsColumnReordering = !pending && !tab.previewLoading && tab.tableSnapshot != nil
+      tab.preview.table.allowsColumnReordering = available && !tab.previewLoading && tab.tableSnapshot != nil
       tab.preview.table.layoutState.updatePin()
-      tab.tableBar.setAvailable(!pending && !tab.previewLoading)
-      tab.previewFind.search.isEnabled = !pending
+      tab.tableBar.setAvailable(available && !tab.previewLoading)
+      tab.previewFind.search.isEnabled = available
     } else {
-      tab.filter.isEnabled = !pending && !tab.running && !tab.failed && !tab.cols.isEmpty
-      tab.clearCondition.isEnabled = !pending
+      tab.filter.isEnabled = available && !tab.running && !tab.failed && !tab.cols.isEmpty
+      tab.clearCondition.isEnabled = available
       if tab.requestedPage == nil {
         if tab.sizeChoice.isEnabled != tab.canResizeResult { tab.sizeChoice.isEnabled = tab.canResizeResult }
-        tab.back.isEnabled = !pending && !tab.pageLoading && tab.page > 0 && tab.visiblePages > 0
-        tab.next.isEnabled = !pending && !tab.pageLoading && tab.page + 1 < tab.visiblePages
+        tab.back.isEnabled = available && !tab.pageLoading && tab.page > 0 && tab.visiblePages > 0
+        tab.next.isEnabled = available && !tab.pageLoading && tab.page + 1 < tab.visiblePages
       }
     }
     let source = GridSource(tab)
@@ -251,10 +261,15 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     sql.isEnabled = !saving
     if browsing, let notice = tab.stopNotice {
       status.stringValue = notice
+    } else if table.waitingRows != nil {
+      status.stringValue = L("ui.loading_2")
     } else if browsing && tab.tableSnapshot == nil {
-      status.stringValue = ""
+      // A terminal write receipt survives the invalidated preview.
+      status.stringValue = error && (tab.sessionLost || tab.closedSession) ? message : ""
     } else if browsing && tab.tableBar.activity != nil {
       status.stringValue = L(tab.previewPaging ? "browse.paging" : "browse.refreshing")
+    } else if browsing && tab.staleTableRequest != nil && !pending && !error {
+      status.stringValue = L("gridEdit.changedElsewhere")
     } else if !message.isEmpty {
       status.stringValue = message
     } else if needsManualSave && draft != nil {
@@ -284,7 +299,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     requestedCell = nil
     let table = tab.preview.table
     table.setAccessibilityHelp(L("browse.read"))
-    let destination = returnTo?.resolved(in: rows)
+    let destination = returnTo?.resolved(in: rows, source: GridSource(tab)?.verification)
+    if returnTo != nil && destination == nil { table.deselectAll(nil) }
     returnTo = nil
     if let destination { focus(destination) }
     if destination == nil { note() } else { update() }
@@ -307,9 +323,10 @@ final class GridEditing: NSView, NSTextFieldDelegate {
         else { throw PierError(L("gridEdit.noMetadata")) }
         self.tab.tableSnapshot?.fields = response.rows
         table.setAccessibilityHelp(self.reason(GridSource(self.tab)))
+        // The original destination was discarded with its unverified
+        // metadata. Only honor a new user action made on this page.
         self.fieldsReady(table)
         self.tab.workspace?.updateRun()
-        self.resume(destination)
       } catch {
         self.note(error.localizedDescription, problem: true)
         self.tab.workspace?.updateRun()
@@ -328,18 +345,23 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     }
   }
 
+  var destinationPage: Int { min(returnPage, max(0, tab.visiblePages - 1)) }
+
   func resultLoaded() {
     guard !browsing, tab.tableResult, let target = returnTo, !tab.running,
       !tab.pageLoading, tab.rowChange == nil, tab.filterRead == nil
     else { return }
-    let page = min(returnPage, max(0, tab.visiblePages - 1))
-    if page != tab.page {
-      tab.jump(page - tab.page)
+    if destinationPage != tab.page {
+      tab.jump(destinationPage - tab.page)
       return
     }
     returnTo = nil
     returnPage = 0
-    guard let resolved = target.resolved(in: rows) else { return }
+    guard let resolved = target.resolved(in: rows, source: GridSource(tab)?.verification) else {
+      table.deselectAll(nil)
+      tab.grid.clearBlock()
+      return
+    }
     focus(resolved)
     resume(resolved)
   }
@@ -347,7 +369,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   private func resume(_ target: Destination?) {
     guard let target, target.edit, active, draft == nil, editor == nil,
       table.selectedRow == target.row, column == target.column,
-      rows.indices.contains(target.row)
+      rows.indices.contains(target.row), table.tableColumns.indices.contains(target.column),
+      !table.tableColumns[visualColumn(target.column)].isHidden
     else { return }
     begin(target.row, target.column)
   }
@@ -362,10 +385,14 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   func focus(_ destination: Destination) {
     guard !rows.isEmpty, table.tableColumns.indices.contains(destination.column) else { return }
     let index = min(max(destination.row, 0), rows.count - 1)
-    table.selectRowIndexes([index], byExtendingSelection: false)
-    setColumn(destination.column)
+    if table.selectedRowIndexes != [index] { table.selectRowIndexes([index], byExtendingSelection: false) }
+    // Ending a find can hide a temporarily revealed column. Never resume
+    // editing it or point keyboard actions at a field the user cannot see.
     table.scrollRowToVisible(index)
-    table.scrollColumnToVisible(visualColumn(destination.column))
+    let visual = visualColumn(destination.column)
+    guard !table.tableColumns[visual].isHidden else { return }
+    setColumn(destination.column)
+    table.scrollColumnToVisible(visual)
   }
 
   func setColumn(_ column: Int) {

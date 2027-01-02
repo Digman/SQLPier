@@ -646,7 +646,6 @@ extension QueryPane {
       menu.entry("ui.select_all", "checklist") { [weak self] in
         self?.grid.clearBlock()
         self?.grid.selectAll(nil)
-        self?.grid.refreshSelection()
       }
     }
     if !gridEditing.pending { addPageResets(menu) }

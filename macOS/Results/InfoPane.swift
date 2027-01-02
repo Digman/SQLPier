@@ -247,9 +247,7 @@ final class InfoPane: NSView {
   func applyPreferences() {
     visibleSQL?.font = TextRole.sql.font
     for grid in grids.values {
-      grid.table.applyResultFont()
-      grid.table.usesAlternatingRowBackgroundColors = Preferences.striped
-      grid.table.gridStyleMask = tab?.grid.gridStyleMask ?? [.solidHorizontalGridLineMask]
+      grid.table.applyGridPreferences()
     }
     needsLayout = true
   }

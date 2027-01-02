@@ -132,6 +132,9 @@
       wait { !tab.running && !tab.pageLoading }
       precondition(tab.pages >= 4 && !tab.failed)
       let source = tab.job
+      tab.grid.layoutSubtreeIfNeeded()
+      guard let cell = tab.grid.view(atColumn: 0, row: 0, makeIfNecessary: false) as? GridField
+      else { preconditionFailure("First result cell was not displayed") }
       var samples = [UInt64](), flashes = 0
       tab.resultLayoutCount = 0
       for i in 0..<20 {
@@ -148,6 +151,8 @@
         wait { !tab.pageLoading }
         precondition(tab.page == page && tab.job == source && tab.canUseGrid)
         precondition(tab.pager.frame == location && cellText(tab.display[0][0]) != oldRow)
+        precondition(tab.grid.view(atColumn: 0, row: 0, makeIfNecessary: false) === cell)
+        precondition(cell.stringValue == cellText(tab.display[0][0]))
         samples.append((DispatchTime.now().uptimeNanoseconds - start) / 1000)
       }
       print("QA paging: turns 20, intermediate labels", flashes, "layouts", tab.resultLayoutCount,

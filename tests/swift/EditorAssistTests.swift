@@ -330,12 +330,37 @@ final class EditorAssistTests: XCTestCase {
     let sql = "(')', (b))" as NSString
     var index = SQLTextIndex()
     index.reset(sql, lite: false)
-    XCTAssertEqual(SQLPairs.match(in: sql, caret: 1, lines: &index)?.last?.location, sql.length - 1)
-    XCTAssertNil(SQLPairs.match(in: sql, caret: 3, lines: &index))
+    XCTAssertEqual(SQLPairs.target(in: sql, caret: 1), 0)
+    XCTAssertEqual(SQLPairs.match(in: sql, at: 0, lines: &index)?.last?.location, sql.length - 1)
+    XCTAssertEqual(SQLPairs.target(in: sql, caret: 3), 2)
+    XCTAssertNil(SQLPairs.match(in: sql, at: 2, lines: &index))
     let source = "SELECT 1\r\nSELECT '中文'\n"
     let right = SQLIndent.shift(source, spaces: 2, reverse: false)
     XCTAssertEqual(right, "  SELECT 1\r\n  SELECT '中文'\n")
     XCTAssertEqual(SQLIndent.shift(right, spaces: 2, reverse: true), source)
+  }
+
+  func testPairLookupPrefersLeftAndUsesItsOwnSearchWindow() {
+    let adjacent = "()()" as NSString
+    XCTAssertEqual(SQLPairs.target(in: adjacent, caret: 2), 1)
+    XCTAssertEqual(SQLPairs.target(in: adjacent, caret: 3), 2)
+    let text = ("(" + String(repeating: " ", count: 8191) + ")") as NSString
+    var index = SQLTextIndex()
+    index.reset(text, lite: false)
+    XCTAssertNil(SQLPairs.match(in: text, at: 0, lines: &index))
+    XCTAssertEqual(SQLPairs.match(in: text, at: text.length - 1, lines: &index)?.first?.location, 0)
+  }
+
+  func testPairWindowCannotSplitCommentMarkers() {
+    for lite in [false, true] {
+      for (prefix, suffix, matched) in [("/*", " */", false), ("/**/", "", true), ("--", "\n", false)] {
+        let text = (prefix + String(repeating: " ", count: 8191) + "(1)" + suffix) as NSString
+        var index = SQLTextIndex()
+        index.reset(text, lite: lite)
+        let target = text.range(of: "(").location
+        XCTAssertEqual(SQLPairs.match(in: text, at: target, lines: &index) != nil, matched)
+      }
+    }
   }
 
   func testContinuationUsesOnlyWhitespaceBeforeCaretInCode() {
@@ -452,6 +477,80 @@ final class EditorAssistTests: XCTestCase {
     edit(0, 0, "'abc\nxyz'\n")
   }
 
+  func testRepairedSuffixMatchesRebuildingAfterMultilineEdits() {
+    for lite in [false, true] {
+      let text = NSMutableString(string: "SELECT '中文🌊'\r\n--a\n#x\n[x]\u{2028}/* */\u{2029}SELECT 3;\n")
+      var index = SQLTextIndex()
+      index.reset(text, lite: lite)
+      func edit(_ range: NSRange, _ value: String) -> NSRange? {
+        _ = index.mode(in: text, at: text.length)
+        _ = index.canIndent(in: text, at: text.length)
+        text.replaceCharacters(in: range, with: value)
+        let size = value.utf16.count
+        let dirty = index.update(text, edited: NSRange(location: range.location, length: size),
+          delta: size - range.length)
+        var fresh = SQLTextIndex()
+        fresh.reset(text, lite: lite)
+        XCTAssertEqual(index.starts, fresh.starts)
+        for offset in 0...text.length {
+          XCTAssertEqual(index.mode(in: text, at: offset), fresh.mode(in: text, at: offset))
+          XCTAssertEqual(index.canIndent(in: text, at: offset), fresh.canIndent(in: text, at: offset))
+        }
+        return dirty
+      }
+      let first = NSRange(location: 0, length: 2)
+      XCTAssertEqual(edit(first, "se"), NSRange(location: 0, length: index.starts[1]))
+      let throughComment = NSMaxRange(text.range(of: "*/")) + 1
+      XCTAssertEqual(edit(first, "/*"), NSRange(location: 0, length: throughComment))
+      XCTAssertEqual(edit(first, "SE"), NSRange(location: 0, length: throughComment))
+      _ = edit(text.range(of: "--a"), "-- ")
+      _ = edit(text.range(of: "[x]"), "'a\\', 'b''\r\nc'")
+      _ = edit(text.range(of: "\r\n"), "\n\n")
+      _ = edit(NSRange(location: 0, length: text.length), "")
+      _ = edit(NSRange(location: 0, length: 0), "SELECT 1\n")
+
+      // NEL breaks a native line but can be inside one SQL token.
+      _ = edit(NSRange(location: 0, length: text.length), "xSELECT 1;")
+      _ = edit(NSRange(location: 1, length: 0), "\u{85}")
+      XCTAssertEqual(index.starts, [0, 2])
+      XCTAssertNil(edit(NSRange(location: 9, length: 1), "2"))
+      XCTAssertNil(edit(NSRange(location: 0, length: 1), "9"))
+      _ = edit(NSRange(location: 1, length: 1), "")
+      XCTAssertEqual(index.starts, [0])
+      _ = edit(NSRange(location: text.length, length: 0), "\u{85}")
+      XCTAssertEqual(index.starts, [0, text.length])
+      _ = edit(NSRange(location: text.length - 1, length: 1), "")
+    }
+  }
+
+  func testRepairStopsAtLongLinesAndKeepsCheckpointBoundaries() {
+    let text = NSMutableString(string: String(repeating: " ", count: 4095) + "/a\nSELECT 2\n")
+    var index = SQLTextIndex()
+    index.reset(text, lite: false)
+    XCTAssertEqual(index.mode(in: text, at: text.length), .code)
+    _ = index.mode(in: text, at: 4097)
+    let range = NSRange(location: 4096, length: 1)
+    text.replaceCharacters(in: range, with: "*")
+    XCTAssertNil(index.update(text, edited: range, delta: 0))
+    XCTAssertEqual(index.mode(in: text, at: text.length), .block)
+    XCTAssertEqual(index.mode(in: text, at: 4097), .block)
+  }
+
+  func testLargePasteAtEndOnlyColorsViewport() {
+    let text = NSMutableString(string: "SELECT 1")
+    var index = SQLTextIndex()
+    index.reset(text, lite: false)
+    let insertion = text.length
+    text.append(String(repeating: "\r\nSELECT '🌊';", count: 600))
+    let pasted = NSRange(location: insertion, length: text.length - insertion)
+    XCTAssertNil(index.update(text, edited: pasted, delta: pasted.length))
+    XCTAssertEqual(index.line(at: text.length), 600)
+    XCTAssertEqual(index.mode(in: text, at: text.length), .code)
+    text.deleteCharacters(in: pasted)
+    XCTAssertEqual(index.update(text, edited: NSRange(location: insertion, length: 0), delta: -pasted.length),
+      NSRange(location: 0, length: insertion))
+  }
+
   func testReadOnlyDDLCheckpointsWithoutLineIndex() {
     let raw = "CREATE TABLE t (id int,\n" + String(repeating: "/* 注释 */ `a``b` varchar(20) DEFAULT 'a''b',\r\n", count: 1800)
       + "/* long\n" + String(repeating: "中文🪼\n", count: 1200) + "*/\nPRIMARY KEY (id));"
@@ -464,6 +563,25 @@ final class EditorAssistTests: XCTestCase {
         let expected = SQLLex.scan(text, in: .init(location: 0, length: offset), lite: lite)
         XCTAssertEqual(preview.mode(in: text, at: offset), expected)
       }
+    }
+  }
+
+  func testLongWordCheckpointsFollowEditsAndLineBreaks() {
+    let text = NSMutableString(string: "SELECT 1" + String(repeating: "x", count: 18_000))
+    var index = SQLTextIndex()
+    index.reset(text, lite: false)
+    func check(_ start: Int) {
+      for offset in [text.length - 1, 4096, 8192, 8800, text.length - 2] {
+        XCTAssertEqual(index.mode(in: text, at: offset), .code)
+        XCTAssertEqual(index.wordStart(in: text, at: offset), start)
+      }
+    }
+    check(7)
+    for (value, start) in [(" ", 11), ("x", 7), ("\n", 11), ("x", 7)] {
+      let range = NSRange(location: 10, length: 1)
+      text.replaceCharacters(in: range, with: value)
+      index.update(text, edited: range, delta: 0)
+      check(start)
     }
   }
 

@@ -1,7 +1,7 @@
 import AppKit
 
 extension GridEditing {
-  private func review(_ plan: (sql: String, expected: Int), source: GridSource,
+  private func review(_ plan: (sql: String, expected: Int), kind: GridSave.Kind, source: GridSource,
     selection: IndexSet, field: Int)
   {
     guard ready, !pending, source.matches(tab), table.selectedRowIndexes == selection else { return }
@@ -10,8 +10,7 @@ extension GridEditing {
     guard panel.run(), ready, !pending, source.matches(tab),
       table.selectedRowIndexes == selection else { return }
     let destination = Destination(row: selection.first ?? 0, column: field)
-      .anchored(in: rows, keys: source.keys)
-    GridSave(self, source: source, sql: plan.sql, expected: plan.expected,
+    GridSave(self, source: source, kind: kind, sql: plan.sql, expected: plan.expected,
       destination: destination).start()
   }
 
@@ -36,7 +35,7 @@ extension GridEditing {
         fields: source.fields, keys: source.keys, row: values.first, inlineLimit: source.inlineLimit,
         additionalRows: Array(values.dropFirst()))
       mutation.stage(input, at: field)
-      editor.review(try mutation.plan(), source: source, selection: selected, field: field)
+      editor.review(try mutation.plan(), kind: .update, source: source, selection: selected, field: field)
     }
   }
 
@@ -60,7 +59,7 @@ extension GridEditing {
           ? GridTransfer(names: positions.map { titles[$0] }, rows: block.rows) : block
         let statement = try data.insert(source.shape.target, columns: titles, selected: [],
           generated: generated, lite: source.shape.lite, inlineLimit: source.inlineLimit)
-        review((statement, block.rows.count), source: source, selection: selected, field: from)
+        review((statement, block.rows.count), kind: .insert, source: source, selection: selected, field: from)
         return
       }
       guard let first = selected.first, !source.keys.isEmpty, width == span.count,
@@ -73,7 +72,7 @@ extension GridEditing {
       resolve(target.map { rows[$0] }, source: source, updating: IndexSet(span)) { editor, records in
         let plan = try writer.rectangle(block, positions: span, records: records,
           fields: source.fields, inlineLimit: source.inlineLimit)
-        editor.review(plan, source: source, selection: selected, field: from)
+        editor.review(plan, kind: .update, source: source, selection: selected, field: from)
       }
     } catch let issue as RowMutation.Issue {
       note(L(issue.key), problem: true)

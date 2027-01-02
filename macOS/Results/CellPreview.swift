@@ -234,9 +234,9 @@ final class CellHover: NSResponder {
   private func hit(at location: NSPoint) -> Hit? {
     guard let tab, tab.mode.isEmpty || tab.mode == "classic.table_data" else { return nil }
     let preview = !tab.mode.isEmpty
-    let table: NSTableView = preview ? tab.preview.table : tab.grid
+    let table: EditableTable = preview ? tab.preview.table : tab.grid
     let point = table.convert(location, from: nil)
-    guard table.isEnabled, table.visibleRect.contains(point), !table.isHiddenOrHasHiddenAncestor
+    guard table.acceptsGridInput, table.visibleRect.contains(point), !table.isHiddenOrHasHiddenAncestor
     else { return nil }
     if let header = table.headerView, header.visibleRect.contains(header.convert(location, from: nil)) {
       return nil

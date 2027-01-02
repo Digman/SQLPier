@@ -1,15 +1,144 @@
 import AppKit
 
 class EditableTable: NSTableView {
+  // nil exposes every column to AppKit. Only result grids opt into a buffer.
+  private var displayedColumns: Set<NSTableColumn>?
+  private var voiceOver: NSKeyValueObservation?
+  var showsAllColumns = false {
+    didSet { if oldValue != showsAllColumns { needsLayout = true } }
+  }
+
+  func configureResultGrid() {
+    style = .plain
+    rowSizeStyle = .custom
+    usesAutomaticRowHeights = false
+    intercellSpacing = NSSize(width: 1, height: 1)
+    displayedColumns = []
+    showsAllColumns = NSWorkspace.shared.isVoiceOverEnabled
+    voiceOver = NSWorkspace.shared.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+      DispatchQueue.main.async { self?.showsAllColumns = NSWorkspace.shared.isVoiceOverEnabled }
+    }
+  }
+
+  func displays(_ column: NSTableColumn) -> Bool {
+    displayedColumns?.contains(column) ?? true
+  }
+
+  // Keep only mounted views and row geometry during readback. Toggling
+  // NSTableView.isEnabled repaints the entire viewport on shared layers.
+  private(set) var waitingRows: Int?
+  var acceptsGridInput: Bool { isEnabled && waitingRows == nil }
+
+  override func isAccessibilityEnabled() -> Bool {
+    waitingRows == nil && super.isAccessibilityEnabled()
+  }
+
+  func waitForRows() { waitingRows = numberOfRows }
+  func endRowWait() { waitingRows = nil }
+
+  // Compare what is actually on screen, including staged values. A trigger,
+  // conversion or new order can change more than the submitted field.
+  func refreshCells(_ rows: Cells, numeric: IndexSet = []) {
+    let columns = tableColumns.enumerated().compactMap { index, column -> (Int, Int)? in
+      guard displays(column), let field = Int(column.identifier.rawValue) else { return nil }
+      return (index, field)
+    }
+    var missing = [(Int, IndexSet)]()
+    enumerateAvailableRowViews { _, row in
+      guard rows.indices.contains(row) else { return }
+      var gaps = IndexSet()
+      for (column, field) in columns {
+        if let cell = self.view(atColumn: column, row: row, makeIfNecessary: false) as? GridField,
+          rows[row].indices.contains(field) {
+          cell.show(rows[row][field], numeric: numeric.contains(field), ifChanged: true)
+        } else {
+          gaps.insert(column)
+        }
+      }
+      if !gaps.isEmpty { missing.append((row, gaps)) }
+    }
+    // A scroll during the read may expose slots for which the old model
+    // could no longer supply a cell. Populate those from the new page.
+    for (row, columns) in missing { reloadData(forRowIndexes: [row], columnIndexes: columns) }
+  }
+
+  // AppKit virtualizes rows, but requests a cell for every column in each
+  // row. Track column objects so a reorder cannot reuse the wrong field.
+  override func layout() {
+    super.layout()
+    let viewport = visibleRect
+    guard voiceOver != nil, !viewport.isEmpty else { return }
+    let columns = tableColumns
+    let current: Set<NSTableColumn>?
+    if showsAllColumns {
+      guard displayedColumns != nil else { return }
+      current = nil
+    } else {
+      let visible = columnIndexes(in: viewport)
+      if let previous = displayedColumns, visible.allSatisfy({ previous.contains(columns[$0]) }) { return }
+      // Materialize only visible columns. Keep recently visible neighbours
+      // for short back-and-forth scrolls without preloading unseen fields.
+      var needed = Set(visible.map { columns[$0] })
+      if let previous = displayedColumns, !previous.isEmpty {
+        let nearby = viewport.insetBy(dx: -0.75 * viewport.width, dy: 0).intersection(bounds)
+        for index in columnIndexes(in: nearby) where previous.contains(columns[index]) {
+          needed.insert(columns[index])
+        }
+      }
+      current = needed
+    }
+    let changed = (current ?? Set(columns)).symmetricDifference(displayedColumns ?? Set(columns))
+    displayedColumns = current
+    guard !changed.isEmpty else { return }
+    let indices = IndexSet(columns.indices.filter { changed.contains(columns[$0]) })
+    var rows = IndexSet()
+    enumerateAvailableRowViews { _, index in
+      if (0..<self.numberOfRows).contains(index) { rows.insert(index) }
+    }
+    if !rows.isEmpty && !indices.isEmpty {
+      reloadData(forRowIndexes: rows, columnIndexes: indices)
+    }
+  }
+
+  // AppKit creates and sorts a separator view for every column. Keep the
+  // native horizontal separator and paint vertical rules in each dirty strip.
+  var drawsColumnRules = false {
+    didSet {
+      guard oldValue != drawsColumnRules else { return }
+      needsDisplay = true
+      enumerateAvailableRowViews { row, _ in row.needsDisplay = true }
+    }
+  }
+
+  func drawColumnRules(in rect: NSRect) {
+    guard drawsColumnRules else { return }
+    gridColor.setFill()
+    for index in columnsAcross(rect) {
+      let column = self.rect(ofColumn: index)
+      if !column.isEmpty {
+        NSRect(x: column.maxX - 1, y: rect.minY, width: 1, height: rect.height).fill()
+      }
+    }
+  }
+
+  override func drawGrid(inClipRect clipRect: NSRect) {
+    super.drawGrid(inClipRect: clipRect)
+    drawColumnRules(in: clipRect)
+  }
+
   override func hitTest(_ point: NSPoint) -> NSView? {
     let hit = super.hitTest(point)
-    guard hit != nil, hit !== self, isEnabled else { return hit }
+    guard hit != nil, hit !== self, acceptsGridInput else { return hit }
     // AppKit's alternating-row background may otherwise swallow clicks after a resize.
     return belowLastRow(convert(point, from: superview)) ? self : hit
   }
 }
 
 extension NSTableView {
+  func columnsAcross(_ rect: NSRect) -> IndexSet {
+    columnIndexes(in: NSRect(x: rect.minX, y: visibleRect.minY, width: rect.width, height: 1))
+  }
+
   func belowLastRow(_ point: NSPoint) -> Bool {
     let end = numberOfRows == 0 ? 0 : rect(ofRow: numberOfRows - 1).maxY
     return visibleRect.contains(point) && point.y >= end
@@ -58,30 +187,31 @@ extension GridEditing {
   }
 
   func rowCount(in view: NSTableView, data: Int) -> Int {
+    if let count = (view as? EditableTable)?.waitingRows { return count }
     guard isTable(view), let draft, draft.row == data, draft.model.action != .update else {
       return data
     }
     return data + 1
   }
 
-  func cell(_ view: NSTableView, row: Int, column: Int) -> GridField? {
+  func cell(_ view: NSTableView, row: Int, column: Int, reuse: GridField? = nil) -> GridField? {
     guard isTable(view), let draft, draft.row == row, draft.model.columns.indices.contains(column)
     else { return nil }
-    let cell = GridField(labelWithString: "")
-    cell.font = TextRole.result.font
-    cell.textColor = Design.muted
+    let model = draft.model
+    let changed = model.inputs[column] != model.initial[column]
+    if model.action == .update, draft.replacements[column] == nil,
+      !changed || model.columns[column].original == nil { return nil }
+    let cell = reuse ?? GridField.reuse(in: view, owner: self)
     if let replacement = draft.replacements[column] {
       cell.show(replacement.title)
       cell.textColor = Design.positive
       return cell
     }
-    let model = draft.model
-    let changed = model.inputs[column] != model.initial[column]
-    if model.action == .update, model.columns[column].original == nil { return nil }
     if let value = model.displayValue(at: column) {
       cell.show(value.gridValue)
     } else {
-      cell.stringValue = L(model.columns[column].rule.generated ? "row.generated" : "row.default")
+      cell.show(L(model.columns[column].rule.generated ? "row.generated" : "row.default"))
+      cell.textColor = Design.muted
     }
     if changed {
       cell.textColor = Design.positive
@@ -90,11 +220,17 @@ extension GridEditing {
     return cell
   }
 
-  private func drawRow(_ index: Int) {
-    guard table.numberOfRows > index, index >= 0 else { return }
-    table.reloadData(
-      forRowIndexes: [index], columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
-    tab.marks.needsDisplay = true
+  func reloadCell(_ row: Int, field: Int) {
+    let column = visualColumn(field)
+    guard (0..<table.numberOfRows).contains(row), (0..<table.numberOfColumns).contains(column) else { return }
+    if let view = table.view(atColumn: column, row: row, makeIfNecessary: false) as? GridField {
+      if cell(table, row: row, column: field, reuse: view) != nil { return }
+      if rows.indices.contains(row), rows[row].indices.contains(field) {
+        view.show(rows[row][field], numeric: browsing && tab.preview.numericColumns.contains(field))
+        return
+      }
+    }
+    table.reloadData(forRowIndexes: [row], columnIndexes: [column])
   }
 
   func clearDraft() {
@@ -108,11 +244,16 @@ extension GridEditing {
 
   func discard() {
     guard !saving else { return }
-    let old = draft?.row
+    let old = draft
     finishEditor(cancel: true)
     clearDraft()
     needsManualSave = false
-    if let old { drawRow(old) }
+    if let old, old.model.action == .update {
+      for index in old.model.inputs.indices
+      where old.model.inputs[index] != old.model.initial[index] || old.replacements[index] != nil {
+        reloadCell(old.row, field: index)
+      }
+    }
     note()
     tab.window?.makeFirstResponder(table)
     if browsing && !tab.previewActive { tab.reconcilePreview() }
@@ -255,7 +396,7 @@ extension GridEditing {
     }
     draft?.model.inputs[column] = .init(mode: .omit)
     draft?.replacements[column] = FieldReplacement(file: file, binary: binary, original: original)
-    drawRow(row)
+    reloadCell(row, field: column)
     note()
   }
 
@@ -361,6 +502,8 @@ extension GridEditing {
       ?? InlineFieldCell(input)
     editor = input
     editorChanged = false
+    // Isolate just the active input from the table's backing layer.
+    box.wantsLayer = true
     table.addSubview(box, positioned: .above, relativeTo: nil)
     positionEditor()
     guard input.window?.makeFirstResponder(input) == true,
@@ -405,7 +548,7 @@ extension GridEditing {
       }
       self.draft?.replacements[index] = nil
       self.draft?.model.stage(input, at: index)
-      self.drawRow(draft.row)
+      self.reloadCell(draft.row, field: index)
       self.note()
       return true
     }
@@ -433,21 +576,21 @@ extension GridEditing {
   func finishEditor(cancel: Bool = false) {
     guard let input = editor, let draft else { return }
     let text = input.currentEditor()?.string ?? input.stringValue
-    let modified = editorChanged || !text.utf8.elementsEqual(originalInput.utf8)
+    let modified = !cancel && (editorChanged || !text.utf8.elementsEqual(originalInput.utf8))
     input.delegate = nil
     editor = nil
     editorChanged = false
     input.abortEditing()
     (input.superview as? ChoiceInput)?.dismissDate()
     input.superview?.removeFromSuperview()
-    if !cancel && modified {
+    if modified {
       self.draft?.replacements[editingColumn] = nil
       self.draft?.model.stage(.init(mode: .text, text: text), at: editingColumn)
       message = ""
       error = false
     }
     endEmptyDraft()
-    drawRow(draft.row)
+    if modified { reloadCell(draft.row, field: editingColumn) }
   }
 
   func controlTextDidChange(_ obj: Notification) {
@@ -544,14 +687,14 @@ extension GridEditing {
 
   func selectAll(in view: NSTableView) -> Bool {
     guard isTable(view) else { return false }
-    if canLeave() { view.selectRowIndexes(IndexSet(rows.indices), byExtendingSelection: false) }
+    if table.acceptsGridInput && canLeave() { view.selectRowIndexes(IndexSet(rows.indices), byExtendingSelection: false) }
     return true
   }
 
   /// AppKit range extensions can bypass the normal row click.
   func selection(in view: NSTableView, proposed: IndexSet) -> IndexSet {
     guard isTable(view) else { return proposed }
-    if saving { return view.selectedRowIndexes }
+    if saving || table.waitingRows != nil { return view.selectedRowIndexes }
     if let draft { return IndexSet(integer: draft.row) }
     return proposed.count > 1 ? proposed.intersection(IndexSet(rows.indices)) : proposed
   }

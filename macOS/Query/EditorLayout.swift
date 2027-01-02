@@ -101,8 +101,14 @@ extension Editor {
         scroll.hasVerticalRuler = true
       }
       scroll.rulersVisible = fixed
-      textContainerInset.width = layout.numbers ? (fixed ? 6 : margin) : 8
       scroll.hasHorizontalScroller = !layout.wraps
+      let inset = layout.numbers ? (fixed ? 6 : margin) : 8
+      // Setting the inset can trigger layout immediately. Restore a finite
+      // width first, even when the view itself is already the right size.
+      if layout.wraps {
+        container.containerSize.width = max(1, scroll.contentSize.width - 2 * inset)
+      }
+      textContainerInset.width = inset
       isHorizontallyResizable = !layout.wraps
       autoresizingMask = layout.wraps ? [.width] : []
       container.widthTracksTextView = layout.wraps
@@ -119,7 +125,7 @@ extension Editor {
       if followCaret { scrollRangeToVisible(selectedRange()) }
       refreshVisibleLayout()
     }
-    needsDisplay = true
+    setNeedsDisplay(visibleRect, avoidAdditionalLayout: true)
   }
 
   var caretIsVisible: Bool {
@@ -131,6 +137,60 @@ extension Editor {
 
   func invalidateLineRuler() {
     if isHorizontallyResizable { enclosingScrollView?.verticalRulerView?.needsDisplay = true }
+  }
+}
+
+// 不换行时 TextKit 会提交整行字形。仅裁去屏幕以外的部分，实际字形、
+// 颜色、选区和输入仍由原来的文本系统处理。
+final class SQLLayoutManager: NSLayoutManager {
+  override func drawGlyphs(forGlyphRange range: NSRange, at origin: NSPoint) {
+    guard range.length > 8192, delegate == nil || delegate is SQLFolding,
+      let view = textContainers.first?.textView, view.isHorizontallyResizable, !view.hasMarkedText(),
+      let context = NSGraphicsContext.current, context.isDrawingToScreen
+    else {
+      super.drawGlyphs(forGlyphRange: range, at: origin)
+      return
+    }
+    let clip = context.cgContext.boundingBoxOfClipPath.offsetBy(dx: -origin.x, dy: -origin.y)
+      .insetBy(dx: -64, dy: 0)
+    enumerateLineFragments(forGlyphRange: range) { frame, used, _, line, _ in
+      let visible = line.length > 8192 && used.intersects(clip)
+        ? self.horizontalGlyphs(in: line, frame: frame, used: used, viewport: clip) : nil
+      let part = NSIntersectionRange(range, visible ?? line)
+      if part.length > 0 { super.drawGlyphs(forGlyphRange: part, at: origin) }
+    }
+  }
+}
+
+extension NSLayoutManager {
+  // 仅在视觉顺序与字形顺序一致时二分。混排和折叠交回 TextKit。
+  func horizontalGlyphs(in line: NSRange, frame: NSRect, used: NSRect, viewport: NSRect) -> NSRange? {
+    guard line.length > 0 else { return nil }
+    if let delegate {
+      guard let folding = delegate as? SQLFolding else { return nil }
+      let chars = characterRange(forGlyphRange: line, actualGlyphRange: nil)
+      if folding.regions.contains(where: { NSIntersectionRange($0, chars).length > 0 }) { return nil }
+    }
+    if viewport.minX <= used.minX && viewport.maxX >= used.maxX { return line }
+    var levels = [UInt8](repeating: 0, count: line.length)
+    guard getGlyphs(in: line, glyphs: nil, properties: nil, characterIndexes: nil,
+      bidiLevels: &levels) == line.length, !levels.contains(where: { $0 != 0 }) else { return nil }
+    func edge(_ x: CGFloat) -> Int {
+      var low = line.location, high = NSMaxRange(line) - 1
+      if x <= used.minX { return low }
+      if x >= used.maxX { return high }
+      while low < high {
+        let mid = low + (high - low) / 2
+        if frame.minX + location(forGlyphAt: mid).x < x {
+          low = mid + 1
+        } else {
+          high = mid
+        }
+      }
+      return low
+    }
+    let start = max(line.location, edge(viewport.minX) - 1)
+    return NSRange(location: start, length: edge(viewport.maxX) - start + 1)
   }
 }
 

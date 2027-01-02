@@ -158,7 +158,7 @@ final class TableCounter {
       self.exact = exact
       self.browser = browser
       self.automatic = automatic
-      snapshot = tab.tableSnapshot?.snapshotID
+      snapshot = tab.automaticCountID
       isolated = tab.isolatesCount
       lease = isolated && !tab.lease.isEmpty ? tab.lease : nil
       generation = ws.refreshID
@@ -167,15 +167,15 @@ final class TableCounter {
 
     func matches(_ ws: Workspace) -> Bool {
       guard let owner = ws.owner, owner.active === ws || owner.peer === ws,
-        let tab, ws.current === tab, !tab.closedSession, (browser ? ws.browserNode : ws.tableNode) === node,
+        let tab, ws.current === tab, !tab.closedSession, !tab.sessionLost,
+        (browser ? ws.browserNode : ws.tableNode) === node,
         revision == ws.profile.num("revision"), generation == ws.refreshID,
         isolated == tab.isolatesCount, lease == nil || lease == tab.lease,
         SQL.sameName(browser ? ws.browserShape?.database : ws.database, shape.database)
       else { return false }
       guard let automatic else { return true }
       return automatic == Preferences.countMode && !isolated && ws.loadMode == "Auto"
-        && tab.mode == "classic.table_data" && tab.tableSnapshot?.snapshotID == snapshot
-        && tab.tableSnapshot?.request.filter.isEmpty == true
+        && tab.mode == "classic.table_data" && snapshot != nil && tab.automaticCountID == snapshot
     }
   }
 
@@ -209,7 +209,7 @@ final class TableCounter {
     // A page with more rows gives a lower bound, not a total.
     case .minimum, nil:
       // Keep the loading title through the debounce, only on the page that requested it.
-      let pending = scheduled.map { $0.snapshot == workspace?.current?.tableSnapshot?.snapshotID } ?? false
+      let pending = scheduled.map { $0.snapshot == workspace?.current?.automaticCountID } ?? false
       return loading || pending || wanted?.node === node ? "…" : "—"
     }
   }
@@ -269,16 +269,28 @@ final class TableCounter {
     failure = nil
   }
 
-  func resetPage(_ node: Node) {
-    scheduled = nil
-    if wanted?.node === node { cancel() }
+  /// The writer can have moved to the background before its receipt arrives.
+  func resetPage(_ node: Node, source: QueryPane? = nil) {
+    guard let ws = workspace, let source = source ?? ws.current else { return }
+    let isolated = source.isolatesCount
+    if isolated {
+      if source.localMeasurement?.node === node { source.localMeasurement = nil }
+    } else {
+      node.measurement = nil
+    }
+    if let wanted, wanted.node === node, wanted.isolated == isolated,
+      !isolated || wanted.tab === source { cancel() }
+    guard let tab = ws.current, tab.isolatesCount == isolated,
+      !isolated || tab === source else { return }
+    if ws.browserNode === node { scheduled = nil }
     clearFailure(node)
-    set(nil, on: node)
     refresh(node)
   }
 
-  func observe(_ page: TablePreview) {
-    scheduled = nil
+  func observe(_ page: TablePreview, afterUpdate: Bool = false) {
+    if !afterUpdate || !page.more || scheduled?.snapshot != workspace?.current?.automaticCountID {
+      scheduled = nil
+    }
     cancelIfStale()
     guard page.request.filter.isEmpty, let ws = workspace, let node = ws.browserNode,
       let shape = ws.browserShape,
@@ -290,8 +302,12 @@ final class TableCounter {
         if case .exact = actual { cancel() }
         else { request.newerMinimum = max(request.newerMinimum, actual.value) }
       }
+      let previous = measurement(node)?.count
+      let result = actual.replacing(previous)
+      // A same-page UPDATE is not a count refresh. Keep the measurement,
+      // including its timestamp, unless the new page proves it changed.
+      if afterUpdate && result == previous && failedNode !== node { return }
       if case .exact = actual { clearFailure(node) }
-      let result = actual.replacing(measurement(node)?.count)
       if result == actual { set(TableMeasurement(result), on: node) }
     } else if page.request.offset > 0 {
       // An empty later page rules out any older observation beyond its offset.
@@ -302,11 +318,11 @@ final class TableCounter {
     }
     defer { refresh(node) }
     let mode = Preferences.countMode
-    guard page.request.offset == 0, page.more, ws.current?.isolatesCount == false,
+    guard !afterUpdate, page.request.offset == 0, page.more, ws.current?.isolatesCount == false,
       ws.loadMode == "Auto", wanted == nil,
+      ws.current?.tableSnapshot?.snapshotID == page.snapshotID, let snapshot = ws.current?.automaticCountID,
       let read = mode.automaticRead(for: shape, current: node.measurement?.count)
     else { return }
-    let snapshot = page.snapshotID
     let generation = ws.refreshID
     let revision = page.request.revision
     let timer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self, weak ws, weak node] _ in
@@ -316,7 +332,7 @@ final class TableCounter {
       defer { if self.wanted == nil { self.refresh(node) } }
       guard
         ws.refreshID == generation, ws.profile.num("revision") == revision,
-        ws.current?.tableSnapshot?.snapshotID == snapshot, ws.current?.previewLoading == false,
+        ws.current?.automaticCountID == snapshot,
         mode.automaticRead(for: shape, current: node.measurement?.count) == read
       else { return }
       self.start(exact: read == .exact, browser: true, automatic: mode)

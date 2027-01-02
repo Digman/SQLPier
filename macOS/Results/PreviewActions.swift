@@ -16,8 +16,13 @@ final class PreviewTable: FieldTable {
     if output?.gridEditing.selectAll(in: self) != true { super.selectAll(sender) }
   }
 
+  override func scrollColumnToVisible(_ column: Int) {
+    super.scrollColumnToVisible(column)
+    if column > 0, output != nil { layoutState.uncover(column) }
+  }
+
   override func mouseDown(with event: NSEvent) {
-    guard isEnabled else { return }
+    guard acceptsGridInput else { return }
     info?.tab?.workspace?.owner?.selectFocus(self)
     if let structure, structure.acceptsInlineInput,
       event.modifierFlags.intersection([.control, .command, .shift, .option]).isEmpty {
@@ -43,7 +48,7 @@ final class PreviewTable: FieldTable {
   }
 
   override func keyDown(with event: NSEvent) {
-    guard isEnabled else { return }
+    guard acceptsGridInput else { return }
     if output?.gridEditing.key(event) == true { return }
     if let output, output.previewActive, selectedRow >= 0, Chord(event) == Chord("\r", []) {
       output.inspectPreview(row: selectedRow, column: fieldColumn)
@@ -60,6 +65,7 @@ final class PreviewTable: FieldTable {
   }
 
   override func menu(for event: NSEvent) -> NSMenu? {
+    guard acceptsGridInput else { return nil }
     let point = convert(event.locationInWindow, from: nil)
     if let info {
       info.tab?.workspace?.owner?.selectFocus(self)

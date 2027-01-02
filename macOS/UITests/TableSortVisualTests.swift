@@ -57,6 +57,7 @@
         table.tableColumns.compactMap { ($0.headerCell as? ColumnTitle)?.sortMark }
       }
       let stale = action(0, "grid.descending")
+      var firstCell: GridField?
       func step(_ stage: Int, _ attempt: Int = 0) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
           guard attempt < 60 else {
@@ -125,9 +126,14 @@
           case 3:
             precondition(request.filter.isEmpty && request.limit == 250 && request.offset == 0)
             precondition(rows.count == 250 && id(0) == "11490" && id(249) == "11241")
+            table.layoutSubtreeIfNeeded()
+            firstCell = table.view(atColumn: 0, row: 0, makeIfNecessary: false) as? GridField
+            precondition(firstCell?.stringValue == id(0))
             pane.showSection("classic.table_data", refresh: true, offset: 250)
           case 4:
             precondition(request.offset == 250 && id(0) == "11240" && marks() == ["↓1"])
+            precondition(table.view(atColumn: 0, row: 0, makeIfNecessary: false) === firstCell)
+            precondition(firstCell?.stringValue == id(0))
             click(4)
           case 5:
             precondition(

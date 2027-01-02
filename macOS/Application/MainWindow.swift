@@ -325,7 +325,11 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
       "classic.query_time",
       ["exec": String(stats?.executionMS ?? 0), "total": String(stats?.totalMS ?? 0)])
     if let ws = active, let stats, ["classic.table_data", "classic.info"].contains(stats.mode) {
-      if stats.mode == "classic.table_data", stats.previewActive {
+      if stats.mode == "classic.table_data", stats.preview.table.waitingRows != nil {
+        // The same keyed table is still on screen. Its old rows are unavailable.
+        rowCount.stringValue = L("gridEdit.editable")
+        rowCount.toolTip = L("ui.loading_2")
+      } else if stats.mode == "classic.table_data", stats.previewActive {
         let source = GridSource(stats)
         rowCount.stringValue = L(
           source.map { $0.keys.isEmpty ? "gridEdit.insertOnly" : "gridEdit.editable" }
@@ -333,7 +337,7 @@ final class MainWindow: NSWindowController, NSWindowDelegate {
         rowCount.toolTip = stats.gridEditing.reason(source)
       } else if let node = ws.browserNode, ws.counts.measurement(node) != nil || ws.counts.counting(node) {
         rowCount.stringValue = ws.counts.summary(node)
-        rowCount.toolTip = node.measurement?.detail ?? rowCount.stringValue
+        rowCount.toolTip = ws.counts.measurement(node)?.detail ?? rowCount.stringValue
       } else {
         rowCount.stringValue = ""
         rowCount.toolTip = nil

@@ -203,19 +203,41 @@ final class GridEditingTests: XCTestCase {
 
   func testResumeRequiresTheUniqueTypedCompositeKey() {
     let numbers: Cells = [[SQLiteNumber.integer(1), "A"], [SQLiteNumber.integer(1), "B"]]
+    let shape = TableShape(database: "catalog", table: "orders", lite: true, view: false)
+    let source = RowVerification(shape: shape, fields: mysql, keys: [0, 1])
     let target = GridEditing.Destination(row: 1, column: 2, edit: true)
-      .anchored(in: numbers, keys: [0, 1])
-    let reordered = target.resolved(in: [numbers[1], numbers[0]])
+      .anchored(in: numbers, source: source)
+    func resolve(_ rows: Cells) -> GridEditing.Destination? {
+      target.resolved(in: rows, source: source)
+    }
+    let reordered = resolve([numbers[1], numbers[0]])
     XCTAssertEqual(reordered?.row, 0)
     XCTAssertEqual(reordered?.edit, true)
-    XCTAssertNil(target.resolved(in: [numbers[1], numbers[1]]))
-    XCTAssertNil(target.resolved(in: []))
-    XCTAssertEqual(target.resolved(in: [numbers[0]])?.edit, false)
-    XCTAssertEqual(target.resolved(in: [["1", "B"]])?.edit, false)
-    XCTAssertEqual(target.resolved(in: [[SQLiteNumber.integer(1), "b"]])?.edit, false)
+    XCTAssertNil(resolve([numbers[1], numbers[1]]))
+    XCTAssertNil(resolve([]))
+    XCTAssertEqual(resolve([numbers[0]])?.edit, false)
+    XCTAssertEqual(resolve([["1", "B"]])?.edit, false)
+    XCTAssertEqual(resolve([[SQLiteNumber.integer(1), "b"]])?.edit, false)
     let missing = GridEditing.Destination(row: 2, column: 1, edit: true)
-      .anchored(in: numbers, keys: [0, 1])
+      .anchored(in: numbers, source: source)
     XCTAssertFalse(missing.edit)
+  }
+
+  func testDestinationRequiresOriginalSourceFieldsAndKeys() {
+    let shape = TableShape(database: "catalog", table: "orders", lite: false, view: false)
+    let fields = [mysql[1], mysql[3], mysql[2]]
+    let source = RowVerification(shape: shape, fields: fields, keys: [0])
+    let rows: Cells = [["1", "2", "one"], ["2", "7", "two"]]
+    let next = GridEditing.Destination(row: 1, column: 2, edit: true).anchored(in: rows, source: source)
+    let swapped: Cells = [["2", "1", "one"], ["7", "2", "two"]]
+    let moved = RowVerification(shape: shape, fields: [fields[1], fields[0], fields[2]], keys: [1])
+    XCTAssertNil(next.resolved(in: swapped, source: moved))
+    XCTAssertNil(next.resolved(in: rows, source: nil))
+    XCTAssertNil(next.resolved(in: rows, source: RowVerification(shape: shape, fields: fields, keys: [1])))
+    var renamed = fields
+    renamed[2][0] = "region"
+    XCTAssertNil(next.resolved(in: rows, source: RowVerification(shape: shape, fields: renamed, keys: [0])))
+    XCTAssertEqual(next.resolved(in: rows.reversed(), source: source)?.row, 0)
   }
 
   func testDeferredTablePageUsesPhysicalOriginAndReleasesAfterLastReader() throws {

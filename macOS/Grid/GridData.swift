@@ -125,7 +125,7 @@ struct GridSource {
       inlineLimit = snapshot.inlineLimit
     } else {
       guard tab.mode.isEmpty, !tab.textMode, tab.typedPage, !tab.failed, tab.baseTableMetadata,
-        !tab.job.isEmpty, !tab.lease.isEmpty, tab.filterIssue == nil
+        !tab.job.isEmpty, !tab.lease.isEmpty, tab.filterIssue == nil, tab.grid.waitingRows == nil
       else { return nil }
       shape = TableShape(
         database: tab.dbName, table: tab.tableName, lite: tab.profile.lite, view: false)

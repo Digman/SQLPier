@@ -592,7 +592,6 @@ final class FieldSheet: NSObject, NSTextViewDelegate, NSSearchFieldDelegate {
     tab.grid.anchor = (target.row, target.column)
     tab.grid.cellColumns = IndexSet(integer: target.column)
     tab.grid.scrollColumnToVisible(target.column)
-    tab.grid.refreshSelection()
   }
 
   @objc func jump() {

@@ -1,5 +1,63 @@
 import AppKit
 
+/// A transaction carries only the affected table identities. Catalog nodes
+/// may be replaced while a write is running, or differ between pinned tabs.
+struct GridWrite {
+  let shape: TableShape
+  let changesCount: Bool
+}
+
+extension QueryPane {
+  func recordGridWrite(_ shape: TableShape, changesCount: Bool) {
+    guard !sessionLost, !closedSession else { return }
+    let write = GridWrite(shape: shape, changesCount: changesCount)
+    guard isolatesCount else { publishGridWrite(write); return }
+    if changesCount, let node = localMeasurement?.node,
+      SQL.sameName(dbName, shape.database), SQL.sameName(node.title, shape.table) {
+      workspace?.counts.resetPage(node, source: self)
+    }
+    guard profile.str("id") != "demo" else { return }
+    let key = Data(shape.target.utf8)
+    if deferredGridWrites[key]?.changesCount != true { deferredGridWrites[key] = write }
+  }
+
+  func finishGridTransaction() {
+    guard !deferredGridWrites.isEmpty, !closeRisk.mayRollback, !sessionLost,
+      !failed, closeRisk.status != nil else { return }
+    defer { deferredGridWrites.removeAll() }
+    guard !SQLScript(lastSQL, lite: profile.lite).rollsBack else { return }
+    for write in deferredGridWrites.values { publishGridWrite(write) }
+  }
+
+  private func publishGridWrite(_ write: GridWrite) {
+    guard let ws = workspace, profile.num("revision") == ws.profile.num("revision") else { return }
+    let shape = write.shape, target = shape.target
+    let tabs = ws.tabs
+    if write.changesCount {
+      var nodes = Set<Node>()
+      if SQL.sameName(ws.database, shape.database),
+        let node = ws.nodes.first?.children.first(where: { SQL.sameName($0.title, shape.table) }) {
+        nodes.insert(node)
+      }
+      for tab in tabs where SQL.sameName(tab.dbName, shape.database) && SQL.sameName(tab.tableName, shape.table) {
+        if let node = tab.dedicatedObject { nodes.insert(node) }
+        if let node = tab.catalogObject, SQL.sameName(node.title, shape.table) { nodes.insert(node) }
+      }
+      for node in nodes { ws.counts.resetPage(node, source: self) }
+    }
+    for other in tabs where other !== self && !other.isolatesCount
+      && (SQL.sameName(other.tableSnapshot?.request.shape.target, target)
+        || (other.previewLoading && other.mode == "classic.table_data"
+          && SQL.sameName(other.previewTarget, target)))
+    {
+      // Keep the displayed snapshot and any edits usable until the user
+      // refreshes or returns to this page. Never run another pane's SQL.
+      other.staleTableRequest = other.requestNumber
+      if other === ws.current && other.gridEditing.browsing { other.gridEditing.update() }
+    }
+  }
+}
+
 extension GridEditing {
   func commit(to destination: Destination? = nil) {
     guard ready else { return }
@@ -11,10 +69,10 @@ extension GridEditing {
     }
     do {
       let plan = try draft.savePlan()
-      let target = (destination ?? Destination(row: draft.row, column: column))
-        .anchored(in: rows, keys: draft.source.keys)
+      let target = destination ?? Destination(row: draft.row, column: column)
       GridSave(
-        self, source: draft.source, sql: plan.sql, expected: plan.expected, destination: target,
+        self, source: draft.source, kind: draft.model.action == .update ? .update : .insert,
+        sql: plan.sql, expected: plan.expected, destination: target,
         parameters: plan.parameters
       ).start()
     } catch let issue as RowMutation.Issue {
@@ -55,7 +113,7 @@ extension GridEditing {
         editing.table.selectedRowIndexes == selected
       else { return }
       GridSave(
-        editing, source: source, sql: sql, expected: records.count,
+        editing, source: source, kind: .delete, sql: sql, expected: records.count,
         destination: .init(row: selected.first ?? 0, column: editing.column)
       ).start()
     }
@@ -63,45 +121,39 @@ extension GridEditing {
 
   func acknowledged(
     _ source: GridSource, destination: Destination, message: String,
-    affected: Int, expected: Int, deleted: Bool
+    affected: Int, expected: Int, kind: GridSave.Kind
   ) {
     let partial = affected != expected
+    let update = !partial && kind == .update
+    let keepPreview = update && tab.previewActive && source.preview == tab.tableSnapshot?.request
     clearDraft()
     needsManualSave = false
     note(message, problem: partial)
-    tab.tableSnapshot = nil
-    if let ws = tab.workspace {
-      if SQL.sameName(ws.browserShape?.target, source.shape.target), let node = ws.browserNode {
-        ws.counts.resetPage(node)
-      }
-      for other in ws.tabs
-      where other !== tab
-        && SQL.sameName(other.tableSnapshot?.request.shape.target, source.shape.target)
-        && !other.gridEditing.pending
-      {
-        other.tableSnapshot = nil
-      }
-    }
     guard !tab.sessionLost, !tab.closedSession else {
+      if let preview = source.preview, tab.tableSnapshot?.request == preview {
+        tab.tableSnapshot = nil
+        tab.preview.releaseRows()
+      }
       note(message + " · " + L("row.noReload"), problem: true)
       return
     }
+    tab.recordGridWrite(source.shape, changesCount: !update)
+    if !keepPreview { tab.tableSnapshot = nil }
     if let preview = source.preview {
       guard tab.tableBar.isCurrent(preview) else {
         tab.reconcilePreview()
         return
       }
-      let removedPage = deleted && !tab.tableBar.more && rows.count == affected
+      let removedPage = kind == .delete && !tab.tableBar.more && rows.count == affected
       let start = removedPage ? max(0, preview.offset - preview.limit) : preview.offset
-      tab.showSection("classic.table_data", refresh: true, offset: start)
+      if !tab.showSection("classic.table_data", refresh: true, offset: start, afterUpdate: keepPreview) {
+        tab.tableSnapshot = nil
+      }
       if tab.previewLoading { returnTo = destination }
     } else {
       returnTo = destination
       returnPage = source.page
-      let state = RowChange(
-        target: tab.target, expected: expected, filter: tab.filter.stringValue,
-        sort: tab.sortIndex, ascending: tab.ascending, columnFilter: tab.columnFilter,
-        affected: affected)
+      let state = tab.rowReadback(expected: expected, update: update, affected: affected)
       tab.runSQL("SELECT * FROM \(tab.target) LIMIT 1000;", table: true, change: state)
     }
   }
@@ -177,7 +229,7 @@ extension GridEditing {
       editing.draft?.replacements[column] = nil
       editing.draft?.model.stage(.init(mode: mode), at: column)
       editing.endEmptyDraft()
-      editing.table.reloadData(forRowIndexes: [row], columnIndexes: [editing.visualColumn(column)])
+      editing.reloadCell(row, field: column)
       editing.note()
     }
   }

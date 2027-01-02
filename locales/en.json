@@ -2495,6 +2495,7 @@
     "gridEdit.manual": "Check the last save, then click Save or Revert.",
     "gridEdit.cancel": "Revert Row Changes",
     "gridEdit.conflict": "No rows changed. Check whether the record was modified or removed.",
+    "gridEdit.changedElsewhere": "Another tab changed this table. Refresh to see the latest data.",
     "gridEdit.dirty": "Change rows or click below the last row to save",
     "gridEdit.finish": "Save or revert the current row first.",
     "gridEdit.focus": "Double-click the cell to try editing again.",

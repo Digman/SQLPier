@@ -52,18 +52,19 @@ enum Design {
   static let palette = tokens("primitive"), semantics = tokens("semantic"),
     metrics = tokens("component")
   static func role(_ name: String) -> NSColor {
-    NSColor(
-      name: nil,
-      dynamicProvider: { appearance in
-        let mode = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
-        guard let modes = semantics["modes"] as? [String: Object],
-          let key = modes[mode]?[name] as? String,
-          let v = Int(palette.str(key).dropFirst(), radix: 16)
-        else { return NSColor.controlAccentColor }
-        return NSColor(
-          srgbRed: CGFloat(v >> 16) / 255, green: CGFloat((v >> 8) & 255) / 255,
-          blue: CGFloat(v & 255) / 255, alpha: 1)
-      })
+    func color(_ mode: String) -> NSColor {
+      guard let modes = semantics["modes"] as? [String: Object],
+        let key = modes[mode]?[name] as? String,
+        let v = Int(palette.str(key).dropFirst(), radix: 16)
+      else { return .controlAccentColor }
+      return NSColor(
+        srgbRed: CGFloat(v >> 16) / 255, green: CGFloat((v >> 8) & 255) / 255,
+        blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+    let light = color("light"), dark = color("dark")
+    return NSColor(name: nil) { appearance in
+      appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+    }
   }
   static func size(_ part: String, _ k: String, _ fallback: CGFloat) -> CGFloat {
     ((metrics[part] as? Object)?[k] as? NSNumber).map { CGFloat($0.doubleValue) } ?? fallback
@@ -142,19 +143,21 @@ final class CellRow: NSTableRowView {
     NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
       ? super.interiorBackgroundStyle : .normal
   }
+  override func drawSeparator(in dirtyRect: NSRect) {
+    super.drawSeparator(in: dirtyRect)
+    (grid as? EditableTable)?.drawColumnRules(in: dirtyRect)
+  }
   override func drawSelection(in dirtyRect: NSRect) {
     if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
       super.drawSelection(in: dirtyRect)
       return
     }
-    guard let g = grid as? CellGrid, let first = g.cellColumns.first, let last = g.cellColumns.last,
-      last < g.numberOfColumns
+    guard let g = grid as? CellGrid, let region = g.selectionRect(g.cellColumns)
     else {
       Design.active.setFill()
       bounds.intersection(dirtyRect).fill()
       return
     }
-    let region = g.rect(ofColumn: first).union(g.rect(ofColumn: last))
     Design.selectedRow.setFill()
     NSRect(x: region.minX, y: 0, width: region.width, height: bounds.height).intersection(dirtyRect)
       .fill()

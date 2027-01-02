@@ -4,24 +4,26 @@ enum SQLPairs {
   private static let closers: [UInt16: UInt16] = [
     40: 41, 91: 93, 123: 125, 34: 34, 39: 39, 96: 96,
   ]
+  private static let symbols: Set<UInt16> = [40, 41, 91, 93, 123, 125]
   static func opens(_ key: UInt16) -> Bool { closers[key] != nil }
 
-  static func match(in text: NSString, caret: Int, lines: inout SQLTextIndex) -> [NSRange]? {
+  static func target(in text: NSString, caret: Int) -> Int? {
     guard caret >= 0, caret <= text.length else { return nil }
-    let symbols: Set<UInt16> = [40, 41, 91, 93, 123, 125]
-    let target: Int
-    if caret > 0 && symbols.contains(text.character(at: caret - 1)) {
-      target = caret - 1
-    } else if caret < text.length && symbols.contains(text.character(at: caret)) {
-      target = caret
-    } else { return nil }
-    let start = max(0, target - 8192)
+    if caret > 0 && symbols.contains(text.character(at: caret - 1)) { return caret - 1 }
+    if caret < text.length && symbols.contains(text.character(at: caret)) { return caret }
+    return nil
+  }
+
+  static func match(in text: NSString, at target: Int, lines: inout SQLTextIndex) -> [NSRange]? {
+    // Look behind the search window only to recover a complete lexical token.
+    let lower = max(0, target - 8192)
+    let start = SQLTextIndex.safeStart(in: text, before: lower)
     let area = NSRange(location: start, length: min(text.length, target + 8192) - start)
     let mode = lines.mode(in: text, at: start)
     var stack = [(UInt16, NSRange)]()
     var match: [NSRange]?
     SQLLex.scan(text, in: area, from: mode, lite: lines.lite) { kind, range in
-      guard match == nil, kind == .punctuation else { return }
+      guard match == nil, kind == .punctuation, range.location >= lower else { return }
       let key = text.character(at: range.location)
       if let close = closers[key] {
         stack.append((close, range))

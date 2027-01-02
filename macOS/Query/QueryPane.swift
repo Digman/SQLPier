@@ -52,6 +52,9 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var lease = "", pendingStart = false, pendingCancel = false
   var page = 0, pages = 0, set = 0, resultCount = 0, rows: Cells = [], display: Cells = [],
     cols = [String]()
+  // Only control geometry survives readback. No old job, rows or page
+  // handles may become actionable while waiting for the replacement.
+  var waitingNavigation: (pages: Int, hasSize: Bool, order: CacheOrder?)?
   var logicalPages = false, pageSize = 250, pageLimit = 1000
   let sizeChoice = popup(LogicalPage.sizes.map { L("browse.perPage", ["n": String($0)]) })
   var fieldSheet: FieldSheet?
@@ -120,7 +123,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     self?.checkExecutionStatus()
   }
   var canUseGrid: Bool {
-    !running && !pageLoading && !failed && filterIssue == nil && !job.isEmpty && mode.isEmpty
+    !running && !pageLoading && !failed && grid.waitingRows == nil && filterIssue == nil && !job.isEmpty && mode.isEmpty
       && !textMode
       && !cols.isEmpty
   }
@@ -131,8 +134,24 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var messages = QueryMessages()
   var submissionRefused = false
   var previewTarget: String?
-  var tableSnapshot: TablePreview?
-  var isolatesCount: Bool { profile.str("id") == "demo" || closeRisk.mayRollback }
+  var staleTableRequest: Int?
+  var deferredGridWrites = [Data: GridWrite]()
+  // A same-page UPDATE replaces the rows, not the original page's count request.
+  private var countSnapshot: UUID?
+  var tableSnapshot: TablePreview? {
+    didSet {
+      if oldValue?.snapshotID != tableSnapshot?.snapshotID && preview.table.waitingRows == nil {
+        countSnapshot = tableSnapshot?.request.filter.isEmpty == true ? tableSnapshot?.snapshotID : nil
+      }
+    }
+  }
+  var automaticCountID: UUID? {
+    if preview.table.waitingRows != nil { return countSnapshot }
+    return tableSnapshot != nil && !previewLoading ? countSnapshot : nil
+  }
+  var isolatesCount: Bool {
+    profile.str("id") == "demo" || (gridEditing.operation?.updateIsolation ?? closeRisk.mayRollback)
+  }
   var localMeasurement: (node: Node, refresh: Int, generation: Int, value: TableMeasurement)?
   lazy var tableBar = TableBrowseBar(self)
   lazy var gridEditing = GridEditing(self)
@@ -181,6 +200,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   var requestNumber = 0 {
     didSet {
       cellHover.dismiss()
+      if preview.table.waitingRows != nil { preview.releaseRows() }
       previewLoading = false
       gridEditing.requestedCell = nil
       gridEditing.waitingFields = false
@@ -228,6 +248,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     top.add(textBox, tip)
     Shortcuts.shared.hints.watch(tip)
     tip.onChange = { [weak self] in self?.layoutLossNotice() }
+    editor.textContainer?.replaceLayoutManager(SQLLayoutManager())
     editor.configureLiteralInput()
     editor.usesFindPanel = true
     editor.usesFindBar = true
@@ -267,7 +288,6 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     grid.allowsColumnSelection = false
     grid.allowsColumnReordering = false
     grid.rowHeight = Design.size("row", "height", 25)
-    grid.gridStyleMask = [.solidHorizontalGridLineMask, .solidVerticalGridLineMask]
     grid.target = self
     grid.doubleAction = #selector(inspectClicked)
     grid.columnAutoresizingStyle = .noColumnAutoresizing
@@ -373,14 +393,15 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     viewDivider.box(choiceWidth + 6, y + 9, 1, 17)
     let start = choiceWidth + 17
     // 等宽数字按总页数预留左右两组，跨位数翻页不改变箭头位置。
-    let total = visiblePages
+    let waiting = grid.waitingRows == nil ? nil : waitingNavigation
+    let total = waiting?.pages ?? visiblePages
     for control in [pager, back, next] { control.isHidden = !mode.isEmpty || total <= 1 }
     let digits = String(total).count
     let pagerWidth = max(65, CGFloat(digits * 16 + 24))
     let extra = pagerWidth - 65
     let right = total > 1 ? w - 135 - extra : w - 8
     let sizeWidth = max(96, sizeChoice.intrinsicContentSize.width + 4)
-    sizeChoice.isHidden = !logicalPages || !mode.isEmpty || cols.isEmpty || pages == 0
+    sizeChoice.isHidden = !(waiting?.hasSize ?? (logicalPages && pages > 0)) || !mode.isEmpty || cols.isEmpty
       || right - start < sizeWidth + 196
     if requestedPage == nil && sizeChoice.isEnabled != canResizeResult {
       sizeChoice.isEnabled = canResizeResult
@@ -408,7 +429,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     let hideStatus = browsing || showingInfo || (mode.isEmpty && summary.stringValue.isEmpty) || repeatedNote
     let statusHeight: CGFloat = hideStatus && !statusUnknown ? 0 : 22
     let editHeight: CGFloat = strip ? 31 : 0
-    let emptyFilter = mode.isEmpty && hasGridFilter && !pageLoading && display.isEmpty
+    let emptyFilter = mode.isEmpty && hasGridFilter && !pageLoading && grid.waitingRows == nil && display.isEmpty
     let footer = editHeight + (strip && !emptyFilter ? 0 : statusHeight)
     gridEditing.isHidden = !strip
     gridEditing.box(0, 0, w - (gridEditing.uncertain ? 198 : 0), editHeight)
@@ -432,8 +453,6 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   }
   func textViewDidChangeSelection(_ notification: Notification) {
     editor.userSelectionChanged()
-    editor.needsDisplay = true
-    editor.invalidateLineRuler()
     if let owner = workspace?.owner, owner.tab === self, acceptsEditorCommands {
       owner.caret.stringValue = editor.position
     }
@@ -468,17 +487,17 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
   {
     gridEditing.selection(in: tableView, proposed: indexes)
   }
+  func tableViewColumnDidResize(_ notification: Notification) {
+    grid.needsLayout = true
+  }
+
   func tableView(_ tableView: NSTableView, viewFor col: NSTableColumn?, row: Int) -> NSView? {
-    guard let col, let i = Int(col.identifier.rawValue) else { return nil }
+    guard let col, grid.displays(col), let i = Int(col.identifier.rawValue) else { return nil }
     if let input = gridEditing.cell(tableView, row: row, column: i) { return input }
     guard display.indices.contains(row),
       display[row].indices.contains(i)
     else { return nil }
-    let id = NSUserInterfaceItemIdentifier("Cell")
-    let cell =
-      tableView.makeView(withIdentifier: id, owner: self) as? GridField
-      ?? GridField(labelWithString: "")
-    cell.identifier = id
+    let cell = GridField.reuse(in: tableView, owner: self)
     cell.show(display[row][i])
     return cell
   }
@@ -625,7 +644,13 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
       return
     }
     let request = packet.request
-    invalidateFilter()
+    if let change, change.afterUpdate && change.affected == nil, let source = GridSource(self) {
+      gridEditing.returnPage = page
+      gridEditing.returnTo = GridEditing.Destination(row: grid.selectedRow, column: gridEditing.column)
+        .anchored(in: display, source: source.verification)
+    }
+    let invalidatesResult = request.flag("confirmed") || change != nil
+    if !invalidatesResult { invalidateFilter() }
     tableSnapshot = nil
     if change == nil { gridEditing.returnTo = nil }
     requestNumber += 1
@@ -651,9 +676,12 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     let g = generation
     let mayChange = origin.mayChangeSession(script, readOnly: profile.flag("readonly"))
     // A mutation may already have committed when its acknowledgement is lost.
-    if request.flag("confirmed") || change != nil {
-      invalidatePreview()
+    if invalidatesResult {
+      invalidatePreview(keepCells: change?.afterUpdate == true)
       if change?.affected == nil { lastSQL = sql }
+    } else if grid.waitingRows != nil {
+      // This query supersedes the pending cached page even if submission is refused.
+      reloadGridRows()
     }
     invalidatesInfo = mayChange && origin == .editor
     if invalidatesInfo { workspace?.invalidateInfo(from: self) }
@@ -763,10 +791,13 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.totalMS = 0
         self.queryWasTable = table
         self.tableResult = false
-        self.sortIndex = nil
-        self.cacheOrder = nil
-        self.columnFilter = nil
-        self.filter.stringValue = ""
+        if self.grid.waitingRows == nil {
+          self.sortIndex = nil
+          self.cacheOrder = nil
+          self.columnFilter = nil
+          self.filter.stringValue = ""
+          self.pager.stringValue = ""
+        }
         self.messages.deliveryFailure = nil
         self.message = ""
         self.detail.string = ""
@@ -775,8 +806,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.typedPage = false
         self.back.isEnabled = false
         self.next.isEnabled = false
-        self.reloadGridRows()
-        self.pager.stringValue = ""
+        if self.grid.waitingRows == nil { self.reloadGridRows() }
         self.refreshOutput()
         self.sendStopIfNeeded()
         if !self.pageLoading { self.reloadPage() }
@@ -828,7 +858,11 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
         self.statusUnknown = false
         self.checkStatus.isHidden = true
         let total = r.num("total")
-        if !r.flag("waiting") { self.showPage(r, segment: logical) }
+        // The first long poll can time out before a result set exists.
+        // It has no schema yet and must not replace the page being refreshed.
+        let awaitingSet = self.grid.waitingRows != nil && !r.flag("done") && r["sets"] as? Int == 0
+          && r.str("error").isEmpty && !r.flag("sessionLost")
+        if !r.flag("waiting") && !awaitingSet { self.showPage(r, segment: logical) }
         if self.running && !self.statusUnknown {
           let buffered = logical.hasBufferedRows
           DispatchQueue.main.asyncAfter(deadline: .now() + (buffered ? 0 : 0.12)) { [weak self] in
@@ -944,6 +978,7 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
           milliseconds: totalMS)
       }
       closeRisk.completed(job: job, page: r, lite: profile.lite)
+      if awaitingCompletion { finishGridTransaction() }
       let selected = r.str("sessionDatabase")
       if awaitingCompletion, !failed, !sessionLost, !profile.lite, !selected.isEmpty,
         !SQL.sameName(dbName, selected) {
@@ -958,13 +993,17 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     resultCount = r.num("sets")
     pages = r.num("pages")
     if segment != nil { pageLimit = r.num("pageLimit") }
-    let reuse = awaitingCompletion && publishedPage == resultPage && sameColumns
+    let reuse = grid.waitingRows == nil && awaitingCompletion && publishedPage == resultPage && sameColumns
       && !rows.isEmpty && typedPage == reliable
       && (segment == nil ? rows.count == incoming.count : offset == rows.count)
     publishedPage = running && (offset > 0 || !incoming.isEmpty) ? resultPage : nil
-    if !sameColumns {
+    // A reviewed row update first returns a DML receipt without columns.
+    // Only its fixed readback can replace the displayed schema.
+    let receipt = rowChange?.afterUpdate == true && rowChange?.affected == nil && !failed
+    if !sameColumns && !receipt {
+      grid.endRowWait()
       cols = r.columns
-      for col in grid.tableColumns { grid.removeTableColumn(col) }
+      for col in grid.tableColumns.reversed() { grid.removeTableColumn(col) }
       for (i, c) in cols.enumerated() {
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(i)))
         col.headerCell = ColumnTitle(textCell: c)
@@ -1009,7 +1048,9 @@ final class QueryPane: NSView, NSTableViewDelegate, NSTableViewDataSource, NSTex
     if reuse {
       updateResultNavigation()
       if ended { gridEditing.resultLoaded() }
-    } else {
+    } else if grid.waitingRows == nil || failed || rowChange == nil {
+      // An update's final page is published once, with its original sort
+      // and filter restored by finishRowChange below.
       reloadGridRows(resetScroll: true)
     }
     message = L(
@@ -1164,10 +1205,12 @@ final class CellGrid: EditableTable {
     if pane?.gridEditing.selectAll(in: self) != true { super.selectAll(sender) }
   }
   override func keyDown(with event: NSEvent) {
+    guard acceptsGridInput else { return }
     if pane?.gridEditing.key(event) == true { return }
     super.keyDown(with: event)
   }
   override func menu(for event: NSEvent) -> NSMenu? {
+    guard acceptsGridInput else { return nil }
     let p = convert(event.locationInWindow, from: nil)
     let r = row(at: p)
     let c = column(at: p)
@@ -1181,7 +1224,6 @@ final class CellGrid: EditableTable {
       anchor = (r, c)
       cellColumns = IndexSet(integer: c)
     }
-    refreshSelection()
     return pane?.rowMenu(r, c)
   }
   var anchor: (Int, Int)?
@@ -1190,6 +1232,7 @@ final class CellGrid: EditableTable {
     didSet {
       explicitRange = cellColumns.count > 1
       guard oldValue != cellColumns else { return }
+      invalidateSelection(from: oldValue)
       pane?.cancelSelectionRead()
       pane?.gridEditing.update()
     }
@@ -1199,6 +1242,7 @@ final class CellGrid: EditableTable {
     cellColumns.removeAll()
   }
   override func mouseDown(with event: NSEvent) {
+    guard acceptsGridInput else { return }
     let p = convert(event.locationInWindow, from: nil)
     let r = row(at: p)
     let c = column(at: p)
@@ -1215,7 +1259,6 @@ final class CellGrid: EditableTable {
         selectRowIndexes(
           pane?.gridEditing.selection(in: self, proposed: range) ?? range,
           byExtendingSelection: false)
-        refreshSelection()
         return
       }
       anchor = (r, c)
@@ -1224,29 +1267,88 @@ final class CellGrid: EditableTable {
       clearBlock()
     }
     super.mouseDown(with: event)
-    refreshSelection()
   }
-  func refreshSelection() {
-    enumerateAvailableRowViews { row, _ in row.needsDisplay = true }
+
+  func selectionRect(_ columns: IndexSet) -> NSRect? {
+    guard let first = columns.first, let last = columns.last, last < numberOfColumns else { return nil }
+    return rect(ofColumn: first).union(rect(ofColumn: last))
+  }
+
+  // AppKit invalidates rows that enter or leave the selection. A column
+  // change also affects selected rows that stay in place, including Shift.
+  private func invalidateSelection(from old: IndexSet) {
+    // Empty means whole-row selection, which uses a different fill.
+    var bands = [NSRect]()
+    if let before = old.last, let after = cellColumns.last, max(before, after) < numberOfColumns {
+      for range in old.symmetricDifference(cellColumns).rangeView {
+        bands.append(rect(ofColumn: range.lowerBound).union(rect(ofColumn: range.upperBound - 1)))
+      }
+    }
+    enumerateAvailableRowViews { row, index in
+      guard self.isRowSelected(index) else { return }
+      guard !bands.isEmpty else { row.needsDisplay = true; return }
+      for rect in bands {
+        row.setNeedsDisplay(NSRect(x: rect.minX, y: 0, width: rect.width, height: row.bounds.height))
+      }
+    }
   }
 }
 
 final class GridField: NSTextField {
-  func show(_ value: Any) {
-    font = TextRole.result.font
-    alignment = value is SQLiteNumber || value is NSNumber ? .right : .left
+  static func reuse(in table: NSTableView, owner: AnyObject) -> GridField {
+    let identifier = NSUserInterfaceItemIdentifier("GridField")
+    let field = table.makeView(withIdentifier: identifier, owner: owner) as? GridField
+      ?? GridField(labelWithString: "")
+    field.identifier = identifier
+    return field
+  }
+
+  private static func paragraph(_ alignment: NSTextAlignment) -> NSParagraphStyle {
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byTruncatingTail
+    style.alignment = alignment
+    return style
+  }
+  fileprivate static let left = paragraph(.left), centered = paragraph(.center)
+  private static let right = paragraph(.right), natural = paragraph(.natural)
+
+  func show(_ value: Any, numeric: Bool = false, ifChanged: Bool = false) {
+    let face = TextRole.result.font
+    let align: NSTextAlignment = numeric || value is SQLiteNumber || value is NSNumber ? .right : .left
     let deferred = value is DeferredCell
-    textColor = value is NSNull ? .tertiaryLabelColor : (deferred ? Design.accent : Design.text)
+    let color: NSColor = value is NSNull ? .tertiaryLabelColor : (deferred ? Design.accent : Design.text)
+    let text = String(cellText(value).prefix(512)).replacingOccurrences(of: "\n", with: " ↵ ")
+    if ifChanged, font == face, alignment == align, textColor == color,
+      stringValue.utf8.elementsEqual(text.utf8) { return }
+    font = face
+    alignment = align
+    textColor = color
     setAccessibilityHelp(deferred ? L("large.open") : nil)
     lineBreakMode = .byTruncatingTail
-    stringValue = String(cellText(value).prefix(512)).replacingOccurrences(of: "\n", with: " ↵ ")
+    stringValue = text
   }
+
+  // This label paints its own contents. On a shared row layer, invalidating
+  // the view by flag also dirties its siblings. Request the cell rectangle.
+  override func updateCell(_ cell: NSCell) {
+    if superview is NSTableRowView, layer == nil {
+      setNeedsDisplay(bounds)
+    } else {
+      super.updateCell(cell)
+    }
+  }
+
   override func draw(_ dirtyRect: NSRect) {
+    guard needsToDraw(bounds) else { return }
     let rect = bounds.insetBy(dx: 7, dy: 0)
     let height = font.map { ceil($0.ascender - $0.descender + $0.leading) } ?? 16
-    let line = NSMutableParagraphStyle()
-    line.lineBreakMode = .byTruncatingTail
-    line.alignment = alignment
+    let line: NSParagraphStyle
+    switch alignment {
+    case .left: line = Self.left
+    case .right: line = Self.right
+    case .center: line = Self.centered
+    default: line = Self.natural
+    }
     (stringValue as NSString).draw(
       in: NSRect(
         x: rect.minX, y: round(rect.midY - height / 2), width: max(1, rect.width),
@@ -1262,6 +1364,7 @@ final class GridHeader: NSTableHeaderView {
   private(set) var extendingSort = false
 
   override func mouseDown(with event: NSEvent) {
+    guard (tableView as? EditableTable)?.waitingRows == nil else { return }
     (tableView as? PreviewTable)?.output?.workspace?.owner?.selectFocus(self)
     extendingSort = !event.modifierFlags.intersection([.command, .shift]).isEmpty
     defer { extendingSort = false }
@@ -1269,6 +1372,7 @@ final class GridHeader: NSTableHeaderView {
   }
 
   override func menu(for event: NSEvent) -> NSMenu? {
+    guard (tableView as? EditableTable)?.waitingRows == nil else { return nil }
     (tableView as? PreviewTable)?.output?.workspace?.owner?.selectFocus(self)
     let index = column(at: convert(event.locationInWindow, from: nil))
     if let table = tableView as? PreviewTable, table.tableColumns.indices.contains(index),
@@ -1280,12 +1384,16 @@ final class GridHeader: NSTableHeaderView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
+    let clip = dirtyRect.intersection(bounds)
+    guard !clip.isEmpty else { return }
     Design.chrome.setFill()
-    dirtyRect.intersection(bounds).fill()
+    clip.fill()
     guard let table = tableView else { return }
-    for (i, column) in table.tableColumns.enumerated() where !column.isHidden {
+    let columns = table.tableColumns
+    for i in table.columnsAcross(clip) {
       let rect = headerRect(ofColumn: i)
-      if rect.intersects(dirtyRect) {
+      if rect.intersects(clip) {
+        let column = columns[i]
         column.headerCell.draw(withFrame: rect, in: self)
         if let forward = (table.delegate as? QueryPane)?.sortDirection(for: i) {
           ((forward ? "↑" : "↓") as NSString).draw(
@@ -1302,10 +1410,7 @@ final class GridHeader: NSTableHeaderView {
 final class ColumnTitle: NSTableHeaderCell {
   var sortMark: String?
   override func draw(withFrame rect: NSRect, in view: NSView) {
-    let style = NSMutableParagraphStyle()
-    style.lineBreakMode = .byTruncatingTail
     let centered = alignment == .center && sortMark == nil
-    style.alignment = centered ? .center : .left
     let reserve: CGFloat = centered ? 14 : sortMark == nil ? 22 : 35
     (stringValue as NSString).draw(
       in: NSRect(
@@ -1313,7 +1418,7 @@ final class ColumnTitle: NSTableHeaderCell {
         width: max(1, rect.width - reserve), height: 17),
       withAttributes: [
         .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Design.text,
-        .paragraphStyle: style,
+        .paragraphStyle: centered ? GridField.centered : GridField.left,
       ])
     if let sortMark {
       let attributes: [NSAttributedString.Key: Any] = [
