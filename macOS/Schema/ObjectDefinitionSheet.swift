@@ -17,7 +17,8 @@ extension Workspace {
     let list: [Node]
     if kind == .view { list = nodes.dropFirst().first?.children ?? [] }
     else { list = nodes.first(where: { $0.kind == "category" && objectKind($0) == kind.rawValue })?.children ?? [] }
-    let picker = SchemaNamePicker(title, names: list.filter { $0.kind != "pending" }.map(\.title))
+    let picker = SchemaNamePicker(title, names: list.filter { $0.kind != "pending" }.map(\.title),
+      source: kind == .view ? TableTarget(self) : nil, objects: .views)
     let fields = Form(410)
     fields.row("", picker.control)
     let caption = L(dropping ? "object.dropTitle" : "object.definition", ["kind": L(kind.key)])

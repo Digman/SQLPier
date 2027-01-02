@@ -5,55 +5,79 @@ import AppKit
 struct GridWrite {
   let shape: TableShape
   let changesCount: Bool
+
+  func publish(to profile: Object, source: QueryPane? = nil) {
+    for ws in SchemaStore.shared.matching(profile) { ws.tableWritten(self, source: source) }
+  }
 }
 
 extension QueryPane {
   func recordGridWrite(_ shape: TableShape, changesCount: Bool) {
     guard !sessionLost, !closedSession else { return }
     let write = GridWrite(shape: shape, changesCount: changesCount)
-    guard isolatesCount else { publishGridWrite(write); return }
+    guard isolatesCount else { write.publish(to: profile, source: self); return }
     if changesCount, let node = localMeasurement?.node,
       SQL.sameName(dbName, shape.database), SQL.sameName(node.title, shape.table) {
-      workspace?.counts.resetPage(node, source: self)
+      workspace?.counts.resetPage(node, isolatedTo: self)
     }
     guard profile.str("id") != "demo" else { return }
     let key = Data(shape.target.utf8)
     if deferredGridWrites[key]?.changesCount != true { deferredGridWrites[key] = write }
   }
 
-  func finishGridTransaction() {
-    guard !deferredGridWrites.isEmpty, !closeRisk.mayRollback, !sessionLost,
-      !failed, closeRisk.status != nil else { return }
+  func finishGridTransaction(_ end: SQLScript.TransactionEnd?) {
+    guard !sessionLost, !failed, let status = closeRisk.status, status != .unknown,
+      !closeRisk.mayRollback || end != nil else { return }
+    localMeasurement = nil
+    guard !deferredGridWrites.isEmpty else { return }
     defer { deferredGridWrites.removeAll() }
-    guard !SQLScript(lastSQL, lite: profile.lite).rollsBack else { return }
-    for write in deferredGridWrites.values { publishGridWrite(write) }
+    guard end != .rollback else { return }
+    for write in deferredGridWrites.values { write.publish(to: profile, source: self) }
+  }
+}
+
+extension Workspace {
+  func tableNodes(_ shape: TableShape, catalog: [Data: Node]? = nil) -> Set<Node> {
+    var result = Set<Node>()
+    if SQL.sameName(database, shape.database) {
+      if let old = directory?.retained[Data(shape.table.utf8)] { result.insert(old) }
+      let node: Node?
+      if let catalog { node = catalog[Data(shape.table.utf8)] }
+      else { node = nodes.first?.children.first { SQL.sameName($0.title, shape.table) } }
+      if let node { result.insert(node) }
+    }
+    for tab in tabs where SQL.sameName(tab.dbName, shape.database) && SQL.sameName(tab.tableName, shape.table) {
+      if let node = tab.dedicatedObject { result.insert(node) }
+      if let node = tab.catalogObject, SQL.sameName(node.title, shape.table) { result.insert(node) }
+    }
+    return result
   }
 
-  private func publishGridWrite(_ write: GridWrite) {
-    guard let ws = workspace, profile.num("revision") == ws.profile.num("revision") else { return }
-    let shape = write.shape, target = shape.target
-    let tabs = ws.tabs
-    if write.changesCount {
-      var nodes = Set<Node>()
-      if SQL.sameName(ws.database, shape.database),
-        let node = ws.nodes.first?.children.first(where: { SQL.sameName($0.title, shape.table) }) {
-        nodes.insert(node)
-      }
-      for tab in tabs where SQL.sameName(tab.dbName, shape.database) && SQL.sameName(tab.tableName, shape.table) {
-        if let node = tab.dedicatedObject { nodes.insert(node) }
-        if let node = tab.catalogObject, SQL.sameName(node.title, shape.table) { nodes.insert(node) }
-      }
-      for node in nodes { ws.counts.resetPage(node, source: self) }
+  func resetTableCount(_ shape: TableShape, replacing: Bool = false, catalog: [Data: Node]? = nil) {
+    for node in tableNodes(shape, catalog: catalog) {
+      if replacing { node.resetDetails(in: tree) }
+      counts.resetPage(node, isolatedTo: profile.str("id") == "demo" ? current : nil)
     }
-    for other in tabs where other !== self && !other.isolatesCount
+  }
+
+  func tableWritten(_ write: GridWrite, source: QueryPane? = nil, replacing: Bool = false,
+    catalog: [Data: Node]? = nil) {
+    let target = write.shape.target
+    if write.changesCount { resetTableCount(write.shape, replacing: replacing, catalog: catalog) }
+    if replacing {
+      for tab in tabs { tab.tableDefinitionChanged(write.shape) }
+      return
+    }
+    for other in tabs where other !== source && !other.isolatesCount
       && (SQL.sameName(other.tableSnapshot?.request.shape.target, target)
         || (other.previewLoading && other.mode == "classic.table_data"
           && SQL.sameName(other.previewTarget, target)))
     {
       // Keep the displayed snapshot and any edits usable until the user
       // refreshes or returns to this page. Never run another pane's SQL.
+      if other.staleTableRequest == other.requestNumber { continue }
       other.staleTableRequest = other.requestNumber
-      if other === ws.current && other.gridEditing.browsing { other.gridEditing.update() }
+      if other === current && other.gridEditing.browsing { other.gridEditing.update() }
     }
   }
 }
@@ -125,8 +149,12 @@ extension GridEditing {
   ) {
     let partial = affected != expected
     let update = !partial && kind == .update
-    let keepPreview = update && tab.previewActive && source.preview == tab.tableSnapshot?.request
-    clearDraft()
+    let keepPreview = !partial && tab.previewActive && source.preview == tab.tableSnapshot?.request
+    // Keep the mounted insertion row through readback. Removing it now and
+    // inserting it again on reply makes a bottom-aligned viewport jump twice.
+    let old = draft
+    draft = nil
+    defer { finishDraftRow(old) }
     needsManualSave = false
     note(message, problem: partial)
     guard !tab.sessionLost, !tab.closedSession else {
@@ -146,7 +174,7 @@ extension GridEditing {
       }
       let removedPage = kind == .delete && !tab.tableBar.more && rows.count == affected
       let start = removedPage ? max(0, preview.offset - preview.limit) : preview.offset
-      if !tab.showSection("classic.table_data", refresh: true, offset: start, afterUpdate: keepPreview) {
+      if !tab.showSection("classic.table_data", refresh: true, offset: start, afterWrite: keepPreview ? kind : nil) {
         tab.tableSnapshot = nil
       }
       if tab.previewLoading { returnTo = destination }

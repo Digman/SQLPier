@@ -122,6 +122,71 @@
       let table = pane.preview.table
       let lease = pane.lease
       var writes = 0
+      var baseline = 0, treeLoads = 0
+      var widths = [CGFloat]()
+      var neighbor: NSView?
+      let send = pane.sendTableRead
+      var reads = 0, origin: CGFloat = 0, beforeRead = 0
+      var samples = [(GridField, Int)]()
+      func flushGrid() {
+        window.displayIfNeeded()
+        CATransaction.flush()
+      }
+      func paintedRows() -> Int { samples.filter { $0.0.paintCount > $0.1 }.count }
+      func observeWrite() {
+        flushGrid()
+        origin = table.visibleRect.minY
+        let count = table.numberOfRows
+        let cells = (0..<23).compactMap { row -> GridField? in
+          guard table.rect(ofRow: row).intersects(table.visibleRect) else { return nil }
+          return table.view(atColumn: 1, row: row, makeIfNecessary: false) as? GridField
+        }
+        samples = cells.map { ($0, $0.paintCount) }
+        for cell in cells { cell.needsDisplay = true }
+        flushGrid()
+        print("QA grid paint control", paintedRows(), "/", samples.count, "marker", pane.marks.lastMarker)
+        guard !cells.isEmpty, paintedRows() == cells.count else {
+          fputs("Grid paint control: \(paintedRows()) of \(cells.count)\n", stderr)
+          exit(232)
+        }
+        samples = cells.map { ($0, $0.paintCount) }
+        reads = 0
+        pane.sendTableRead = { frame, reply in
+          if frame.str("op") == "start" {
+            reads += 1
+            flushGrid()
+            guard frame.str("sql").hasSuffix("OFFSET 200"), table.waitingRows == count,
+              table.numberOfRows == count, table.visibleRect.minY == origin,
+              !table.acceptsGridInput && pane.tableSnapshot == nil && GridSource(pane) == nil
+            else {
+              fputs("Grid waiting: \(count) to \(table.numberOfRows) rows, y \(origin) to \(table.visibleRect.minY)\n", stderr)
+              exit(232)
+            }
+            beforeRead = paintedRows()
+            samples = cells.map { ($0, $0.paintCount) }
+          }
+          send(frame, reply)
+        }
+      }
+      func checkWrite(_ action: String, _ rows: Int) {
+        pane.sendTableRead = send
+        flushGrid()
+        let retained = table.view(atColumn: 1, row: 23, makeIfNecessary: false) === neighbor
+        let delta = table.fullReloads - baseline, tree = ws.tree.fullReloads - treeLoads
+        print("QA grid", action, "rows", table.numberOfRows, "grid/tree reloads", delta, tree,
+          "neighbor", retained, "selected", table.selectedRow, "page reads", reads,
+          "unchanged rows painted", beforeRead, paintedRows(), "/", samples.count,
+          "scroll delta", table.visibleRect.minY - origin, "marker", pane.marks.lastMarker)
+        guard reads == 1, pane.marks.lastMarker == String(rows + 200),
+          beforeRead < samples.count, paintedRows() < samples.count,
+          action == "delete" || table.visibleRect.minY == origin,
+          delta == 0, tree == 0, table.waitingRows == nil, table.numberOfRows == rows,
+          pane.tableBar.request?.offset == 200, table.tableColumns.map(\.width) == widths,
+          table.selectedRow == rows - 1, retained else {
+          fputs("Grid check failed: \(action), grid/tree \(delta)/\(tree), neighbor \(retained), marker \(pane.marks.lastMarker)\n", stderr)
+          exit(232)
+        }
+      }
       var largeJob = ""
       let board = NSPasteboard.withUniqueName()
       let raw = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SQLPIER_TRANSFER_FIXTURE"]!)
@@ -354,6 +419,10 @@
             command(#selector(NSResponder.cancelOperation(_:)))
             precondition(!editing.pending)
             print("QA: local double-click dispatch and Escape OK")
+            pane.findInPreview()
+            pane.previewFind.search.stringValue = value(0, 1)
+            pane.previewFind.update()
+            precondition(table.selectedRow == 0)
             let menu = pane.previewMenu(row: 0, column: 1)
             guard
               let edit = menu.items.first(where: { $0.identifier?.rawValue == "ui.edit_cell" })
@@ -386,8 +455,8 @@
             precondition(editing.editor?.focusRingType == NSFocusRingType.none)
             precondition((editing.editor?.superview as? InlineFieldCell)?.editing == true)
             precondition(editing.editor?.currentEditor()?.drawsBackground == false)
-            self.captureLayout(w, "edit", folder, all: false)
-            self.captureLayout(w, "edit", folder, all: false, dark: true)
+            self.captureLayout(w, "edit", folder, all: false, finding: true)
+            self.captureLayout(w, "edit", folder, all: false, dark: true, finding: true)
             precondition(!editing.move(to: 1, column: 2))
             editing.commit()
           case 1:
@@ -396,7 +465,10 @@
             // destination (id 2) is now at row 0, not its previous offset of 1.
             precondition(value(3, 0) == "1" && value(3, 1) == "Marina 港" && rows[3][2] is NSNull)
             precondition(value(3, 3) == "42" && value(3, 6) == "84" && writes == 1)
+            precondition(!pane.previewFind.search.stringValue.isEmpty)
             precondition(table.selectedRow == 0 && value(table.selectedRow, 0) == "2")
+            pane.previewFind.isHidden = true
+            pane.layoutRegions()
             precondition(
               pane.job == job && cellText(pane.rows[0][0]) == "42" && pane.lease == lease)
             precondition(pane.tableBar.request?.sort.terms.count == 2)
@@ -472,12 +544,20 @@
           case 7:
             guard !editing.pending && rows.count == 24 else { return retry() }
             precondition(value(0, 3) == "875" && pane.tableBar.request?.offset == 200)
+            baseline = table.fullReloads
+            treeLoads = ws.tree.fullReloads
+            widths = table.tableColumns.map(\.width)
             editing.duplicate.performClick(nil)
             type("Copied", in: editing)
+            table.layoutSubtreeIfNeeded()
+            neighbor = table.view(atColumn: 1, row: 23, makeIfNecessary: true)
+            precondition(neighbor != nil)
+            observeWrite()
             editing.commit()
           case 8:
             guard rows.count == 25 && !editing.pending else { return retry() }
             precondition(value(24, 1) == "Copied" && value(24, 3) == "875")
+            checkWrite("duplicate", 25)
             editing.addRow.performClick(nil)
             type("Added", in: editing)
             editing.begin(25, 3)
@@ -494,14 +574,17 @@
             return
           case 50:
             guard pane.fieldSheet == nil, window.attachedSheet == nil else { return retry() }
+            observeWrite()
             editing.commit()
             wait(9)
             return
           case 9:
             guard rows.count == 26 && !editing.pending else { return retry() }
+            checkWrite("insert", 26)
             precondition(
               value(25, 1) == "Added" && rows[25][2] is NSNull && value(25, 4).contains("true"))
             table.selectRowIndexes([24, 25], byExtendingSelection: false)
+            observeWrite()
             RunLoop.main.perform(inModes: [.modalPanel]) {
               guard let window = NSApp.modalWindow,
                 window.contentView?.subviews.contains(where: {
@@ -514,6 +597,8 @@
             checkDeleteSave(inFlight: true)
           case 10:
             guard rows.count == 24 && !editing.pending else { return retry() }
+            checkWrite("delete", 24)
+            neighbor = nil
             checkDeleteSave(inFlight: false)
             precondition(writes == 7 && pane.job == job && pane.lease == lease)
             pane.runSQL("BEGIN", origin: .editor)

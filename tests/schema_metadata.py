@@ -1,4 +1,4 @@
-"""用私有服务和回环协议夹具分开测建连、字段首屏、DDL 就绪和暖读取；不连接数据库。"""
+"""默认只测只读协议回环。显式 --engines 时用临时 MySQL 和 MariaDB 实测桌面保存。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -27,7 +27,8 @@ TARGET = "`fixture`.`orders`"
 
 
 class Statements:
-    def __init__(self):
+    def __init__(self, definitions=()):
+        self.definitions = iter(definitions)
         self.calls = []
         self.fail = ""
         self.started, self.resume = threading.Event(), threading.Event()
@@ -63,6 +64,8 @@ class Statements:
                       "columns": [b"id", b"int", b"NO", b"PRI", None, b""],
                       "indexes": [b"orders", b"0", b"PRIMARY", b"1", b"id"],
                       "ddl": [b"orders", b"CREATE TABLE `orders` (`id` int PRIMARY KEY)"]}
+            if name == "ddl":
+                values[name][1] = next(self.definitions, values[name][1])
             result(stream, values[name], status=1 if self.fail == "transaction" else 2)
         return True
 
@@ -191,13 +194,21 @@ def verify(binary, idle):
         print("schema safety: scope, read-only, EOF, trim, transaction, disconnect, concurrency, quick OK")
 
 
-def desktop(app):
+def ui_contents(app):
     import plistlib
     contents = app.resolve() / "Contents"
-    assert plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleIdentifier"] == "app.sqlpier.desktop.uitests"
+    if plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleIdentifier"] != "app.sqlpier.desktop.uitests":
+        raise ValueError("A private SQLPier UI test bundle is required")
+    return contents
+
+
+def desktop(app):
+    contents = ui_contents(app)
     for delay in (0, 30, 100, 200):
         with fixture(contents / "Helpers/sqlpier") as (peer, rpc, profile, env, _):
-            peer.metadata = trace = Statements()
+            # Only the metadata response changes. This peer accepts no writes.
+            original = b"CREATE TABLE `orders` (`id` int PRIMARY KEY)"
+            peer.metadata = trace = Statements((original, original, original.replace(b" int ", b" bigint ")))
             peer.roundtrip = delay / 1000
             env.update(SQLPIER_RENDER=env["SQLPIER_HOME"], SQLPIER_WINDOW_FIXTURE="schema",
                        SQLPIER_PREVIEW_BACKGROUND="1", SQLPIER_LANGUAGE="zh-Hans", SQLPIER_SCHEMA_FIXTURE=profile["id"])
@@ -216,17 +227,75 @@ def desktop(app):
                             peak[i] = max(peak[i], rss)
                         time.sleep(.04)
                     output = child.communicate(timeout=2)[0]
-                    assert child.returncode == 0
+                    assert child.returncode == 0, (child.returncode, [kind for kind, _ in trace.calls])
                 finally:
                     if child.poll() is None:
                         child.terminate()
                         child.wait(timeout=4)
             calls = [kind for kind, _ in trace.calls]
-            assert peer.logins == 1 and calls == ["fields", "ddl", "indexes", "ddl"], (peer.logins, calls)
+            assert peer.logins == 1 and calls == ["fields", "ddl", "indexes", "ddl", "ddl"], (peer.logins, calls)
             released(trace.calls[-1][1])
             assert not any(row.get("action") in ("query", "confirmed_sql") for row in rpc("audit"))
             timing = next(x for x in output.splitlines() if x.startswith("Schema loopback"))
             print(delay, timing, "logins", peer.logins, "reads", calls, "peak KiB UI/helper", peak, flush=True)
+
+
+def engine_save(app, image):
+    import json
+    import secrets
+    import tempfile
+    import integration as lab
+    from engine_tools import private_rpc
+    from transport import stop_fixture
+
+    contents = ui_contents(app)
+    lab.BIN = str(contents / "Helpers/sqlpier")
+    create = """CREATE TABLE pier_field_save (
+  id INT NOT NULL PRIMARY KEY,
+  remark VARCHAR(64) DEFAULT NULL COMMENT 'remark',
+  marker INT DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="pier-save-") as home:
+        lab.ENV["SQLPIER_HOME"] = home
+        child = subprocess.Popen([lab.BIN, "serve"], env=lab.ENV, stdin=subprocess.DEVNULL)
+        try:
+            with private_rpc(child, home):
+                for engine in ([image] if image else ["mysql:8.4", "mariadb:10.11"]):
+                    name = "sqlpier-save-" + secrets.token_hex(6)
+                    with lab.isolated_server(name, engine) as pid:
+                        lab.execute(pid, create, confirmed=True)
+                        lab.rpc("close", id=pid, session="main", lease=lab.LEASES.pop((pid, "main")))
+
+                        def confirmations():
+                            return sum(r["connection"] == pid and r["action"] == "confirmed_sql" for r in lab.rpc("audit"))
+
+                        before = confirmations()
+                        language = "en" if engine.startswith("mariadb:") else "zh-Hans"
+                        env = dict(lab.ENV, SQLPIER_RENDER=home, SQLPIER_WINDOW_FIXTURE="schema-save",
+                                   SQLPIER_PREVIEW_BACKGROUND="1", SQLPIER_LANGUAGE=language, SQLPIER_SCHEMA_IMAGE=engine,
+                                   SQLPIER_SCHEMA_FIXTURE=pid, SQLPIER_SCHEMA_NAME=name, SQLPIER_SCHEMA_PID=str(child.pid))
+                        assert lab.rpc("ping")["pid"] == child.pid
+                        try:
+                            run = subprocess.run([contents / "MacOS/SQLPier"], env=env, text=True, timeout=40,
+                                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                        finally:
+                            # Even a failed UI assertion may follow a successful ALTER. Read once, never retry it.
+                            assert lab.rpc("ping")["pid"] == child.pid
+                            columns = lab.rpc("query", id=pid, sql="SHOW FULL COLUMNS FROM `sqlpier_ci`.`pier_field_save`")["rows"]
+                            writes = confirmations() - before
+                            print(engine, language, "confirmed submissions", writes, "readback",
+                                  [(r[0], r[1]) for r in columns], flush=True)
+                        run.check_returncode()
+                        assert writes == 1 and [r[0] for r in columns] == ["id", "remark", "marker"]
+                        assert columns[1][1:4] == ["varchar(128)", "utf8mb4_unicode_ci", "YES"]
+                        assert columns[1][5] in (None, "NULL") and columns[1][8] == "remark"
+                        print(next(x for x in run.stdout.splitlines() if x.startswith("Schema save grid/tree")), flush=True)
+                    print(engine, "disposable container removed", flush=True)
+                assert lab.rpc("ping")["pid"] == child.pid
+                stop = json.loads(lab.run(lab.BIN, "desktop-rpc", data='{"op":"stop"}'))
+                assert stop.get("ok") and stop.get("data") and child.wait(timeout=8) == 0
+        finally:
+            stop_fixture(child)
 
 
 if __name__ == "__main__":
@@ -235,7 +304,16 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--idle", action="store_true")
+    parser.add_argument("--engines", action="store_true", help="Save one column change on disposable engines only")
+    parser.add_argument("--image", choices=["mysql:8.4", "mariadb:10.11"])
     options = parser.parse_args()
+    if options.engines:
+        if not __debug__ or not options.app or options.legacy or options.idle or options.bench:
+            parser.error("--engines requires assertions and --app, without loopback options")
+        engine_save(options.app, options.image)
+        raise SystemExit(0)
+    if options.image:
+        parser.error("--image requires --engines")
     helper = Path(os.environ.get("SQLPIER_BIN", "target/release/sqlpier")).resolve()
     if options.app:
         desktop(options.app)

@@ -128,7 +128,7 @@ extension TableDesigner {
     var mysql: Bool { advanced || self == .unsigned || self == .note }
     var width: CGFloat {
       switch self {
-      case .number: return 30
+      case .number: return 50
       case .name: return 116
       case .type: return 111
       case .length: return 64
@@ -279,7 +279,14 @@ extension TableDesigner {
     updateBlankRow(after: row)
     if property == .auto && sender.state == .on && keys.indexedPrimary.isEmpty { fields[row].primary = true }
     if property == .primary && sender.state == .off { fields[row].automatic = false }
-    if property == .auto || property == .primary { grid.reloadData() } else { refreshRow(row) }
+    refreshRow(row)
+    if property == .auto || property == .primary {
+      // Only the auto-increment choice depends on other rows' primary keys.
+      let column = grid.column(withIdentifier: .init(Property.auto.rawValue))
+      var others = IndexSet(fields.indices)
+      others.remove(row)
+      if !others.isEmpty { grid.reloadData(forRowIndexes: others, columnIndexes: [column]) }
+    }
     refresh()
   }
 

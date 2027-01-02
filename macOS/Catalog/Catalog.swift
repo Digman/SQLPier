@@ -340,6 +340,58 @@ final class CatalogReader {
   }
 }
 
+/// 表名由目录提供。列候选只存一份，保留已读列的表归属，不把旧列名复制到每个编辑器。
+struct CatalogColumns {
+  private var tables = [(name: Data, columns: [String])]()
+  private var merged: [String]?
+  var prefetched = [String]() { didSet { merged = nil } }
+
+  var names: [String] {
+    mutating get {
+      if let merged { return merged }
+      var seen = Set<Data>()
+      var result = prefetched.filter { seen.insert(Data($0.utf8)).inserted }
+      for table in tables {
+        for name in table.columns where seen.insert(Data(name.utf8)).inserted { result.append(name) }
+      }
+      merged = result
+      return result
+    }
+  }
+
+  mutating func replace(_ columns: [String], for table: String) {
+    let key = Data(table.utf8)
+    if let i = tables.firstIndex(where: { $0.name == key }) {
+      guard !tables[i].columns.elementsEqual(columns, by: SQL.sameName) else { return }
+      remove(at: i)
+    }
+    tables.append((key, columns))
+    merged = nil
+  }
+
+  mutating func rename(_ table: String, to name: String) {
+    let key = Data(table.utf8), target = Data(name.utf8)
+    if let i = tables.firstIndex(where: { $0.name == target }) { remove(at: i) }
+    if let i = tables.firstIndex(where: { $0.name == key }) { tables[i].name = target }
+  }
+
+  mutating func invalidate(_ table: String) {
+    // 小库预取只返回 DISTINCT 列名。没有该表的旧定义时无法判断归属，
+    // 仅舍弃这批通用候选，保留其他已读表的列，且不重新扫描全库。
+    let key = Data(table.utf8)
+    guard let index = tables.firstIndex(where: { $0.name == key }) else { prefetched = []; return }
+    remove(at: index)
+  }
+
+  private mutating func remove(at index: Int) {
+    let old = tables.remove(at: index)
+    merged = nil
+    guard !prefetched.isEmpty else { return }
+    let names = Set(old.columns.map { Data($0.utf8) })
+    prefetched.removeAll { names.contains(Data($0.utf8)) }
+  }
+}
+
 enum CatalogPolicy {
   static func mode(_ stored: String) -> String { stored == "Manual" ? "Manual" : "Auto" }
   static func modeName(_ mode: String) -> String {
@@ -368,6 +420,10 @@ enum CatalogPolicy {
 }
 
 extension Workspace {
+  func sharesColumnOptions(with tab: QueryPane) -> Bool {
+    SQL.sameName(tab.dbName, database) && sampleCatalogSession == (tab.sampleChanged ? tab.session : nil)
+  }
+
   func showCatalogOptions() {
     let menu = NSMenu()
     let heading = NSMenuItem(title: L("catalog.session"), action: nil, keyEquivalent: "")
@@ -504,7 +560,7 @@ extension Workspace {
     }
     renderedCount = 0
     firstBatchMS = 0
-    columnOptions = []
+    columnOptions = CatalogColumns()
     for tab in tabs where SQL.sameName(tab.dbName, database) { tab.editor.options = [] }
     resetSearchLimits()
     if !retaining { updateSearchSummary() }
@@ -551,6 +607,12 @@ extension Workspace {
       }
       if let error { self.catalogLoadError = error.localizedDescription }
       self.updateCatalogStatus()
+    }
+  }
+
+  func databaseCreatedDuringCopy() {
+    if databaseReader == nil, DatabaseScope.names(profile).isEmpty, !catalogInterrupted {
+      loadDatabaseNames(force: true)
     }
   }
 
@@ -641,7 +703,21 @@ extension Workspace {
     }
   }
 
-  func loadTables(force: Bool = false) {
+  /// A table name changed inside an existing database. Keep the database
+  /// list, other tabs, count requests, search scope and expanded nodes.
+  func reloadTableDirectory(selecting name: String? = nil) {
+    guard !catalogInterrupted, name != nil || loadMode != "Manual" || directory != nil || !nodes.isEmpty else { return }
+    if server == nil { installDatabases(databaseNames.isEmpty ? [database] : databaseNames) }
+    directory?.close()
+    directory = nil
+    catalogReader?.cancel()
+    catalogReader = nil
+    catalogLoadError = nil
+    revealTable = search.stringValue.isEmpty ? name : nil
+    loadTables(force: true, keepingDetails: true)
+  }
+
+  func loadTables(force: Bool = false, keepingDetails: Bool = false) {
     guard !database.isEmpty, catalogReader == nil, directory == nil else { return }
     guard DatabaseScope.accepts(database, for: profile) else { return }
     let tables = Node(L("ui.tables"), "group")
@@ -661,39 +737,61 @@ extension Workspace {
     if !profile.lite {
       #if SQLPIER_UI_TESTS
         if catalogSender != nil && directorySender == nil {
-          loadTableRows()
+          loadTableRows(keepingDetails: keepingDetails)
           return
         }
         let send = directorySender ?? RPC.catalog
       #else
         let send = RPC.catalog
       #endif
-      let browser = CatalogBrowser(workspace: self, refresh: force, send: send)
+      let browser = CatalogBrowser(workspace: self, refresh: force, keepingDetails: keepingDetails, send: send)
       directory = browser
       browser.start()
       return
     }
-    loadTableRows()
+    loadTableRows(keepingDetails: keepingDetails)
   }
 
-  func loadTableRows() {
+  func loadTableRows(keepingDetails: Bool = false) {
+    tableListID &+= 1
+    let list = tableListID
     let g = refreshID
     let db = database
-    let tables = nodes[0]
-    let views = nodes[1]
-    tables.children = []
-    views.children = []
-    objectCount = 0
+    // During a membership update keep the displayed nodes reachable by
+    // concurrent count and schema invalidations until the whole list arrives.
+    let tables = keepingDetails ? Node(nodes[0].title, "group") : nodes[0]
+    let views = keepingDetails ? Node(nodes[1].title, "group") : nodes[1]
+    var previous = [Data: Node]()
+    if keepingDetails {
+      for group in nodes.prefix(2) {
+        for node in group.children { previous[Data(node.title.utf8)] = node }
+      }
+    } else {
+      tables.children = []
+      views.children = []
+      objectCount = 0
+    }
     let sql = CatalogPolicy.objects(lite: profile.lite)
     let start = ProcessInfo.processInfo.systemUptime
     let receive: CatalogReader.Delivery = { [weak self] rows, done, error in
-      guard let self, self.refreshID == g, SQL.sameName(self.database, db) else { return }
+      guard let self, self.refreshID == g, self.tableListID == list, SQL.sameName(self.database, db) else { return }
       for row in rows {
         guard let name = row.first as? String else { continue }
         let isView = row.count > 1 && cellText(row[1]).lowercased().contains("view")
-        (isView ? views : tables).children.append(Node(name, isView ? "view" : "table"))
-        self.objectCount += 1
+        let kind = isView ? "view" : "table"
+        let old = keepingDetails ? previous[Data(name.utf8)] : nil
+        let node = old.flatMap { $0.kind == kind ? $0 : nil } ?? Node(name, kind)
+        (isView ? views : tables).children.append(node)
       }
+      if keepingDetails && !done { return }
+      if keepingDetails, let error {
+        self.catalogReader = nil
+        self.catalogLoadError = error.localizedDescription
+        self.revealTable = nil
+        self.updateCatalogStatus()
+        return
+      }
+      self.objectCount = tables.children.count + views.children.count
       let first = self.renderedCount == 0
       if done {
         self.catalogReader = nil
@@ -705,6 +803,10 @@ extension Workspace {
             }
           }
         }
+        if keepingDetails {
+          self.nodes[0].children = tables.children
+          self.nodes[1].children = views.children
+        }
       }
       if first || done
         || (self.renderedCount <= CatalogPolicy.batch && self.objectCount > CatalogPolicy.batch)
@@ -712,19 +814,18 @@ extension Workspace {
       {
         self.renderedCount = self.objectCount
         self.lastTreeUpdate = Date()
-        self.performFilter(retain: !first)
+        self.performFilter(retain: keepingDetails || !first)
         if first {
           self.firstBatchMS = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
         }
         if first || done {
-          let options =
-            tables.children.map(\.title) + views.children.map(\.title) + self.columnOptions
+          let options = tables.children.map(\.title) + views.children.map(\.title)
           for tab in self.tabs where SQL.sameName(tab.dbName, db) { tab.editor.options = options }
         }
       }
       if let error { self.catalogLoadError = error.localizedDescription }
       self.updateCatalogStatus()
-      if done && error == nil { self.prefetchSmallCatalog() }
+      if done && error == nil && !keepingDetails { self.prefetchSmallCatalog() }
     }
     if current?.sampleChanged == true {
       readSchema(sql) { response in
@@ -736,14 +837,6 @@ extension Workspace {
       catalogReader = reader
       reader.start(receive)
     }
-  }
-
-  func addColumnOptions(_ rows: Cells) {
-    var seen = Set(columnOptions)
-    let names = rows.compactMap { $0.first as? String }.filter { seen.insert($0).inserted }
-    guard !names.isEmpty else { return }
-    columnOptions += names
-    for tab in tabs where SQL.sameName(tab.dbName, database) { tab.editor.options += names }
   }
 
   private func updateCatalogSpinner() {
@@ -802,13 +895,16 @@ extension Workspace {
 }
 
 extension Workspace {
+  var composingSearch: Bool { (search.currentEditor() as? NSTextView)?.hasMarkedText() == true }
+
   func controlTextDidChange(_ n: Notification) {
     filterID += 1
+    guard !composingSearch else { return }
     let ticket = filterID
     resetSearchLimits()
     let delay = directory == nil ? 0.18 : 0.045
     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-      guard let self, self.filterID == ticket else { return }
+      guard let self, self.filterID == ticket, !self.composingSearch else { return }
       self.performFilter()
     }
   }
@@ -827,6 +923,7 @@ extension Workspace {
   /// Search the full list of received names off the main thread. Child arrays
   /// are immutable snapshots while the next batch is appended by the UI.
   func performFilter(retain: Bool = false) {
+    guard !composingSearch else { return }
     let query = search.stringValue
     searchReady = false
     guard server != nil else {
@@ -848,7 +945,7 @@ extension Workspace {
       DispatchQueue.global(qos: .userInitiated).async { [weak self] in
         let hits = CatalogHits(databases: databaseList, groups: sources, query: query, scope: scope)
         DispatchQueue.main.async {
-          guard let self, self.filterID == ticket, self.search.stringValue == query else { return }
+          guard let self, self.filterID == ticket, !self.composingSearch, SQL.sameName(self.search.stringValue, query) else { return }
           self.renderGroups(
             hits.objectCount > 0 ? hits.groups : [], databases: hits.databases, retain: retain)
         }

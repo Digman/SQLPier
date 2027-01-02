@@ -210,9 +210,10 @@ extension QueryPane {
     }
     menu.divide()
     menu.entry("ui.find", "magnifyingglass", available) { [weak self] in
-      self?.findInOutputOrEditor(next: false)
+      self?.findInOutputOrEditor()
     }
-    menu.entry("menu.next", "", available) { [weak self] in self?.findInOutputOrEditor(next: true) }
+    menu.entry("menu.next", "", available) { [weak self] in self?.findInOutputOrEditor(.nextMatch) }
+    menu.entry("grid.previousMatch", "", available) { [weak self] in self?.findInOutputOrEditor(.previousMatch) }
     addOutputActions(menu, key: section)
     menu.requireTarget { [weak self] in
       guard let self, self.mode == section, self.job == source, self.requestNumber == request,

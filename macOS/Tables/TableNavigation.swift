@@ -163,12 +163,10 @@ extension TableShape {
   var editFieldsSQL: String {
     lite ? Self.sqliteFields(table: table, raw: true) : "SHOW COLUMNS FROM " + target
   }
-}
 
-extension TablePreviewRequest {
   var columnMetadataQuery: String {
-    if !shape.lite { return shape.editFieldsSQL }
-    let name = SQL.literal(shape.table, lite: true)
+    if !lite { return editFieldsSQL }
+    let name = SQL.literal(table, lite: true)
     return """
       SELECT x.name, x.type, x.\(SQL.ident("notnull")),
         CASE WHEN x.pk > 0 THEN 'PRI' ELSE '' END, x.dflt_value,

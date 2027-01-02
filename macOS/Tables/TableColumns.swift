@@ -276,11 +276,8 @@ private final class PinnedColumn: NSView {
         guard rect.intersects(dirtyRect) else { continue }
         (table.isRowSelected(r) ? Design.active : r % 2 == 1 ? Design.chrome : Design.canvas).setFill()
         rect.fill()
-        let text = String(cellText(row[field]).prefix(160)) as NSString
-        let font = TextRole.result.font
-        text.draw(in: NSRect(x: 7, y: y + max(1, (table.rowHeight - font.pointSize - 3) / 2),
-          width: max(0, rect.width - 12), height: table.rowHeight - 2),
-          withAttributes: [.font: font, .foregroundColor: Design.text])
+        let (text, alignment, color) = GridField.presentation(row[field], numeric: tab.preview.numericColumns.contains(field))
+        GridField.drawText(text, in: rect, font: TextRole.result.font, alignment: alignment, color: color)
         Design.rule.setFill()
         NSRect(x: 0, y: rect.maxY, width: rect.width, height: 1).fill()
       }

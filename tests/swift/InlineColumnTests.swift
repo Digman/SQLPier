@@ -43,6 +43,25 @@ final class InlineColumnTests: XCTestCase {
   let liteDDL =
     "CREATE TABLE orders(id INTEGER PRIMARY KEY, region TEXT, customer TEXT NOT NULL, copy TEXT AS (region))"
 
+  func testReadbackRetainsOnlyEquivalentFieldEditors() throws {
+    let draft = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
+    let next = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
+    XCTAssertTrue(next.canReuseCell(at: 1, from: draft))
+    XCTAssertTrue(draft.set(1, .length, "128"))
+    XCTAssertFalse(next.canReuseCell(at: 1, from: draft))
+    XCTAssertTrue(next.canReuseCell(at: 2, from: draft))
+    draft.revert()
+    try draft.move(from: 1, to: 2)
+    XCTAssertFalse(next.canReuseCell(at: 2, from: draft))
+    XCTAssertTrue(next.canReuseCell(at: 3, from: draft))
+    let changed = listing.replacingOccurrences(of: "text DEFAULT NULL", with: "text")
+    let definitionOnly = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: changed))
+    XCTAssertFalse(definitionOnly.canReuseCell(at: 4, from: next))
+    let old = try XCTUnwrap(InlineColumns(sqlite, rows: liteRows, ddl: liteDDL, sqliteVersion: "3.52.0"))
+    let upgraded = try XCTUnwrap(InlineColumns(sqlite, rows: liteRows, ddl: liteDDL, sqliteVersion: "3.53.0"))
+    XCTAssertFalse(upgraded.canReuseCell(at: 1, from: old))
+  }
+
   func testRequiredCheckboxUsesInverseMetadataWithoutChangingTheSource() throws {
     let batch = try XCTUnwrap(InlineColumns(mysql, rows: rows, ddl: listing))
     let required = InlineColumns.Field.nullable

@@ -26,6 +26,7 @@ final class WorkPage {
   var pinned = false
   weak var focus: NSView?
   var paused: Panel?
+  weak var pausedTitle: NSTextField?
   weak var resume: NSButton?
   init(_ tab: QueryPane, panel: ToolPanel? = nil) {
     self.tab = tab
@@ -426,6 +427,7 @@ extension Workspace {
     let button = Button(L("work.openTable"), "tablecells") { [weak self, weak page] in
       guard let self, let page, self.selectedPage === page, page.paused != nil,
         self.owner?.active === self, SQL.sameName(self.database, page.tab.dbName),
+        let shape = page.tab.browserShape, SQL.sameName(page.pausedTitle?.stringValue, shape.target),
         DatabaseScope.accepts(page.tab.dbName, for: self.profile) else { return }
       page.paused?.removeFromSuperview()
       page.paused = nil
@@ -439,6 +441,7 @@ extension Workspace {
       button.box((size.width - 220) / 2, size.height / 2 - 42, 220, 30)
     }
     page.paused = area
+    page.pausedTitle = title
     page.resume = button
   }
 }

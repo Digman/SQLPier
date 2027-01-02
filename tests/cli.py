@@ -253,6 +253,8 @@ def formatting(root, pid):
         os.close(master)
     md = run(*target, "--request", "--format", "markdown", data=stmt).stdout
     assert "中文\\|a<br>&lt;img&gt;" in md and "\x1b" not in md and len(md.splitlines()) == 3
+    timed = run(*target, "--request", "--timing", "--format", "markdown", data=stmt).stdout
+    assert timed.startswith(md + "\nTiming "), timed
     table = run(*target, "--request", "--format", "table", data=stmt).stdout
     assert "中文|a\\n<img>" in table and "\x1b" not in table and " sec)" not in table
     assert result(*target, "-e", "SELECT id FROM sample WHERE id=-1")["rows"] == []
@@ -353,6 +355,10 @@ def tasks(pid, database):
         assert details["failedAt"] == 2 and "Statement 2." not in details["message"]
     paged = result("query", *query, "-e", "SELECT 1 AS n UNION ALL SELECT 2", "--limit", "1")
     assert paged["hasMore"] and paged["rows"] == [["1"]]
+    md = run("query", *query, "-e", "SELECT 1 AS n UNION ALL SELECT 2", "--limit", "1",
+             "--format", "markdown", "--timing").stdout
+    table, details = md.split("\n\n", 1)
+    assert len(table.splitlines()) == 3 and details.startswith("Task ") and "\nTiming " in details, md
     more = result("get", *target, paged["task"], "--offset", "1", "--compact")
     assert more["rows"] == [["2"]] and more["elapsedMs"] == paged["elapsedMs"]
     task = result("start", *query, "-e", "SELECT 17")["task"]

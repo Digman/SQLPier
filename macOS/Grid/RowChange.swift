@@ -64,6 +64,7 @@ struct RowChange {
   var columnFilter: ColumnFilter?
   var affected: Int?
   var afterUpdate = false
+  var keepRows: Bool { affected == nil || affected == expected }
   var cacheOrder: CacheOrder?
   var columns = [String]()
 
@@ -302,7 +303,7 @@ extension QueryPane {
       // A lost start reply releases the mounted views. The recovered job
       // can still restore ordering if the source columns are unchanged.
       let sameColumns = change.columns.elementsEqual(cols, by: SQL.sameName)
-      cacheOrder = change.afterUpdate && sameColumns ? change.cacheOrder : nil
+      cacheOrder = change.keepRows && sameColumns ? change.cacheOrder : nil
       sortIndex = sameColumns ? change.sort : nil
       ascending = change.ascending
       let outcome = change.outcome + " · " + L("row.reload")

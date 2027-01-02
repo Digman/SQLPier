@@ -42,7 +42,7 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
   var refreshing = false
   var detailRow: Int?
   var problem = ""
-  private var finishSchemaChange: ((Bool) -> Void)?
+  private var finishCopy: ((DatabaseCopyJob?) -> Void)?
   let send: CatalogReader.Sender
 
   let panel = TransferPanel(contentRect: NSRect(x: 0, y: 0, width: 940, height: 600),
@@ -125,8 +125,8 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
     reader?.cancel()
     catalog?.close()
     job?.close()
-    finishSchemaChange?(false)
-    finishSchemaChange = nil
+    finishCopy?(nil)
+    finishCopy = nil
   }
 
   var options: CopyOptions {
@@ -284,8 +284,15 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
       guard self.job === job, job.canStart, bound(reviewedTarget), panel.presented else {
         problem = L("copy.changed"); update(); return
       }
-      if job.items.contains(where: { $0.str("action") == "create" || $0.str("action") == "rebuild" }) {
-        finishSchemaChange = SchemaStore.shared.beginCopy(to: reviewedTarget.executionID)
+      let tables = Set(job.items.compactMap { item -> Data? in
+        guard ["create", "rebuild"].contains(item.str("action")) else { return nil }
+        return Data(SQL.qualified(item.str("to"), item.str("table")).utf8)
+      })
+      let release = tables.isEmpty ? nil : SchemaStore.shared.beginCopy(to: reviewedTarget, tables: tables)
+      finishCopy = { receipt in
+        release?(receipt != nil && receipt?.phase != .unknown)
+        guard let receipt else { return }
+        Self.publish(receipt.items, to: reviewedTarget)
       }
       job.start(rebuild: destructive)
       return
@@ -347,19 +354,42 @@ final class DatabaseCopy: NSObject, NSSearchFieldDelegate, NSComboBoxDelegate {
       results.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
     }
     if !job.busy { showDetail() }
-    if !job.busy, job.phase != .missing, let finish = finishSchemaChange {
-      finishSchemaChange = nil
-      finish(job.phase != .unknown)
-      guard let reviewedTarget, bound(reviewedTarget) else { return }
-      let affected = Set(job.items.filter { item in
-        guard let report = item["report"] as? Object else { return false }
-        return report.flag("created") || report.flag("dropped") || report.flag("databaseCreated")
-      }.map { Data($0.str("to").utf8) })
-      let createdDatabase = job.items.contains { ($0["report"] as? Object)?.flag("databaseCreated") == true }
-      for ws in workspaces where ws.profile.executionID == reviewedTarget.executionID
-        && (affected.contains(Data(ws.database.utf8)) || (createdDatabase && DatabaseScope.names(ws.profile).isEmpty)) {
-        ws.startBrowser(force: true)
+    if !job.busy, job.phase != .missing, let finish = finishCopy {
+      finishCopy = nil
+      finish(job)
+    }
+  }
+
+  /// A cancelled copy can have committed some batches. Only the per-table
+  /// reports establish which tables, row counts or database names changed.
+  static func publish(_ items: [Object], to target: Object) {
+    let workspaces = SchemaStore.shared.matching(target)
+    guard !workspaces.isEmpty else { return }
+    var changes = [(write: GridWrite, replacing: Bool, dropped: Bool)]()
+    var databases = Set<Data>(), createdDatabase = false
+    for item in items {
+      guard let report = item["report"] as? Object else { continue }
+      let shape = TableShape(database: item.str("to"), table: item.str("table"), lite: false, view: false)
+      let dropped = report.flag("dropped"), ddl = report.flag("created") || dropped
+      if report.flag("databaseCreated") { createdDatabase = true }
+      if ddl { databases.insert(Data(shape.database.utf8)) }
+      let count = report.num("inserted") > 0
+      guard ddl || count || report.num("updated") > 0 else { continue }
+      changes.append((GridWrite(shape: shape, changesCount: count || ddl), ddl, dropped))
+    }
+    for ws in workspaces {
+      var catalog = [Data: Node]()
+      if changes.count > 1 {
+        for node in ws.nodes.first?.children ?? [] { catalog[Data(node.title.utf8)] = node }
       }
+      for change in changes {
+        if change.dropped, SQL.sameName(ws.database, change.write.shape.database) {
+          ws.columnOptions.invalidate(change.write.shape.table)
+        }
+        ws.tableWritten(change.write, replacing: change.replacing, catalog: changes.count > 1 ? catalog : nil)
+      }
+      if createdDatabase { ws.databaseCreatedDuringCopy() }
+      if databases.contains(Data(ws.database.utf8)) { ws.reloadTableDirectory() }
     }
   }
 }

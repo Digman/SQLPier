@@ -364,6 +364,7 @@
           self.checkMCPAccess(folder) { self.finishGroup() }
         }
       case "editor", "paging", "table", "compare":
+        if group == "editor" { autoreleasepool { checkEditingSurface(folder) } }
         waitForLayout("sample") { w.startPage?.ready == true } then: {
           w.openSample()
           self.waitForLayout("sample result") {

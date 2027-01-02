@@ -3,6 +3,24 @@ import XCTest
 @testable import SQLPier
 
 final class CatalogTests: XCTestCase {
+  func testColumnHintsKeepOtherTablesAndExactSpellings() {
+    var hints = CatalogColumns()
+    let a = "Café", b = "Cafe\u{301}"
+    hints.prefetched = [a, "id", "unopened"]
+    hints.replace([a, "id"], for: a)
+    hints.replace([b, "id"], for: b)
+    XCTAssertEqual(hints.names.map { Data($0.utf8) }, [a, "id", "unopened", b].map { Data($0.utf8) })
+    hints.invalidate(a)
+    XCTAssertEqual(hints.names.map { Data($0.utf8) }, ["unopened", b, "id"].map { Data($0.utf8) })
+    hints.invalidate("unknown")
+    XCTAssertEqual(hints.names, [b, "id"])
+    hints.replace(["new"], for: b)
+    hints.rename(b, to: "moved")
+    XCTAssertEqual(hints.names, ["new"])
+    hints.invalidate("moved")
+    XCTAssertTrue(hints.names.isEmpty)
+  }
+
   func testCatalogScopesAreIndependent() {
     let a = Node("shop", "database")
     let b = Node("销售归档", "database")

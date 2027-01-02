@@ -268,10 +268,11 @@ extension App {
       switch self.current?.active?.activeTool?.controller {
       case let page as ResultComparison: page.focusSearch()
       case let page as ComparisonSheet: page.focusSearch()
-      default: self.current?.tab?.findInOutputOrEditor(next: false)
+      default: self.current?.tab?.findInOutputOrEditor()
       }
     }
-    add(edit, "menu.next", "g") { $0.tab?.findInOutputOrEditor(next: true) }
+    add(edit, "menu.next", "g") { $0.tab?.findInOutputOrEditor(.nextMatch) }
+    bind(edit, "grid.previousMatch", "g", [.command, .shift]) { self.current?.tab?.findInOutputOrEditor(.previousMatch) }
     add(edit, "menu.replace", "f", [.command, .option]) {
       $0.tab?.editor.findAction(.showReplaceInterface)
     }
@@ -580,12 +581,15 @@ extension App {
   }
 }
 
-extension Editor {
+extension NSTextView {
   func findAction(_ action: NSTextFinder.Action) {
     let item = NSMenuItem()
     item.tag = action.rawValue
     performTextFinderAction(item)
   }
+}
+
+extension Editor {
   func transformSelection(_ mode: String) {
     let s = string as NSString
     let selected = selectedRange()

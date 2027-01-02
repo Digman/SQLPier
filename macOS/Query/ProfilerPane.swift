@@ -388,11 +388,9 @@ final class ProfilerPane: NSView {
     needsLayout = true
   }
 
-  func find(next: Bool) {
+  func find(_ action: NSTextFinder.Action) {
     guard section == .sql else { return }
-    let action = NSMenuItem()
-    action.tag = (next ? NSTextFinder.Action.nextMatch : .showFindInterface).rawValue
-    sql.performTextFinderAction(action)
+    sql.findAction(action)
   }
   func copyRows() {
     guard tab?.completedReport == true, !isHidden, section != .sql else { return }

@@ -187,7 +187,7 @@
       undo.undoNestedGroup()
       precondition(editor.string == sql)
       window.makeFirstResponder(view)
-      tab.findInOutputOrEditor(next: false)
+      tab.findInOutputOrEditor()
       precondition(box.isFindBarVisible)
       let hide = NSMenuItem()
       hide.tag = NSTextFinder.Action.hideFindInterface.rawValue

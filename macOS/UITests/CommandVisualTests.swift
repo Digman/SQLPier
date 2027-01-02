@@ -58,6 +58,7 @@
       let mapped = Dictionary(grouping: all.filter { $0.identifier != nil }) {
         $0.identifier!.rawValue
       }
+      precondition(mapped["grid.previousMatch"]?.first?.title == L("grid.previousMatch"))
       let registered = Set(shortcuts.ids)
       precondition(registered.count > 190 && registered.isSubset(of: Set(mapped.keys)))
       let explain = "ui.explain_2"
@@ -68,7 +69,7 @@
         precondition(mapped[key]?.map { $0.menu?.title } == [L("ui.view")])
       }
       for (first, next) in [("ui.save_sql_2", "menu.saveAs"), ("ui.find", "menu.next"),
-        ("menu.next", "menu.replace"), ("ui.format", "menu.formatCurrent")] {
+        ("menu.next", "grid.previousMatch"), ("grid.previousMatch", "menu.replace"), ("ui.format", "menu.formatCurrent")] {
         guard let item = mapped[first]?.first, let parent = item.menu,
           let index = parent.items.firstIndex(of: item)
         else { preconditionFailure(first) }

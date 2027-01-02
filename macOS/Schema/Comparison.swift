@@ -134,20 +134,16 @@ final class ComparisonSource: NSObject, NSComboBoxDataSource, NSComboBoxDelegate
     onTyping?()
     guard let directory = scope.directory else { return }
     let query = table.stringValue, ticket = suggestionID
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak directory] in
-      guard let self, let directory, self.suggestionID == ticket, !self.composing, self.scope.directory === directory,
-        SQL.sameName(self.table.stringValue, query)
-      else { return }
-      directory.service.suggestions(query) { [weak self, weak directory] tables, views in
-        guard let self, let directory, self.suggestionID == ticket, !self.composing, self.scope.directory === directory,
-          SQL.sameName(self.table.stringValue, query)
-        else { return }
-        self.selecting = true
-        self.tables = tables
-        self.views = views
-        self.table.reloadData()
-        self.selecting = false
-      }
+    directory.suggest(query, valid: { [weak self, weak directory] in
+      guard let self, let directory, self.scope.directory === directory else { return false }
+      return self.suggestionID == ticket && !self.composing && SQL.sameName(self.table.stringValue, query)
+    }) { [weak self] tables, views in
+      guard let self else { return }
+      self.selecting = true
+      self.tables = tables
+      self.views = views
+      self.table.reloadData()
+      self.selecting = false
     }
   }
   func comboBoxSelectionDidChange(_ obj: Notification) {
@@ -398,11 +394,14 @@ final class ComparisonSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     strip.box(0, h - 112, w, 44)
     let segmentWidth = min(418, max(326, pages.intrinsicContentSize.width + 8))
     pages.box(13, 7, segmentWidth, 30)
-    filter.box(w - 376, 7, 130, 30)
     let countX = pages.frame.maxX + 6
+    // Allow two 50,000-row metadata lists to differ completely at the minimum window size.
+    let compact = ceil(("100000/100000" as NSString).size(withAttributes: [.font: count.font ?? NSFont.systemFont(ofSize: 11)]).width) + 8
+    filter.box(max(w - 376, countX + compact + 8), 7, 130, 30)
     count.box(countX, 13, filter.frame.minX - 8 - countX, 18)
     updateCount()
-    search.box(w - 237, 9, 181, 26)
+    let start = filter.frame.maxX + 9
+    search.box(start, 9, w - 56 - start, 26)
     refresh.iconBox(w - DialogActions.inset - ToolbarGeometry.button, 8)
     copyRight.box(refresh.frame.minX - DialogActions.gap - 140, 6, 140, 32)
     copyLeft.box(copyRight.frame.minX - DialogActions.gap - 140, 6, 140, 32)

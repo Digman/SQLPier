@@ -180,6 +180,7 @@ final class EditorAssist {
     dismiss()
     editor.applyInsertion(insertion, range: context.range)
     if candidate.kind == .function {
+      if !existing && insertion.value.hasSuffix("()") { editor.rememberFunctionPair() }
       if existing, EditorOptions.current.parentheses {
         editor.setSelectedRange(NSRange(location: context.range.location + insertion.caret + 1, length: 0))
       }
@@ -207,19 +208,20 @@ extension Editor {
   func localObjects(_ prefix: String) -> [SQLCandidate] {
     let needle = prefix.lowercased()
     var items = [SQLCandidate]()
-    let ws = (delegate as? QueryPane)?.workspace
-    if let ws {
-      for name in ws.databaseNames where name.lowercased().hasPrefix(needle) {
-        items.append(SQLCandidate(name, .database))
-        if items.count == 40 { break }
+    let tab = delegate as? QueryPane
+    let ws = tab?.workspace
+    func append(_ names: [String], as kind: SQLCandidate.Kind, limit: Int = 140) {
+      for name in names where name.lowercased().hasPrefix(needle) {
+        items.append(SQLCandidate(name, kind))
+        if items.count == limit { break }
       }
     }
+    if let ws { append(ws.databaseNames, as: .database, limit: 40) }
     // The streamed MySQL directory is queried separately, never materialized
     // in a text view. SQLite and the initial small catalog use local names.
-    let limit = max(0, options.count - (ws?.columnOptions.count ?? 0))
-    for (offset, name) in options.enumerated() where name.lowercased().hasPrefix(needle) {
-      items.append(SQLCandidate(name, offset < limit ? .table : .column))
-      if items.count == 140 { break }
+    append(options, as: .table)
+    if items.count < 140, let ws, let tab, ws.sharesColumnOptions(with: tab) {
+      append(ws.columnOptions.names, as: .column)
     }
     return items
   }

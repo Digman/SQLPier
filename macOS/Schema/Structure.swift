@@ -164,6 +164,8 @@ extension Workspace {
     }) { [weak self, weak panel] _ in
       if self?.inspector === panel { self?.inspector = nil }
     }
+    // Fit cached fields to the mounted tab before the first inline edit.
+    if page == 0 { panel.panel.surface?.layoutSubtreeIfNeeded() }
     if page != 4 { panel.loadSection() }
   }
   func copyDefinition(browser: Bool = false) {
@@ -282,7 +284,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
   var reading: Bool { pendingSection || ddlRead != nil }
   fileprivate var fresh: Bool {
     guard let ws = workspace, let tab = destination.tab else { return false }
-    return observed != nil && observed == currentDDLTarget && SchemaStore.shared.canReuse(in: ws, tab: tab)
+    return observed != nil && observed == currentDDLTarget && SchemaStore.shared.canReuse(in: ws, tab: tab, shape: shape)
       && ProcessInfo.processInfo.systemUptime - began < SchemaStore.lifetime
   }
   fileprivate var currentDDLTarget: InfoTarget? {
@@ -297,23 +299,48 @@ final class Structure: NSObject, NSTextFieldDelegate {
     return ddlRead != nil || (!ddl.isEmpty && workspace?.infoNeedsVerification == false)
   }
 
-  func invalidateDDL() {
+  func invalidateDDL(afterAlter: Bool = false) {
+    revision += 1
     observed = nil
+    verified.removeAll()
     ddlTarget = nil
-    guard page == 4 else { return }
     ddlRead = nil
+    let interrupted = pendingSection || loadingFields || draftCheck != nil
+    pendingSection = false
+    loadingFields = false
+    draftCheck = nil
+    if interrupted {
+      if hasInlineChanges { selectionChanged() }
+      showWriteError(L("structure.changed"))
+    }
+    guard page == 4 else { return }
+    if afterAlter { rememberDDLPosition() }
     ddl = ""
     ready = false
     copySQL.isEnabled = false
+    if afterAlter, let ws = workspace, ws.owner?.active === ws, let tab = destination.tab, panel.canSubmit(in: ws),
+      panel.toolContent === root, panel.visibleWindow != nil, currentDDLTarget != nil,
+      SchemaStore.shared.canReuse(in: ws, tab: tab, shape: shape) {
+      // Another window's write must not reset a draft on the options page.
+      fetchDDL(ws)
+      return
+    }
     text.showSQL("", lite: shape.lite)
     describe(L("structure.changed"), error: true)
   }
   var addWhenReady = false, preselect: String?
   var columnDetails = Cells()
   var inlineColumns: InlineColumns?
+  // While the applied change is being read back, AppKit may request newly
+  // visible cells. Preserve their display without keeping a writable draft.
+  private var readingBack: InlineColumns?
+  var displayedColumns: InlineColumns? { inlineColumns ?? readingBack }
   var sqliteVersion = ""
   var renameWhenReady: String?
   var activeCell: InlineColumnCell?
+  #if SQLPIER_UI_TESTS
+    var paintedFieldRows: IndexSet?
+  #endif
   lazy var revertColumn = Button(L("inline.revert"), "arrow.uturn.backward") { [weak self] in self?.revertSelectedColumn() }
   lazy var revertColumns = Button(L("inline.revertAll"), "arrow.counterclockwise") { [weak self] in self?.revertAllColumns() }
   lazy var saveColumns = NSButton(
@@ -481,6 +508,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     panel.finishTool()
   }
   @objc func selectSection() {
+    guard !panel.submitting else { segment.selectedSegment = page; return }
     if page == segment.selectedSegment && fresh && (ready || reading) { return }
     guard draftCheck == nil, mayLeaveColumns() else {
       segment.selectedSegment = page
@@ -500,10 +528,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
   @objc func refresh() {
     guard let ws = workspace, let tab = destination.tab, draftCheck == nil, !panel.submitting,
       !panel.showingReceipt, mayLeaveColumns(), tableOptions?.canDiscard() != false else { return }
-    if page == 4 && ready {
-      selection = text.selectedRange()
-      textOrigin = sqlBox.contentView.bounds.origin
-    }
+    rememberDDLPosition()
     SchemaStore.shared.invalidate(in: ws, tab: tab, shape: shape)
     ws.expireSchemaViews(shape: shape, source: tab, except: self)
     observed = nil
@@ -516,6 +541,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
     columnDetails = []
     loadSection()
   }
+  private func rememberDDLPosition() {
+    guard page == 4 && ready else { return }
+    selection = text.selectedRange()
+    textOrigin = sqlBox.contentView.bounds.origin
+  }
   private func showDDL() {
     let server = shape.lite ? sqliteVersion : workspace?.profile.str("serverVersion") ?? ""
     text.showSQL(ddl, lite: shape.lite, version: server, originalDDL: true)
@@ -527,10 +557,10 @@ final class Structure: NSObject, NSTextFieldDelegate {
     describe("")
     ready = true
   }
-  private func fetchDDL(_ ws: Workspace) {
+  private func fetchDDL(_ ws: Workspace, afterSave: Bool = false, finished: ((Error?) -> Void)? = nil) {
     guard let target = currentDDLTarget else { invalidateDDL(); return }
     if ddlRead != nil && ddlTarget == target { return }
-    let token = UUID()
+    let token = UUID(), version = revision
     ddlRead = token
     ddlTarget = target
     ws.readPart(.ddl, shape: shape, sql: shape.query(4), from: destination, live: tableOptions?.dirty == true,
@@ -543,6 +573,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
         if self.page != 4 { self.describe(L("structure.changed"), error: true) }
         return
       }
+      let readback = afterSave && self.revision == version
       do {
         let data = try result.get() as? Object ?? [:]
         self.ddl = try self.shape.definition(data)
@@ -552,16 +583,20 @@ final class Structure: NSObject, NSTextFieldDelegate {
         self.prepareInline()
         self.copySQL.isEnabled = true
         if self.page <= 2 { self.selectionChanged() }
-        if self.page == TableSections.optionsPage, let ws = self.workspace { self.tableOptions?.load(ws) }
+        if self.page == TableSections.optionsPage, let ws = self.workspace {
+          self.tableOptions?.load(ws, afterSave: readback)
+        }
         if self.page == 4 { self.showDDL() }
+        finished?(nil)
       } catch {
         if self.page == 4 || self.page == TableSections.optionsPage {
           if self.page == 4 { self.text.showSQL("", lite: self.shape.lite) }
-          self.describe(error.localizedDescription, error: true)
+          self.describeReadError(error, afterSave: readback)
         } else {
-          if self.page == 0 { self.tableNote.stringValue = "" }
+          if self.page == 0 && !readback { self.tableNote.stringValue = "" }
           self.copySQL.toolTip = error.localizedDescription
         }
+        finished?(error)
       }
     }
   }
@@ -572,11 +607,11 @@ final class Structure: NSObject, NSTextFieldDelegate {
   }
   var savedInline: InlineColumns?
 
-  private func savePosition() {
+  private func savePosition(renamed: String? = nil) {
     guard let gridPage, let current = grids[gridPage], rendered[gridPage] != nil else { return }
     let key = gridPage == 1 && !shape.lite
       ? rendered[gridPage]?.columns.firstIndex { $0.lowercased() == "key_name" } ?? 0 : 0
-    positions[gridPage] = current.capture(key: key)
+    positions[gridPage] = current.capture(key: key, renamed: renamed)
   }
 
   func suspendMetadata() {
@@ -584,10 +619,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
       draftCheck == nil, !hasInlineChanges, activeCell == nil, tableOptions?.dirty != true,
       !loadingFields, !addWhenReady, renameWhenReady == nil else { return }
     savePosition()
-    if page == 4, !text.string.isEmpty {
-      selection = text.selectedRange()
-      textOrigin = sqlBox.contentView.bounds.origin
-    }
+    rememberDDLPosition()
     suspended = true
     revision += 1
     ddlRead = nil
@@ -602,6 +634,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     grids.removeAll()
     rendered.removeAll()
     gridPage = nil
+    readingBack = nil
     columns = []
     columnDetails = []
     originalComment = nil
@@ -614,17 +647,20 @@ final class Structure: NSObject, NSTextFieldDelegate {
     else if addWhenReady && page == 0 { appendInlineColumn() }
   }
 
-  func loadSection() {
+  func loadSection(afterSave: Bool = false) {
     guard let ws = workspace else { return }
     suspended = false
-    savePosition()
-    if let batch = inlineColumns, !hasInlineChanges { savedInline = batch }
+    readingBack = afterSave && page == 0 ? inlineColumns : nil
+    if !afterSave {
+      savePosition()
+      if let batch = inlineColumns, !hasInlineChanges { savedInline = batch }
+    }
     if !fresh || tableOptions?.dirty == true {
       inlineColumns = nil
-      // 只在重读同一分区时保留原内容，不能让旧分区在稍后切回时重新出现。
+      // 保存不触碰隐藏的表格。切回已失效的分区时，在读到新内容前保持隐藏。
       for (index, view) in grids where index != page {
         rendered[index] = nil
-        view.releaseRows()
+        if !afterSave && !view.rows.isEmpty { view.releaseRows() }
       }
       if page != 4 { text.showSQL("", lite: shape.lite) }
       began = ProcessInfo.processInfo.systemUptime
@@ -638,7 +674,9 @@ final class Structure: NSObject, NSTextFieldDelegate {
       ddlRead = nil
       columns = []
       columnDetails = []
-      if tableOptions?.dirty == false { tableOptions?.invalidate() }
+      if afterSave || tableOptions?.dirty == false {
+        tableOptions?.invalidate(keepingValues: afterSave && page == TableSections.optionsPage)
+      }
     }
     revision += 1
     let version = revision
@@ -649,17 +687,19 @@ final class Structure: NSObject, NSTextFieldDelegate {
     text.cancelRefresh()
     text.setAccessibilityLabel("DDL")
     if page < 4 { gridPage = page }
-    for (index, grid) in grids { grid.boxView.isHidden = page != index }
-    if saveColumns.superview != nil { resetMetadataControls() }
+    for (index, grid) in grids {
+      grid.boxView.isHidden = page != index || (rendered[index] == nil && !grid.rows.isEmpty)
+    }
+    if saveColumns.superview != nil { resetMetadataControls(afterSave: afterSave) }
     layout()
     if !canReuseDDL {
       ddl = ""
       copySQL.isEnabled = false
     }
-    describe("")
+    describe(afterSave ? L("tableChange.applied", ["name": shape.target]) : "")
     if page == 4 {
       if ddl.isEmpty { fetchDDL(ws) } else { showDDL() }
-    } else { loadMetadata(ws, version: version) }
+    } else { loadMetadata(ws, version: version, afterSave: afterSave) }
     if !ready && reading {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
         guard let self, revision == version, !ready, reading else { return }
@@ -668,9 +708,8 @@ final class Structure: NSObject, NSTextFieldDelegate {
     }
   }
 
-  private func resetMetadataControls() {
-    tableOptions?.show(false)
-    grid.boxView.isHidden = page >= 4
+  private func resetMetadataControls(afterSave: Bool) {
+    if page != TableSections.optionsPage { tableOptions?.show(false) }
     loadingFields = false
     draftCheck = nil
     indexHeaders = []
@@ -683,10 +722,10 @@ final class Structure: NSObject, NSTextFieldDelegate {
     saveColumns.isHidden = !writable || page != 0
     saveColumns.isEnabled = false
     panel.refreshSaveHint()
-    count.stringValue = ""
+    if !afterSave { count.stringValue = "" }
     copySQL.isHidden = false
     reload.isEnabled = true
-    if page < 4 { grid.table.isEnabled = false }
+    if page < 4 { grid.table.waitForRows() }
     inlineSQLValid = false
     for control in [add, rename, edit, drop] {
       control.isHidden = !writable || page > 2
@@ -711,14 +750,14 @@ final class Structure: NSObject, NSTextFieldDelegate {
     }
   }
 
-  private func loadMetadata(_ ws: Workspace, version: Int) {
+  private func loadMetadata(_ ws: Workspace, version: Int, afterSave: Bool) {
     if page == TableSections.optionsPage && hasOptions {
       if tableOptions == nil { tableOptions = AlterTableEditor(self) }
       layout()
-      if ddl.isEmpty { fetchDDL(ws) } else { tableOptions?.load(ws) }
+      if ddl.isEmpty { fetchDDL(ws, afterSave: afterSave) } else { tableOptions?.load(ws, afterSave: afterSave) }
       return
     }
-    let section = page
+    let section = page, previous = readingBack
     let apply: SchemaStore.Reply = { [weak self] response in
       guard let self, self.revision == version else { return }
       self.pendingSection = false
@@ -729,24 +768,37 @@ final class Structure: NSObject, NSTextFieldDelegate {
           section != 0 || (!rows.isEmpty && rows.allSatisfy({ $0[0] is String })) else {
           throw PierError(L("structure.fail"))
         }
-        let unchanged = self.verified.contains(section) || self.rendered[section].map {
-          data.columns.elementsEqual($0.columns, by: SQL.sameName) && SchemaStore.sameRows(rows, $0.rows)
-        } == true
-        self.verified.insert(section)
+        let existing = self.rendered[section]
+        let sameLayout = existing.map { data.columns.elementsEqual($0.columns, by: SQL.sameName) } == true
+        let firstRead = self.verified.insert(section).inserted
         self.rendered[section] = data
         if section == 0 {
           self.columnDetails = rows
           self.columns = rows.compactMap { $0.first as? String }
+          if firstRead, let ws = self.workspace, let tab = self.destination.tab,
+            SQL.sameName(ws.database, self.shape.database), ws.sharesColumnOptions(with: tab) {
+            ws.columnOptions.replace(self.columns, for: self.shape.table)
+          }
         }
         if section == 1 { self.indexHeaders = data.columns }
-        if !unchanged { self.showMetadata(data) }
-        self.grid.table.isEnabled = true
+        self.grid.table.endRowWait()
+        self.grid.boxView.isHidden = false
+        self.readingBack = nil
+        if sameLayout, let previous {
+          self.ready = true
+          self.prepareInline(replacing: previous)
+          if self.inlineColumns == nil { self.showMetadata(data) }
+        } else if sameLayout && section != 0 {
+          if firstRead { self.grid.updateMetadata(rows) }
+        } else if !sameLayout || firstRead && !SchemaStore.sameRows(rows, existing?.rows ?? []) {
+          self.showMetadata(data)
+        }
         let fields = self.grid.table.tableColumns.filter { !$0.isHidden }
         let width = fields.reduce(0) { $0 + $1.width + 3 }
         let space = self.grid.boxView.contentSize.width - 4
         if section == 0 {
           self.updateFieldCount()
-        } else if !fields.isEmpty, width < space {
+        } else if !(sameLayout && afterSave), !fields.isEmpty, width < space {
           let extra = (space - width) / CGFloat(fields.count)
           fields.forEach { $0.width += extra }
         }
@@ -755,7 +807,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
         let preferred = self.addWhenReady ? nil : self.preselect
         let row = TableShape.metadataRow(in: data.rows, key: self.metadataKey, preferred: preferred)
         if preferred == nil, !self.addWhenReady, let saved = self.positions[section] {
-          self.grid.restore(saved, key: self.metadataKey)
+          self.grid.restore(saved, key: self.metadataKey, keepViewport: sameLayout && afterSave)
         } else if let row {
           self.grid.table.selectRowIndexes([row], byExtendingSelection: false)
           self.grid.table.scrollRowToVisible(row)
@@ -771,27 +823,56 @@ final class Structure: NSObject, NSTextFieldDelegate {
             data.rows.isEmpty
               ? L("structure.empty") : self.writable ? L("structure.preview") : self.shape.target)
         }
-        self.prepareInline()
+        if previous == nil || !sameLayout { self.prepareInline() }
+        if afterSave { self.restoreGridFocus() }
         if section != 0 && self.addWhenReady && self.writable {
           self.addWhenReady = false
           self.addField()
         }
       } catch {
         self.rendered[section] = nil
-        if section == 0 { self.tableNote.stringValue = "" }
-        self.grid.releaseRows()
-        self.describe(error.localizedDescription, error: true)
+        if !afterSave {
+          if section == 0 { self.tableNote.stringValue = "" }
+          self.grid.releaseRows()
+        }
+        self.describeReadError(error, afterSave: afterSave)
       }
     }
+    // After a write the rows and the definition form one editing baseline.
+    // Either reply may arrive first, including a synchronous cache hit.
+    var waitingForDDL = afterSave && section <= 2 && writable && ddl.isEmpty
+    var pending: Result<Any, Error>?
     if verified.contains(section), let data = rendered[section] { apply(.success(data)) }
     else {
       ws.readPart(.section(section), shape: shape, sql: shape.query(section), from: destination,
-        valid: { [weak self] in self?.revision == version }, apply)
+        valid: { [weak self] in self?.revision == version }) { response in
+          if waitingForDDL { pending = response } else { apply(response) }
+        }
     }
     guard revision == version, ddl.isEmpty else { return }
-    if page == 0 || writable && page <= 2 { fetchDDL(ws) }
-    else { copySQL.isEnabled = true }
+    if page == 0 || writable && page <= 2 {
+      fetchDDL(ws, afterSave: afterSave) { error in
+        if let error, waitingForDDL {
+          apply(.failure(error))
+          return
+        }
+        waitingForDDL = false
+        if let pending { apply(pending) }
+      }
+    } else { copySQL.isEnabled = true }
   }
+  func describeReadError(_ error: Error, afterSave: Bool) {
+    let message = afterSave ? L("structure.savedReadFailed") + " " + error.localizedDescription : error.localizedDescription
+    describe(message, error: true)
+  }
+
+  private func restoreGridFocus() {
+    guard page < 4, panel.toolContent === root, let workspace, panel.canSubmit(in: workspace),
+      let window = panel.visibleWindow, window.firstResponder === window || window.firstResponder == nil
+    else { return }
+    panel.focus(grid.table)
+  }
+
   /// Normalize the presentation of vendor metadata. Selection still addresses
   /// the unmodified SHOW result, including optional columns from different releases.
   func showMetadata(_ result: Object) {
@@ -917,24 +998,28 @@ final class Structure: NSObject, NSTextFieldDelegate {
     }
     grid.set(data)
   }
-  @objc func copyDDL() {
-    if ddl.isEmpty, let ws = workspace, ddlRead == nil, ready {
-      let version = revision, change = NSPasteboard.general.changeCount
-      ws.readPart(.ddl, shape: shape, sql: shape.query(4), from: destination) { [weak self] result in
-        guard let self, revision == version, attached, panel.presented, panel.toolContent === root,
-          panel.surface == nil ? panel.isKeyWindow : workspace?.activeTool === panel,
-          NSPasteboard.general.changeCount == change else { return }
-        do {
-          let value = try shape.definition(result.get() as? Object ?? [:])
-          clipboard(value)
-          describe(L("structure.copyok", ["name": shape.table]))
-        } catch { describe(error.localizedDescription, error: true) }
-      }
+  @objc func copyDDL() { copyDefinition(to: .general) }
+  func copyDefinition(to board: NSPasteboard) {
+    guard let ws = workspace, let target = currentDDLTarget, ddlRead == nil, ready else { return }
+    // “复制原始 DDL”保留草稿基线。普通复制不能把其他窗口已改过的旧定义当作当前定义。
+    if hasInlineChanges || canReuseDDL {
+      guard !ddl.isEmpty else { return }
+      QueryPane.publishText(ddl, to: board)
+      describe(L("structure.copyok", ["name": shape.table]))
       return
     }
-    guard !ddl.isEmpty else { return }
-    clipboard(ddl)
-    describe(L("structure.copyok", ["name": shape.table]))
+    let version = revision, change = board.changeCount
+    ws.readPart(.ddl, shape: shape, sql: shape.query(4), from: destination) { [weak self] result in
+      guard let self, revision == version, currentDDLTarget == target, !hasInlineChanges,
+        attached, panel.presented, panel.toolContent === root,
+        panel.surface == nil ? panel.isKeyWindow : workspace?.activeTool === panel,
+        board.changeCount == change else { return }
+      do {
+        let value = try shape.definition(result.get() as? Object ?? [:])
+        QueryPane.publishText(value, to: board)
+        describe(L("structure.copyok", ["name": shape.table]))
+      } catch { describe(error.localizedDescription, error: true) }
+    }
   }
   var selected: [Any]? {
     let i = grid.table.selectedRow
@@ -948,37 +1033,99 @@ final class Structure: NSObject, NSTextFieldDelegate {
     }
     return name
   }
-  func saveStructure(_ statement: String, applyingOptions: Bool = false, applyingColumns: Bool = false) {
+  func saveStructure(_ statement: String, applyingOptions: Bool = false, applyingColumns: Bool = false,
+    renamed: String? = nil) {
     guard applyingColumns || mayLeaveColumns() else { return }
     if applyingColumns {
       guard tableOptions?.otherChanges != true else { showWriteError(L("design.optionsPending")); return }
     } else if !applyingOptions && tableOptions?.canDiscard() == false { return }
-    do { submit(try .alter(shape, sql: statement, generatedLiterals: applyingOptions || applyingColumns)) }
+    let effect: TableChange.Alteration
+    if applyingOptions { effect = tableOptions?.otherChanges == false ? .comment : .columns }
+    else if applyingColumns { effect = inlineColumns?.commentsOnly == true ? .comment : .columns }
+    else { effect = .keys }
+    do {
+      submit(try .alter(shape, sql: statement, generatedLiterals: applyingOptions || applyingColumns,
+        alteration: effect), renamed: renamed)
+    }
     catch { showWriteError(error.localizedDescription) }
   }
 
+  var writeHint: NSTextField {
+    columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
+  }
+
+  private var pausedControls = [NSControl]()
+  func setWriteProgress(_ message: String?, in form: NSView) {
+    foreignEditor?.submitting = message != nil
+    defer {
+      columnDesigner?.submitting = message != nil
+      indexDesigner?.updateColumnEditors()
+    }
+    guard let message else {
+      if form === root, page < 4 { grid.table.endRowWait() }
+      pausedControls.forEach { $0.isEnabled = true }
+      pausedControls.removeAll()
+      return
+    }
+    // Freeze the active form only. Leave labels, the preview and the grid's
+    // scroll position intact, including on rejection.
+    func pause(_ view: NSView) {
+      guard !view.isHidden else { return }
+      if let field = view as? NSTextField, !field.isEditable { return }
+      if let table = view as? PreviewTable, table.structure === self {
+        table.waitForRows()
+      } else if let control = view as? NSControl {
+        if control.isEnabled {
+          pausedControls.append(control)
+          control.isEnabled = false
+        }
+      } else if let scroll = view as? NSScrollView {
+        if let document = scroll.documentView { pause(document) }
+      } else if !(view is NSTextView) {
+        view.subviews.forEach(pause)
+      }
+    }
+    pause(form)
+    writeHint.stringValue = message
+    writeHint.toolTip = message
+    writeHint.textColor = Design.muted
+  }
+
   func showWriteError(_ error: String) {
-    let hint = columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
+    let hint = writeHint
     hint.stringValue = error
     hint.textColor = .systemRed
     hint.toolTip = error
   }
 
-  func submit(_ change: TableChange) {
-    guard destination.matches, attached, !panel.submitting, writable else {
+  func submit(_ change: TableChange, renamed: String? = nil) {
+    guard let workspace, destination.matches, attached, !panel.submitting, writable else {
       showWriteError(L("structure.changed"))
       return
     }
-    destination.submit(change, panel: panel, completed: { [weak self] in
+    let version = revision, section = page
+    let removing = change.action == .remove ? selectionName : nil
+    let target = TableTarget(workspace) { [weak self] in
+      guard let self, self.revision == version, self.page == section, self.attached else { return false }
+      return removing.map { SQL.sameName(self.selectionName, $0) && !self.hasInlineChanges } ?? true
+    }
+    target.submit(change, panel: panel, completed: { [weak self] in
       guard let self else { return }
       if !self.destination.matches { self.panel.finishTool(.OK); return }
-      self.finishEditor(nil)
-      if self.hasInlineChanges { self.rendered[0] = nil }
-      self.inlineColumns = nil
-      self.originalComment = nil
-      self.tableOptions?.invalidate()
-      self.refresh()
-    }, rejected: { [weak self] in self?.showWriteError($0) })
+      if self.panel.toolContent !== self.root { self.finishEditor(nil) }
+      let line = self.grid.table.selectedRow
+      let selected = self.page == 0 ? self.inlineColumns.flatMap { batch in
+        batch.order.indices.contains(line) ? batch.value(batch.order[line], .name) : nil
+      } : nil
+      self.savePosition(renamed: renamed ?? selected)
+      self.observed = nil
+      // tableChanged has already expired the target. Reuse the inspector and
+      // preserve its selection without issuing a second invalidation.
+      self.loadSection(afterSave: true)
+    }, rejected: { [weak self] in
+      self?.showWriteError($0)
+      self?.restoreGridFocus()
+    })
   }
   @objc func doubleClick() {
     guard ready, grid.table.clickedRow >= 0 else { return }
@@ -1010,7 +1157,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
       let sql = self.shape.rename(old, to: name, index: true)
       self.recheckDefinition { owner in
         guard owner.page == 1, SQL.sameName(owner.selectionName, old) else { return }
-        owner.saveStructure(sql)
+        owner.saveStructure(sql, renamed: name)
       }
     }
   }
@@ -1070,7 +1217,12 @@ final class Structure: NSObject, NSTextFieldDelegate {
           owner.showWriteError(L("inline.newer"))
           return
         }
-        do { owner.submit(try .alter(owner.shape, sql: sql, generatedLiterals: owner.columnDesigner?.full == false)) }
+        do {
+          let index = owner.indexDesigner?.model
+          owner.submit(try .alter(owner.shape, sql: sql, generatedLiterals: owner.columnDesigner?.full == false,
+            alteration: owner.columnDesigner == nil ? .keys : .columns),
+            renamed: index?.original == nil ? nil : index?.name)
+        }
         catch { owner.showWriteError(error.localizedDescription) }
       }
       return
@@ -1198,6 +1350,7 @@ final class Structure: NSObject, NSTextFieldDelegate {
     guard page == 2, !shape.lite else { return }
     let editor = ForeignKeyEditor(shape: shape, columns: columns, preselect: preselect,
                                   tables: (ws.nodes.first?.children ?? []).map(\.title), source: destination)
+    preselect = nil
     foreignEditor = editor
     editor.finish = { [weak self] in self?.finishEditor($0) }
     panel.toolContent = editor.root

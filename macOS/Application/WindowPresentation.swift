@@ -46,7 +46,7 @@ extension MainWindow {
       guard self.workspaces.isEmpty else { return }
       #if SQLPIER_UI_TESTS
         let fixture = ProcessInfo.processInfo.environment["SQLPIER_WINDOW_FIXTURE"]
-        if previewFolder != nil && (App.layoutReview || fixture == "library" || fixture == "schema") {
+        if previewFolder != nil && (App.layoutReview || fixture == "library" || fixture == "schema" || fixture == "schema-save") {
           self.displayHome()
           return
         }

@@ -6,6 +6,9 @@ struct TableChange {
   enum Action: Equatable {
     case create, copy, rename, alter, empty, drop, remove
   }
+  /// The designer knows which metadata it changed. Never infer this from editor SQL.
+  enum Alteration { case columns, keys, comment }
+  let alteration: Alteration?
   let shape: TableShape
   let action: Action
   let sql: String
@@ -15,6 +18,19 @@ struct TableChange {
   let destinationDatabase: String
   let removes: String?
   let sqliteIndex: String?
+
+  var destinationShape: TableShape {
+    TableShape(database: destinationDatabase, table: destination, lite: shape.lite, view: false)
+  }
+
+  /// 复制只修改目标。改名同时使旧名和新名下的读取失效。
+  var affectedShapes: [TableShape] {
+    switch action {
+    case .copy: return [destinationShape]
+    case .rename: return [shape, destinationShape]
+    default: return [shape]
+    }
+  }
 
   var confirmation: String? {
     switch action {
@@ -26,7 +42,7 @@ struct TableChange {
 
   private init(
     _ shape: TableShape, _ action: Action, sql: String, statements: Int = 1, parsed: SQLScript? = nil,
-    generatedLiterals: Bool = false,
+    generatedLiterals: Bool = false, alteration: Alteration? = nil,
     destination: String? = nil, destinationDatabase: String? = nil, removes: String? = nil, sqliteIndex: String? = nil
   ) throws {
     guard !shape.view, !shape.database.isEmpty, !shape.table.isEmpty, !sql.utf8.contains(0),
@@ -54,6 +70,7 @@ struct TableChange {
     else { throw PierError(L("structure.invalid")) }
     self.shape = shape
     self.action = action
+    self.alteration = alteration
     self.sql = sql
     self.statements = statements
     ddlEscapes = escapes
@@ -131,11 +148,13 @@ struct TableChange {
       sql = "ALTER TABLE \(shape.target) DROP FOREIGN KEY \(SQL.ident(name));"
     }
     return try Self(
-      shape, .remove, sql: sql, removes: shape.target + " · " + SQL.ident(name),
+      shape, .remove, sql: sql, alteration: part == .column ? .columns : .keys,
+      removes: shape.target + " · " + SQL.ident(name),
       sqliteIndex: shape.lite && part == .index ? name : nil)
   }
 
-  static func alter(_ shape: TableShape, sql: String, generatedLiterals: Bool = false) throws -> Self {
+  static func alter(_ shape: TableShape, sql: String, generatedLiterals: Bool = false,
+    alteration: Alteration = .columns) throws -> Self {
     let prefix = "ALTER TABLE " + shape.target
     let script = SQLScript(sql, lite: shape.lite)
     let statements = script.statements
@@ -155,7 +174,7 @@ struct TableChange {
       text(statements[0]) == "BEGIN IMMEDIATE;", text(statements[statements.count - 1]) == "COMMIT;",
       statements.dropFirst().dropLast().allSatisfy(matchesTable)
     {
-      return try Self(shape, .alter, sql: sql, statements: statements.count, parsed: script)
+      return try Self(shape, .alter, sql: sql, statements: statements.count, parsed: script, alteration: alteration)
     }
     guard sql.hasSuffix(";") else { throw PierError(L("structure.invalid")) }
     if !matchesTable(NSRange(location: 0, length: script.text.length)) {
@@ -170,7 +189,7 @@ struct TableChange {
         script.text.substring(from: NSMaxRange(name.range)).utf8.starts(with: indexTarget.utf8)
       else { throw PierError(L("structure.invalid")) }
     }
-    return try Self(shape, .alter, sql: sql, parsed: script, generatedLiterals: generatedLiterals)
+    return try Self(shape, .alter, sql: sql, parsed: script, generatedLiterals: generatedLiterals, alteration: alteration)
   }
 
   // A destructive action has its own confirmation route. The index editor

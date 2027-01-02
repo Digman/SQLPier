@@ -11,19 +11,28 @@ final class InlineColumnCell: DraftFieldCell, NSComboBoxDelegate {
   private var originalType: InlineColumns.TypeDraft?
   private var original: String?
 
+  #if SQLPIER_UI_TESTS
+    override func draw(_ dirtyRect: NSRect) {
+      inspector?.paintedFieldRows?.insert(line)
+      super.draw(dirtyRect)
+    }
+  #endif
+
   init(_ owner: Structure, _ row: Int, _ column: InlineColumns.Field, title: String) {
     self.inspector = owner
     self.line = row
     self.row = owner.sourceRow(row)
     self.column = column
+    let model = owner.displayedColumns
     if column == .type || column == .defaultValue {
       let box = InlineTypePicker(frame: .zero)
-      box.configureField(type: owner.inlineColumns?.value(self.row, .type) ?? "", defaults: column == .defaultValue,
-                         lite: owner.shape.lite, adding: owner.inlineColumns?.isNew(self.row) == true)
+      box.configureField(type: model?.value(self.row, .type) ?? "", defaults: column == .defaultValue,
+                         lite: owner.shape.lite, adding: model?.isNew(self.row) == true)
       input = box
     } else { input = InlineTextField() }
     super.init(input)
-    let name = owner.columns.indices.contains(self.row) ? owner.columns[self.row] : L("ui.add_column")
+    let names = model?.names ?? []
+    let name = names.indices.contains(self.row) ? names[self.row] : L("ui.add_column")
     if column == .type || column == .length { input.font = .monospacedSystemFont(ofSize: 12, weight: .regular) }
     input.isEditable = false
     input.isSelectable = false
@@ -35,11 +44,13 @@ final class InlineColumnCell: DraftFieldCell, NSComboBoxDelegate {
   required init?(coder: NSCoder) { fatalError() }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
-    original == nil ? nil : super.hitTest(point)
+    guard let hit = super.hitTest(point) else { return nil }
+    // An inactive cell must still win hit testing over the row background.
+    return editing ? hit : self
   }
 
   private func present() {
-    guard let batch = inspector?.inlineColumns else { return }
+    guard let batch = inspector?.displayedColumns else { return }
     modified = batch.changed(row, column)
     let display = batch.display(row, column)
     if original == nil {

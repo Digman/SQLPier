@@ -164,6 +164,12 @@ pub(super) fn render(mut data: Value, format: Format, interactive_list: bool) ->
         }
     } else {
         table(&mut out, &result, format == Format::Markdown)?;
+        // GFM treats the first line after a table as another row, even without pipes.
+        if format == Format::Markdown
+            && (result["task"].is_string() || result.get("timing").is_some())
+        {
+            writeln!(out)?;
+        }
     }
     if let Some(task) = result["task"].as_str() {
         writeln!(out, "Task {}", visible(task, format == Format::Markdown))?;

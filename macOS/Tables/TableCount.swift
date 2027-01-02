@@ -270,10 +270,10 @@ final class TableCounter {
   }
 
   /// The writer can have moved to the background before its receipt arrives.
-  func resetPage(_ node: Node, source: QueryPane? = nil) {
-    guard let ws = workspace, let source = source ?? ws.current else { return }
-    let isolated = source.isolatesCount
-    if isolated {
+  func resetPage(_ node: Node, isolatedTo source: QueryPane? = nil) {
+    guard let ws = workspace else { return }
+    let isolated = source != nil
+    if let source {
       if source.localMeasurement?.node === node { source.localMeasurement = nil }
     } else {
       node.measurement = nil

@@ -1,38 +1,50 @@
 import AppKit
 
 extension QueryPane {
-  func findInOutputOrEditor(next: Bool) {
+  func findInOutputOrEditor(_ action: NSTextFinder.Action = .showFindInterface) {
     let responder = window?.firstResponder
+    guard (responder as? NSTextInputClient)?.hasMarkedText() != true else { return }
+    let step = action == .previousMatch ? -1 : action == .nextMatch ? 1 : 0
+    if mode.isEmpty, !gridBox.isHidden, let responder,
+      responder === grid || responder === filter.currentEditor() {
+      guard filter.isEnabled, !filter.isHidden, gridEditing.canLeave() else { return }
+      if step != 0, !filter.stringValue.isEmpty, !display.isEmpty, !pageLoading, filterRead == nil {
+        let current = grid.selectedRow
+        let row = current < 0 ? (step > 0 ? 0 : display.count - 1) : (current + step + display.count) % display.count
+        grid.selectRowIndexes([row], byExtendingSelection: false)
+        grid.scrollRowToVisible(row)
+      } else {
+        window?.makeFirstResponder(filter)
+        filter.currentEditor()?.selectAll(nil)
+      }
+      return
+    }
     if previewActive, let responder,
       responder === preview.table || responder === previewFind.search.currentEditor()
         || responder === tableBar.filtering.search.currentEditor()
     {
-      findInPreview(next: next)
+      findInPreview(step: step)
     } else if let infoPane, infoPane.current, let sql = infoPane.visibleSQL, responder === sql {
-      let action = NSMenuItem()
-      action.tag = (next ? NSTextFinder.Action.nextMatch : .showFindInterface).rawValue
-      sql.performTextFinderAction(action)
+      sql.findAction(action)
     } else if let profilerPane, !profilerPane.isHidden, responder === profilerPane.responder,
       responder is NSTextView
     {
-      profilerPane.find(next: next)
+      profilerPane.find(action)
     } else if responder === detail, !detailBox.isHidden {
-      let action = NSMenuItem()
-      action.tag = (next ? NSTextFinder.Action.nextMatch : .showFindInterface).rawValue
-      detail.performTextFinderAction(action)
-    } else {
-      editor.findAction(next ? .nextMatch : .showFindInterface)
+      detail.findAction(action)
+    } else if acceptsEditorCommands && !editor.isHiddenOrHasHiddenAncestor {
+      editor.findAction(action)
     }
   }
 
-  func findInPreview(next: Bool = false) {
+  func findInPreview(step: Int = 0) {
     guard previewActive, gridEditing.canLeave() else { return }
     if previewFind.isHidden {
       previewFind.isHidden = false
       layoutRegions()
       previewFind.update()
-    } else if next && !previewFind.search.stringValue.isEmpty {
-      previewFind.step(1)
+    } else if step != 0 && !previewFind.search.stringValue.isEmpty {
+      previewFind.step(step)
       return
     }
     window?.makeFirstResponder(previewFind.search)
@@ -68,7 +80,8 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     search.setAccessibilityLabel(L("grid.findPreview"))
     count.textColor = Design.muted
     count.alignment = .center
-    back.localHint(Chord("\u{f700}", []), Chord("\r", .shift), title: L("grid.previousMatch"))
+    Shortcuts.shared.hints.watch(back, title: L("grid.previousMatch"), ids: ["grid.previousMatch"],
+      local: [Chord("\u{f700}", []), Chord("\r", .shift)])
     Shortcuts.shared.hints.watch(next, title: L("menu.next"), ids: ["menu.next"],
       local: [Chord("\u{f701}", []), Chord("\r", [])])
     done.localHint(Chord("\u{1b}", []), title: L("ui.close"))
@@ -85,7 +98,7 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
     let width = max(0, min(300, right - 158))
     search.box(right - 148 - width, 4, width, 24)
   }
-  func update() {
+  func update(keepingSelection: Bool = false) {
     guard let tab else { return }
     let preview = tab.preview
     needsLayout = true
@@ -104,17 +117,27 @@ final class PreviewFind: NSView, NSSearchFieldDelegate {
       : preview.rows.indices.filter { index in
         preview.rows[index].contains { !($0 is DeferredCell) && cellText($0).localizedCaseInsensitiveContains(query) }
       }
-    position = 0
-    displayCurrent()
+    position = keepingSelection ? hits.firstIndex(of: preview.table.selectedRow) ?? -1 : 0
+    displayCurrent(select: !keepingSelection)
   }
   func step(_ change: Int) {
     guard !hits.isEmpty, tab?.gridEditing.pending != true else { return }
-    position = (position + hits.count + change) % hits.count
+    if position < 0 {
+      let row = tab?.preview.table.selectedRow ?? -1
+      position = change > 0 ? hits.firstIndex { $0 > row } ?? 0 : hits.lastIndex { $0 < row } ?? hits.count - 1
+    } else {
+      position = (position + hits.count + change) % hits.count
+    }
     displayCurrent()
   }
-  private func displayCurrent() {
-    back.isEnabled = hits.count > 1
-    next.isEnabled = hits.count > 1
+  private func displayCurrent(select: Bool = true) {
+    back.isEnabled = hits.count > 1 || (!hits.isEmpty && position < 0)
+    next.isEnabled = back.isEnabled
+    if !select {
+      count.stringValue = search.stringValue.isEmpty ? "" : hits.isEmpty ? "0" : "\(position + 1) / \(hits.count)"
+      if hits.isEmpty { tab?.preview.table.layoutState.endFind() }
+      return
+    }
     guard let tab, tab.previewActive, hits.indices.contains(position) else {
       self.tab?.preview.table.layoutState.endFind()
       count.stringValue = search.stringValue.isEmpty ? "" : "0"

@@ -8,17 +8,31 @@ extension Workspace {
     expireSchemaViews(shape: nil, source: source)
   }
 
-  func expireSchemaViews(shape: TableShape?, source: QueryPane?, except: Structure? = nil, keeping: QueryPane? = nil) {
+  func expireSchemaViews(shape: TableShape?, source: QueryPane?, except: Structure? = nil,
+    keeping: QueryPane? = nil, tables: Set<Data>? = nil, afterAlter: TableChange.Alteration? = nil) {
+    func matches(_ name: String?) -> Bool {
+      if let tables { return name.map { tables.contains(Data($0.utf8)) } == true }
+      return shape.map { SQL.sameName(name, $0.target) } ?? true
+    }
     // 标记只读定义过期，不触碰结构页未保存的字段和表选项。
     for tool in owner?.toolsOpen ?? [] where tool.source?.workspace === self {
-      guard let page = tool.controller as? Structure, page !== except,
-        shape == nil || SQL.sameName(shape?.target, page.shape.target) else { continue }
+      guard let page = tool.controller as? Structure, page !== except, matches(page.shape.target) else { continue }
       if profile.str("id") == "demo" && tool.source !== source { continue }
-      page.invalidateDDL()
+      page.invalidateDDL(afterAlter: afterAlter != nil)
     }
     for tab in tabs where tab !== keeping && (tab.infoPane != nil || tab.mode == "classic.info") {
       if profile.str("id") == "demo" && tab !== source { continue }
-      if let shape, !SQL.sameName(tab.infoPane?.target.shape.target ?? tab.previewTarget, shape.target) { continue }
+      if !matches(tab.infoPane?.target.shape.target ?? tab.previewTarget) { continue }
+      if let afterAlter, let pane = tab.infoPane {
+        if pane.current, tab.window != nil, SchemaStore.shared.canReuse(in: self, tab: tab, shape: pane.target.shape) {
+          // Revalidate the sections in place without invalidating the writer's
+          // readback or switching the reader through an empty results pane.
+          tab.requestNumber += 1
+          pane.present(reload: true, afterAlter: afterAlter)
+          continue
+        }
+        tab.infoPosition = pane.position
+      }
       tab.invalidateInfoPreview()
     }
   }
@@ -68,7 +82,7 @@ extension QueryPane {
     }
     let pane: InfoPane
     if let existing = infoPane, existing.target == target, let ws = workspace,
-      SchemaStore.shared.canReuse(in: ws, tab: self) {
+      SchemaStore.shared.canReuse(in: ws, tab: self, shape: target.shape) {
       pane = existing
     } else {
       discardInfo()
@@ -252,21 +266,31 @@ final class InfoPane: NSView {
     needsLayout = true
   }
 
-  func present(reload: Bool) {
+  func present(reload: Bool, afterAlter: TableChange.Alteration? = nil) {
     guard let tab else { return }
     if reload {
-      started = ProcessInfo.processInfo.systemUptime
-      refreshing = data.loaded.intersection(expanded.union([.comment]))
-      for section in data.loaded.subtracting(refreshing) {
+      // A second change can arrive before the first has finished. Include
+      // outstanding sections without extending the lifetime of untouched ones.
+      var affected = data.loaded
+      switch afterAlter {
+      case .comment: affected.formIntersection([.fields, .comment, .ddl])
+      case .keys: affected.remove(.comment)
+      default: started = ProcessInfo.processInfo.systemUptime
+      }
+      refreshing.formUnion(affected)
+      let visible = expanded.union([.comment])
+      for section in refreshing.subtracting(visible) {
         data.clear(section)
         grids[section]?.releaseRows()
         if section == .ddl { visibleSQL?.showSQL("", lite: target.shape.lite) }
         if section == .indexes { related = [] }
       }
-      data.errors.removeAll()
+      refreshing.formIntersection(visible)
+      if afterAlter == nil { data.errors.removeAll() }
       pendingCopy = nil
       loading = nil
     }
+    let opening = isHidden
     isHidden = false
     ticket = tab.requestNumber
     showWait = false
@@ -276,7 +300,7 @@ final class InfoPane: NSView {
       tab.preview.boxView.isHidden = true
       if data.loaded.contains(.fields) { display(.fields) }
     }
-    update()
+    update(layoutOutput: opening || moved)
     loadNext()
     if tab.previewLoading {
       let number = ticket
@@ -360,8 +384,12 @@ final class InfoPane: NSView {
         let old = data
         try data.accept(result.get(), for: section)
         if !wasLoaded || !data.sameSection(section, as: old) {
-          display(section)
+          display(section, updating: wasLoaded)
           if let saved { (section == .fields ? tab.preview : grids[section])?.restore(saved) }
+          if section == .fields, !tab.previewFind.isHidden, !tab.previewFind.search.stringValue.isEmpty,
+            (tab.previewFind.search.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            tab.previewFind.update(keepingSelection: true)
+          }
         }
       } catch {
         data.clear(section)
@@ -387,29 +415,38 @@ final class InfoPane: NSView {
 
   func isIndexTable(_ table: PreviewTable) -> Bool { grids[.indexes]?.table === table }
 
-  private func display(_ section: InfoSection) {
+  private func display(_ section: InfoSection, updating: Bool = false) {
     guard let tab else { return }
+    func show(_ grid: PreviewGrid, _ names: [String], _ rows: Cells, _ widths: [CGFloat]) {
+      if updating { grid.updateMetadata(rows) }
+      else { grid.set(["columns": names, "rows": rows], widths: widths) }
+    }
     switch section {
     case .fields:
       let grid = tab.preview
-      grid.table.deselectAll(nil)
+      if !updating { grid.table.deselectAll(nil) }
       grid.table.setAccessibilityLabel(section.title)
       let compact = bounds.width < 900
       let widths: [CGFloat] = compact ? [106, 140, 96, 52, 147, 122, 160] : [145, 168, 96, 62, 157, 130, 230]
-      grid.set(["columns": data.fieldTitles, "rows": data.fields], widths: widths)
+      show(grid, data.fieldTitles, data.fields, widths)
       selectionChanged()
     case .indexes:
       let names = [L("structure.index"), L("index.kind"), L("index.right")] + (target.shape.lite ? [] : [L("structure.algorithm")])
       let rows = data.indexes.map { Array($0.row.prefix(names.count)) }
-      indexes.set(["columns": names, "rows": rows], widths: [170, 120, 323, 103])
+      show(indexes, names, rows, [170, 120, 323, 103])
       selectionChanged()
     case .references:
       let names = (target.shape.lite ? [] : [L("structure.constraintName")])
         + [L("structure.column"), L("structure.parent"), L("ui.parent_column"), "ON UPDATE", "ON DELETE"]
       let widths: [CGFloat] = bounds.width < 900 ? [132, 120, 133, 132, 112, 112] : [165, 165, 165, 132, 112, 112]
-      references.set(["columns": names, "rows": data.references], widths: widths)
+      show(references, names, data.references, widths)
     case .ddl:
-      sql.showSQL(data.ddl, lite: target.shape.lite, version: tab.profile.str("serverVersion"), originalDDL: true)
+      let text = sql, range = text.selectedRange(), point = sqlBox?.contentView.bounds.origin
+      text.showSQL(data.ddl, lite: target.shape.lite, version: tab.profile.str("serverVersion"), originalDDL: true)
+      if updating {
+        if NSMaxRange(range) <= data.ddl.utf16.count { text.setSelectedRange(range) }
+        if let point { sqlBox?.contentView.scroll(to: point) }
+      }
     case .comment: break
     }
   }
@@ -549,7 +586,7 @@ final class InfoPane: NSView {
     }
   }
 
-  private func update() {
+  private func update(layoutOutput: Bool = false) {
     guard let tab else { return }
     var totals = [String]()
     if data.loaded.contains(.fields) { totals.append(L("info.fields", ["n": String(data.fields.count)])) }
@@ -579,12 +616,14 @@ final class InfoPane: NSView {
       messages[.indexes]?.stringValue = L("info.related", ["n": String(related.count)])
       messages[.indexes]?.textColor = Design.accent
     }
-    if tab.preview.boxView.isHidden { tab.previewFind.isHidden = true }
+    let hideFind = tab.preview.boxView.isHidden && !tab.previewFind.isHidden
+    if hideFind { tab.previewFind.isHidden = true }
     if (tab.window?.firstResponder === refresh || tab.window?.firstResponder === tab.detail) && !tab.preview.boxView.isHidden {
       tab.window?.makeFirstResponder(tab.preview.table)
     }
     needsLayout = true
-    tab.layoutRegions()
+    // Section changes affect the scroll document, not the surrounding output.
+    if layoutOutput || hideFind { tab.layoutRegions() }
   }
 
   override func layout() {

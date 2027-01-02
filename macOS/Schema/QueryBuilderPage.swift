@@ -51,7 +51,7 @@ final class QueryBuilderPage: NSObject {
     let names = workspace.nodes.prefix(2).flatMap { section in
       section.children.compactMap { ["table", "view"].contains($0.kind) ? $0.title : nil }
     }
-    candidate = SchemaNamePicker(L("diff.name"), names: names)
+    candidate = SchemaNamePicker(L("diff.name"), names: names, source: destination, objects: .both)
     super.init()
     if filter { composer.limit.stringValue = "1000" }
     root.setFrameSize(NSSize(width: 820, height: 560))
@@ -208,15 +208,12 @@ final class QueryBuilderPage: NSObject {
     right.removeAllItems()
     validateJoin()
     spinner.startAnimation(nil)
-    ws.readSchema(ws.columnSQL(name), from: destination) { [weak self] result in
+    ws.readColumnNames(name, from: destination) { [weak self] result in
       guard let self, self.pending == ticket else { return }
       self.spinner.stopAnimation(nil)
       guard SQL.sameName(name, self.candidate.control.stringValue) else { return }
       do {
-        guard let reply = try result.get() as? Object, !reply.flag("truncated"), reply.str("error").isEmpty
-        else { throw PierError(L("structure.fail")) }
-        let columns = reply.rows.compactMap { $0.first as? String }
-        guard !columns.isEmpty else { throw PierError(L("structure.fail")) }
+        let columns = try result.get()
         self.available = columns
         self.right.addItems(withTitles: columns)
         self.right.selectItem(at: 0)

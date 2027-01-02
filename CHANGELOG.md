@@ -1,5 +1,43 @@
 # 更新日志 / Changelog
 
+## 0.12.4 - 2027-01-02
+
+### zh-Hans
+
+#### 表数据与查询结果
+
+- 新增、复制、修改或删除记录后，「表数据」按原筛选和排序回读当前页。等待期间保留原画面，列布局兼容时只更新变化的单元格。删空末页会返回上一页。
+- 修改字段值不再触发新一轮行数统计。新增和删除只更新相关表的计数。清空表成功后，空闲的当前数据页自动回到第一页，保留筛选和排序。
+- 在结果网格或表数据中按 ⌘F 查找，用 ⌘G 和 ⇧⌘G 在当前显示的匹配行间前后移动。查找使用已加载的数据，不会重新执行 SQL。
+
+#### 表结构与对象浏览器
+
+- 保存字段或索引时保留编辑界面，按需更新对应表的结构和已展开的对象节点。写入成功但回读失败时，会明确提示更改已生效。
+- 从对象浏览器删除字段前会复核字段定义。跨窗口修改表结构或跨库复制后，相关页面会根据实际变更更新，保留其他表的筛选、位置和计数。
+
+#### SQL 编辑器与命令行
+
+- 改善大文件和超长 SQL 行的输入、滚动与高亮。跳过闭合符和成对删除只作用于编辑器自动补齐的符号，保留手写或粘贴的引号。
+- 命令行的 Markdown 输出用空行隔开结果表格与任务号、耗时，避免这些信息被显示成数据行。
+
+### en
+
+#### Table data and query results
+
+- After an insert, duplication, edit or deletion, Table Data reads the current page with the same filters and sort order. Rows stay visible while loading. When the column layout is compatible, only changed cells are updated. Deleting the last row on the final page returns you to the previous page.
+- Editing a value no longer starts another row count. Inserts and deletions update counts only for affected tables. After you empty a table, the active data view returns to the first page when idle, keeping its filters and sort order.
+- Press ⌘F in a result grid or Table Data, then use ⌘G and ⇧⌘G to move between visible matches. Find uses loaded data without rerunning SQL.
+
+#### Table structure and object browser
+
+- The editor stays visible while you save columns or indexes. SQLPier updates the affected table and expanded nodes as needed. If the change succeeds but reloading the definition fails, a message confirms that the change took effect.
+- SQLPier rechecks a column's definition before dropping it from the object browser. Schema changes in another window and cross-database copies update affected views while preserving filters, positions and counts for other tables.
+
+#### SQL editor and CLI
+
+- Typing, scrolling and highlighting are smoother in large files and long SQL lines. Skipping closing characters and deleting pairs now apply only to characters inserted automatically by the editor, preserving quotes you typed or pasted.
+- Markdown output separates the result table from the task ID and timing with a blank line so they no longer appear as data rows.
+
 ## 0.12.3 - 2027-01-01
 
 ### zh-Hans

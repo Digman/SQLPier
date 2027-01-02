@@ -3,15 +3,30 @@ import XCTest
 @testable import SQLPier
 
 final class QueryOriginTests: XCTestCase {
-  func testOnlyStandaloneRollbackCanDiscardDeferredGridChanges() {
+  func testFirstTransactionBoundarySettlesEarlierGridChanges() {
     for lite in [true, false] {
       for sql in ["ROLLBACK", " -- note\n Rollback;", "/* COMMIT */ ROLLBACK /* ok */;"] {
-        XCTAssertTrue(SQLScript(sql, lite: lite).rollsBack, sql)
+        XCTAssertEqual(SQLScript(sql, lite: lite).transactionEnd, .rollback, sql)
       }
-      for sql in ["COMMIT", "/* rollback */ COMMIT", "SELECT 'ROLLBACK'", "COMMIT; ROLLBACK;"] {
-        XCTAssertFalse(SQLScript(sql, lite: lite).rollsBack, sql)
+      for sql in ["COMMIT", "/* rollback */ COMMIT"] {
+        XCTAssertEqual(SQLScript(sql, lite: lite).transactionEnd, .commit, sql)
       }
+      for sql in ["SELECT 'ROLLBACK'", "ROLLBACK TO SAVEPOINT here",
+        "ROLLBACK/* ok */TO a", "RELEASE x", "ROLLBACK TRANSACTION TO another"] {
+        XCTAssertNil(SQLScript(sql, lite: lite).transactionEnd, sql)
+      }
+      XCTAssertEqual(SQLScript("COMMIT; BEGIN;", lite: lite).transactionEnd, .commit)
+      XCTAssertEqual(SQLScript("ROLLBACK; BEGIN;", lite: lite).transactionEnd, .rollback)
+      XCTAssertEqual(SQLScript("SELECT 'ROLLBACK'; COMMIT; ROLLBACK;", lite: lite).transactionEnd, .commit)
+      XCTAssertEqual(SQLScript("ROLLBACK TO x; ROLLBACK; BEGIN;", lite: lite).transactionEnd, .rollback)
     }
+    XCTAssertEqual(SQLScript("END TRANSACTION;", lite: true).transactionEnd, .commit)
+    XCTAssertEqual(SQLScript("COMMIT WORK AND CHAIN;", lite: false).transactionEnd, .commit)
+    XCTAssertEqual(SQLScript("ROLLBACK /* a */ AND CHAIN NO RELEASE;", lite: false).transactionEnd, .rollback)
+    XCTAssertEqual(SQLScript("COMMIT/* 注释 */WORK AND NO CHAIN NO RELEASE; -- ignored", lite: false).transactionEnd, .commit)
+    XCTAssertNil(SQLScript("ROLLBACK AND;", lite: false).transactionEnd)
+    XCTAssertNil(SQLScript("ROLLBACK WORK TO x;", lite: false).transactionEnd)
+    XCTAssertNil(SQLScript("COMMIT /*! AND CHAIN */;", lite: false).transactionEnd)
   }
 
   func testOnlyAnExplicitWritableCommandUsesTheEditorPath() {

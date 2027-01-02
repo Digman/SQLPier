@@ -40,6 +40,7 @@
       var respond: ((Result<Any, Error>) -> Void)?
       var changeRejected = false
       var names = ["orders"]
+      var itemSaved = false
       ws.catalogSender = { request, done in
         switch request.str("op") {
         case "start":
@@ -66,13 +67,15 @@
             done(
               .success([
                 "columns": ["sql", "version"],
-                "rows": [["CREATE TABLE records (id INTEGER PRIMARY KEY)", "3.51.0"]],
+                "rows": [["CREATE TABLE records (id INTEGER PRIMARY KEY" + (itemSaved ? ", item TEXT)" : ")"), "3.51.0"]],
               ]))
           } else if sql.contains("pragma_table_xinfo") {
+            var rows: Cells = [["id", "INTEGER", "NO", "PRI", NSNull(), ""]]
+            if itemSaved { rows.append(["item", "TEXT", "YES", "", NSNull(), ""]) }
             done(
               .success([
                 "columns": ["name", "type", "null", "key", "default", "extra"],
-                "rows": [["id", "INTEGER", "NO", "PRI", NSNull(), ""] as [Any]],
+                "rows": rows,
               ]))
           } else {
             preconditionFailure(sql)
@@ -232,14 +235,18 @@
       respond?(.success(["done": true, "sets": 0, "error": "duplicate column name: item"]))
       precondition(inspector.hasInlineChanges && inspector.text.string == addition)
       precondition(inspector.inlineColumns?.value(1, .name) == "item")
+      let reloads = inspector.grid.table.fullReloads
       inspector.saveColumnEdits()
+      itemSaved = true
       respond?(.success(["done": true, "sets": 1, "affected": 0, "error": NSNull()]))
       precondition(starts.count == 4 && starts.last?.str("sql") == addition && !inspector.hasInlineChanges && inspector.ready)
-      precondition(inspector.grid.rows.count == inspector.inlineColumns?.order.count && inspector.grid.rows.count == 1)
+      precondition(inspector.grid.rows.count == 2 && inspector.inlineColumns?.names == ["id", "item"])
+      precondition(inspector.grid.table.fullReloads == reloads && inspector.inlineColumns?.isNew(1) == false)
       print("QA: object menu adds in place, keeps edits on rejection and retries only on explicit save")
       precondition(ws.activeTool === inspector.panel && inspector.panel.workKind == .structure)
       ws.closeCurrent()
       precondition(ws.inspector == nil && owner.toolsOpen.isEmpty)
+      verifyTreeColumns(ws, model)
       ws.duplicateTable(model)
       guard let copy = owner.toolsOpen.last else { preconditionFailure() }
       precondition(copy.isMovable && !copy.styleMask.contains(.resizable))
@@ -350,6 +357,52 @@
       print("QA: movable tools, close routing, direct DDL, refusal and refresh, view states OK")
     }
 
+    private func verifyTreeColumns(_ ws: Workspace, _ shape: TableShape) {
+      let table = ws.tableNode!, original = ws.schemaSender
+      ws.tree.expandItem(table)
+      guard let fields = table.children.first, let column = fields.children.first,
+        let baseline = fields.columnRows else { preconditionFailure() }
+      ws.tree.expandItem(fields)
+      ws.tree.selectRowIndexes([ws.tree.row(forItem: column)], byExtendingSelection: false)
+      var checks = 0, changes = 0
+      var confirmedTarget: TableTarget?
+      var reply: SchemaStore.Reply?
+      ws.schemaSender = { frame, done in
+        precondition(frame.str("op") == "query" && frame.str("sql") == shape.editFieldsSQL)
+        checks += 1
+        reply = done
+      }
+      func check() {
+        ws.checkColumn(column, in: shape, valid: { true }) {
+          if let checked = try? $0.get() {
+            precondition(checked.change.action == .remove && checked.change.alteration == .columns)
+            confirmedTarget = checked.target
+            changes += 1
+          }
+        }
+      }
+      check()
+      check()
+      precondition(checks == 1 && changes == 0)
+      reply?(.success(["rows": [["id", "TEXT", "NO", "PRI", NSNull(), ""]] as Cells]))
+      check()
+      reply?(.success(["rows": baseline, "truncated": true] as Object))
+      check()
+      reply?(.failure(PierError("offline")))
+      precondition(changes == 0 && checks == 3)
+      check()
+      reply?(.success(["rows": baseline]))
+      precondition(changes == 1 && checks == 4 && confirmedTarget?.matches == true)
+      check()
+      table.detailVersion += 1
+      precondition(confirmedTarget?.matches == false)
+      reply?(.success(["rows": baseline]))
+      precondition(changes == 1 && checks == 5 && !column.loading)
+      ws.schemaSender = original
+      ws.tree.selectRowIndexes([ws.tree.row(forItem: table)], byExtendingSelection: false)
+      ws.tree.collapseItem(table)
+    }
+
     private func verifyMySQLTools(_ owner: MainWindow, folder: String) {
       let profile: Object = [
         "id": UUID().uuidString, "name": "Studio", "database": "sales",
@@ -362,13 +415,21 @@
           request.str("op") == "query" && request.str("sql") == MySQLCatalog.query("sales"))
         reply(.success(["rows": options]))
       }
-      var anchors = [String]()
+      var anchors = [String](), suggestions = [String]()
       ws.directorySender = { request, reply in
         switch request.str("op") {
         case "catalogOpen":
           precondition(request.flag("refresh") && request.str("database") == "sales")
           reply(.success(["catalog": UUID().uuidString]))
         case "catalogPage":
+          if !request.str("query").isEmpty {
+            suggestions.append(request.str("query"))
+            let empty: Object = ["names": [String](), "start": 0, "total": 0]
+            let found: Object = ["names": ["outside_grid"], "start": 0, "total": 1]
+            reply(.success(["groups": [found, empty, empty], "version": 2, "count": 38001,
+              "finished": true, "cached": false, "namesReady": true, "verified": true] as Object))
+            return
+          }
           let anchor = request.str("anchor")
           precondition(!anchor.isEmpty && anchor == request.str("selected"))
           anchors.append(anchor)
@@ -450,6 +511,7 @@
         + SQL.qualified("sales", "ledger") + ";"
       precondition(statements == [preview, sql] && closures == 2 && !copy.panel.presented)
       precondition(anchors.last == "ledger_copy" && ws.tableNode?.title == "ledger_copy")
+      let catalog = ws.directory, generation = ws.refreshID, node = ws.tableNode
       for key in ["menu.emptyTable", "menu.dropTable"] {
         respondToAlert(false)
         ws.tableAction(key)
@@ -460,9 +522,24 @@
       precondition(
         statements.last == "TRUNCATE TABLE " + SQL.qualified("sales", "ledger_copy") + ";")
       precondition(closures == 3 && ws.tabs.count == 1 && original.editor.string == "SELECT 3;")
+      precondition(ws.directory === catalog && ws.refreshID == generation && ws.tableNode === node)
+      precondition(anchors == ["ledger", "ledger_copy"])
+      let names = SchemaNamePicker("Target", names: ["ledger_copy"], source: TableTarget(ws))
+      for name in ["out", "outside"] {
+        names.control.stringValue = name
+        names.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: names.control))
+      }
+      let limit = Date(timeIntervalSinceNow: 1)
+      while suggestions.isEmpty && Date() < limit { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01)) }
+      precondition(suggestions == ["outside"] && names.names == ["outside_grid"] && names.control.stringValue == "outside")
+      verifyDesigners(ws)
       checkDDLMenu(ws, folder)
       checkMySQLInfo(ws, original, folder)
+      // The preceding receipt test intentionally left the connection unverified.
+      SchemaStore.shared.verifiedByUser(ws)
       checkFieldDraft(ws, folder)
+      checkFieldSave(ws, folder)
+      checkRelatedSaves(ws)
       try! checkTransferReceipts(ws)
       ws.stopBrowser()
       ws.schemaSender = nil
@@ -470,6 +547,35 @@
       ws.catalogSender = nil
       print(
         "QA: MySQL create, copy, clear and cancel with mock transport and catalog anchor 38000 OK")
+    }
+
+    private func verifyDesigners(_ ws: Workspace) {
+      let shape = TableShape(database: "sales", table: "ledger_copy", lite: false, view: false)
+      let fields = ["id", "account", "title"].map { IndexColumn(name: $0, type: "int") }
+      let designer = IndexDesigner(shape: shape, fields: fields, existing: [], primary: false)
+      designer.reload()
+      designer.left.selectRowIndexes([0, 1], byExtendingSelection: false)
+      designer.includeRows()
+      let sql = designer.preview.string
+      designer.search.stringValue = "tit"
+      designer.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: designer.search))
+      precondition(designer.right.selectedRow == 1 && designer.left.numberOfRows == 1 && designer.preview.string == sql)
+      let previous = ws.schemaSender
+      var reads = 0
+      ws.schemaSender = { request, reply in
+        reads += 1
+        precondition(request.str("op") == "query" && request.str("sql") == ws.columnSQL("parent"))
+        if reads == 1 { reply(.failure(PierError("offline"))) }
+        else { reply(.success(["rows": [["parent_id"]]])) }
+      }
+      let fk = ForeignKeyEditor(shape: shape, columns: ["id"], preselect: nil, tables: [], source: TableTarget(ws))
+      fk.parent.stringValue = "parent"
+      for i in 1...3 {
+        _ = fk.parent.sendAction(fk.parent.action, to: fk.parent.target)
+        if i == 1 { precondition(fk.message.stringValue.contains("offline")) }
+      }
+      precondition(reads == 2 && !fk.message.stringValue.contains("offline"))
+      ws.schemaSender = previous
     }
 
     private func verifySampleCatalog(_ owner: MainWindow) {
@@ -532,6 +638,28 @@
       ws.closeCurrent()
       precondition(ws.tabs.count == 1 && ws.sampleCatalogSession == nil && reads == 2)
       precondition(ws.nodes.first?.children.first?.title == "fresh")
+
+      // 手写 SQL 修改的示例在第一次展开时才使用私有会话。模拟另一节点晚于切页返回。
+      let clean = ws.current!
+      ws.newTab()
+      let changed = ws.current!
+      changed.sampleChanged = true
+      let fields: Object = ["columns": ["Field", "Type"], "rows": [["private_only", "TEXT"]]]
+      let late = Node("late", "table"), delayed = ws.columnSQL(late.title)
+      var finish: SchemaStore.Reply?
+      ws.schemaSender = { request, done in
+        if request.str("sql") == delayed { finish = done } else { done(.success(fields)) }
+      }
+      ws.requestChildren(ws.nodes[0].children[0])
+      precondition(ws.sampleCatalogSession == changed.session && ws.columnOptions.names == ["private_only"])
+      precondition(changed.editor.localObjects("private_").contains { $0.kind == .column })
+      precondition(clean.editor.localObjects("private_").isEmpty)
+      ws.requestChildren(late)
+      precondition(finish != nil)
+      ws.select(0)
+      finish?(.success(fields))
+      precondition(ws.current === clean && reads == 3 && ws.sampleCatalogSession == nil)
+      precondition(late.children.isEmpty && clean.editor.localObjects("private_").isEmpty)
     }
 
     private func verifyViewChoices(_ owner: MainWindow, ws: Workspace, tab: QueryPane) {

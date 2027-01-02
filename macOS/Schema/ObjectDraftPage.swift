@@ -63,7 +63,7 @@ final class ObjectDraftPage: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
     title = label(L("object.newTitle", ["kind": L(kind.key)]), InterfaceType.panelTitle, .semibold)
     name = field("", L("object.target", ["kind": L(kind.key)]))
     self.table = SchemaNamePicker(L("ui.table"), names: (ws.nodes.first?.children ?? [])
-      .filter { $0.kind == "table" }.map(\.title))
+      .filter { $0.kind == "table" }.map(\.title), source: origin)
     super.init()
     self.table.reset(table ?? "")
     self.table.changed = { [weak self] in self?.refresh() }

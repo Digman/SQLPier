@@ -131,7 +131,7 @@ extension Structure {
   }
 
   func selectionChanged() {
-    guard page != 4 else { return }
+    guard page != 4, !panel.submitting else { return }
     close.title = L(hasInlineChanges && draftCheck != nil ? "ui.cancel" : "ui.close")
     close.refreshLocalHint()
     let canMove = acceptsInlineInput && !shape.lite && draftCheck == nil
@@ -158,8 +158,9 @@ extension Structure {
       batch.order.indices.contains(source), batch.order.indices.contains(destination) else { return }
     activeCell?.finish(cancel: false)
     do {
+      let order = batch.order
       try batch.move(from: source, to: destination)
-      refreshFieldOrder(select: destination)
+      refreshFieldOrder(from: order, select: destination)
       inlineChanged()
     } catch { describe(error.localizedDescription, error: true) }
   }
@@ -179,7 +180,7 @@ extension Structure {
     if hasInlineChanges { selectionChanged() }
     let version = revision
     let captured = baseline ?? ddl
-    let hint = columnDesigner?.message ?? indexDesigner?.message ?? foreignEditor?.message ?? status
+    let hint = writeHint
     hint.stringValue = L("structure.recheck")
     hint.textColor = Design.muted
     hint.toolTip = hint.stringValue
@@ -227,7 +228,7 @@ extension Structure {
   }
 
   func metadataMenu(row: Int, column: Int) -> NSMenu? {
-    guard ready, page < 4, panel.toolContent === root else { return nil }
+    guard ready, page < 4, !panel.submitting, panel.toolContent === root else { return nil }
     let menu = NSMenu()
     let version = revision
     if grid.rows.indices.contains(row) {
@@ -345,7 +346,7 @@ extension Structure {
       guard let self, let ws = self.workspace else { return false }
       return ws.owner?.active === ws && self.attached && ws.current === self.destination.tab
         && (self.panel.surface == nil || ws.activeTool === self.panel)
-        && self.panel.toolContent === self.root
+        && self.panel.toolContent === self.root && !self.panel.submitting
         && self.revision == version && self.ready && self.grid.table.selectedRow == selected
         && ws.profile.num("revision") == self.profileRevision
         && SQL.sameName(ws.database, self.shape.database)

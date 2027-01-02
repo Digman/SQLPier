@@ -151,7 +151,12 @@ struct GridSource {
   }
 
   func matches(_ tab: QueryPane) -> Bool {
-    guard let current = GridSource(tab), SQL.sameName(current.shape.target, shape.target),
+    guard let current = GridSource(tab) else { return false }
+    return matches(current)
+  }
+
+  func matches(_ current: GridSource) -> Bool {
+    guard SQL.sameName(current.shape.target, shape.target),
       current.preview == preview, current.revision == revision, current.request == request,
       current.session == session, current.connection == connection,
       lease.isEmpty || current.lease == lease,

@@ -41,6 +41,10 @@ final class SchemaExecution {
   private let session: String
   private let originalLease: String
   private let change: TableChange?
+  func affects(_ shape: TableShape?) -> Bool {
+    guard let change, let shape else { return true }
+    return change.affectedShapes.contains { SQL.sameName(shape.target, $0.target) }
+  }
   private let sample: Bool
   var onSampleLease: ((String) -> Void)?
   private let injected: StartDelivery.Sender?

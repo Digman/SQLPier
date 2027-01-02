@@ -171,7 +171,7 @@
 | Q02 | 按引擎、版本区分关键字、数据类型和内置函数，关联参数及高亮 | D04 | 通过 | macOS/Query/SQLVocabulary.swift | [验收记录](VERIFICATION.md#q02) |
 | Q03 | 库、表、视图和别名限定补全，按需读取目标列，禁止混入其他会话 | Q02,D27 | 通过 | macOS/Query/SQLCompletion.swift | [验收记录](VERIFICATION.md#q03) |
 | Q04 | 函数签名与当前参数定位，适配嵌套调用、字符串中的逗号和重载 | Q02 | 通过 | macOS/Query/SQLCompletion.swift | [验收记录](VERIFICATION.md#q04) |
-| Q05 | 自动配对、跳过已有闭合符、成对删除、选区包裹及光标定位 | D04 | 通过 | macOS/Query/SQL.swift | [验收记录](VERIFICATION.md#q05) |
+| Q05 | 自动配对、跳过自动生成的闭合符、成对删除、选区包裹及光标定位，保留手写和粘贴的引号 | D04 | 通过 | macOS/Query/SQL.swift | [验收记录](VERIFICATION.md#q05) |
 | Q06 | 按语句位置和已引用对象排序，支持可选模糊匹配及去重 | Q03 | 通过 | macOS/Query/SQLCompletion.swift | [验收记录](VERIFICATION.md#q06) |
 | Q07 | 编辑器设置支持开关、延迟、字符阈值、大小写、配对和匹配偏好 | D24 | 通过 | macOS/Settings/Settings.swift | [验收记录](VERIFICATION.md#q07) |
 | Q08 | 增量维护行号和多行词法状态，按可见范围高亮，测长文件输入与滚动 | D04 | 通过 | macOS/Query/SQL.swift | [验收记录](VERIFICATION.md#q08) |

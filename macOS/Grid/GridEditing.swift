@@ -9,6 +9,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     let source: GridSource
     let row: Int
     var model: RowMutation
+    var metadataChanged = false
     var replacements = [Int: FieldReplacement]()
     var dirty: Bool { model.dirty || !replacements.isEmpty }
   }
@@ -84,6 +85,11 @@ final class GridEditing: NSView, NSTextFieldDelegate {
   var saving: Bool { operation != nil }
   var pending: Bool { draft != nil || saving || uncertain }
   var browsing: Bool { tab.mode == "classic.table_data" }
+  var checkingFields: Bool {
+    if !browsing { return tab.fetchingFields }
+    if case .reading = tab.tableSnapshot?.keys { return true }
+    return waitingFields
+  }
   var table: EditableTable { browsing ? tab.preview.table : tab.grid }
   var rows: Cells { browsing ? tab.preview.rows : tab.display }
   var column: Int {
@@ -102,7 +108,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     return ws.activeTool == nil && ws.current === tab && ws.owner?.active === ws && tab.window?.attachedSheet == nil
   }
   var ready: Bool {
-    active && table.waitingRows == nil && !tab.sampleWriting && tab.sampleReads.isEmpty
+    active && draft?.metadataChanged != true && table.waitingRows == nil && !tab.sampleWriting && tab.sampleReads.isEmpty
       && !tab.running && !tab.pageLoading && !tab.pendingStart && !tab.previewLoading
       && !tab.closedSession && !tab.sessionLost && !saving && !uncertain && borrowed == nil
       && tab.filterRead == nil && !tab.missingReceipt && !tab.statusUnknown
@@ -200,9 +206,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     }
     if tab.sessionLost { return tab.lostCaption }
     if browsing, let issue = tab.tableSnapshot?.metadataIssue { return issue }
-    if (browsing && waitingFields) || (!browsing && tab.fetchingFields) {
-      return L("row.checkFields")
-    }
+    if checkingFields { return L("row.checkFields") }
     guard let source else { return L("gridEdit.noMetadata") }
     if rows.isEmpty { return L("gridEdit.insertHint") }
     if source.keys.isEmpty { return L("gridEdit.noKey") }
@@ -269,7 +273,9 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     } else if browsing && tab.tableBar.activity != nil {
       status.stringValue = L(tab.previewPaging ? "browse.paging" : "browse.refreshing")
     } else if browsing && tab.staleTableRequest != nil && !pending && !error {
-      status.stringValue = L("gridEdit.changedElsewhere")
+      status.stringValue = L(tab.tableSnapshot?.emptied == true ? "gridEdit.emptied" : "gridEdit.changedElsewhere")
+    } else if draft != nil && !saving && !error && (checkingFields || source == nil || draft?.metadataChanged == true) {
+      status.stringValue = L(checkingFields ? "row.checkFields" : "row.stale")
     } else if !message.isEmpty {
       status.stringValue = message
     } else if needsManualSave && draft != nil {
@@ -296,6 +302,7 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     let editable = !request.shape.view && !tab.profile.flag("readonly") && page.typed
     // Only retry a stale column layout. A denied metadata request stays read-only until refresh.
     waitingFields = editable && page.fields.isEmpty && page.metadataIssue == nil
+      && page.catalogState == .current && page.keys == .current
     requestedCell = nil
     let table = tab.preview.table
     table.setAccessibilityHelp(L("browse.read"))
@@ -312,7 +319,8 @@ final class GridEditing: NSView, NSTextFieldDelegate {
     }
     let number = tab.requestNumber
     ws.readSchema(request.shape.editFieldsSQL) { [weak self] reply in
-      guard let self, self.tab.requestNumber == number, self.tab.tableSnapshot?.snapshotID == page.snapshotID
+      guard let self, self.waitingFields, self.tab.requestNumber == number, self.tab.tableSnapshot?.snapshotID == page.snapshotID,
+        self.tab.tableSnapshot?.catalogState == .current, self.tab.tableSnapshot?.keys == .current
       else { return }
       self.waitingFields = false
       do {
@@ -336,6 +344,10 @@ final class GridEditing: NSView, NSTextFieldDelegate {
 
   func fieldsReady(_ view: NSTableView) {
     guard table === view else { return }
+    // Compare the draft once on metadata delivery, never per keystroke.
+    if let original = draft?.source, let current = GridSource(tab) {
+      draft?.metadataChanged = !original.matches(current)
+    }
     update()
     guard let cell = requestedCell else { return }
     requestedCell = nil

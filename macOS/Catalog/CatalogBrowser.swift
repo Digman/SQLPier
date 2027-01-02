@@ -19,16 +19,28 @@ final class CatalogBrowser {
   private(set) var applying = false
   private var first = true
   private var refreshDetails: Bool
+  private(set) var retained = [Data: Node]()
   private var verified = false
 
-  init(workspace ws: Workspace, refresh: Bool, send: @escaping CatalogReader.Sender) {
+  init(workspace ws: Workspace, refresh: Bool, keepingDetails: Bool = false, send: @escaping CatalogReader.Sender) {
     workspace = ws
-    refreshDetails = refresh
+    refreshDetails = refresh && !keepingDetails
+    prefetched = keepingDetails
     service = CatalogDirectory(ws.profile, database: ws.database, refresh: refresh, send: send)
     let old = ws.selectedDB?.children ?? []
     folders = ["ui.tables", "ui.views", "catalog.unclassified"].map { key in
       let title = L(key)
       return old.first { $0.kind == "group" && $0.title == title } ?? Node(title, "group")
+    }
+    if keepingDetails {
+      // A names-only page may temporarily classify every table as pending.
+      // Keep the previous nodes out of that page until their type is verified.
+      for tab in ws.tabs where SQL.sameName(tab.dbName, ws.database) {
+        if let node = tab.catalogObject { retained[Data(node.title.utf8)] = node }
+      }
+      for node in ws.nodes.prefix(2).flatMap(\.children) where node.kind == "table" || node.kind == "view" {
+        retained[Data(node.title.utf8)] = node
+      }
     }
   }
 
@@ -55,6 +67,7 @@ final class CatalogBrowser {
     service.onError = { [weak self] error in
       guard let self, let ws = self.workspace, ws.directory === self else { return }
       self.moving = false
+      self.retained.removeAll()
       ws.catalogLoadError = error.localizedDescription
       if self.service.page == nil {
         ws.objectCount = 0
@@ -82,7 +95,23 @@ final class CatalogBrowser {
   func stop() {
     findID += 1
     moving = false
+    retained.removeAll()
     service.stop()
+  }
+
+  var hasPartialList: Bool {
+    guard let page = service.page else { return service.ready }
+    return !page.verified || !query.isEmpty || page.groups.contains { $0.total > $0.names.count }
+  }
+
+  /// Search the in-memory catalog window, without resolving a typed name on the server.
+  func suggest(_ text: String, valid: @escaping () -> Bool, apply: @escaping ([Node], [Node]) -> Void) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      guard let self, valid() else { return }
+      service.suggestions(text) { tables, views in
+        if valid() { apply(tables, views) }
+      }
+    }
   }
 
   private func databases(_ ws: Workspace) -> [Node] {
@@ -116,7 +145,7 @@ final class CatalogBrowser {
   }
 
   func read(retain: Bool) {
-    guard let ws = workspace else { return }
+    guard let ws = workspace, !ws.composingSearch else { return }
     let text = ws.search.stringValue
     let changed = !SQL.sameName(text, query) || scope != ws.searchScope
     if changed {
@@ -146,8 +175,16 @@ final class CatalogBrowser {
     ) {
       [weak self] page in
       guard let self, let ws = self.workspace, ws.directory === self,
-        SQL.sameName(ws.search.stringValue, text), self.scope == ws.searchScope
+        !ws.composingSearch, SQL.sameName(ws.search.stringValue, text), self.scope == ws.searchScope
       else { return }
+      // A names-only page would replace an expanded table by a temporary
+      // node, losing selection. Keep the previous window for this local
+      // refresh only. New searches and explicit navigation still take effect.
+      if self.first, keep, !self.retained.isEmpty, !self.moving, ws.pendingSearchActivation == nil,
+        !page.verified, !page.finished, page.error == nil, !self.service.stopped {
+        ws.updateCatalogStatus()
+        return
+      }
       self.starts = page.groups.map(\.start)
       if self.first && (page.count > 0 || page.namesReady) {
         self.first = false
@@ -160,15 +197,17 @@ final class CatalogBrowser {
         let newlyVerified = page.verified && !self.verified
         if newlyVerified {
           self.verified = true
-          for tab in ws.tabs { tab.catalogObject = nil }
+          for tab in ws.tabs where SQL.sameName(tab.dbName, self.service.database) { tab.catalogObject = nil }
         }
         self.applying = true
         ws.renderGroups([], databases: self.databases(ws), retain: keep, indexed: page)
         self.lastY = ws.tree.visibleRect.minY
         self.applying = false
         if newlyVerified {
+          let previous = self.retained
+          self.retained.removeAll()
           for tab in ws.tabs {
-            self.bind(tab)
+            self.bind(tab, previous: previous[Data(tab.tableName.utf8)])
             self.verifyPreview(tab)
           }
         } else if page.finished || page.namesReady {
@@ -177,6 +216,7 @@ final class CatalogBrowser {
       }
       self.moving = false
       ws.updateCatalogStatus()
+      if page.finished && !page.verified { self.retained.removeAll() }
       if page.namesReady, page.finished, !self.prefetched, page.error == nil,
         !self.service.stopped
       {
@@ -203,6 +243,7 @@ final class CatalogBrowser {
       !snapshot.request.shape.view, SQL.sameName(snapshot.request.shape.database, service.database)
     else { return }
     let request = snapshot.request
+    if service.knownKind(request.shape.table) == "table", snapshot.catalogState == .current { return }
     tab.tableSnapshot?.catalogState = .checking
     tab.gridEditing.update()
     service.lookup(request.shape.table) { [weak self, weak tab] result in
@@ -212,6 +253,7 @@ final class CatalogBrowser {
       switch result {
       case .success("table"):
         tab.tableSnapshot?.catalogState = .current
+        tab.refreshTableKeys()
         tab.gridEditing.update()
       case .success(let kind):
         self.invalidatePreview(tab, missing: kind == nil)
@@ -232,7 +274,7 @@ final class CatalogBrowser {
   }
 
   func scheduleExact(immediate: Bool = false) {
-    guard let ws = workspace, ws.loadMode == "Auto", scope != .databases,
+    guard let ws = workspace, !ws.composingSearch, ws.loadMode == "Auto", scope != .databases,
       service.ready, service.busy, !service.stopped, service.page?.namesReady != true,
       service.page?.cached != true, CatalogDirectory.validName(query),
       immediate || query.unicodeScalars.count >= 3,
@@ -246,13 +288,13 @@ final class CatalogBrowser {
         SQL.sameName(ws.search.stringValue, name), ws.searchScope == self.scope,
         ws.loadMode == "Auto", self.service.busy, self.service.page?.namesReady != true,
         self.service.page?.cached != true,
-        (ws.search.currentEditor() as? NSTextView)?.hasMarkedText() != true
+        !ws.composingSearch
       else { return }
       self.requestedExact = Data(name.utf8)
       self.service.lookup(name, automatic: true) { [weak self] result in
         guard let self, let ws = self.workspace, id == self.findID, ws.directory === self,
           SQL.sameName(ws.search.stringValue, name), ws.searchScope == self.scope,
-          !self.service.stopped, self.service.page?.namesReady != true
+          !ws.composingSearch, !self.service.stopped, self.service.page?.namesReady != true
         else { return }
         self.probeFinished = true
         if case .success(.some) = result {
@@ -291,7 +333,7 @@ final class CatalogBrowser {
     if let tab = workspace?.current { bind(tab) }
   }
 
-  private func bind(_ tab: QueryPane) {
+  private func bind(_ tab: QueryPane, previous: Node? = nil) {
     guard let ws = workspace, ws.directory === self,
       SQL.sameName(tab.dbName, service.database), !tab.tableName.isEmpty,
       service.ready, !service.stopped
@@ -304,12 +346,18 @@ final class CatalogBrowser {
       return
     }
     guard tab.catalogObject == nil, service.page?.namesReady == true else { return }
+    // Off-screen tabs may wait for catalogExact after the visible window
+    // is verified. Keep the node reachable by count and DDL notifications.
+    let key = Data(table.utf8)
+    if let previous { retained[key] = previous }
     service.lookup(table) { [weak self, weak tab] result in
-      guard let self, let ws = self.workspace, ws.directory === self, let tab,
+      guard let self, let ws = self.workspace, ws.directory === self else { return }
+      if previous != nil { self.retained[key] = nil }
+      guard let tab,
         SQL.sameName(tab.dbName, self.service.database), SQL.sameName(tab.tableName, table),
         tab.catalogObject == nil, let kind = try? result.get()
       else { return }
-      tab.catalogObject = Node(table, kind)
+      tab.catalogObject = previous?.kind == kind ? previous : Node(table, kind)
       if ws.current === tab {
         ws.updateRun()
         tab.reconcilePreview()
@@ -339,6 +387,14 @@ extension CatalogBrowser {
     func item(_ name: String, kind: String) -> Node {
       let key = Data(name.utf8)
       let resolved = page.verified ? kind : service.knownKind(name) ?? "pending"
+      if let previous = retained[key] {
+        if previous.kind == resolved { return previous }
+        if resolved == "pending" {
+          let pending = Node(name, resolved)
+          pending.catalogHint = previous.kind
+          return pending
+        }
+      }
       let node = old[key] ?? Node(name, resolved)
       if node.kind != resolved {
         node.resetDetails(in: ws.tree)
@@ -455,11 +511,12 @@ extension Workspace {
       if catalogSender != nil || directorySender != nil { return }
     #endif
     let literal = SQL.literal(database, lite: false)
+    let revision = schemaRevision
     metadata(
       "SELECT DISTINCT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = \(literal) LIMIT 5000"
     ) { [weak self] cols in
-      guard let self, self.loadMode == "Auto" else { return }
-      self.addColumnOptions(cols)
+      guard let self, self.loadMode == "Auto", self.schemaRevision == revision else { return }
+      self.columnOptions.prefetched = cols.compactMap { $0.first as? String }
     }
   }
 

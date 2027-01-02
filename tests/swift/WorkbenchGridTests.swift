@@ -170,7 +170,7 @@ final class WorkbenchGridTests: XCTestCase {
       }
       XCTAssertNil(TableNavigation.make(request(4, ascending: asc), fields: fields, from: previous)?.predicate)
     }
-    let meta = try run(db, request(0).columnMetadataQuery)
+    let meta = try run(db, request(0).shape.columnMetadataQuery)
     XCTAssertEqual(meta.map { FieldValue($0[6]).raw }, ["1", "0", "0", "0"])
     XCTAssertEqual(try run(db, request(0).shape.editFieldsSQL).map { $0.map(FieldValue.init) },
       meta.map { $0.prefix(6).map(FieldValue.init) })

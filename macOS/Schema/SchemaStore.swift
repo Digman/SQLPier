@@ -92,7 +92,10 @@ final class SchemaStore {
   private var pressure: DispatchSourceMemoryPressure?
   private var usedService = false
   private let workspaces = NSHashTable<Workspace>.weakObjects()
-  private var pendingChanges = [String: Int]()
+  private struct PendingChange {
+    let id: String, revision: Int, session: String?, tables: Set<Data>?
+  }
+  private var pendingChanges = [UUID: PendingChange]()
   private(set) var bytes = 0
   var count: Int { history.count }
 
@@ -101,8 +104,7 @@ final class SchemaStore {
   }
 
   func attach(_ ws: Workspace) {
-    let id = ws.profile.executionID
-    if id != "demo", workspaces.allObjects.contains(where: { $0.profile.executionID == id && $0.infoNeedsVerification }) {
+    if matching(ws.profile).contains(where: \.infoNeedsVerification) {
       ws.infoNeedsVerification = true
     }
     workspaces.add(ws)
@@ -110,59 +112,78 @@ final class SchemaStore {
 
   func detach(_ ws: Workspace) {
     workspaces.remove(ws)
-    let id = ws.profile.executionID
-    if !workspaces.allObjects.contains(where: { $0.profile.executionID == id }) { invalidate(id) }
+    let id = ws.profile.executionID, revision = ws.profile.num("revision")
+    if !workspaces.allObjects.contains(where: { $0.profile.executionID == id && $0.profile.num("revision") == revision }) {
+      invalidate(id, revision: revision)
+    }
+  }
+
+  /// A saved profile can have several windows, or a new revision with a different server.
+  func matching(_ profile: Object) -> [Workspace] {
+    let id = profile.executionID, revision = profile.num("revision")
+    guard id != "demo" else { return [] }
+    return workspaces.allObjects.filter { $0.profile.executionID == id && $0.profile.num("revision") == revision }
   }
 
   /// 原窗口可能先关闭。清理只持有运行标识，不延长连接、窗口或示例标签的生命周期。
   func beginCleanup(_ ws: Workspace, tab: QueryPane) -> (Bool) -> Void {
-    trackChange(ws.profile.executionID, tab: tab)
+    trackChange(ws.profile, tab: tab)
   }
 
-  /// 复制使用独立连接。开始时丢弃旧结构，直到取得终态或用户放弃回执才解除占用。
-  func beginCopy(to id: String) -> (Bool) -> Void {
-    let finish = trackChange(id, tab: nil)
-    expire(id, session: nil, tab: nil, uncertain: false)
-    return finish
+  /// The reviewed copy plan already names the tables that may be rebuilt.
+  func beginCopy(to profile: Object, tables: Set<Data>) -> (Bool) -> Void {
+    trackChange(profile, tab: nil, tables: tables)
   }
 
-  private func trackChange(_ id: String, tab: QueryPane?) -> (Bool) -> Void {
-    let session = id == "demo" ? tab?.session : nil
-    let key = session ?? id
-    pendingChanges[key, default: 0] += 1
+  private func trackChange(_ profile: Object, tab: QueryPane?, tables: Set<Data>? = nil) -> (Bool) -> Void {
+    let token = UUID(), id = profile.executionID
+    pendingChanges[token] = PendingChange(id: id, revision: profile.num("revision"),
+      session: id == "demo" ? tab?.session : nil, tables: tables)
     return { [weak tab] confirmed in
-      guard let count = self.pendingChanges[key] else { return }
-      self.pendingChanges[key] = count > 1 ? count - 1 : nil
-      self.expire(id, session: session, tab: tab, uncertain: !confirmed)
+      guard let change = self.pendingChanges.removeValue(forKey: token) else { return }
+      self.expire(change, tab: tab, confirmed: confirmed)
     }
   }
 
-  private func expire(_ id: String, session: String?, tab: QueryPane?, uncertain: Bool) {
-    invalidate(id, session: session)
-    for other in workspaces.allObjects where other.profile.executionID == id {
-      if session != nil && tab?.workspace !== other { continue }
-      if uncertain { other.infoNeedsVerification = true }
+  private func expire(_ change: PendingChange, tab: QueryPane?, confirmed: Bool) {
+    let tables = confirmed ? change.tables : nil
+    invalidate { key in
+      guard key.revision == change.revision, key.matches(change.id, change.session, nil) else { return false }
+      guard let tables else { return true }
+      let name = SQL.qualified(String(decoding: key.database, as: UTF8.self), String(decoding: key.table, as: UTF8.self))
+      return tables.contains(Data(name.utf8))
+    }
+    for other in workspaces.allObjects where other.profile.executionID == change.id
+      && other.profile.num("revision") == change.revision {
+      if change.session != nil && tab?.workspace !== other { continue }
+      if !confirmed { other.infoNeedsVerification = true }
       other.schemaRevision &+= 1
-      other.expireSchemaViews(shape: nil, source: tab)
+      other.expireSchemaViews(shape: nil, source: tab, tables: tables)
     }
   }
 
   /// 同一运行身份可能同时出现在独立窗口和分屏。未完成的批次不能成为另一个页面的历史。
-  func canReuse(in ws: Workspace, tab: QueryPane) -> Bool {
+  func canReuse(in ws: Workspace, tab: QueryPane, shape: TableShape? = nil) -> Bool {
     guard !tab.schemaUncertain, !tab.sessionLost, !tab.closedSession else { return false }
-    let id = ws.profile.executionID
-    if id == "demo" { return !ws.infoNeedsVerification && ws.tableWrite == nil && pendingChanges[tab.session] == nil }
-    return pendingChanges[id] == nil && !workspaces.allObjects.contains { other in
-      other.profile.executionID == id && (other.infoNeedsVerification || other.tableWrite != nil
+    let id = ws.profile.executionID, revision = ws.profile.num("revision")
+    for change in pendingChanges.values where change.id == id && change.revision == revision {
+      if let session = change.session, session != tab.session { continue }
+      if let tables = change.tables, let shape, !tables.contains(Data(shape.target.utf8)) { continue }
+      return false
+    }
+    if id == "demo" {
+      return !ws.infoNeedsVerification && ws.tableWrite?.affects(shape) != true
+    }
+    return !workspaces.allObjects.contains { other in
+      other.profile.executionID == id && other.profile.num("revision") == revision
+        && (other.infoNeedsVerification || other.tableWrite?.affects(shape) == true
         || other.tabs.contains(where: \.schemaMutationPending))
     }
   }
 
   func verifiedByUser(_ ws: Workspace) {
-    let id = ws.profile.executionID
-    for other in workspaces.allObjects where other === ws || (id != "demo" && other.profile.executionID == id) {
-      other.infoNeedsVerification = false
-    }
+    ws.infoNeedsVerification = false
+    for other in matching(ws.profile) where other !== ws { other.infoNeedsVerification = false }
   }
 
   func observe(service: Bool) {
@@ -190,18 +211,21 @@ final class SchemaStore {
     bytes -= history.removeValue(forKey: key)?.bytes ?? 0
   }
 
-  func invalidate(_ id: String, session: String? = nil, shape: TableShape? = nil) {
-    for key in history.keys where key.matches(id, session, shape) { remove(key) }
-    for request in flights.keys where request.key.matches(id, session, shape) { flights[request] = nil }
-    for flight in live.values where flight.request.key.matches(id, session, shape) { flight.cancelled = true }
+  func invalidate(_ id: String, session: String? = nil, shape: TableShape? = nil, revision: Int? = nil) {
+    invalidate { (revision == nil || $0.revision == revision) && $0.matches(id, session, shape) }
+  }
+
+  private func invalidate(where matches: (Key) -> Bool) {
+    for key in history.keys where matches(key) { remove(key) }
+    for request in flights.keys where matches(request.key) { flights[request] = nil }
+    for flight in live.values where matches(flight.request.key) { flight.cancelled = true }
   }
 
   func invalidate(in ws: Workspace, tab: QueryPane?, shape: TableShape? = nil) {
     let id = ws.profile.executionID
-    invalidate(id, session: id == "demo" ? tab?.session : nil, shape: shape)
+    invalidate(id, session: id == "demo" ? tab?.session : nil, shape: shape, revision: ws.profile.num("revision"))
     ws.schemaRevision &+= 1
-    guard id != "demo" else { return }
-    for other in workspaces.allObjects where other !== ws && other.profile.executionID == id {
+    for other in matching(ws.profile) where other !== ws {
       if ws.infoNeedsVerification { other.infoNeedsVerification = true }
       other.schemaRevision &+= 1
       other.expireSchemaViews(shape: shape, source: nil)
@@ -277,13 +301,15 @@ final class SchemaStore {
   }
 
   static func sameRows(_ left: Cells, _ right: Cells) -> Bool {
-    left.elementsEqual(right) { a, b in
-      a.elementsEqual(b) { x, y in
-        if x is NSNull { return y is NSNull }
-        if let s = x as? String, let t = y as? String { return SQL.sameName(s, t) }
-        if let x = x as? NSNumber, let y = y as? NSNumber { return x == y }
-        return false
-      }
+    left.elementsEqual(right, by: sameRow)
+  }
+
+  static func sameRow(_ left: [Any], _ right: [Any]) -> Bool {
+    left.elementsEqual(right) { x, y in
+      if x is NSNull { return y is NSNull }
+      if let s = x as? String, let t = y as? String { return SQL.sameName(s, t) }
+      if let x = x as? NSNumber, let y = y as? NSNumber { return x == y }
+      return false
     }
   }
 
@@ -295,16 +321,45 @@ final class SchemaStore {
     return ["columns": labels, "rows": full.rows.map { row in order.map { row[$0] } }]
   }
 
+  private func reuse(_ request: Request, _ consumer: Consumer) -> Bool {
+    if let value = cached(request.key, request.part) {
+      consumer.receive(.success(value))
+      return true
+    }
+    guard let flight = flights[request], flight.cacheable else { return false }
+    flight.consumers.append(consumer)
+    return true
+  }
+
+  /// Share an existing index read with the tree, without starting a full
+  /// index query just to list names. A composite index has one row per part.
+  func reuseIndexNames(in ws: Workspace, table: String, valid: @escaping () -> Bool, receive: @escaping Reply) -> Bool {
+    let shape = TableShape(database: ws.database, table: table, lite: ws.profile.lite, view: false)
+    guard let tab = ws.current, canReuse(in: ws, tab: tab, shape: shape) else { return false }
+    let request = Request(key: ws.schemaKey(shape, tab: tab), part: .indexes)
+    return reuse(request, Consumer(valid: valid) { result in
+      receive(result.flatMap { raw in
+        guard let data = raw as? Object, !data.flag("truncated"), data.str("error").isEmpty,
+          let key = data.columns.firstIndex(where: { $0.lowercased() == (shape.lite ? "name" : "key_name") }),
+          let rows = data["rows"] as? Cells else { return .failure(PierError(L("ui.invalid_result"))) }
+        var seen = Set<Data>(), names = Cells()
+        for row in rows {
+          guard row.count == data.columns.count, let name = row[key] as? String, !name.isEmpty else {
+            return .failure(PierError(L("ui.invalid_result")))
+          }
+          if seen.insert(Data(name.utf8)).inserted { names.append([name]) }
+        }
+        return .success(["rows": names] as Object)
+      })
+    })
+  }
+
   func read(_ key: Key, _ part: SchemaPart, serialized: Bool, cache: Bool, lowPriority: Bool = false,
     valid: @escaping () -> Bool, start: @escaping (@escaping Reply) -> Void, receive: @escaping Reply) {
     guard valid() else { receive(.failure(CancellationError())); return }
-    if cache, let value = cached(key, part) { receive(.success(value)); return }
     let request = Request(key: key, part: part)
     let consumer = Consumer(valid: valid, receive: receive)
-    if cache, let flight = flights[request], flight.cacheable {
-      flight.consumers.append(consumer)
-      return
-    }
+    if cache, reuse(request, consumer) { return }
     if cache, !key.lite, part == .columns, let full = flights[Request(key: key, part: .fields)], full.cacheable {
       full.consumers.append(Consumer(valid: valid) { result in
         receive(result.flatMap { raw in
@@ -376,7 +431,7 @@ extension Workspace {
     let pooled = !shape.lite && profile.num("schemaRead") == 1
     let store = SchemaStore.shared
     store.observe(service: pooled)
-    let reusable = !live && store.canReuse(in: self, tab: tab)
+    let reusable = !live && store.canReuse(in: self, tab: tab, shape: shape)
     let start: (@escaping SchemaStore.Reply) -> Void
     if pooled {
       // 队列只持有固定参数。首个订阅窗口退出后，其余同身份的订阅者仍可启动读取。
@@ -398,7 +453,7 @@ extension Workspace {
       [weak self, weak tab] in
       guard let self, let tab, tab.workspace === self, !tab.sessionLost, !tab.closedSession,
         self.tabs.contains(where: { $0 === tab }), self.schemaKey(shape, tab: tab) == key else { return false }
-      return valid() && (!reusable || store.canReuse(in: self, tab: tab))
+      return valid() && (!reusable || store.canReuse(in: self, tab: tab, shape: shape))
     }, start: start, receive: done)
   }
 }

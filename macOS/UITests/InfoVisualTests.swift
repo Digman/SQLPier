@@ -187,10 +187,113 @@
       precondition(action.available?() == false)
       tab.showSection("classic.info")
       precondition(tab.infoPane === pane && requests.count == 5)
-      ws.showStructure(4)
-      let refreshed = ws.inspector!
       let changed = definition.replacingOccurrences(of: "varchar(100)", with: "varchar(200)")
       let updated: Object = ["columns": ["Table", "Create Table"], "rows": [[shape.table, changed]]]
+      // A confirmed change from a second window must not tear down the
+      // reader's visible panel. Hold the index response between sections.
+      do {
+        let other = MainWindow()
+        other.window?.alphaValue = 0
+        other.window?.ignoresMouseEvents = true
+        let writer = Workspace(ws.profile, owner: other, restore: true)
+        writer.database = shape.database
+        writer.refreshID = ws.refreshID
+        writer.newTab(sql: "SELECT 42")
+        writer.schemaSender = { _, _ in preconditionFailure("Unexpected writer read") }
+        other.workspaces.append(writer)
+        other.activate(writer)
+        defer {
+          writer.stopBrowser()
+          SchemaStore.shared.detach(writer)
+          other.window?.orderOut(nil)
+        }
+        let grid = tab.preview, table = grid.table
+        let range = NSRange(location: 7, length: 5)
+        pane.sql.setSelectedRange(range)
+        tab.findInPreview()
+        let find = tab.previewFind
+        find.search.stringValue = "varchar(100)"
+        find.update()
+        precondition(find.count.stringValue == "1 / 1" && table.selectedRow == 1)
+        table.selectRowIndexes([0, 1], byExtendingSelection: false)
+        let prior = grid.position, open = pane.expanded, loads = table.fullReloads, tree = ws.tree.fullReloads
+        let before = requests.count, layouts = tab.resultLayoutCount
+        var rows = fields.rows
+        rows[1][1] = "varchar(200)"
+        fields["rows"] = rows
+        table.changedRows = []
+        hold = true
+        let sql = "ALTER TABLE \(shape.target) MODIFY COLUMN `title` VARCHAR(200);"
+        writer.tableChanged(try! .alter(shape, sql: sql), from: writer.current!, reveal: false)
+        precondition(tab.infoPane === pane && pane.current && tab.previewLoading && delayed != nil)
+        precondition(grid.rows[1][1] as? String == "varchar(200)" && table.changedRows == [1])
+        precondition(!find.isHidden && find.search.stringValue == "varchar(100)" && find.count.stringValue == "0")
+        find.step(1)
+        precondition(table.selectedRowIndexes == [0, 1])
+        hold = false
+        let indexes = delayed
+        delayed = nil
+        indexes?(.success(keys))
+        precondition(delayed != nil)
+        delayed?(.success(updated))
+        delayed = nil
+        precondition(pane.current && !tab.previewLoading && pane.expanded == open && pane.sql.string == changed)
+        precondition(pane.sql.selectedRange() == range)
+        precondition(table.fullReloads == loads && table.selectedRowIndexes == [0, 1] && grid.position.widths == prior.widths)
+        precondition(ws.tree.fullReloads == tree && writer.current?.editor.string == "SELECT 42")
+        precondition(requests.count == before + open.count + 1 && table.changedRows == [1])
+        var names = [String]()
+        let shared = SchemaStore.shared.reuseIndexNames(in: ws, table: shape.table, valid: { true }) { response in
+          names = (try? response.get() as? Object)?.rows.compactMap { $0.first as? String } ?? []
+        }
+        precondition(shared && names == ["PRIMARY", "ix_title_date"])
+        let priorReads = requests.count
+        find.search.stringValue = "Revised"
+        find.update(keepingSelection: true)
+        precondition(find.count.stringValue == "0")
+        rows[1][8] = "Revised"
+        fields["rows"] = rows
+        let noteSQL = sql.dropLast() + " COMMENT 'Revised';"
+        let note = try! TableChange.alter(shape, sql: String(noteSQL), alteration: .comment)
+        writer.tableChanged(note, from: writer.current!, reveal: false)
+        precondition(requests.dropFirst(priorReads).elementsEqual([shape.query(0), InfoSection.comment.query(shape)!, shape.query(4)]))
+        precondition(delayed != nil && grid.rows[1].contains { $0 as? String == "Revised" })
+        let annotated = changed.replacingOccurrences(of: "varchar(200) DEFAULT NULL", with: "varchar(200) DEFAULT NULL COMMENT 'Revised'")
+        let current: Object = ["columns": ["Table", "Create Table"], "rows": [[shape.table, annotated]]]
+        delayed?(.success(current))
+        delayed = nil
+        precondition(table.fullReloads == loads && table.selectedRowIndexes == [0, 1])
+        precondition(tab.resultLayoutCount == layouts)
+        precondition(find.count.stringValue.hasSuffix("/ 1"))
+        find.step(1)
+        precondition(table.selectedRowIndexes == [1])
+        find.search.stringValue = ""
+        find.isHidden = true
+        tab.layoutRegions()
+        table.changedRows = nil
+        // Subsequent permission and receipt cases intentionally load just
+        // fields, indexes and the comment. An expanded DDL also needs a reply.
+        pane.toggle(.ddl)
+        pane.toggle(.references)
+        precondition(pane.expanded == [.fields, .indexes])
+        ws.showStructure(4)
+        let visible = ws.inspector!
+        precondition(visible.ready && visible.text.string == annotated)
+        visible.text.setSelectedRange(range)
+        let issued = requests.count
+        var sharedDefinition = false
+        writer.tableChanged(try! .alter(shape, sql: sql), from: writer.current!, reveal: false) {
+          writer.readPart(.ddl, shape: shape, sql: shape.query(4)) { response in
+            if case .success = response { sharedDefinition = true }
+          }
+        }
+        precondition(!visible.ready && !visible.copySQL.isEnabled && visible.text.string == annotated)
+        precondition(delayed != nil && requests.count == issued + 1)
+        delayed?(.success(updated))
+        delayed = nil
+        precondition(sharedDefinition && visible.ready && visible.text.string == changed && visible.text.selectedRange() == range)
+      }
+      let refreshed = ws.inspector!
       refreshed.refresh()
       precondition(tab.infoPane == nil && delayed != nil && !refreshed.copySQL.isEnabled)
       delayed?(.success(updated))

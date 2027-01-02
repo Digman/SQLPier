@@ -17,11 +17,11 @@ extension Structure {
   }
 
   func sourceRow(_ line: Int) -> Int {
-    guard let batch = inlineColumns, batch.order.indices.contains(line) else { return line }
+    guard let batch = displayedColumns, batch.order.indices.contains(line) else { return line }
     return batch.order[line]
   }
 
-  func prepareInline() {
+  func prepareInline(replacing previous: InlineColumns? = nil) {
     guard page == 0, ready, !ddl.isEmpty, inlineColumns == nil else { return }
     if hasOptions {
       originalComment = TableComment.read(ddl)
@@ -48,14 +48,15 @@ extension Structure {
       rename.isEnabled = false
       return
     }
-    if let server = tableOptions?.options.server { batch.catalog = server }
-    if advanced.selected { loadAdvancedFields() }
+    if let server = tableOptions?.options.server ?? previous?.catalog { batch.catalog = server }
     tableNote.isEnabled = hasOptions && originalComment != nil
-    if !reused {
-      let selected = grid.table.selectedRowIndexes
-      grid.table.reloadData()
-      if !selected.isEmpty { grid.table.selectRowIndexes(selected, byExtendingSelection: false) }
+    if let previous {
+      grid.updateMetadata(columnDetails.map(fieldRow)) { !batch.canReuseCell(at: $0, from: previous) }
+    } else if !reused {
+      let properties = grid.table.tableColumns.indices.filter { fieldAt($0) != nil }
+      grid.table.reloadData(forRowIndexes: IndexSet(grid.rows.indices), columnIndexes: IndexSet(properties))
     }
+    if advanced.selected { loadAdvancedFields() }
     selectionChanged()
     // The column list and the baseline DDL can arrive in either order.
     if addWhenReady {
@@ -109,11 +110,11 @@ extension Structure {
     beginInline(line, .name)
   }
 
-  func refreshFieldOrder(select line: Int?) {
+  func refreshFieldOrder(from order: [Int], reset: Set<Int> = [], select line: Int?) {
     guard let batch = inlineColumns else { return }
     let empty: [Any] = Array(repeating: "", count: grid.rows.first?.count ?? 0)
-    grid.rows = batch.order.map { batch.isNew($0) ? empty : fieldRow(columnDetails[$0]) }
-    grid.table.reloadData()
+    let rows = batch.order.map { batch.isNew($0) ? empty : fieldRow(columnDetails[$0]) }
+    grid.updateMetadata(rows) { order[$0] != batch.order[$0] || reset.contains(batch.order[$0]) }
     if let line, batch.order.indices.contains(line) {
       grid.table.selectRowIndexes([line], byExtendingSelection: false)
       grid.table.scrollRowToVisible(line)
@@ -195,33 +196,36 @@ extension Structure {
 
   func inlineCell(row: Int, index: Int, title: String, original: Any) -> NSView? {
     guard page == 0, let field = InlineColumns.Field.forColumn(index, lite: shape.lite) else { return nil }
-    if let batch = inlineColumns, !batch.order.indices.contains(row) { return nil }
+    let model = displayedColumns
+    if let model, !model.order.indices.contains(row) { return nil }
     if field.toggle {
       let id = sourceRow(row)
       let button = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleFlag(_:)))
-      let raw = inlineColumns?.value(id, field) ?? cellText(original).uppercased()
+      let raw = model?.value(id, field) ?? cellText(original).uppercased()
       button.state = field.checked(raw) ? .on : .off
-      button.isEnabled = inlineColumns?.supports(id, field) == true
+      button.isEnabled = model?.supports(id, field) == true
       button.setAccessibilityLabel("\(row + 1) · " + title)
       button.toolTip = button.isEnabled ? title : L(writable ? "inline.bound" : "structure.viewOnly")
       let cell = FieldCheckCell(button)
-      cell.modified = inlineColumns?.changed(id, field) == true
+      cell.modified = model?.changed(id, field) == true
       return cell
     }
-    guard let batch = inlineColumns else { return nil }
+    guard let batch = model else { return nil }
     let id = batch.order[row]
     if field == .charset || field == .collation {
       let value = batch.value(id, field)
       let fallback = L(field == .charset ? "options.table" : "options.auto")
       let button = FieldChoice(value.isEmpty ? fallback : value, label: title)
       button.isEnabled = batch.supports(id, field)
-      button.choices = { [weak batch] in
-        guard let batch, let server = batch.catalog else { return [] }
+      button.choices = { [weak self] in
+        guard let self, self.acceptsInlineInput, self.sourceRow(row) == id,
+          let batch = self.inlineColumns, let server = batch.catalog else { return [] }
         let values = field == .charset ? server.charsets : (server.collations[batch.value(id, .charset)] ?? [])
         return [(fallback, "")] + values.map { ($0, $0) }
       }
-      button.changed = { [weak self, weak batch] choice in
-        guard let self, let batch, self.inlineColumns === batch, self.acceptsInlineInput,
+      button.changed = { [weak self, weak button] choice in
+        guard let self, let button, let batch = self.inlineColumns, self.acceptsInlineInput,
+          self.grid.table.row(for: button) == row,
           self.draftCheck == nil, self.sourceRow(row) == id, batch.set(id, field, choice) else { return }
         self.reloadProperties(row)
         self.inlineChanged()
@@ -235,7 +239,7 @@ extension Structure {
   @objc private func toggleFlag(_ sender: NSButton) {
     let table = grid.table
     let row = table.row(for: sender)
-    guard let batch = inlineColumns, batch.order.indices.contains(row),
+    guard let batch = displayedColumns, batch.order.indices.contains(row),
       let field = fieldAt(table.column(for: sender)), field.toggle else { return }
     let id = batch.order[row]
     let value = field.flag(sender.state == .on)
@@ -383,8 +387,9 @@ extension Structure {
     }
     if page == 0, let batch = inlineColumns, batch.order.count > batch.names.count {
       let id = sourceRow(grid.table.selectedRow)
+      let order = batch.order
       batch.revert()
-      refreshFieldOrder(select: batch.order.firstIndex(of: id))
+      refreshFieldOrder(from: order, select: batch.order.firstIndex(of: id))
     }
     return true
   }
@@ -394,6 +399,8 @@ extension Structure {
     activeCell?.finish(cancel: false)
     panel.focus(grid.table)
     let id = row.map(sourceRow)
+    let order = batch.order
+    let reset = Set(id.map { [$0] } ?? order.filter { batch.changed($0) })
     if let id, let field { batch.revertCell(id, field) }
     else { batch.revert(id) }
     if row == nil, let originalComment {
@@ -402,7 +409,12 @@ extension Structure {
         options.options.comment.stringValue = old.comment
       }
     }
-    refreshFieldOrder(select: id.flatMap { batch.order.firstIndex(of: $0) } ?? grid.table.selectedRow)
+    if order == batch.order {
+      for line in order.indices where reset.contains(order[line]) { reloadProperties(line) }
+    } else {
+      refreshFieldOrder(from: order, reset: reset,
+        select: id.flatMap { batch.order.firstIndex(of: $0) } ?? grid.table.selectedRow)
+    }
     inlineChanged()
   }
 

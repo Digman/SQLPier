@@ -265,11 +265,45 @@ struct SQLScript {
       && sql.dropFirst(3).first.map { $0.isWhitespace || $0 == "/" || $0 == "`" || $0 == "#" } == true
   }
 
-  /// Only used after the server has confirmed that the transaction ended.
-  var rollsBack: Bool {
-    guard !hasExecutableComment, statements.count == 1 else { return false }
-    let verb = withoutLeadingComments().prefix { $0.isLetter }
-    return verb.uppercased() == "ROLLBACK"
+  enum TransactionEnd { case commit, rollback }
+
+  /// The first explicit boundary settles writes made before the batch.
+  /// AND CHAIN and COMMIT; BEGIN can leave a new transaction active.
+  var transactionEnd: TransactionEnd? {
+    guard !hasExecutableComment else { return nil }
+    var rest = spans[...]
+    for range in statements {
+      rest = rest.drop { $0.range.location < range.location }
+      let comments = rest.prefix { $0.range.location < NSMaxRange(range) }
+      guard comments.allSatisfy({ $0.kind == .line || $0.kind == .comment }) else { continue }
+      var start = range.location, sql = ""
+      for span in comments {
+        sql += text.substring(with: NSRange(location: start, length: span.range.location - start)) + " "
+        start = NSMaxRange(span.range)
+      }
+      sql += text.substring(with: NSRange(location: start, length: NSMaxRange(range) - start))
+      if let end = boundary(sql) { return end }
+    }
+    return nil
+  }
+
+  private func boundary(_ sql: String) -> TransactionEnd? {
+    let words = sql.split(maxSplits: 1) { $0.isWhitespace || $0 == ";" || $0 == "\u{feff}" }
+    guard let verb = words.first?.uppercased(),
+      verb == "COMMIT" || verb == "ROLLBACK" || (lite && verb == "END") else { return nil }
+    var args = (words.dropFirst().first?.uppercased() ?? "").split { $0.isWhitespace || $0 == ";" }[...]
+    if lite {
+      guard args.isEmpty || args.elementsEqual(["TRANSACTION"]) else { return nil }
+    } else {
+      if args.first == "WORK" { args.removeFirst() }
+      if args.first == "AND" {
+        args.removeFirst()
+        if args.first == "NO" { args.removeFirst() }
+        guard args.popFirst() == "CHAIN" else { return nil }
+      }
+      guard args.isEmpty || args.elementsEqual(["RELEASE"]) || args.elementsEqual(["NO", "RELEASE"]) else { return nil }
+    }
+    return verb == "ROLLBACK" ? .rollback : .commit
   }
 
   private func withoutLeadingComments() -> String {

@@ -184,7 +184,7 @@ extension QueryPane {
   var baseTableMetadata: Bool {
     tableResult && !isView && !tableName.isEmpty && !closedSession && !sessionLost
       && catalogAllowsTable(tableName, in: dbName)
-      && cols.count == fields.count && fields.allSatisfy { $0.count >= (profile.lite ? 5 : 6) }
+      && !fields.isEmpty && cols.count == fields.count && fields.allSatisfy { $0.count >= (profile.lite ? 5 : 6) }
       && fields.map { cellText($0[0]) }.elementsEqual(cols, by: { $0.utf8.elementsEqual($1.utf8) })
   }
   func rule(_ column: Int) -> FieldRule? {

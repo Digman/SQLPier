@@ -118,7 +118,6 @@ extension QueryPane {
     let previousPage = page
     let wasFiltered = filteredResult != nil || filterRead != nil || filterIssue != nil
     invalidateFilter()
-    if cacheOrder != nil { sortIndex = nil }
     page = 0
     if let condition = columnFilter,
       !cols.indices.contains(condition.column)
@@ -126,8 +125,17 @@ extension QueryPane {
     {
       columnFilter = nil
     }
-    if let order = cacheOrder, !needsProjection || !(typedPage || logicalPages) || !cols.indices.contains(order.column) {
-      cacheOrder = nil
+    if let order = cacheOrder {
+      sortIndex = nil
+      if !(typedPage || logicalPages) || !cols.indices.contains(order.column)
+        || (!needsProjection && !ColumnFilter.loaded(order.column, rows: rows)) {
+        cacheOrder = nil
+      } else if !needsProjection {
+        // One page needs no index. Preserve the whole-cache choice for
+        // the next insert, which can make the result span pages again.
+        sortIndex = order.column
+        ascending = order.ascending
+      }
     }
     if needsProjection && hasGridFilter {
       let snapshot = ResultFilter.Snapshot(
@@ -394,22 +402,28 @@ extension QueryPane {
     let clear = L(columnFilter != nil ? "grid.clearColumn" : "grid.resetSort")
     clearCondition.toolTip = [clearCondition.title, clear].joined(separator: "\n")
     clearCondition.setAccessibilityLabel(clearCondition.toolTip)
-    let refresh = grid.waitingRows == display.count && tableResult && gridEditing.returnTo != nil
+    let mounted = grid.waitingRows
+    let refresh = mounted != nil && tableResult && gridEditing.returnTo != nil
     if !refresh || waitingNavigation?.order != displayedOrder { grid.headerView?.needsDisplay = true }
     grid.endRowWait()
     waitingNavigation = nil
-    if refresh {
+    if refresh && mounted == display.count {
       grid.anchor = nil
     } else {
       grid.deselectAll(nil)
       grid.clearBlock()
     }
     // Only a validated page of the same result can reuse the mounted rows.
-    // Unlike update readback, paging still clears selection and scrolls up.
+    // Unlike write readback, paging still clears selection and scrolls up.
     let paging = reuseCells && oldCount == display.count && !textMode && !gridEditing.pending
-    if refresh || paging { grid.refreshCells(display) } else { grid.reloadData() }
+    if refresh || paging {
+      if let mounted { grid.resizeRows(from: mounted, to: display.count) }
+      grid.refreshCells(display)
+    } else {
+      grid.reloadData()
+    }
     if !refresh && resetScroll && !display.isEmpty { grid.scrollRowToVisible(0) }
     gridEditing.resultLoaded()
-    if !refresh { marks.needsDisplay = true }
+    if !refresh || mounted != display.count { marks.needsDisplay = true }
   }
 }

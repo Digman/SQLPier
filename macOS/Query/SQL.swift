@@ -151,6 +151,9 @@ final class Editor: NSTextView, NSTextStorageDelegate {
   private var previousSelection: NSRange?
   private var rulerViewport = NSRect.zero
   private var keyboardEdit = false
+  // Only pairs inserted by this editor participate in skip/delete. Ranges
+  // enclose both delimiters, in the same UTF-16 offsets as NSTextStorage.
+  private var generatedPairs = [NSRange]()
   private var userInput: UInt16?
   private var markedDuringKeystroke = false
   private var observations = [NSObjectProtocol]()
@@ -233,6 +236,13 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     range editedRange: NSRange, changeInLength delta: Int
   ) {
     guard editedMask.contains(.editedCharacters) else { return }
+    if !generatedPairs.isEmpty {
+      let previousEnd = NSMaxRange(editedRange) - delta
+      // Keep the enclosing pairs while typing inside them. Replacing either
+      // endpoint (including undo, paste and document replacement) retires it.
+      generatedPairs.removeAll { editedRange.location <= $0.location || previousEnd >= NSMaxRange($0) }
+      for i in generatedPairs.indices { generatedPairs[i].length += delta }
+    }
     pairTarget = nil
     previousSelection = nil
     let dirty = lines.update(textStorage.mutableString, edited: editedRange, delta: delta)
@@ -601,14 +611,19 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     }
     userInput = key
     if EditorOptions.current.pairs {
-      if range.length == 0, SQLPairs.skip(key, text: text, caret: range.location) {
+      if range.length == 0, let pair = generatedPairs.last, NSMaxRange(pair) == range.location + 1,
+        SQLPairs.skip(key, text: text, caret: range.location) {
+        generatedPairs.removeLast()
         setSelectedRange(NSRange(location: range.location + 1, length: 0))
         return
       }
       if SQLPairs.opens(key), let pair = SQLPairs.wrap(
         key, text: text, selection: range, mode: lines.mode(in: text, at: range.location))
       {
+        let length = text.length
         super.insertText(pair.value, replacementRange: range)
+        guard sqlSource.length == length + 2 else { return }
+        generatedPairs.append(NSRange(location: range.location, length: range.length + 2))
         setSelectedRange(NSRange(location: range.location + 1, length: range.length))
         return
       }
@@ -647,6 +662,7 @@ final class Editor: NSTextView, NSTextStorageDelegate {
     let key = event.keyCode
     let range = selectedRange()
     if key == 51, modifiers.isEmpty, range.length == 0, selectedRanges.count == 1,
+      generatedPairs.last == NSRange(location: range.location - 1, length: 2),
       EditorOptions.current.pairs, SQLPairs.empty(sqlSource, caret: range.location)
     {
       super.insertText("", replacementRange: NSRange(location: range.location - 1, length: 2))
@@ -662,6 +678,13 @@ final class Editor: NSTextView, NSTextStorageDelegate {
       assistant.schedule(immediate: wasOpen || [40, 41, 44, 46].contains(c))
     } else if wasOpen && key == 51 {
       assistant.schedule(immediate: true)
+    }
+  }
+
+  func rememberFunctionPair() {
+    let caret = selectedRange().location
+    if SQLPairs.empty(sqlSource, caret: caret) {
+      generatedPairs.append(NSRange(location: caret - 1, length: 2))
     }
   }
 }

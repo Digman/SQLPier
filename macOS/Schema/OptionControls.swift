@@ -212,6 +212,14 @@ final class TableOptionControls: NSObject, NSTextFieldDelegate {
     configure(nil)
   }
 
+  func awaitReadback() {
+    server = nil
+    original = nil
+    for control: NSControl in [engine, encoding.charset, encoding.collation, convert, format, nextID,
+      comment, minimum, maximum, average, checksum, delayed] {
+      control.isEnabled = false
+    }
+  }
   func configure(_ server: MySQLCatalog?, existing: TableOptions? = nil, editable: Bool = true) {
     self.server = server
     original = existing

@@ -25,6 +25,7 @@ final class TableChangeTests: XCTestCase {
       XCTAssertEqual(SQLScript(rename.sql, lite: shape.lite).statements.count, 1)
       XCTAssertEqual(rename.destination, "odd\u{60}; DROP TABLE t;")
       XCTAssertNil(rename.confirmation)
+      XCTAssertEqual(rename.affectedShapes.map(\.target), [shape.target, rename.destinationShape.target])
       let column = try TableChange.alter(shape, sql: shape.rename("item", to: "label"))
       XCTAssertNil(column.confirmation)
       let draft = IndexDraft(shape: shape, columns: [IndexColumn(name: "item", type: "VARCHAR(64)")],
@@ -99,6 +100,7 @@ final class TableChangeTests: XCTestCase {
   func testCopyAndAtomicSQLiteChanges() throws {
     for shape in [mysql, lite] {
       let schemaOnly = try TableChange.copy(shape, to: "clone", data: false, fields: fields)
+      XCTAssertEqual(schemaOnly.affectedShapes.map(\.target), [SQL.qualified(shape.database, "clone")])
       XCTAssertEqual(schemaOnly.statements, 1)
       XCTAssertNil(schemaOnly.confirmation)
       let copy = try TableChange.copy(shape, to: "clone", data: true, fields: fields)

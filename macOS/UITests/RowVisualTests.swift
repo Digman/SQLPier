@@ -9,6 +9,15 @@
         tab.baseTableMetadata, tab.typedPage, !tab.lease.isEmpty
       else { exit(179) }
       let lease = tab.lease
+      var reloads = 0
+      func checkReadback(_ action: String) {
+        let delta = tab.grid.fullReloads - reloads
+        print("QA result grid", action, "reloads", delta, "rows", tab.display.count)
+        guard delta == 0, tab.grid.waitingRows == nil, tab.grid.numberOfRows == tab.display.count else {
+          fputs("Result grid check failed: \(action), reloads \(delta)\n", stderr)
+          exit(183)
+        }
+      }
       let sample = "Mira · O'Neil"
       let payload = "{\n  \"source\": \"desktop\",\n  \"verified\": true\n}"
       func confirm(_ accept: Bool, capture: String? = nil) {
@@ -165,10 +174,12 @@
             confirm(false, capture: "row-insert-review")
             sheet.review()
             precondition(tab.job == old && sheet.panel.sheetParent != nil && !tab.running)
+            reloads = tab.grid.fullReloads
             confirm(true)
             sheet.review()
           case 2:
             guard ready() else { return retry() }
+            checkReadback("insert")
             let row = tab.display[0]
             precondition(
               cellText(row[0]) == "50" && cellText(row[1]) == sample && cellText(row[2]) == ""
@@ -212,10 +223,12 @@
               tab.filter.stringValue == "Mira" && cellText(tab.display[0][2]) == "New York"
                 && cellText(tab.display[0][4]) == "Paid" && tab.lease == lease)
             selectFirst()
+            reloads = tab.grid.fullReloads
             confirm(true)
             tab.editRows(3)
           case 7:
             guard ready() else { return retry() }
+            checkReadback("delete")
             precondition(
               tab.lease == lease && tab.message.contains(L("row.reload"))
                 && !tab.rows.contains { cellText($0[0]) == "50" })
@@ -232,7 +245,7 @@
             // Inspect the window between sending confirmed SQL and receipt, before the
             // main queue can deliver a response. No old page can be made editable.
             precondition(tab.queryWasTable && tab.tableResult && !tab.job.isEmpty)
-            tab.runSQL("SELECT 1", origin: .editor)
+            tab.runSQL("SELECT ROW_NUMBER() OVER (ORDER BY id) AS id FROM orders LIMIT 101", origin: .editor)
             tab.jump(1)
             precondition(
               tab.pendingStart && !tab.queryWasTable && !tab.tableResult && tab.job.isEmpty
@@ -242,6 +255,30 @@
             precondition(
               tab.canUseGrid && !tab.tableResult && !tab.queryWasTable && tab.lease == lease)
             print("QA: confirmed SQL invalidates all old page handles before the start reply OK")
+            // Simulate a delete/insert readback at the single-page boundary.
+            // The second projection uses the real 101-row demo cache.
+            tab.pageSize = 100
+            let order = CacheOrder(column: 0, ascending: false)
+            tab.cacheOrder = order
+            precondition(tab.resultRows == 101 && tab.needsProjection)
+            let pages = tab.pages
+            func readback(_ count: Int) {
+              tab.rowChange = tab.rowReadback(expected: 1, update: false, affected: 1)
+              tab.cacheOrder = nil
+              tab.pages = count == 100 ? 1 : pages
+              tab.resultRows = count
+              tab.rows = (1...100).map { [String($0)] }
+              tab.finishRowChange([:])
+            }
+            readback(100)
+            precondition(tab.cacheOrder == order && tab.sortDirection(for: 0) == false && tab.filterRead == nil)
+            precondition(tab.display.map { cellText($0[0]) } == (1...100).reversed().map(String.init))
+            readback(101)
+          case 9:
+            guard !tab.pageLoading else { return retry() }
+            precondition(tab.cacheOrder == CacheOrder(column: 0, ascending: false) && tab.sortIndex == nil)
+            precondition(tab.visiblePages == 2 && tab.display.map { cellText($0[0]) } == (2...101).reversed().map(String.init))
+            print("QA delete and insert: 101 to 100 to 101 rows, descending order and header retained")
             let state = RowChange(
               target: tab.target, expected: 1, filter: "", sort: nil, ascending: true, affected: 1)
             tab.invalidatePreview()

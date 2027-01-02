@@ -46,6 +46,7 @@ final class TransferJob {
   private(set) var uncommitted = false
   private(set) var lastLine = 0
   var onChange: (() -> Void)?
+  var onImport: ((TableShape) -> Void)?
   var running: Bool { phase == .preparing || phase == .submitting || phase == .closing }
   var isScript: Bool { source.target == nil }
   var canExecute: Bool {
@@ -261,6 +262,9 @@ final class TransferJob {
       }
     }
     affected += batchAffected
+    // Publish only the batch the server has acknowledged, even if the next
+    // batch fails, is cancelled or needs a manual receipt check.
+    if batchAffected > 0, let target = source.target { onImport?(target.shape) }
     completed += isScript ? 1 : batch.last - batch.first + 1
     lastLine = batch.last
     progress = min(0.99, Double(batch.offset) / Double(max(1, source.file.size)))

@@ -420,7 +420,7 @@
 
     func captureLayout(
       _ w: MainWindow, _ name: String, _ folder: String,
-      all: Bool = true, dark: Bool = false
+      all: Bool = true, dark: Bool = false, finding: Bool = false
     ) {
       guard let window = w.window, let frame = w.root.superview else { exit(172) }
       for (width, height) in all ? [(1024, 680), (1440, 900)] : [(1120, 700)] {
@@ -465,11 +465,16 @@
             if pane.previewActive, pane.mode == "classic.table_data" {
               precondition(pane.marks.frame.maxX == pane.preview.boxView.frame.minX)
               precondition(pane.marks.frame.height == pane.preview.boxView.frame.height)
-              precondition(pane.previewFind.isHidden && !pane.tableBar.filtering.search.isHidden)
+              precondition(pane.previewFind.isHidden == !finding && !pane.tableBar.filtering.search.isHidden)
               precondition(!pane.tableBar.total.frame.intersects(pane.tableBar.filterArea))
               precondition(
                 !pane.tableBar.filtering.matches.frame.intersects(pane.tableBar.filterArea))
-              precondition(pane.preview.boxView.frame.maxY == pane.tableBar.frame.minY)
+              if finding {
+                precondition(pane.previewFind.frame.maxY == pane.tableBar.frame.minY)
+                precondition(pane.preview.boxView.frame.maxY == pane.previewFind.frame.minY)
+              } else {
+                precondition(pane.preview.boxView.frame.maxY == pane.tableBar.frame.minY)
+              }
               precondition(pane.summary.isHidden && !pane.marks.isHidden)
               let height = pane.preview.table.rect(ofRow: 0).height
               print("Table row heights", height, pane.grid.rect(ofRow: 0).height)
@@ -992,9 +997,18 @@
         precondition(pane.textMode)
         (pane.viewMenu().items[0] as! CommandItem).invoke()
         precondition(!pane.textMode && pane.grid.numberOfRows > 0)
+        let previous = self.menuTestWindow, job = pane.job
+        self.menuTestWindow = w
+        precondition(w.window?.makeFirstResponder(pane.grid) == true && self.menuKey(w, "f", 3, .command))
+        precondition(pane.filter.currentEditor() != nil && pane.filter.currentEditor() === w.window?.firstResponder)
         pane.filter.stringValue = "Seattle"
         pane.applyFilter()
         precondition(pane.filteredCount > 0 && pane.filteredCount < pane.resultRows)
+        pane.grid.deselectAll(nil)
+        precondition(self.menuKey(w, "g", 5, .command) && pane.grid.selectedRow == 0)
+        precondition(self.menuKey(w, "G", 5, [.command, .shift]) && pane.grid.selectedRow == pane.display.count - 1)
+        precondition(pane.job == job && w.window?.makeFirstResponder(pane.grid) == true)
+        self.menuTestWindow = previous
         precondition(
           pane.scope.stringValue == L("layout.resultCount", ["n": pane.filteredCount.formatted()]))
         precondition(pane.page == 0 && pane.visiblePages == 1)
@@ -1109,17 +1123,23 @@
         self.waitForLayout("close viewer") {
           pane.fieldSheet == nil
         } then: {
-          pane.findInPreview()
+          let previous = self.menuTestWindow, snapshot = pane.tableSnapshot?.snapshotID
+          self.menuTestWindow = w
+          precondition(w.window?.makeFirstResponder(table) == true && self.menuKey(w, "f", 3, .command))
           precondition(
             !pane.previewFind.isHidden
               && pane.previewFind.search.placeholderString == L("browse.findPage"))
+          precondition(pane.previewFind.search.currentEditor() != nil
+            && pane.previewFind.search.currentEditor() === w.window?.firstResponder)
           pane.previewFind.search.stringValue = "Seattle"
           pane.previewFind.update()
           precondition(table.fieldColumn == 2 && table.selectedRow == 1)
-          pane.previewFind.step(1)
+          precondition(self.menuKey(w, "g", 5, .command))
           precondition(table.selectedRow > 1 && table.fieldColumn == 2)
-          pane.previewFind.step(-1)
+          precondition(self.menuKey(w, "G", 5, [.command, .shift]))
           precondition(table.selectedRow == 1 && table.fieldColumn == 2)
+          precondition(pane.tableSnapshot?.snapshotID == snapshot && pane.job == job)
+          self.menuTestWindow = previous
           let enter = NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.window!.windowNumber,

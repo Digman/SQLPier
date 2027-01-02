@@ -131,7 +131,8 @@
           ["from": "sales", "to": "archive", "table": name,
             "action": action, "conflict": name == "orders" ? "update" : "skip", "createDatabase": false,
             "report": ["inserted": completed ? 17 : 0, "updated": completed ? 2 : 0,
-              "created": completed && action == "rebuild", "unknown": state == "unknown",
+              "created": completed && action == "rebuild", "dropped": completed && action == "rebuild" && name == "orders",
+              "unknown": state == "unknown",
               "skipped": completed ? 4 : 0, "verified": completed, "done": completed] as Object]
         }
         return ["items": items, "phase": state, "offset": 0, "total": 2, "complete": completed ? 2 : 0,
@@ -514,12 +515,39 @@
       remote["databases"] = ["archive"]
       let archive = Workspace(remote, owner: owner, restore: true)
       archive.newTab()
-      archive.catalogSender = { _, reply in reply(.failure(PierError("fixture"))) }
+      var directoryOpens = 0
+      archive.catalogSender = { _, _ in preconditionFailure("Unexpected database or data page read") }
+      archive.directorySender = { frame, reply in
+        switch frame.str("op") {
+        case "catalogOpen":
+          precondition(frame.str("database") == "archive")
+          directoryOpens += 1
+          reply(.success(["catalog": UUID().uuidString]))
+        case "catalogPage":
+          let tables: Object = ["names": ["orders", "order_lines", "customers"], "start": 0, "total": 3]
+          let empty: Object = ["names": [String](), "start": 0, "total": 0]
+          reply(.success(["groups": [tables, empty, empty], "version": 1, "count": 3,
+            "finished": true, "cached": false, "namesReady": true, "verified": true] as Object))
+        case "catalogRelease": reply(.success(true))
+        default: preconditionFailure(frame.str("op"))
+        }
+      }
       owner.workspaces.append(archive)
+      archive.installDatabases(["archive"])
+      archive.loadTables(force: true)
+      guard let unrelated = archive.nodes.first?.children.first(where: { $0.title == "customers" }),
+        let orders = archive.nodes.first?.children.first(where: { $0.title == "orders" })
+      else { preconditionFailure("Missing archive fixture") }
+      let before = TableMeasurement(.exact(81))
+      unrelated.measurement = before
+      orders.measurement = before
+      archive.columnOptions.prefetched = ["order_only", "customer_only"]
+      archive.columnOptions.replace(["order_only"], for: orders.title)
       let store = SchemaStore.shared
       action = "rebuild"
       for outcome in ["unknown", "finished", "missing"] {
         var operations = [String]()
+        let opens = directoryOpens
         let copy = DatabaseCopy(target, database: "sales", table: nil) { request, reply in
           operations.append(request.str("op"))
           switch request.str("op") {
@@ -555,8 +583,12 @@
         if outcome != "finished" { respondToAlert(true) }
         copy.close()
         precondition(!copy.panel.presented && archive.infoNeedsVerification)
+        precondition(archive.refreshID == refresh)
+        precondition(directoryOpens == opens + (outcome == "finished" ? 1 : 0))
         if outcome == "finished" {
-          precondition(archive.refreshID != refresh)
+          precondition(orders.measurement == nil && archive.nodes.first?.children.contains { $0 === unrelated } == true)
+          precondition(unrelated.measurement === before)
+          precondition(archive.columnOptions.names == ["customer_only"])
           archive.refresh()
           precondition(store.canReuse(in: archive, tab: archive.current!))
         }

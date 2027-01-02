@@ -16,8 +16,8 @@
     app.setActivationPolicy(.prohibited)
     let owner = App()
     app.delegate = owner
-    if mode == "schema" {
-      owner.checkSchemaConnection()
+    if mode == "schema" || mode == "schema-save" {
+      owner.checkSchemaConnection(saving: mode == "schema-save")
       exit(0)
     }
     if mode == "database-copy-engine" {

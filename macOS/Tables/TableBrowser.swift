@@ -57,6 +57,7 @@ struct TablePreview {
   // This follows the page through tab switches and F5. Only loading a new
   // page can make a draft for a reclassified object editable again.
   enum CatalogState { case current, checking, changed }
+  enum Keys: Equatable { case current, stale, reading(UUID) }
   let snapshotID = UUID()
   let request: TablePreviewRequest
   let columns: [String]
@@ -73,6 +74,8 @@ struct TablePreview {
   var uniqueKey = [Int]()
   var metadataIssue: String?
   var catalogState: CatalogState = .current
+  var emptied = false
+  var keys: Keys = .current
   var range: String {
     guard !rows.isEmpty else { return L("browse.none") }
     return L(
@@ -510,33 +513,74 @@ extension QueryPane {
     }
     // One fields read serves ordering and editing, including read-only tables.
     // Losing SHOW COLUMNS permission must not prevent a simple SELECT.
-    ws.readPart(request.shape.lite ? .tableColumns : .columns, shape: request.shape,
-      sql: request.columnMetadataQuery, valid: current) { result in
+    readTableFields(request.shape, in: ws, current: current, done: run)
+  }
+
+  /// Index edits can change the unique row identity without changing the cells.
+  /// A hidden tab does not read metadata until it becomes visible again.
+  func refreshTableKeys() {
+    guard let ws = workspace, ws.current === self, ws.activeTool == nil, ws.selectedPage?.paused == nil,
+      mode == "classic.table_data", !previewLoading, let page = tableSnapshot, page.keys == .stale,
+      page.catalogState == .current, tableBar.isCurrent(page.request) else { return }
+    let state = TablePreview.Keys.reading(UUID())
+    tableSnapshot?.keys = state
+    let current = { [weak self] in self?.tableSnapshot?.keys == state }
+    readTableFields(page.request.shape, in: ws, current: current) { [weak self] fields, alias, unique, issue in
+      guard let self, current() else { return }
+      if fields.map({ cellText($0[0]) }).elementsEqual(page.columns, by: SQL.sameName) {
+        tableSnapshot?.uniqueKey = unique
+        tableSnapshot?.fields = fields
+        tableSnapshot?.rowIDColumn = alias
+      } else if !fields.isEmpty {
+        tableSnapshot?.catalogState = .changed
+        staleTableRequest = requestNumber
+      }
+      tableSnapshot?.metadataIssue = issue
+      tableSnapshot?.keys = .current
+      gridEditing.fieldsReady(preview.table)
+    }
+  }
+
+  func readTableFields(_ shape: TableShape, in ws: Workspace,
+    current: @escaping () -> Bool, done: @escaping (Cells, Int?, [Int], String?) -> Void) {
+    let source = TableTarget(ws)
+    ws.readPart(shape.lite ? .tableColumns : .columns, shape: shape,
+      sql: shape.columnMetadataQuery, from: source, valid: current) { result in
       if case .failure(let error) = result {
-        run([], alias: nil, issue: error.localizedDescription)
+        done([], nil, [], error.localizedDescription)
         return
       }
-      guard let response = try? result.get() as? Object, !response.flag("truncated"),
+      guard let response = try? result.get() as? Object, !response.flag("truncated"), response.str("error").isEmpty,
         response.rows.allSatisfy({ $0.count >= 6 && $0[0] is String && $0[1] is String })
-      else { run([], alias: nil, issue: L("gridEdit.noMetadata")); return }
+      else { done([], nil, [], L("gridEdit.noMetadata")); return }
       let rows = response.rows
-      let shape = request.shape
       let alias = shape.lite ? rows.firstIndex { $0.count > 6 && cellText($0[6]) == "1" } : nil
       let fields = shape.lite ? rows.map { Array($0.prefix(6)) } : rows
-      guard RowKey.needsIndexes(fields, lite: shape.lite) else { run(fields, alias: alias); return }
-      ws.readPart(.indexes, shape: shape, sql: shape.query(1), valid: current) { response in
-        guard let data = try? response.get() as? Object, !data.flag("truncated") else {
-          run(fields, alias: alias, issue: L("gridEdit.indexUnavailable"))
+      guard !shape.view, RowKey.needsIndexes(fields, lite: shape.lite) else { done(fields, alias, [], nil); return }
+      ws.readPart(.indexes, shape: shape, sql: shape.query(1), from: source, valid: current) { response in
+        guard let data = try? response.get() as? Object, !data.flag("truncated"), data.str("error").isEmpty else {
+          done(fields, alias, [], L("gridEdit.indexUnavailable"))
           return
         }
-        run(fields, alias: alias, unique: RowKey.unique(fields, indexes: data.rows, shape: shape))
+        done(fields, alias, RowKey.unique(fields, indexes: data.rows, shape: shape), nil)
       }
     }
   }
 
+  // A successful TRUNCATE (or SQLite DELETE) invalidates every old row. A
+  // concurrent insert can already be visible, so read page one instead of
+  // synthesizing an empty result or running the editor's SQL.
+  func refreshEmptiedTable(_ shape: TableShape) {
+    guard tableSnapshot?.emptied == true, previewActive, stoppedPreview == nil,
+      !sessionLost, !schemaUncertain, !closeRisk.mayRollback, rowCheck == nil,
+      gridEditing.editor == nil, gridEditing.borrowed == nil, selectionRead == nil,
+      let request = tableBar.interactiveRequest, SQL.sameName(request.shape.target, shape.target) else { return }
+    showSection("classic.table_data", refresh: true, offset: 0)
+  }
+
   func loadTablePreview(
     _ shape: TableShape, in ws: Workspace, refresh: Bool, offset: Int?,
-    filter: TableFilter?, sort: TableSort?
+    filter: TableFilter?, sort: TableSort?, afterWrite: GridSave.Kind? = nil
   ) {
     stoppedPreview = nil
     if refresh && offset == nil && filter == nil && sort == nil {
@@ -544,7 +588,8 @@ extension QueryPane {
       ws.expireSchemaViews(shape: shape, source: self)
     }
     let previous = tableBar.request.flatMap { tableBar.isCurrent($0) ? $0 : nil }
-    let start = filter == nil && sort == nil ? (offset ?? previous?.offset ?? 0) : 0
+    let emptied = previous != nil && tableSnapshot?.emptied == true
+    let start = filter == nil && sort == nil ? (offset ?? (emptied ? 0 : previous?.offset ?? 0)) : 0
     let request = TablePreviewRequest(
       shape: shape, revision: ws.profile.num("revision"),
       refresh: ws.refreshID, offset: start, limit: tableBar.limit,
@@ -552,12 +597,15 @@ extension QueryPane {
     previewTarget = shape.target
     if !refresh, staleTableRequest == nil, let cached = tableSnapshot, cached.request == request {
       presentTablePreview(cached)
+      refreshTableKeys()
       return
     }
-    // A confirmed update invalidates the old snapshot, but the same page is
-    // still on screen. Keep its range, controls and scroll geometry until delivery.
-    let afterUpdate = preview.table.waitingRows != nil && previous == request
-    let keepingPage = afterUpdate || (previewActive && previous != nil)
+    // Returning from a definition change rechecks the same page. Retain its
+    // viewport and search, but never carry row identity across the new schema.
+    let returning = refresh && offset != nil && staleTableRequest != nil && previewActive
+      && tableSnapshot?.catalogState == .changed
+    let samePage = previous == request && (afterWrite != nil || returning)
+    let keepingPage = afterWrite != nil || (previewActive && previous != nil)
     previewPaging = keepingPage && (previous?.limit != request.limit || (offset != nil && previous?.offset != start))
     if !keepingPage {
       tableSnapshot = nil
@@ -583,14 +631,17 @@ extension QueryPane {
         if !stale && refresh && offset == nil && filter == nil && sort == nil && request.filter.isEmpty,
           let ws = self.workspace, let node = ws.browserNode
         {
-          ws.counts.resetPage(node)
+          ws.counts.resetPage(node, isolatedTo: self.isolatesCount ? self : nil)
         }
-        self.presentTablePreview(page)
+        self.presentTablePreview(page, keepViewport: samePage || (returning && emptied))
         // A peer may have committed after this read started. Keep its result
         // available, but don't overwrite a newer measurement with older rows.
-        if !stale { self.workspace?.counts.observe(page, afterUpdate: afterUpdate) }
+        if !stale {
+          self.workspace?.counts.observe(page, afterUpdate: samePage && !emptied && (returning || afterWrite == .update))
+        }
       } catch {
         if keepingPage, let page = self.tableSnapshot, self.previewActive {
+          if emptied { self.stoppedPreview = page.request }
           self.tableBar.show(page.request, page: page)
           if page.fields.isEmpty { self.gridEditing.didLoad(page) }
           self.gridEditing.note(
@@ -605,13 +656,13 @@ extension QueryPane {
         self.summary.stringValue = error.localizedDescription
         self.summary.textColor = .systemRed
         self.gridEditing.refreshFailed(error)
-        if afterUpdate { self.workspace?.updateRun() }
+        if afterWrite != nil { self.workspace?.updateRun() }
       }
     }
     gridEditing.note()
   }
 
-  private func presentTablePreview(_ page: TablePreview) {
+  private func presentTablePreview(_ page: TablePreview, keepViewport: Bool = false) {
     let focused = window?.firstResponder === detail
     let interruptedCopy = selectionRead != nil && tableSnapshot?.snapshotID != page.snapshotID
     if interruptedCopy { cancelSelectionRead() }
@@ -620,20 +671,22 @@ extension QueryPane {
     if preview.table.waitingRows != page.rows.count { preview.table.deselectAll(nil) }
     preview.table.setAccessibilityLabel(L("classic.table_data") + " " + page.request.shape.target)
     let fields = workspace?.browserNode?.children.first { $0.kind == "fields" }?.children ?? []
-    let types =
-      fields.map(\.title).elementsEqual(page.columns, by: SQL.sameName) ? fields.map(\.detail) : []
+    let types = page.fields.isEmpty
+      ? (fields.map(\.title).elementsEqual(page.columns, by: SQL.sameName) ? fields.map(\.detail) : [])
+      : page.fields.map { cellText($0[1]) }
+    let oldCount = preview.table.waitingRows
     let refreshed = preview.set(
       ["columns": page.columns, "rows": page.rows], types: types,
-      target: page.request.shape.target)
-    if !refreshed {
+      target: page.request.shape.target, keepViewport: keepViewport)
+    if !refreshed || !keepViewport || oldCount != page.rows.count {
       updateTableHeaders(page.request.sort)
       marks.needsDisplay = true
     }
     detailBox.isHidden = true
     preview.boxView.isHidden = false
-    previewFind.search.stringValue = ""
-    previewFind.update()
+    if !keepViewport { previewFind.search.stringValue = "" }
     gridEditing.didLoad(page)
+    previewFind.update(keepingSelection: keepViewport)
     if interruptedCopy { gridEditing.note(L("report.changed")) }
     summary.stringValue = ""
     summary.toolTip = page.request.sql

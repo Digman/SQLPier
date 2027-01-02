@@ -15,6 +15,7 @@ final class Node: NSObject {
   }
   var expandFields = true, expandIndexes = false
   var detailVersion = 0
+  var columnRows: Cells?
   var measurement: TableMeasurement?
   var children = [Node](), loaded = false, detail = "", primary = false
   init(_ s: String, _ k: String) {
@@ -23,7 +24,7 @@ final class Node: NSObject {
     searchTitle = s.lowercased()
   }
 
-  func resetDetails(in tree: NSOutlineView) {
+  func resetDetails(in tree: NSOutlineView, reuseGroups: Bool = false) {
     if let fields = children.first(where: { $0.kind == "fields" }) {
       expandFields = tree.isItemExpanded(fields)
       expandIndexes = children.contains { $0.kind == "indexes" && tree.isItemExpanded($0) }
@@ -31,8 +32,20 @@ final class Node: NSObject {
     detailVersion += 1
     loaded = false
     loading = false
-    measurement = nil
-    children = []
+    if reuseGroups {
+      // An index change can also alter SHOW COLUMNS.Key. Keep the visible
+      // subtrees and their selection until the new metadata arrives.
+      if let indexes = children.first(where: { $0.kind == "indexes" }) {
+        let wasEmpty = indexes.loaded && indexes.children.isEmpty
+        indexes.detailVersion += 1
+        indexes.loaded = false
+        indexes.loading = false
+        if wasEmpty { tree.reloadItem(indexes) }
+      }
+    } else {
+      measurement = nil
+      children = []
+    }
   }
 }
 final class DatabasePicker: NSPopUpButton {
@@ -93,6 +106,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var schemaRevision = 0
   lazy var counts = TableCounter(self)
   var catalogReader: CatalogReader?
+  var tableListID = 0
   var directory: CatalogBrowser?
   var catalogInterrupted = false
   var catalogLoadError: String?
@@ -100,7 +114,7 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   var databaseReader: CatalogReader?, firstBatchMS = 0
   var displayLimits = [CatalogPolicy.batch, CatalogPolicy.batch]
   var objectCount = 0, renderedCount = 0
-  var columnOptions = [String]()
+  var columnOptions = CatalogColumns()
   var lastTreeUpdate = Date.distantPast
   var catalogBusy: Bool {
     databaseReader != nil || catalogReader != nil || directory?.service.busy == true
@@ -373,6 +387,8 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
     display(page)
   }
   func metadata(_ sql: String, item: Node? = nil, _ done: @escaping (Cells) -> Void) {
+    // 手写 SQL 修改示例后，首次展开的节点也属于该标签的私有会话。
+    if item != nil, hasLocalSample { sampleCatalogSession = current?.session }
     let g = refreshID
     let version = item?.detailVersion
     let apply: SchemaStore.Reply = { [weak self, weak item] res in
@@ -388,9 +404,12 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
         self.hint.toolTip = e.localizedDescription
       }
     }
+    let valid = { [weak item] in item?.detailVersion == version }
+    if let item, item.kind == "indexes",
+      SchemaStore.shared.reuseIndexNames(in: self, table: item.detail, valid: valid, receive: apply) { return }
     if let item, item.kind == "table" || item.kind == "view" {
       let shape = TableShape(database: database, table: item.title, lite: profile.lite, view: item.kind == "view")
-      readPart(.columns, shape: shape, sql: sql, valid: { [weak item] in item?.detailVersion == version }, apply)
+      readPart(.columns, shape: shape, sql: sql, valid: valid, apply)
     } else { readSchema(sql, apply) }
   }
   func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -537,33 +556,74 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
       n.loading = true
       metadata(sql, item: n) { [weak self, weak n] rows in
         guard let self, let n else { return }
-        n.children = rows.map { Node(cellText($0[0]), "asset") }
+        let names = rows.compactMap { $0.first.map(cellText) }
         n.loaded = true
+        if n.kind == "indexes", !names.isEmpty, n.children.map(\.title).elementsEqual(names, by: SQL.sameName) { return }
+        let selected = self.selectedDetail(in: n)
+        n.children = names.map { Node($0, "asset") }
         self.tree.reloadItem(n, reloadChildren: true)
+        self.restoreDetail(selected, in: n)
       }
       return
     }
     guard ["view", "table"].contains(n.kind) else { return }
     n.loading = true
-    metadata(columnSQL(n.title), item: n) { [weak self, weak n] rows in
-      guard let self, let n else { return }
+    metadata(columnSQL(n.title), item: n) { [weak self, weak n, weak tab = current] rows in
+      guard let self, let n, !rows.isEmpty, rows.allSatisfy({ $0.count >= 2 }) else { return }
+      let selected = self.selectedDetail(in: n)
       n.loaded = true
-      let fields = Node(L("ui.columns"), "fields")
+      let existing = n.children.first { $0.kind == "fields" }
+      let fields = existing ?? Node(L("ui.columns"), "fields")
+      if let indexes = n.children.first(where: { $0.kind == "indexes" }), self.tree.isItemExpanded(indexes) {
+        self.requestChildren(indexes)
+      }
+      if let tab, self.sharesColumnOptions(with: tab) {
+        self.columnOptions.replace(rows.compactMap { $0.first as? String }, for: n.title)
+      }
+      if let previous = fields.columnRows, SchemaStore.sameRows(previous, rows) { return }
       fields.loaded = true
-      let indexes = Node(L("ui.indexes"), "indexes")
-      indexes.detail = n.title
-      n.children = n.kind == "table" ? [fields, indexes] : [fields]
+      fields.columnRows = rows
+      if fields.children.elementsEqual(rows, by: { SQL.sameName($0.title, cellText($1[0])) }) {
+        for (field, row) in zip(fields.children, rows) {
+          let detail = cellText(row[1]), primary = row.count > 3 && cellText(row[3]) == "PRI"
+          guard !SQL.sameName(field.detail, detail) || field.primary != primary else { continue }
+          field.detail = detail
+          field.primary = primary
+          self.tree.reloadItem(field)
+        }
+        return
+      }
       fields.children = rows.map { r in
         let field = Node(cellText(r[0]), "column")
         field.detail = cellText(r[1])
         field.primary = r.count > 3 && cellText(r[3]) == "PRI"
         return field
       }
-      self.tree.reloadItem(n, reloadChildren: true)
-      if n.expandFields { self.tree.expandItem(fields) }
-      if n.expandIndexes && n.kind == "table" { self.tree.expandItem(indexes) }
-      self.addColumnOptions(rows)
+      if existing != nil {
+        self.tree.reloadItem(fields, reloadChildren: true)
+      } else {
+        let indexes = Node(L("ui.indexes"), "indexes")
+        indexes.detail = n.title
+        n.children = n.kind == "table" ? [fields, indexes] : [fields]
+        self.tree.reloadItem(n, reloadChildren: true)
+        if n.expandFields { self.tree.expandItem(fields) }
+        if n.expandIndexes && n.kind == "table" { self.tree.expandItem(indexes) }
+      }
+      self.restoreDetail(selected, in: n)
     }
+  }
+  private func selectedDetail(in node: Node) -> Node? {
+    guard let item = tree.item(atRow: tree.selectedRow) as? Node, let parent = tree.parent(forItem: item) as? Node
+    else { return nil }
+    return parent === node || tree.parent(forItem: parent) as? Node === node ? item : nil
+  }
+
+  private func restoreDetail(_ selected: Node?, in node: Node) {
+    guard let selected else { return }
+    let candidates = node.children + node.children.flatMap(\.children)
+    let child = candidates.first { $0.kind == selected.kind && SQL.sameName($0.title, selected.title) }
+    let row = tree.row(forItem: child ?? node)
+    if row >= 0 { tree.selectRowIndexes([row], byExtendingSelection: false) }
   }
   func columnSQL(_ table: String) -> String {
     TableShape(database: database, table: table, lite: profile.lite, view: false).editFieldsSQL
@@ -740,54 +800,25 @@ final class Workspace: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate,
   /// This request belongs to a table tab and remains valid when the browser
   /// switches databases or cancels its list of names.
   func readTabFields(_ tab: QueryPane) {
-    guard !tab.fetchingFields, SQL.sameName(tab.dbName, database), !tab.tableName.isEmpty else {
-      return
-    }
-    let db = tab.dbName
-    let table = tab.tableName
-    let id = tab.profile.executionID, revision = tab.profile.num("revision")
-    let shape = TableShape(database: db, table: table, lite: tab.profile.lite, view: tab.isView)
-    func current(_ ws: Workspace, _ pane: QueryPane) -> Bool {
-      pane.fetchingFields = false
-      return !pane.closedSession && ws.tabs.contains(where: { $0 === pane })
-        && pane.profile.executionID == id && pane.profile.num("revision") == revision
-        && SQL.sameName(pane.dbName, db) && SQL.sameName(pane.tableName, table)
-    }
-    tab.fetchingFields = true
-    RPC.send([
-      "op": "query", "id": id, "revision": revision, "sql": shape.editFieldsSQL,
-    ]) { [weak self, weak tab] response in
-      guard let self, let tab, current(self, tab) else { return }
-      do {
-        guard let data = try response.get() as? Object, !data.flag("truncated") else {
-          throw PierError(L("ui.invalid_result"))
-        }
-        let rows = data.rows
-        func install(_ tab: QueryPane, in ws: Workspace, keys: [Int]) {
-          tab.fields = rows
-          tab.pk = keys
-          tab.gridEditing.fieldsReady(tab.grid)
-          tab.exportSheet?.receivedFields(tab)
-          if SQL.sameName(ws.database, db) { ws.addColumnOptions(rows) }
-        }
-        guard !shape.view, RowKey.needsIndexes(rows, lite: shape.lite) else {
-          install(tab, in: self, keys: RowKey.primary(rows))
-          return
-        }
-        tab.fetchingFields = true
-        RPC.send(["op": "query", "id": id, "revision": revision, "sql": shape.query(1)]) {
-          [weak self, weak tab] result in
-          guard let self, let tab, current(self, tab) else { return }
-          let data = try? result.get() as? Object
-          let indexes = data.flatMap { $0.flag("truncated") ? nil : $0.rows } ?? []
-          install(tab, in: self, keys: RowKey.unique(rows, indexes: indexes, shape: shape))
-        }
-      } catch {
-        tab.fields = []
-        tab.pk = []
-        if SQL.sameName(self.database, db) {
-          self.updateCatalogStatus(error.localizedDescription, failure: true)
-        }
+    guard current === tab, activeTool == nil, !tab.fetchingFields,
+      SQL.sameName(tab.dbName, database), !tab.tableName.isEmpty else { return }
+    let shape = TableShape(database: database, table: tab.tableName, lite: tab.profile.lite, view: tab.isView)
+    let state = TablePreview.Keys.reading(UUID())
+    tab.resultKeys = state
+    tab.readTableFields(shape, in: self, current: { [weak tab] in tab?.resultKeys == state }) {
+      [weak self, weak tab] rows, _, unique, issue in
+      guard let self, let tab, tab.resultKeys == state else { return }
+      tab.resultKeys = .current
+      guard !tab.closedSession, !tab.sessionLost, self.tabs.contains(where: { $0 === tab }),
+        SQL.sameName(tab.dbName, shape.database), SQL.sameName(tab.tableName, shape.table) else { return }
+      tab.fields = rows
+      tab.pk = unique.isEmpty ? RowKey.primary(rows) : unique
+      tab.gridEditing.fieldsReady(tab.grid)
+      tab.exportSheet?.receivedFields(tab)
+      guard SQL.sameName(self.database, shape.database) else { return }
+      if let issue { self.updateCatalogStatus(issue, failure: true) }
+      if !rows.isEmpty, self.sharesColumnOptions(with: tab) {
+        self.columnOptions.replace(rows.compactMap { $0.first as? String }, for: shape.table)
       }
     }
   }
@@ -850,6 +881,13 @@ final class SchemaCell: NSTableCellView {
 }
 
 final class BrowserTree: NSOutlineView {
+  #if SQLPIER_UI_TESTS
+    private(set) var fullReloads = 0
+    override func reloadData() {
+      fullReloads += 1
+      super.reloadData()
+    }
+  #endif
   weak var browser: Workspace?
   lazy var namePasteboard = NSPasteboard.general
   private var copyTarget: Node? {

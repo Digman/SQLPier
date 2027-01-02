@@ -106,7 +106,7 @@ class ToolPanel: NSPanel, NSWindowDelegate {
     showWindow(in: window, owner: owner)
     focus(preferredFocus)
   }
-  var submitting: Bool { progress != nil }
+  private(set) var submitting = false
 
   /// Detached tools retain their original session. Embedded forms can submit
   /// only while their own page is selected, even when another page shares it.
@@ -117,10 +117,12 @@ class ToolPanel: NSPanel, NSWindowDelegate {
   }
 
   func setSubmitting(_ message: String?) {
-    guard let contentView = toolContent else { return }
-    if let message {
-      guard !submitting else { return }
-      focus(nil)
+    guard let contentView = toolContent, submitting != (message != nil) else { return }
+    submitting = message != nil
+    if submitting { focus(nil) }
+    if let structure = controller as? Structure {
+      structure.setWriteProgress(message, in: contentView)
+    } else if let message {
       let veil = NSVisualEffectView(frame: contentView.bounds)
       veil.autoresizingMask = [.width, .height]
       veil.material = .windowBackground

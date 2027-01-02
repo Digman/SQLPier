@@ -32,6 +32,16 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
   let initial: String
   var parsed: MySQLColumn?
   var server: MySQLCatalog?
+  private var pendingCatalog: Result<MySQLCatalog, Error>?
+  var submitting = false {
+    didSet {
+      if full { raw.isEditable = !submitting }
+      if !submitting, let result = pendingCatalog {
+        pendingCatalog = nil
+        receiveCatalog(result)
+      }
+    }
+  }
   weak var workspace: Workspace?
   var loadError: String?
   var full: Bool { original != nil && style.selectedSegment == 1 }
@@ -219,6 +229,7 @@ final class ColumnDesigner: NSObject, NSComboBoxDelegate, NSTextViewDelegate {
     refresh()
   }
   @objc func refresh() {
+    guard !submitting else { return }
     if !shape.lite && !full && lastType != type.stringValue {
       resetEncoding(keepSelection: true)
     }
@@ -268,14 +279,18 @@ extension ColumnDesigner {
     loadError = nil
     reader.load(ws) { [weak self] response in
       guard let self, self.root.window != nil else { return }
-      do {
-        let (catalog, _) = try response.get()
-        self.install(catalog)
-      } catch {
-        self.loadError = L("options.missing") + " " + error.localizedDescription
-        self.retry.isHidden = false
-        self.refresh()
-      }
+      self.receiveCatalog(response.map { $0.0 })
+    }
+  }
+  private func receiveCatalog(_ result: Result<MySQLCatalog, Error>) {
+    // 安装字符集会重新启用编辑控件，不能覆盖正在等待写入回执的表单。
+    if submitting { pendingCatalog = result; return }
+    switch result {
+    case .success(let catalog): install(catalog)
+    case .failure(let error):
+      loadError = L("options.missing") + " " + error.localizedDescription
+      retry.isHidden = false
+      refresh()
     }
   }
   func install(_ catalog: MySQLCatalog) {

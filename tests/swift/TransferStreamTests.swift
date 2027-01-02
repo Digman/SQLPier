@@ -483,12 +483,15 @@ final class TransferStreamTests: XCTestCase {
         default: XCTFail("unexpected request")
         }
       }
+      var notifications = [String]()
+      job.onImport = { notifications.append($0.target) }
       let ready = expectation(description: "preview"), end = expectation(description: "closed")
       job.onChange = { if job.phase == .ready { ready.fulfill() } }
       job.prepare()
       wait(for: [ready], timeout: 5)
       job.onChange = { if job.phase == .finished { end.fulfill() } }
       job.start()
+      XCTAssertTrue(notifications.isEmpty)
       if lost == 0 {
         let complete = try XCTUnwrap(pendingWrite)
         job.stop()
@@ -510,6 +513,7 @@ final class TransferStreamTests: XCTestCase {
       wait(for: [end], timeout: 5)
       job.onChange = nil
       let committed = stop && lost == 2 ? 0 : 1
+      XCTAssertEqual(notifications, Array(repeating: shape.target, count: committed))
       XCTAssertEqual(job.cancelled, stop)
       XCTAssertEqual(statements.filter { $0.hasPrefix("INSERT") }.count, 1)
       XCTAssertEqual(statements.filter { $0 == "COMMIT" }.count, committed)

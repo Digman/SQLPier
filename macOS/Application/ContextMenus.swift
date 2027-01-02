@@ -393,9 +393,12 @@ extension Workspace {
               ws.presentStructure(shape, preselect: node.title, renameColumn: true)
             }
             action("structure.remove", "", write) { ws in
-              guard SQL.sameName(ws.shape?.target, shape.target) else { return }
-              do { TableTarget(ws).submit(try .remove(shape, .column, name: node.title)) }
-              catch { notice(error.localizedDescription) }
+              ws.checkColumn(node, in: shape, valid: matches) { result in
+                switch result {
+                case .success(let checked): checked.target.submit(checked.change)
+                case .failure(let error): notice(error.localizedDescription)
+                }
+              }
             }
           }
         }

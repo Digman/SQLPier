@@ -246,6 +246,22 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   func numberOfRows(in tableView: NSTableView) -> Int {
     tableView === left ? remaining.count : model.columns.count
   }
+  private var canOrder: Bool { right.isEnabled && model.kind != .fullText }
+  private func canSetPrefix(_ column: IndexColumn) -> Bool {
+    canOrder && (column.textual || column.binary)
+  }
+  // NSTableView 的启用状态不会传给行内控件。现有行和滚动后创建的行遵循同一规则。
+  func updateColumnEditors() {
+    let prefix = right.column(withIdentifier: .init("index.prefix"))
+    let order = right.column(withIdentifier: .init("index.direction"))
+    right.enumerateAvailableRowViews { row, index in
+      guard self.model.columns.indices.contains(index) else { return }
+      if prefix >= 0, let cell = row.view(atColumn: prefix) as? InlineFieldCell {
+        cell.textField?.isEnabled = self.canSetPrefix(self.model.columns[index])
+      }
+      (row.view(atColumn: order) as? NSPopUpButton)?.isEnabled = self.canOrder
+    }
+  }
   func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
     let source = tableView === left
     let rows = source ? remaining : model.columns
@@ -258,7 +274,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       input.tag = row
       input.delegate = self
       input.controlSize = .small
-      input.isEnabled = (col.textual || col.binary) && model.kind != .fullText
+      input.isEnabled = canSetPrefix(col)
       input.setAccessibilityLabel(L("index.prefix") + " · " + col.name)
       return InlineFieldCell(input)
     }
@@ -268,7 +284,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
       p.selectItem(
         at: model.kind == .fullText ? 0 : col.order == "ASC" ? 1 : col.order == "DESC" ? 2 : 0)
       p.controlSize = .small
-      p.isEnabled = model.kind != .fullText
+      p.isEnabled = canOrder
       p.target = self
       p.action = #selector(changeOrder(_:))
       return p
@@ -282,13 +298,14 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   }
   func tableViewSelectionDidChange(_ notification: Notification) { buttons() }
   func buttons() {
+    guard right.isEnabled else { return }
     let i = right.selectedRow
     include.isEnabled = left.numberOfSelectedRows > 0
     exclude.isEnabled = right.numberOfSelectedRows > 0
     up.isEnabled = right.numberOfSelectedRows == 1 && i > 0
     down.isEnabled = right.numberOfSelectedRows == 1 && i + 1 < model.columns.count
   }
-  func reload(_ selection: Int? = nil) {
+  private func filterCandidates() {
     let used = Set(model.columns.map { Data($0.name.utf8) })
     let q = search.stringValue
     remaining = all.filter {
@@ -298,6 +315,9 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
     left.deselectAll(nil)
     left.reloadData()
+  }
+  func reload(_ selection: Int? = nil) {
+    filterCandidates()
     right.deselectAll(nil)
     right.reloadData()
     if let i = selection, model.columns.indices.contains(i) {
@@ -320,6 +340,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
   }
 
   func refresh() {
+    guard right.isEnabled else { return }
     name.isEnabled = model.kind != .primary
     name.placeholderString = model.kind == .primary ? "PRIMARY" : model.suggestion
     if model.kind != .primary { model.name = name.stringValue }
@@ -339,8 +360,11 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     message.toolTip = message.stringValue
   }
   func controlTextDidChange(_ n: Notification) {
+    guard right.isEnabled else { return }
     if n.object as AnyObject? === search {
-      reload()
+      guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+      filterCandidates()
+      buttons()
       return
     }
     if let input = n.object as? NSTextField, input !== name,
@@ -361,7 +385,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     reload()
   }
   @objc func changeOrder(_ sender: NSPopUpButton) {
-    guard model.columns.indices.contains(sender.tag) else { return }
+    guard canOrder, model.columns.indices.contains(sender.tag) else { return }
     model.columns[sender.tag].order =
       sender.indexOfSelectedItem == 0 ? "" : sender.titleOfSelectedItem ?? ""
     refresh()
@@ -398,7 +422,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
     proposedDropOperation operation: NSTableView.DropOperation
   ) -> NSDragOperation {
-    guard tableView === right, info.draggingSource as? NSTableView === right else { return [] }
+    guard right.isEnabled, tableView === right, info.draggingSource as? NSTableView === right else { return [] }
     right.setDropRow(row, dropOperation: .above)
     return .move
   }
@@ -406,7 +430,7 @@ final class IndexDesigner: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
     dropOperation: NSTableView.DropOperation
   ) -> Bool {
-    guard info.draggingSource as? NSTableView === right,
+    guard right.isEnabled, info.draggingSource as? NSTableView === right,
       let raw = info.draggingPasteboard.string(forType: rowType), let from = Int(raw),
       model.columns.indices.contains(from), row >= 0, row <= model.columns.count
     else { return false }

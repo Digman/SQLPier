@@ -26,6 +26,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
   private var pairs = [(local: NSPopUpButton, remote: NSComboBox, remove: Button)]()
   private var references = [String]()
   private var request = 0
+  var submitting = false
   private lazy var append = Button(L("design.addMapping"), "plus") { [weak self] in
     self?.insert(local: nil, remote: "")
   }
@@ -39,7 +40,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
     self.columns = columns
     self.newTable = newTable
     self.source = source
-    tablePicker = SchemaNamePicker(L("ui.parent_table"), names: tables)
+    tablePicker = SchemaNamePicker(L("ui.parent_table"), names: tables, source: source)
     let actions = ForeignKeyDraft.Action.allCases.map { $0 == .implicit ? L("structure.default") : $0.rawValue }
     onDelete = popup(actions)
     onUpdate = popup(actions)
@@ -53,6 +54,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
       self?.readReferences(table)
     }
     tablePicker.changed = { [weak self] in
+      self?.request += 1
       self?.updateReferences([])
       self?.refresh()
     }
@@ -91,6 +93,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
   }
 
   private func insert(local: String?, remote: String) {
+    guard !submitting else { return }
     let src = popup(columns)
     if let local { src.selectItem(withTitle: local) }
     else if let next = columns.first(where: { candidate in
@@ -107,7 +110,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
     dst.setAccessibilityLabel(labels[3].stringValue)
     dst.delegate = self
     let remove = Button("", "minus.circle", tip: L("design.remove")) { [weak self, weak src] in
-      guard let self, let i = self.pairs.firstIndex(where: { $0.local === src }),
+      guard let self, !self.submitting, let i = self.pairs.firstIndex(where: { $0.local === src }),
         self.pairs.count > 1 else { return }
       let pair = self.pairs.remove(at: i)
       pair.local.removeFromSuperview()
@@ -130,12 +133,21 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
       updateReferences(columns)
       return
     }
+    if !references.isEmpty { updateReferences([]) }
     guard let source, let ws = source.workspace, SQL.sameName(ws.database, source.database),
       StoredObject.valid(table) else { return }
-    ws.readSchema(ws.columnSQL(table), from: source) { [weak self] result in
+    ws.readColumnNames(table, from: source) { [weak self] result in
       guard let self, self.request == ticket, SQL.sameName(self.parent.stringValue, table),
-        let reply = try? result.get() as? Object, !reply.flag("truncated") else { return }
-      self.updateReferences(reply.rows.compactMap { $0.first as? String })
+        (self.parent.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+      do {
+        self.updateReferences(try result.get())
+      } catch {
+        self.tablePicker.allowResubmission()
+        guard !self.submitting else { return }
+        self.message.stringValue = error.localizedDescription
+        self.message.toolTip = self.message.stringValue
+        self.message.textColor = .systemRed
+      }
     }
   }
 
@@ -185,9 +197,9 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
       pair.local.box(7, y, half, 28)
       pair.remote.box(half + 17, y + 1, half, 26)
       pair.remove.box(width - 35, y, 29, 28)
-      pair.remove.isEnabled = pairs.count > 1
+      pair.remove.isEnabled = !submitting && pairs.count > 1
     }
-    append.isEnabled = pairs.count < columns.count
+    append.isEnabled = !submitting && pairs.count < columns.count
   }
 
   var model: ForeignKeyDraft {
@@ -208,6 +220,7 @@ final class ForeignKeyEditor: NSObject, NSComboBoxDelegate {
     DispatchQueue.main.async { [weak self] in self?.refresh() }
   }
   @objc func refresh() {
+    guard !submitting else { return }
     let sql = try? sql()
     text.showSQL(sql ?? "", lite: shape.lite)
     apply.isEnabled = sql != nil

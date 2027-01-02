@@ -31,15 +31,17 @@ struct SessionCloseRisk {
   }
 
   /// Only the terminal page of this pane's accepted job can update its mode.
-  mutating func completed(job: String, page: Object, lite: Bool) {
+  @discardableResult
+  mutating func completed(job: String, page: Object, lite: Bool) -> Bool {
     guard job == acceptedJob, page.flag("done"),
-      page["error"] is NSNull || page["error"] is String else { return }
+      page["error"] is NSNull || page["error"] is String else { return false }
     let transaction = SessionTransaction(page, lite: lite)
     let success = page.str("error").isEmpty && !page.flag("sessionLost")
       && transaction != nil && (!lite || !page.flag("truncated"))
     completed(
       job: job, success: success, transactionActive: transaction?.active,
       manualCommit: !lite && page.flag("manualCommit"), autoCommit: transaction?.autoCommit)
+    return success
   }
 
   mutating func completed(

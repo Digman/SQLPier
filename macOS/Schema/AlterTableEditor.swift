@@ -23,9 +23,14 @@ final class AlterTableEditor: NSObject {
     next.comment = old.comment
     return options.convert.state == .on || next != old
   }
-  func invalidate() {
+  func invalidate(keepingValues: Bool = false) {
     baseline = nil
-    options.configure(nil)
+    if keepingValues {
+      options.awaitReadback()
+      apply.isEnabled = false
+      reset.isEnabled = false
+      text.showSQL("", lite: false)
+    } else { options.configure(nil) }
   }
   init(_ inspector: Structure) {
     self.inspector = inspector
@@ -57,7 +62,7 @@ final class AlterTableEditor: NSObject {
     apply.isHidden = !visible || inspector?.writable != true
     reset.isHidden = apply.isHidden
   }
-  func load(_ ws: Workspace) {
+  func load(_ ws: Workspace, afterSave: Bool = false) {
     guard let panel = inspector, active else { return }
     show(true)
     if options.original != nil, !dirty, let baseline, !TableShape.sameDDL(baseline, panel.ddl) {
@@ -85,7 +90,7 @@ final class AlterTableEditor: NSObject {
         guard let existing else { throw PierError(L("options.missingTable")) }
         self.configure(server, existing)
       } catch {
-        panel.describe(error.localizedDescription, error: true)
+        panel.describeReadError(error, afterSave: afterSave)
       }
     }
   }

@@ -1,6 +1,13 @@
 import AppKit
 
 class EditableTable: NSTableView {
+  #if SQLPIER_UI_TESTS
+    private(set) var fullReloads = 0
+    override func reloadData() {
+      fullReloads += 1
+      super.reloadData()
+    }
+  #endif
   // nil exposes every column to AppKit. Only result grids opt into a buffer.
   private var displayedColumns: Set<NSTableColumn>?
   private var voiceOver: NSKeyValueObservation?
@@ -35,6 +42,15 @@ class EditableTable: NSTableView {
 
   func waitForRows() { waitingRows = numberOfRows }
   func endRowWait() { waitingRows = nil }
+
+  // Reuse rows by visible position. Their values can shift after a sort, filter or trigger.
+  func resizeRows(from previous: Int, to count: Int) {
+    if previous < count {
+      insertRows(at: IndexSet(integersIn: previous..<count), withAnimation: [])
+    } else if count < previous {
+      removeRows(at: IndexSet(integersIn: count..<previous), withAnimation: [])
+    }
+  }
 
   // Compare what is actually on screen, including staged values. A trigger,
   // conversion or new order can change more than the submitted field.
@@ -208,7 +224,7 @@ extension GridEditing {
       return cell
     }
     if let value = model.displayValue(at: column) {
-      cell.show(value.gridValue)
+      cell.show(value.gridValue, numeric: browsing && tab.preview.numericColumns.contains(column))
     } else {
       cell.show(L(model.columns[column].rule.generated ? "row.generated" : "row.default"))
       cell.textColor = Design.muted
@@ -233,20 +249,21 @@ extension GridEditing {
     table.reloadData(forRowIndexes: [row], columnIndexes: [column])
   }
 
-  func clearDraft() {
-    guard let old = draft else { return }
-    draft = nil
-    if old.model.action != .update {
+  func finishDraftRow(_ old: Draft?) {
+    guard let old, old.model.action != .update else { return }
+    if table.waitingRows == nil && table.numberOfRows > old.row {
       table.removeRows(at: [old.row], withAnimation: [])
-      tab.marks.needsDisplay = true
     }
+    // Even if the mounted row stays, its "+" marker becomes a row number.
+    tab.marks.needsDisplay = true
   }
 
   func discard() {
     guard !saving else { return }
     let old = draft
     finishEditor(cancel: true)
-    clearDraft()
+    draft = nil
+    finishDraftRow(old)
     needsManualSave = false
     if let old, old.model.action == .update {
       for index in old.model.inputs.indices
@@ -288,7 +305,7 @@ extension GridEditing {
       move(to: row, column: column, edit: true)
     else { return }
     guard let source = GridSource(tab) else {
-      if (browsing && waitingFields) || (!browsing && tab.fetchingFields) {
+      if checkingFields {
         requestedCell = .init(row: row, column: column, edit: true)
         note(L("row.checkFields"))
       } else if rows.indices.contains(row) {

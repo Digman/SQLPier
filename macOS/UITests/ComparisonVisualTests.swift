@@ -222,6 +222,10 @@
             precondition(ui.search.frame.minX > ui.filter.frame.maxX && ui.search.frame.maxX < ui.refresh.frame.minX)
             precondition(ui.count.frame.minX > ui.pages.frame.maxX && ui.count.frame.maxX < ui.filter.frame.minX)
             precondition(ui.count.stringValue.contains("8") && ui.count.intrinsicContentSize.width <= ui.count.frame.width)
+            let normal = ui.count.stringValue
+            ui.count.stringValue = "100000/100000"
+            precondition(ui.count.intrinsicContentSize.width <= ui.count.frame.width && ui.search.frame.width >= 90)
+            ui.count.stringValue = normal
             let row = ui.list.rect(ofRow: ui.list.selectedRow)
             precondition(row.minY >= ui.list.visibleRect.minY && row.maxY <= ui.list.visibleRect.maxY)
             self.snapshot(ui.root, "compare-dark", folder)

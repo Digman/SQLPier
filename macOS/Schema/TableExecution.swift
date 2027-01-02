@@ -7,13 +7,15 @@ struct TableTarget {
   let database: String
   private let id: String
   private let revision: Int
+  private let valid: () -> Bool
 
-  init(_ ws: Workspace) {
+  init(_ ws: Workspace, valid: @escaping () -> Bool = { true }) {
     workspace = ws
     tab = ws.current
     database = ws.database
     id = ws.profile.str("id")
     revision = ws.profile.num("revision")
+    self.valid = valid
   }
 
   var matches: Bool {
@@ -21,7 +23,7 @@ struct TableTarget {
       ws.profile.num("revision") == revision, SQL.sameName(ws.profile.str("id"), id),
       SQL.sameName(ws.database, database), SQL.sameName(tab.dbName, database)
     else { return false }
-    return !ws.profile.flag("readonly") && !tab.closedSession && !tab.sessionLost
+    return !ws.profile.flag("readonly") && !tab.closedSession && !tab.sessionLost && valid()
   }
 
   func submit(
@@ -124,17 +126,8 @@ struct TableTarget {
           switch result {
           case .applied:
             if id == "demo" { tab.sampleChanged = true }
-            // 先更新目录代次，再让结构卡片回读。否则本次保存的新定义会被判成过期回包。
-            defer { completed() }
-            if id == "demo" && ws.current !== tab {
-              ws.invalidateInfo(from: tab)
-              return
-            }
-            if SQL.sameName(ws.database, database), ws.profile.num("revision") == revision {
-              ws.tableChanged(change, reveal: matches)
-            } else { ws.invalidateInfo(from: tab) }
+            ws.tableChanged(change, from: tab, reveal: matches, completed: completed)
           case .rejected(let error):
-            ws.invalidateInfo(from: tab)
             ws.updateCatalogStatus(error, failure: true)
             rejected(error)
           case .indeterminate(let detail):
@@ -158,7 +151,6 @@ struct TableTarget {
     operation.onSampleLease = { [weak tab] in tab?.lease = $0 }
     operation.trackCleanup(in: ws, tab: tab)
     ws.tableWrite = operation
-    SchemaStore.shared.invalidate(in: ws, tab: tab)
     panel?.setSubmitting(L("tableChange.running"))
     ws.updateCatalogStatus(L("tableChange.running"))
     ws.updateRun()
@@ -173,6 +165,52 @@ struct TableTarget {
 }
 
 extension Workspace {
+  func readColumnNames(_ table: String, from source: TableTarget,
+    done: @escaping (Result<[String], Error>) -> Void) {
+    readSchema(columnSQL(table), from: source) { result in
+      done(Result {
+        guard let reply = try result.get() as? Object, !reply.flag("truncated"), reply.str("error").isEmpty,
+          !reply.rows.isEmpty else { throw PierError(L("structure.fail")) }
+        return try reply.rows.map { row in
+          guard let name = row.first as? String, !name.isEmpty else { throw PierError(L("structure.fail")) }
+          return name
+        }
+      })
+    }
+  }
+
+  /// The tree was populated by a column read, not by a structure inspector.
+  /// Compare the same unmodified rows immediately before offering the destructive action.
+  func checkColumn(_ node: Node, in shape: TableShape, valid: @escaping () -> Bool,
+    done: @escaping (Result<(target: TableTarget, change: TableChange), Error>) -> Void) {
+    guard !node.loading, node.kind == "column",
+      let group = tree.parent(forItem: node) as? Node, let baseline = group.columnRows,
+      let table = tree.parent(forItem: group) as? Node, table.kind == "table", table.loaded,
+      table.children.contains(group),
+      SQL.sameName(table.title, shape.table), SQL.sameName(self.shape?.target, shape.target)
+    else { return }
+    let version = table.detailVersion
+    // Modal confirmation still processes pending DDL receipts. Check this
+    // exact node again in execute(), after the user accepts the alert.
+    let target = TableTarget(self) { [weak self, weak table, weak group] in
+      guard let self, let table, let group, valid(), table.detailVersion == version else { return false }
+      return self.tree.parent(forItem: node) as? Node === group && table.children.contains(group)
+        && SQL.sameName(self.shape?.target, shape.target)
+    }
+    guard target.matches else { return }
+    node.loading = true
+    readSchema(columnSQL(shape.table), from: target) { result in
+      node.loading = false
+      guard target.matches else { return }
+      done(Result {
+        guard let data = try result.get() as? Object, data.str("error").isEmpty, !data.flag("truncated"),
+          !baseline.isEmpty, SchemaStore.sameRows(baseline, data.rows)
+        else { throw PierError(L("structure.recheckFailed")) }
+        return (target, try .remove(shape, .column, name: node.title))
+      })
+    }
+  }
+
   /// Streaming inspectors and exports own one metadata job, never the source
   /// connection. Retain the busy flag until the borrowed result is released.
   func schemaReader(_ sql: String, database: String, from tab: QueryPane) throws -> CatalogReader {
@@ -265,49 +303,121 @@ extension Workspace {
     }
   }
 
-  /// Invalidate metadata for the old identity without re-running arbitrary
-  /// editor SQL. A server-side catalog can locate the destination by anchor.
-  func tableChanged(_ change: TableChange, reveal: Bool) {
-    let source = change.shape
-    if change.action == .copy && !SQL.sameName(source.database, change.destinationDatabase) {
-      invalidateInfo(from: current)
-      updateCatalogStatus(L("tableChange.applied", [
-        "name": SQL.qualified(change.destinationDatabase, change.destination),
-      ]))
-      return
+  /// Only confirmed designer writes have a known footprint. Expire old reads
+  /// before the inspector reloads, including those held by other windows.
+  func tableChanged(_ change: TableChange, from source: QueryPane, reveal: Bool, completed: () -> Void = {}) {
+    let store = SchemaStore.shared, id = source.profile.executionID
+    let destination = change.destinationShape, targets = change.affectedShapes
+    let shape = change.action == .copy ? destination : change.shape
+    for item in targets {
+      store.invalidate(id, session: id == "demo" ? source.session : nil, shape: item, revision: source.profile.num("revision"))
     }
-    for tab in tabs where SQL.sameName(tab.dbName, source.database) {
-      if profile.str("id") == "demo" && tab !== current { continue }
-      if SQL.sameName(tab.tableName, source.table), change.action != .copy,
-        !tab.gridEditing.pending
-      {
-        if tab.isTablePage, change.action == .rename {
-          tab.requestNumber += 1
-          tab.previewTarget = nil
-          tab.tableSnapshot = nil
-          tab.catalogObject = nil
-          if SQL.sameName(tab.caption, source.table) { tab.caption = change.destination }
-          tab.bindTable(TableShape(database: source.database, table: change.destination,
-                                   lite: source.lite, view: false))
+    var expanded = [(Workspace, Node)]()
+    for ws in id == "demo" ? [self] : store.matching(source.profile) {
+      ws.schemaRevision &+= 1
+      for item in targets {
+        ws.expireSchemaViews(shape: item, source: source, afterAlter: change.alteration)
+      }
+      if id == "demo" {
+        guard ws.current === source else { continue }
+        ws.sampleCatalogSession = source.session
+      }
+      if SQL.sameName(ws.database, shape.database) {
+        if change.action == .rename {
+          ws.columnOptions.rename(shape.table, to: destination.table)
+        } else if change.alteration == .columns || change.action == .drop {
+          ws.columnOptions.invalidate(shape.table)
         }
-        tab.fields = []
-        tab.pk = []
-        tab.tableResult = false
-        tab.gridEditing.update()
+      }
+      if let alteration = change.alteration {
+        if alteration == .comment { continue }
+        for node in ws.tableNodes(shape) {
+          node.resetDetails(in: ws.tree, reuseGroups: true)
+          if ws.tree.isItemExpanded(node) { expanded.append((ws, node)) }
+        }
+      } else {
+        for item in targets { ws.resetTableCount(item, replacing: change.action != .empty) }
+      }
+      for tab in ws.tabs where id != "demo" || tab === source {
+        if change.action == .rename { tab.tableDefinitionChanged(destination) }
+        tab.tableDefinitionChanged(shape, keysOnly: change.alteration == .keys,
+          renamed: change.action == .rename ? destination : nil, emptied: change.action == .empty)
+      }
+      if change.action == .rename { ws.refreshPageStrip() }
+      if change.alteration == nil, change.action != .empty, SQL.sameName(ws.database, shape.database) {
+        ws.reloadTableDirectory(selecting: ws === self && reveal && change.action != .drop ? destination.table : nil)
       }
     }
-    if change.action == .rename { refreshPageStrip() }
-    if reveal && change.action != .drop {
-      search.stringValue = ""
-      searchScope = .combined
-      configureSearch()
+    if current === source { updateCatalogStatus(L("tableChange.applied", ["name": destination.target])) }
+    if change.action == .empty { source.refreshEmptiedTable(shape) }
+    // Let the inspector request SHOW FULL COLUMNS first. The tree can use
+    // its six-column projection from the same flight or cache entry.
+    completed()
+    for (ws, node) in expanded where ws.tree.isItemExpanded(node) { ws.requestChildren(node) }
+  }
+}
+
+extension QueryPane {
+  func tableDefinitionChanged(_ shape: TableShape, keysOnly: Bool = false, renamed destination: TableShape? = nil,
+    emptied: Bool = false) {
+    let bound = SQL.sameName(dbName, shape.database) && SQL.sameName(tableName, shape.table)
+    let showing = SQL.sameName(tableSnapshot?.request.shape.target, shape.target)
+    let reading = previewLoading && mode == "classic.table_data" && SQL.sameName(previewTarget, shape.target)
+    guard bound || showing || reading else { return }
+    if reading {
+      // A completed empty supersedes a pending refresh. Only a user stop
+      // should suppress the first-page read for a mounted table.
+      let superseded = emptied && showing && stoppedPreview == nil && previewStop == nil
+      let reader = previewReader
+      requestNumber += 1
+      reader?.cancel()
+      if !superseded {
+        stoppedPreview = tableSnapshot?.request ?? tableBar.request
+        finishStoppedPreview(PierError(L("structure.changed")))
+      }
     }
-    if let node = tableNode, SQL.sameName(node.title, source.table), change.action != .copy {
-      node.resetDetails(in: tree)
+    if bound {
+      // The result still belongs to this table. Its draft must remain
+      // visible and discardable even when it can no longer be written.
+      let refreshResult = keysOnly && (!fields.isEmpty || resultKeys != .current)
+      resultKeys = refreshResult ? .stale : .current
+      fields = []
+      pk = []
+      refreshResultKeys()
+      if isTablePage, let destination, !gridEditing.pending {
+        previewTarget = nil
+        tableSnapshot = nil
+        catalogObject = nil
+        if SQL.sameName(caption, shape.table) { caption = destination.table }
+        bindTable(destination)
+        if let title = workspace?.page(for: self)?.pausedTitle {
+          title.stringValue = destination.target
+        } else if mode == "classic.table_data", let previous = tableBar.request {
+          let request = TablePreviewRequest(shape: destination, revision: previous.revision,
+            refresh: previous.refresh, offset: previous.offset, limit: previous.limit,
+            filter: previous.filter, sort: previous.sort)
+          stoppedPreview = request
+          previewTarget = destination.target
+          tableBar.show(request, failed: true)
+          finishStoppedPreview(PierError(L("structure.changed")))
+        }
+      }
     }
-    startBrowser(
-      force: true, selecting: reveal && change.action != .drop ? change.destination : nil)
-    let message = L("tableChange.applied", ["name": SQL.qualified(database, change.destination)])
-    updateCatalogStatus(message)
+    if showing, tableSnapshot != nil {
+      gridEditing.waitingFields = false
+      if keysOnly {
+        tableSnapshot?.fields = []
+        tableSnapshot?.uniqueKey = []
+        tableSnapshot?.rowIDColumn = nil
+        tableSnapshot?.keys = .stale
+        refreshTableKeys()
+      } else {
+        staleTableRequest = requestNumber
+        tableSnapshot?.keys = .current
+        tableSnapshot?.catalogState = .changed
+        tableSnapshot?.emptied = emptied
+      }
+    }
+    gridEditing.update()
   }
 }

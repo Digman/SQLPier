@@ -123,6 +123,9 @@ final class TransferPage: NSObject {
     preview = ""
     sql.string = ""
     job.onChange = { [weak self] in self?.update() }
+    job.onImport = { [profile] shape in
+      GridWrite(shape: shape, changesCount: true).publish(to: profile)
+    }
     job.prepare()
   }
   @objc private func changeEncoding() {

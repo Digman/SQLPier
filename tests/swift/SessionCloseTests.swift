@@ -149,13 +149,13 @@ final class SessionCloseTests: XCTestCase {
       risk.willSend(confirmed: true)
       risk.accepted(job: "new")
       let valid: Object = ["done": true, "error": NSNull(), "autoCommit": true, "transactionActive": false]
-      risk.completed(job: "stale", page: valid, lite: false)
-      risk.completed(job: "new", page: ["done": false, "error": NSNull()], lite: false)
+      XCTAssertFalse(risk.completed(job: "stale", page: valid, lite: false))
+      XCTAssertFalse(risk.completed(job: "new", page: ["done": false, "error": NSNull()], lite: false))
       XCTAssertTrue(risk.mayRollback)
-      risk.completed(job: "new", page: valid.merging(values) { _, new in new }, lite: false)
+      XCTAssertFalse(risk.completed(job: "new", page: valid.merging(values) { _, new in new }, lite: false))
       XCTAssertTrue(risk.mayRollback)
       XCTAssertEqual(risk.status, .unknown)
-      risk.completed(job: "new", page: valid, lite: false)
+      XCTAssertFalse(risk.completed(job: "new", page: valid, lite: false))
       XCTAssertTrue(risk.mayRollback)
     }
   }

@@ -50,6 +50,9 @@ final class InlineColumns {
   var count: Int { moved.isEmpty ? edits.count : moved.union(edits.keys).count }
   var fieldCount: Int { names.count + added.lazy.filter { self.edits[$0] != nil }.count }
   var hasChanges: Bool { !edits.isEmpty || !moved.isEmpty }
+  var commentsOnly: Bool {
+    added.isEmpty && moved.isEmpty && edits.values.allSatisfy { $0.keys.allSatisfy { $0 == .comment } }
+  }
   private(set) var invalidRow: Int?
   private(set) var invalidProperty = Field.name
   private(set) var generation = 0
@@ -85,6 +88,16 @@ final class InlineColumns {
   }
 
   func isNew(_ row: Int) -> Bool { added.contains(row) }
+
+  /// A retained cell addresses an immutable source ID. SHOW alone cannot tell
+  /// whether its editor changed position, lost a draft or gained a new definition.
+  func canReuseCell(at line: Int, from previous: InlineColumns) -> Bool {
+    guard previous.order.indices.contains(line), previous.order[line] == line,
+      !previous.changed(line), !previous.isNew(line), sqliteNullability == previous.sqliteNullability
+    else { return false }
+    let key = Data(names[line].utf8)
+    return (definitions[key] ?? "").utf8.elementsEqual((previous.definitions[key] ?? "").utf8)
+  }
 
   /// A pristine insertion row is just a place to type, never a pending ALTER.
   func appendColumn() -> Int {

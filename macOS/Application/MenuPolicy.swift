@@ -170,7 +170,7 @@ extension MainWindow {
       }
       if id.hasPrefix("export.") || [
         "ui.export_results", "ui.inspect_field", "ui.edit_rows",
-        "menu.next", "menu.toggleResults", "ui.history", "classic.info", "ui.query_history",
+        "menu.next", "grid.previousMatch", "menu.toggleResults", "ui.history", "classic.info", "ui.query_history",
         "ui.compare_both_results", "classic.grid", "classic.text", "query.readStatus",
       ].contains(id) { return false }
     }

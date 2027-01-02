@@ -3,6 +3,13 @@ import AppKit
 /// Each host supplies its own menu and selection policy. Import previews
 /// without a host keep AppKit's standard behavior.
 final class PreviewTable: FieldTable {
+  #if SQLPIER_UI_TESTS
+    var changedRows: IndexSet?
+    override func reloadData(forRowIndexes rows: IndexSet, columnIndexes columns: IndexSet) {
+      changedRows?.formUnion(rows)
+      super.reloadData(forRowIndexes: rows, columnIndexes: columns)
+    }
+  #endif
   weak var output: QueryPane?
   lazy var layoutState = TableColumns(self)
   weak var profilePane: ProfilerPane?
@@ -13,7 +20,16 @@ final class PreviewTable: FieldTable {
   }
 
   override func selectAll(_ sender: Any?) {
+    guard structure == nil || waitingRows == nil else { return }
     if output?.gridEditing.selectAll(in: self) != true { super.selectAll(sender) }
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let hit = super.hitTest(point)
+    // The table starts inline editing. Text already being edited and the
+    // embedded buttons handle their own clicks unless a readback is pending.
+    if structure != nil, hit != nil, waitingRows != nil || hit is InlineColumnCell { return self }
+    return hit
   }
 
   override func scrollColumnToVisible(_ column: Int) {
@@ -113,7 +129,7 @@ extension PreviewGrid {
     _ operation: GridCopy, row clickedSourceRow: Int? = nil, column: Int?,
     to board: NSPasteboard = .general
   ) {
-    guard table.output?.previewPaging != true else { return }
+    guard table.structure == nil || table.waitingRows == nil, table.output?.previewPaging != true else { return }
     let columns = table.tableColumns.filter { $0.identifier.rawValue != "#" }
     func valueAt(_ row: Int, _ index: Int) -> Any {
       let original = rows[row][index]
@@ -257,7 +273,8 @@ extension QueryPane {
       menu.entry("ui.select_all", "checklist") { [weak table] in table?.selectAll(nil) }
       menu.entry("ui.find", "magnifyingglass") { [weak self] in self?.findInPreview() }
       if !previewFind.isHidden && !previewFind.search.stringValue.isEmpty {
-        menu.entry("menu.next") { [weak self] in self?.findInPreview(next: true) }
+        menu.entry("menu.next") { [weak self] in self?.findInPreview(step: 1) }
+        menu.entry("grid.previousMatch") { [weak self] in self?.findInPreview(step: -1) }
       }
     }
     if !validRow {

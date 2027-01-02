@@ -195,9 +195,16 @@
       table.selectRowIndexes([1], byExtendingSelection: false)
       precondition(sheet.selectionName == "id" && sheet.mayLeaveColumns() && sheet.selectionName == "id")
       precondition(table.numberOfRows == originalRows && table.selectedRow == 0)
+      // A full reload would temporarily remove the row views and mask a
+      // click intercepted by the background of an existing row.
+      table.layoutSubtreeIfNeeded()
       let name = table.frameOfCell(atColumn: table.column(withIdentifier: .init("0")), row: 2)
-      clickTable(table, at: NSPoint(x: name.minX + 2, y: name.minY + 2), twice: true)
+      let target = NSPoint(x: name.minX + 2, y: name.minY + 2)
+      precondition(table.hitTest(table.convert(target, to: table.superview)) === table)
+      clickTable(table, at: target, twice: true)
       precondition(sheet.activeCell?.textField?.currentEditor()?.string == "logout_reason")
+      let center = NSPoint(x: name.midX, y: name.midY)
+      precondition(table.hitTest(table.convert(center, to: table.superview)) !== table)
       sheet.activeCell?.finish(cancel: true)
       sheet.beginInline(2, .defaultValue)
       let input = checkInlineControl(table, 2, table.column(withIdentifier: .init("5")))
